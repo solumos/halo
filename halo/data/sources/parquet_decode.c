@@ -115,8 +115,19 @@ int pq_snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_
                 out += clen;
                 continue;
             }
-            if (__builtin_expect(clen <= 32u && off >= 32u && off <= (size_t)(out - dst), 1)) {
+            if (__builtin_expect(clen <= 32u && off >= 16u && off <= (size_t)(out - dst), 1)) {
+                if (off >= 32u) {
+                    memcpy(out, out - off, 32);
+                } else {
+                    memcpy(out, out - off, 16);
+                    memcpy(out + 16, out + 16 - off, 16);
+                }
+                out += clen;
+                continue;
+            }
+            if (__builtin_expect(clen <= 64u && off >= 32u && off <= (size_t)(out - dst), 1)) {
                 memcpy(out, out - off, 32);
+                memcpy(out + 32, out + 32 - off, 32);
                 out += clen;
                 continue;
             }

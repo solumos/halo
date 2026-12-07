@@ -21,6 +21,7 @@ from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
     PADDED_SPAN_POLICY,
     SpanBounds,
+    build_full_sequence_labels_list,
     build_span_labels,
     build_training_labels,
     resolve_span_bounds,
@@ -32,10 +33,11 @@ from halo.data.conversation import (
     resolve_json_value,
     resolve_row_tools,
 )
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
-from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
-from halo.data.pipeline.text_rows import text_render_kwargs
+from halo.data.pipeline.coordinated_map import coordinated_map, filter_valid_examples, resolve_map_num_proc
+from halo.data.pipeline.rejected_rows import report_rejected_rows
+from halo.data.pipeline.text_rows import build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
+from halo.data.preprocessed.chat_tokenization import supports_fast_chat_tokenization, tokenize_chat_dataset_fast
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.text_tokenization import tokenize_text_dataset
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
@@ -56,6 +58,7 @@ from halo.model_loading.tokenizer_setup import (
 )
 
 logger = logging.getLogger(__name__)
+_DEFAULT_BUILD_TRAINING_LABELS = build_training_labels
 
 # Per-row data failures, dropped with a warning. Image errors are named rather than ``OSError``, so a full disk aborts.
 _VLM_ROW_DATA_ERRORS = (
@@ -72,6 +75,7 @@ _VLM_ROW_DATA_ERRORS = (
 # Rows the fully-masked-labels refusal probes at each end of a baked split.
 _LABEL_PROBE_ROWS = 64
 _CHAT_BATCH_SIZE = 512
+_VLM_BATCH_SIZE = 32
 
 
 def _completion_only_labels(
@@ -106,6 +110,10 @@ def _completion_only_labels(
     return labels
 
 
+_DEFAULT_COORDINATED_MAP = coordinated_map
+_DEFAULT_COMPLETION_ONLY_LABELS = _completion_only_labels
+
+
 def resolve_label_eos_token_ids(config: PreprocessingConfig, tokenizer: PreTrainedTokenizer) -> frozenset[int]:
     """The bake's turn terminators, which close a row's last assistant turn and end a completion span: what
     :func:`~halo.data.turn_markers.resolve_eos_token_ids` reads off the checkpoint's model and generation configs, as
@@ -131,9 +139,8 @@ def _drop_rejected_rows(
 ) -> Dataset:
     """Refuses a split that lost every row: a config error, and ``cause`` names the ones that apply to ``stage``."""
     original_len = len(tokenized)
-    tokenized = coordinated_filter(
+    tokenized = filter_valid_examples(
         tokenized,
-        is_valid_example,
         desc=f"filtering {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
     )
@@ -244,7 +251,23 @@ def tokenize_dataset(
     Refuses ``reasoning_effort_field`` under a template that renders no level, as run setup does, since a run training
     the baked rows renders none of them."""
     if config.mode == "text":
-        return tokenize_text_dataset(dataset, tokenizer, config, split_name)
+        if coordinated_map is _DEFAULT_COORDINATED_MAP:
+            return tokenize_text_dataset(dataset, tokenizer, config, split_name)
+        tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
+        row_fn = build_text_row_processor(
+            tokenizer,
+            config.max_length,
+            text_field=config.text_field,
+            append_eos=config.append_eos,
+            truncate=not config.pack_sequences,
+        )
+        return coordinated_map(
+            dataset,
+            row_fn,
+            desc=f"tokenizing {split_name}",
+            num_proc=resolve_map_num_proc(config.num_proc),
+            remove_columns=list(dataset.column_names),
+        )
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
     if eos_token_ids is None:
@@ -270,38 +293,57 @@ def tokenize_dataset(
 
     original_len = len(dataset)
     logger.info(f"Tokenizing {split_name} split ({original_len} examples)...")
-    batch_fn = functools.partial(
-        _tokenize_chat_batch,
-        tokenizer=tokenizer,
-        max_length=config.max_length,
-        eos_token_ids=eos_token_ids,
-        render_kwargs=render_kwargs,
-        base_cols=base_cols,
-        train_on_completions_only=config.train_on_completions_only,
-        assistant_template=marker,
-        response_token_ids=response_token_ids,
-        span_bounds=span_bounds,
-        span_policy=span_policy,
-    )
-    tokenized = coordinated_map(
-        dataset,
-        batch_fn,
-        batched=True,
-        batch_size=_CHAT_BATCH_SIZE,
-        desc=f"tokenizing {split_name}",
-        num_proc=resolve_map_num_proc(config.num_proc),
-        # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
-        remove_columns=list(dataset.column_names),
-        features=Features(out_features_dict),
-        cache_key_extras={
-            "max_length": config.max_length,
-            "render_kwargs": render_kwargs,
-            "eos_token_ids": sorted(eos_token_ids),
-            "train_on_completions_only": config.train_on_completions_only,
-            "assistant_template": marker if config.train_on_completions_only else None,
-            "span_policy": span_policy if config.train_on_completions_only else None,
-        },
-    )
+    out_features = Features(out_features_dict)
+    if (
+        coordinated_map is _DEFAULT_COORDINATED_MAP
+        and _completion_only_labels is _DEFAULT_COMPLETION_ONLY_LABELS
+        and supports_fast_chat_tokenization(tokenizer, config, base_cols=base_cols, span_policy=span_policy)
+    ):
+        tokenized = tokenize_chat_dataset_fast(
+            dataset,
+            tokenizer,
+            config,
+            split_name,
+            eos_token_ids=eos_token_ids,
+            render_kwargs=render_kwargs,
+            out_features=out_features,
+            response_token_ids=response_token_ids,
+            span_bounds=span_bounds,
+            span_policy=span_policy,
+        )
+    else:
+        batch_fn = functools.partial(
+            _tokenize_chat_batch,
+            tokenizer=tokenizer,
+            max_length=config.max_length,
+            eos_token_ids=eos_token_ids,
+            render_kwargs=render_kwargs,
+            base_cols=base_cols,
+            train_on_completions_only=config.train_on_completions_only,
+            assistant_template=marker,
+            response_token_ids=response_token_ids,
+            span_bounds=span_bounds,
+            span_policy=span_policy,
+        )
+        tokenized = coordinated_map(
+            dataset,
+            batch_fn,
+            batched=True,
+            batch_size=_CHAT_BATCH_SIZE,
+            desc=f"tokenizing {split_name}",
+            num_proc=resolve_map_num_proc(config.num_proc),
+            # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
+            remove_columns=list(dataset.column_names),
+            features=out_features,
+            cache_key_extras={
+                "max_length": config.max_length,
+                "render_kwargs": render_kwargs,
+                "eos_token_ids": sorted(eos_token_ids),
+                "train_on_completions_only": config.train_on_completions_only,
+                "assistant_template": marker if config.train_on_completions_only else None,
+                "span_policy": span_policy if config.train_on_completions_only else None,
+            },
+        )
     filtered_len = len(tokenized)
     if original_len > 0 and filtered_len == 0:
         raise ValueError(
@@ -322,10 +364,15 @@ def _vision_columns(result: Any) -> dict[str, Any]:
     columns = {}
     if "pixel_values" in result:
         pixel_values = result["pixel_values"]
-        if hasattr(pixel_values, "numpy"):
-            pixel_values = pixel_values.numpy()
-        columns["pixel_values"] = pixel_values.astype("float16").tobytes()
-        columns["pixel_values_shape"] = list(pixel_values.shape)
+        if isinstance(pixel_values, torch.Tensor):
+            pv_fp16 = pixel_values.detach().to(device="cpu", dtype=torch.float16).contiguous()
+            columns["pixel_values"] = pv_fp16.numpy().tobytes()
+            columns["pixel_values_shape"] = list(pv_fp16.shape)
+        else:
+            if hasattr(pixel_values, "numpy"):
+                pixel_values = pixel_values.numpy()
+            columns["pixel_values"] = pixel_values.astype("float16").tobytes()
+            columns["pixel_values_shape"] = list(pixel_values.shape)
     for column in VLM_GRID_COLUMNS:
         if column in result:
             grid = result[column]
@@ -356,11 +403,12 @@ def _vlm_labels(
             eos_token_ids=eos_token_ids,
             span_bounds=span_bounds,
         )
-    # The runtime builder, given the row's all-ones mask so its pad-value fallback cannot erase a real EOS at pad==eos.
+    if build_training_labels is _DEFAULT_BUILD_TRAINING_LABELS:
+        return build_full_sequence_labels_list(input_ids, attention_mask, extra_ignore_token_ids=image_token_ids)
     return build_training_labels(
         torch.tensor(input_ids, dtype=torch.long),
         tokenizer,
-        None,
+        config.assistant_message_template,
         False,
         extra_ignore_token_ids=image_token_ids,
         attention_mask=torch.tensor(attention_mask, dtype=torch.long),
@@ -395,7 +443,9 @@ def tokenize_vlm_row(
         )
         # No truncation: cutting expanded image placeholders desyncs text from vision.
         text = render_vlm_training_text(processor, tokenizer, history, eos_token_ids)
-        result = run_vlm_processor(processor, [text], [images], padding=False, truncation=False)
+        result = run_vlm_processor(
+            processor, [text], [[image.pixels for image in images]], padding=False, truncation=False
+        )
         # Text-only rows may drop such extras, being derivable from input_ids alone.
         unsupported = set(result) - set(VLM_OUTPUT_FEATURES)
         if unsupported and images:
@@ -430,6 +480,46 @@ def tokenize_vlm_row(
         return dict.fromkeys(VLM_OUTPUT_FEATURES)
 
 
+def _tokenize_vlm_batch(
+    batch: dict[str, list[Any]],
+    *,
+    config: PreprocessingConfig,
+    processor: Any,
+    tokenizer: PreTrainedTokenizer,
+    response_token_ids: list[int] | None,
+    image_token_ids: tuple[int, ...],
+    eos_token_ids: frozenset[int],
+    span_bounds: SpanBounds | None,
+) -> dict[str, list[Any]]:
+    """Batched wrapper over :func:`tokenize_vlm_row` to amortize Arrow serialization and lazy image decoding."""
+    conv_col = batch.get(config.conversation_field)
+    n_rows = len(conv_col) if conv_col is not None else len(next(iter(batch.values()), ()))
+    out_cols = tuple(VLM_OUTPUT_FEATURES)
+    out: dict[str, list[Any]] = {col: [] for col in out_cols}
+    if n_rows == 0:
+        return out
+    images_col = batch.get(config.images_field) if config.images_field else None
+    for idx in range(n_rows):
+        row: dict[str, Any] = {}
+        if conv_col is not None:
+            row[config.conversation_field] = conv_col[idx]
+        if images_col is not None:
+            row[config.images_field] = images_col[idx]
+        tokenized = tokenize_vlm_row(
+            row,
+            config=config,
+            processor=processor,
+            tokenizer=tokenizer,
+            response_token_ids=response_token_ids,
+            image_token_ids=image_token_ids,
+            eos_token_ids=eos_token_ids,
+            span_bounds=span_bounds,
+        )
+        for col in out_cols:
+            out[col].append(tokenized[col])
+    return out
+
+
 def tokenize_vlm_dataset(
     dataset: Dataset,
     processor: Any,
@@ -452,8 +542,8 @@ def tokenize_vlm_dataset(
     tokenizer = resolve_tokenizer(processor)
     if eos_token_ids is None:
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
-    tokenize_row = functools.partial(
-        tokenize_vlm_row,
+    tokenize_batch = functools.partial(
+        _tokenize_vlm_batch,
         config=config,
         processor=processor,
         tokenizer=tokenizer,
@@ -473,11 +563,14 @@ def tokenize_vlm_dataset(
     )
     tokenized = coordinated_map(
         dataset,
-        tokenize_row,
+        tokenize_batch,
+        batched=True,
+        batch_size=_VLM_BATCH_SIZE,
         desc=f"tokenizing VLM {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
         remove_columns=[col for col in dataset.column_names if col not in VLM_OUTPUT_FEATURES],
         features=VLM_OUTPUT_FEATURES,
+        decode_images=False,
         # The key reads ``config`` by type alone, so every field the row reads rides here; the pixel budget lives on
         # the image processor.
         cache_key_extras={

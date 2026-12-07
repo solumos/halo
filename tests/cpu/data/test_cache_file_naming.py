@@ -12,6 +12,7 @@ from transformers import ProcessorMixin
 from halo.data.chat_render import render_conversation, tokenize_rendered
 from halo.data.collators.self_distill import (
     SelfDistillTextCollator,
+    encode_self_distill_batch,
     encode_self_distill_row,
     privileged_hint,
     require_aligned_responses,
@@ -22,7 +23,9 @@ from halo.data.completion_spans import (
     PADDED_SPAN_POLICY,
     InjectedBlock,
     SpanBounds,
+    build_span_labels,
     build_training_labels,
+    resolve_spans_or_warn,
 )
 from halo.data.pipeline import map_cache_key
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map
@@ -653,6 +656,31 @@ def test_the_self_distill_encode_map_key_covers_the_encoder_source(subtests, mon
             )
             assert function_cache_id(encode_self_distill_row) != before, (
                 f"editing {helper.__name__} keeps the cache key"
+            )
+
+
+def test_the_self_distill_batch_map_key_covers_the_encoder_source(subtests, monkeypatch):
+    """The batched prep map folds in every render, tokenize, span, hint, and alignment helper it reaches."""
+    helpers = [
+        render_conversation,
+        tokenize_rendered,
+        resolve_spans_or_warn,
+        build_span_labels,
+        teacher_history,
+        privileged_hint,
+        require_aligned_responses,
+    ]
+    before = function_cache_id(encode_self_distill_batch)
+    getsource = inspect.getsource
+    for helper in helpers:
+        with subtests.test(helper.__name__), monkeypatch.context() as patch:
+            patch.setattr(
+                inspect,
+                "getsource",
+                lambda func, helper=helper: getsource(func) + ("\n# edited" if func is helper else ""),
+            )
+            assert function_cache_id(encode_self_distill_batch) != before, (
+                f"editing {helper.__name__} keeps the batch cache key"
             )
 
 

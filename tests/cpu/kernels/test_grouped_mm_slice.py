@@ -12,12 +12,14 @@ import torch
 from halo.env import env_pinned
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.grouped_mm import (
+    _HYBRID_SLICE_MM_MAX_ROWS,
     _SLICE_MM_MAX_EXPERTS,
     _SLICE_MM_MIN_ROWS,
     _SLICE_MM_MIN_ROWS_PER_EXPERT,
     _can_use_slice_mm,
     _slice_grouped_mm_forward,
     _SliceGroupedMMFunction,
+    _uses_hybrid_slice_mm,
 )
 from halo.kernels.lowp.spec import LowpSpec
 
@@ -133,17 +135,17 @@ class TestSliceGroupedMM(unittest.TestCase):
             self.assertFalse(_can_use_slice_mm(mat_a, mat_b, counts))
         with env_pinned("HALO_EP_SLICE_MM", "1"):
             self.assertTrue(_can_use_slice_mm(mat_a, mat_b, counts))
-            # E=4 (EP8 on 32-expert MoE) engages at 16,384 sorted rows (4096x1), while E=8 needs 32,768.
+            # E=4 (EP8 on 32-expert MoE) engages at 16,384 sorted rows; E=16 (EP8 on 128-expert MoE) needs 49,152.
             self.assertTrue(_can_use_slice_mm(_FakeCudaTensor((16384, 16)), _FakeCudaTensor((4, 16, 16)), (4096,) * 4))
-            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((16384, 16)), mat_b, (2048,) * 8))
+            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((16384, 16)), mat_b, (1024,) * _SLICE_MM_MAX_EXPERTS))
             # Too few rows
-            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((1024, 16)), mat_b, (128,) * 8))
+            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((1024, 16)), mat_b, (64,) * _SLICE_MM_MAX_EXPERTS))
             # Too many local experts
             self.assertFalse(
                 _can_use_slice_mm(
                     _FakeCudaTensor((rows_e8, 16)),
                     _FakeCudaTensor((_SLICE_MM_MAX_EXPERTS + 1, 16, 16)),
-                    (4096,) * 8 + (0,),
+                    counts + (0,),
                 )
             )
             # Sum mismatch
@@ -166,6 +168,20 @@ class TestSliceGroupedMM(unittest.TestCase):
             ):
                 expert_gemm(a, b, offs=offs, lowp=lowp, recv_counts=(2, 2))
             self.assertNotIn("recv_counts", mock_gmm.call_args.kwargs)
+
+    def test_hybrid_slice_mm_gating(self) -> None:
+        class _FakeCudaTensor:
+            def __init__(self, shape: tuple[int, ...]):
+                self.shape = shape
+
+        offs = torch.tensor([1], dtype=torch.int32)
+        # E=16 below 131072 rows uses hybrid (grouped_mm fwd + slice bwd); >= 131072 uses full slice.
+        self.assertTrue(_uses_hybrid_slice_mm(_FakeCudaTensor((49152, 16)), (3072,) * 16, offs))
+        self.assertTrue(_uses_hybrid_slice_mm(_FakeCudaTensor((98304, 16)), (6144,) * 16, offs))
+        self.assertFalse(_uses_hybrid_slice_mm(_FakeCudaTensor((_HYBRID_SLICE_MM_MAX_ROWS, 16)), (8192,) * 16, offs))
+        # E <= 8 always uses full slice, and offs=None falls back to full slice.
+        self.assertFalse(_uses_hybrid_slice_mm(_FakeCudaTensor((49152, 16)), (6144,) * 8, offs))
+        self.assertFalse(_uses_hybrid_slice_mm(_FakeCudaTensor((49152, 16)), (3072,) * 16, None))
 
 
 if __name__ == "__main__":

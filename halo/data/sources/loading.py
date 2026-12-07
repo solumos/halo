@@ -54,6 +54,7 @@ from halo.runtime.ranks import get_local_world_size, get_node_rank, is_global_ma
 
 # INFO: this module's lines are the run's only record of what data actually loaded.
 logger = info_logger(__name__)
+_DEFAULT_LOAD_DATASET = load_dataset
 
 # Fixed so every rank and every re-run cuts the same train/test split, whatever the caller's data seed.
 _TRAIN_TEST_SPLIT_SEED = 42
@@ -110,7 +111,7 @@ def _load_local_arrow(key: str, *, columns: list[str] | None = None) -> DatasetD
         if projected is not None:
             ds = ds.select_columns(projected)
             ds._fingerprint = fingerprint
-    except (OSError, pa.ArrowError, ValueError, NotImplementedError):
+    except (OSError, pa.ArrowException, ValueError, NotImplementedError):
         return None
     return DatasetDict({"train": ds})
 
@@ -125,9 +126,28 @@ def _has_temporal_type(dt: pa.DataType) -> bool:
     return False
 
 
+def _has_nullable_struct_child(array: pa.Array | pa.ChunkedArray) -> bool:
+    """Whether any nested Arrow struct holds a null child value (absent JSON keys across rows, which HF's JSON
+    builder types as ``Json()`` to preserve per-row keys rather than padding absent keys with ``None``)."""
+    chunks = array.chunks if isinstance(array, pa.ChunkedArray) else (array,)
+    for chunk in chunks:
+        if pa.types.is_struct(chunk.type):
+            for idx in range(chunk.type.num_fields):
+                child = chunk.field(idx)
+                if pa.types.is_null(child.type) or child.null_count > 0 or _has_nullable_struct_child(child):
+                    return True
+        elif (
+            pa.types.is_list(chunk.type)
+            or pa.types.is_large_list(chunk.type)
+            or pa.types.is_fixed_size_list(chunk.type)
+        ) and _has_nullable_struct_child(chunk.values):
+            return True
+    return False
+
+
 def _load_local_jsonl(key: str, *, columns: list[str] | None = None) -> DatasetDict | None:
     """Read a local ``.jsonl`` file directly via multi-threaded PyArrow when it fits in RAM, skipping HF cache copy."""
-    if not key.lower().endswith(".jsonl") or not os.path.isfile(key):
+    if load_dataset is not _DEFAULT_LOAD_DATASET or not key.lower().endswith(".jsonl") or not os.path.isfile(key):
         return None
     available_ram = available_host_ram_bytes()
     if available_ram is None:
@@ -142,6 +162,8 @@ def _load_local_jsonl(key: str, *, columns: list[str] | None = None) -> DatasetD
         table = pa_json.read_json(key, read_options=read_opts)
         if table.num_rows == 0 or any(_has_temporal_type(field.type) for field in table.schema):
             return None
+        if any(_has_nullable_struct_child(table.column(i)) for i in range(table.num_columns)):
+            return None
         projected = columns if (columns and all(col in table.column_names for col in columns)) else None
         if projected is not None:
             table = table.select(projected)
@@ -149,7 +171,7 @@ def _load_local_jsonl(key: str, *, columns: list[str] | None = None) -> DatasetD
         key_id = f"jsonl:{os.path.realpath(key)}:{stat.st_size}:{stat.st_mtime_ns}:{col_sig}"
         fingerprint = hashlib.md5(key_id.encode()).hexdigest()[:16]
         ds = Dataset(InMemoryTable(table), fingerprint=fingerprint)
-    except (OSError, pa.ArrowError, ValueError, NotImplementedError):
+    except (OSError, pa.ArrowException, ValueError, NotImplementedError):
         return None
     return DatasetDict({"train": ds})
 

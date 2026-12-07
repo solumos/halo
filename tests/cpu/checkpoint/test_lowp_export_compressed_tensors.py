@@ -397,5 +397,59 @@ def test_the_script_passes_export_format_through(tmp_path):
         assert script.parse_args().export_format == DEFAULT_EXPORT_FORMAT
 
 
+def test_merged_global_scales_skips_unmatched_shards(tmp_path, monkeypatch):
+    """Header-driven ``_merged_global_scales`` opens only shards that actually hold merged gate/up weights."""
+    src = tmp_path / "sharded_src"
+    src.mkdir()
+    torch.manual_seed(0)
+    s1, s2, s3, s4 = (f"model-{i:05d}-of-00004.safetensors" for i in range(1, 5))
+    shard_tensors = {
+        s1: {"model.embed_tokens.weight": torch.randn(32, 64, dtype=torch.bfloat16)},
+        s2: {"model.layers.0.mlp.gate_proj.weight": torch.randn(128, 64, dtype=torch.bfloat16) * 2.0},
+        s3: {"model.layers.0.mlp.down_proj.weight": torch.randn(64, 128, dtype=torch.bfloat16)},
+        s4: {"model.layers.0.mlp.up_proj.weight": torch.randn(128, 64, dtype=torch.bfloat16) * 0.5},
+    }
+    weight_map: dict[str, str] = {}
+    for shard_name, tensors in shard_tensors.items():
+        save_file(tensors, str(src / shard_name), metadata={"format": "pt"})
+        for key in tensors:
+            weight_map[key] = shard_name
+    (src / "model.safetensors.index.json").write_text(json.dumps({"metadata": {}, "weight_map": weight_map}))
+    (src / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+
+    shards = lowp_export.checkpoint_shard_files(str(src))
+    headers = lowp_export._read_checkpoint_headers(shards)
+    plan = lowp_export._ExportPlan(
+        fmt="nvfp4",
+        include=lowp_export.re.compile(lowp_export.DEFAULT_INCLUDE),
+        exclude=lowp_export.re.compile(lowp_export.DEFAULT_EXCLUDE),
+        kept_blocks=frozenset(),
+        apply_dense_mlp=True,
+        apply_moe_experts=True,
+        fused_expert_axis=None,
+        input_dir=str(src),
+        export_format=COMPRESSED_TENSORS,
+    )
+    opened: list[str] = []
+    real_open = lowp_export.safe_open
+
+    def _recording_open(path, *args, **kwargs):
+        opened.append(os.path.basename(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(lowp_export, "safe_open", _recording_open)
+    shared = lowp_export._merged_global_scales(plan, headers)
+    assert opened == [s2, s4], f"unmatched shards should not be opened, got {opened}"
+    assert set(shared) == {"model.layers.0.mlp.gate_proj.weight", "model.layers.0.mlp.up_proj.weight"}
+    assert torch.equal(
+        shared["model.layers.0.mlp.gate_proj.weight"],
+        shared["model.layers.0.mlp.up_proj.weight"],
+    )
+    shared_default = lowp_export._merged_global_scales(plan)
+    assert set(shared_default) == set(shared)
+    for k in shared:
+        assert torch.equal(shared[k], shared_default[k])
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -25,6 +25,7 @@ _tokenizer_specials_cache: "weakref.WeakKeyDictionary[Any, _TokenizerSpecials]" 
 # Each probe's result beside the text of the template it was probed on, as a run sets its template on a loaded
 # tokenizer.
 _wire_form_support_cache: "weakref.WeakKeyDictionary[Any, tuple[str, dict[bool, bool]]]" = weakref.WeakKeyDictionary()
+_string_content_cache: "weakref.WeakKeyDictionary[Any, tuple[str, dict[str, bool]]]" = weakref.WeakKeyDictionary()
 _turn_closer_cache: "weakref.WeakKeyDictionary[Any, tuple[str, dict[tuple, int | None]]]" = weakref.WeakKeyDictionary()
 
 
@@ -183,6 +184,27 @@ def supports_wire_form_arguments(tokenizer: PreTrainedTokenizer, *, with_tools: 
     return verdicts[with_tools]
 
 
+def _writes_probe_texts(template_owner: Any, conversation: list[dict[str, Any]], texts: tuple[str, ...]) -> bool:
+    """Whether the chat template renders ``conversation`` with every one of ``texts`` in it."""
+    rendered = _render_probe(template_owner, conversation, with_tools=False)
+    return rendered is not None and all(text in rendered for text in texts)
+
+
+def supports_string_content(template_owner: Any) -> bool:
+    """Whether the chat template of ``template_owner`` writes a message's string content. False only where it writes
+    a text part's text and not the same text as a string, as a template looping over the content with no string branch
+    does (LLaVA's); one writing neither tells nothing and takes the content as given. Probed once per template."""
+    verdicts = _template_probe_results(_string_content_cache, template_owner)
+    if "string" not in verdicts:
+        texts = ("Which shape is this?", "A probe shape.")
+        as_string = [{"role": role, "content": text} for role, text in zip(("user", "assistant"), texts, strict=True)]
+        as_parts = [{**message, "content": [{"type": "text", "text": message["content"]}]} for message in as_string]
+        verdicts["string"] = _writes_probe_texts(template_owner, as_string, texts) or not _writes_probe_texts(
+            template_owner, as_parts, texts
+        )
+    return verdicts["string"]
+
+
 def resolve_template_conversation(tokenizer: PreTrainedTokenizer, conversation: Any, *, with_tools: bool) -> Any:
     """``conversation`` as the tokenizer's chat template takes it: wire-form tool-call arguments parsed into mappings
     where the template does not write the text as stored, which raises on arguments that are not a JSON object. A
@@ -250,6 +272,69 @@ def render_generation_prompt(
         if len(tokenized["input_ids"]) > max_prompt_length:
             return None
     return text
+
+
+def render_generation_prompts_batch(
+    tokenizer: PreTrainedTokenizer,
+    messages_list: list[list[dict[str, Any]]],
+    *,
+    max_prompt_length: int | None = None,
+    template_kwargs_list: list[dict[str, Any]] | None = None,
+) -> list[str | None]:
+    """Batch version of :func:`render_generation_prompt`, matching per-row outputs bit-for-bit."""
+    if not messages_list:
+        return []
+    if template_kwargs_list is not None and len(template_kwargs_list) != len(messages_list):
+        raise ValueError(
+            f"messages_list ({len(messages_list)}) and template_kwargs_list ({len(template_kwargs_list)}) "
+            "must have equal length"
+        )
+    for messages in messages_list:
+        reject_image_content(messages, "generation prompt")
+
+    static_kwargs: dict[str, Any] | None
+    if template_kwargs_list is None:
+        static_kwargs = {}
+    elif all(kw == template_kwargs_list[0] for kw in template_kwargs_list):
+        static_kwargs = template_kwargs_list[0]
+    else:
+        static_kwargs = None
+
+    texts: list[str] | None = None
+    if static_kwargs is not None:
+        with_tools = static_kwargs.get("tools") is not None
+        prepped = [resolve_template_conversation(tokenizer, msgs, with_tools=with_tools) for msgs in messages_list]
+        try:
+            rendered = tokenizer.apply_chat_template(
+                prepped, tokenize=False, add_generation_prompt=True, **static_kwargs
+            )
+            if (
+                isinstance(rendered, list)
+                and len(rendered) == len(prepped)
+                and all(isinstance(item, str) for item in rendered)
+            ):
+                texts = rendered
+        except Exception:
+            texts = None
+
+    if texts is None:
+        kwargs_iter = template_kwargs_list if template_kwargs_list is not None else [{} for _ in messages_list]
+        texts = [
+            render_chat_template(tokenizer, msgs, add_generation_prompt=True, **kw)
+            for msgs, kw in zip(messages_list, kwargs_iter, strict=True)
+        ]
+
+    if probe_tokenizer_specials(tokenizer).adds_leading_bos:
+        texts = [_strip_leading_bos(text, tokenizer) for text in texts]
+
+    if max_prompt_length is None:
+        return list(texts)
+
+    encoded_list = tokenize_rendered_batch(tokenizer, texts, for_generation=True, truncation=False, padding=False)
+    return [
+        text if len(encoded["input_ids"]) <= max_prompt_length else None
+        for text, encoded in zip(texts, encoded_list, strict=True)
+    ]
 
 
 def tokenize_rendered(tokenizer: PreTrainedTokenizer, text: str, *, for_generation: bool = False, **tokenizer_kwargs):

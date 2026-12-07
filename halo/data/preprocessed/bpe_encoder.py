@@ -8,6 +8,7 @@ import gc
 import hashlib
 import json
 import logging
+import mmap
 import os
 import platform
 import re
@@ -680,7 +681,7 @@ def _load_any_native_library() -> ctypes.CDLL | None:
     return _load_native_library()
 
 
-def peek_bpe_family_from_bytes(raw_json: bytes) -> tuple[int, bool]:
+def peek_bpe_family_from_bytes(raw_json: bytes | mmap.mmap) -> tuple[int, bool]:
     """Quickly detect ``(family_key, has_nfc)`` from the header before ``"model"`` (``(0, True)`` if uncertain)."""
     model_pos = raw_json.find(b'"model"')
     head = raw_json[:model_pos] if model_pos > 0 else raw_json[:65536]
@@ -885,7 +886,28 @@ def _detect_spec(
     return regex_mode, ignore_merges, has_nfc, added_bytes, added_ids, num_vocab_added, inline_simple_added
 
 
-def _strip_large_fields(raw_json: bytes, v0: int, v1: int, m0: int, m1: int) -> bytes:
+def _mmap_file_readonly(path: str) -> mmap.mmap | bytes | None:
+    """Return a zero-copy read-only mmap over ``path`` (falling back to ``read_bytes``), or ``None`` on OSError."""
+    try:
+        with open(path, "rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            if size == 0:
+                return b""
+            try:
+                return mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+            except (OSError, ValueError):
+                return handle.read()
+    except OSError:
+        return None
+
+
+def _close_json_buffer(buf: mmap.mmap | bytes | None) -> None:
+    if isinstance(buf, mmap.mmap):
+        with contextlib.suppress(BufferError, OSError, ValueError):
+            buf.close()
+
+
+def _strip_large_fields(raw_json: bytes | mmap.mmap, v0: int, v1: int, m0: int, m1: int) -> bytes:
     """Replace ``vocab`` and ``merges`` byte spans with empty JSON containers so metadata parses in <1 ms."""
     spans = sorted(((v0, v1, b"{}"), (m0, m1, b"[]")), key=lambda item: item[0])
     (a0, a1, rep_a), (b0, b1, rep_b) = spans
@@ -1905,7 +1927,7 @@ def build_chat_labels_array(
 
 
 def _parse_json_metadata(
-    lib: ctypes.CDLL, raw_json: bytes, *, allow_tail_fast: bool = True
+    lib: ctypes.CDLL, raw_json: bytes | mmap.mmap, *, allow_tail_fast: bool = True
 ) -> tuple[np.ndarray, int, int, int, int, dict[str, Any]] | None:
     """Locate ``vocab``/``merges`` spans in C and parse the tiny stripped JSON metadata."""
     raw_arr = np.frombuffer(raw_json, dtype=np.uint8)
@@ -2027,7 +2049,7 @@ def _backend_matches_disk_meta(
 
 def _build_with_tail_fallback(
     lib: ctypes.CDLL,
-    raw_json: bytes,
+    raw_json: bytes | mmap.mmap,
     threads: int,
     *,
     backend: Any = None,
@@ -2074,33 +2096,33 @@ def build_native_bpe_encoder(
 
     threads = num_threads if num_threads is not None else max(1, min(16, available_cpu_count()))
 
-    # Fast path: read unmodified local tokenizer.json directly to avoid Rust->JSON serialization.
+    # Fast path: read unmodified local tokenizer.json via zero-copy mmap to avoid Rust->JSON serialization.
     if tokenizer_file and os.path.isfile(tokenizer_file):
         backend_snap: tuple[dict[int, Any], bool] | None = None
+        disk_json = _mmap_file_readonly(tokenizer_file) or b""
         try:
-            disk_json = Path(tokenizer_file).read_bytes()
-        except OSError:
-            disk_json = b""
-        fam, nfc = peek_bpe_family_from_bytes(disk_json) if disk_json else (0, True)
-        if _find_cached_lib(*_normalize_family_cap(fam, nfc)) is None and disk_json:
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                lib_future = pool.submit(_load_native_library_for, fam, nfc)
-                backend_snap = _snapshot_backend_meta(backend)
-                lib = lib_future.result()
-        else:
-            lib = _load_native_library_for(family_key=fam, has_nfc=nfc)
-        if lib is None:
-            return None
-        if disk_json:
-            built = _build_with_tail_fallback(lib, disk_json, threads, backend=backend, snapshot=backend_snap)
-            if built is not None:
-                encoder, _meta = built
-                try:
-                    if encoder.vocab_size == backend.get_vocab_size(with_added_tokens=True):
-                        return encoder
-                except Exception:
-                    pass
-                encoder.close()
+            fam, nfc = peek_bpe_family_from_bytes(disk_json) if disk_json else (0, True)
+            if _find_cached_lib(*_normalize_family_cap(fam, nfc)) is None and disk_json:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    lib_future = pool.submit(_load_native_library_for, fam, nfc)
+                    backend_snap = _snapshot_backend_meta(backend)
+                    lib = lib_future.result()
+            else:
+                lib = _load_native_library_for(family_key=fam, has_nfc=nfc)
+            if lib is None:
+                return None
+            if disk_json:
+                built = _build_with_tail_fallback(lib, disk_json, threads, backend=backend, snapshot=backend_snap)
+                if built is not None:
+                    encoder, _meta = built
+                    try:
+                        if encoder.vocab_size == backend.get_vocab_size(with_added_tokens=True):
+                            return encoder
+                    except Exception:
+                        pass
+                    encoder.close()
+        finally:
+            _close_json_buffer(disk_json)
         try:
             raw_json = backend.to_str().encode("utf-8")
         except Exception:
@@ -2160,14 +2182,20 @@ class _FullTokenizerHolder:
 class _LazyRustBackend:
     """Thread-safe lazy ``tokenizers.Tokenizer`` materialized from raw JSON bytes only on a rare fallback."""
 
-    def __init__(self, raw_json: bytes, *, full_holder: _FullTokenizerHolder | None = None) -> None:
-        self._raw_json = raw_json
+    def __init__(self, raw_json: bytes | mmap.mmap, *, full_holder: _FullTokenizerHolder | None = None) -> None:
+        self._raw_json: bytes | mmap.mmap = raw_json
         self._full_holder = full_holder
         self._backend: Any | None = None
         self._lock = threading.Lock()
         self.padding = None
         self.truncation = None
         self.encode_special_tokens = False
+
+    def close(self) -> None:
+        with self._lock:
+            buf = self._raw_json
+            self._raw_json = b""
+            _close_json_buffer(buf)
 
     def encode_batch_fast(self, texts: list[str], *, add_special_tokens: bool = False) -> Any:
         tok = self._materialize()
@@ -2191,7 +2219,8 @@ class _LazyRustBackend:
             return self._backend
         with self._lock:
             if self._backend is None:
-                tok = RustTokenizer.from_buffer(self._raw_json)
+                raw_bytes = bytes(self._raw_json) if isinstance(self._raw_json, mmap.mmap) else self._raw_json
+                tok = RustTokenizer.from_buffer(raw_bytes)
                 if tok.padding is not None:
                     tok.no_padding()
                 if tok.truncation is not None:
@@ -2199,6 +2228,9 @@ class _LazyRustBackend:
                 if getattr(tok, "encode_special_tokens", False):
                     tok.encode_special_tokens = False
                 self._backend = tok
+                buf = self._raw_json
+                self._raw_json = b""
+                _close_json_buffer(buf)
             return self._backend
 
 
@@ -2210,7 +2242,7 @@ class DirectTextTokenizer:
         *,
         name_or_path: str,
         native_encoder: NativeBpeEncoder,
-        raw_json: bytes,
+        raw_json: bytes | mmap.mmap,
         eos_token: str,
         eos_token_id: int,
         pad_token: str,
@@ -2250,6 +2282,7 @@ class DirectTextTokenizer:
 
     def close(self) -> None:
         self.native_encoder.close()
+        self.backend_tokenizer.close()
 
 
 def load_direct_text_tokenizer(
@@ -2273,19 +2306,25 @@ def load_direct_text_tokenizer(
     except OSError:
         return None
 
-    # Overlap cold C99 BPE compilation with parsing tokenizer_config.json and reading full tokenizer.json.
+    # Overlap cold C99 BPE compilation with parsing tokenizer_config.json and mmap-opening tokenizer.json.
     lib_pool: ThreadPoolExecutor | None = None
     lib_future: Any = None
+    raw_json: bytes | mmap.mmap | None = None
+    transfer_raw_json = False
     try:
+        raw_json = _mmap_file_readonly(tok_json_path)
+        if raw_json is None:
+            return None
+        fam, nfc = peek_bpe_family_from_bytes(raw_json)
         if (
-            _load_native_library is _DEFAULT_LOAD_NATIVE_LIBRARY
+            fam != 0
+            and _load_native_library is _DEFAULT_LOAD_NATIVE_LIBRARY
             and b'"auto_map"' not in cfg_bytes
             and b'"MistralCommonBackend"' not in cfg_bytes
+            and _find_cached_lib(*_normalize_family_cap(fam, nfc)) is None
         ):
-            fam, nfc = peek_bpe_family_from_path(model_dir)
-            if fam != 0 and _find_cached_lib(*_normalize_family_cap(fam, nfc)) is None:
-                lib_pool = ThreadPoolExecutor(max_workers=1)
-                lib_future = lib_pool.submit(_load_native_library_for, fam, nfc)
+            lib_pool = ThreadPoolExecutor(max_workers=1)
+            lib_future = lib_pool.submit(_load_native_library_for, fam, nfc)
         try:
             with pause_cyclic_gc():
                 tok_cfg = json.loads(cfg_bytes)
@@ -2341,72 +2380,71 @@ def load_direct_text_tokenizer(
         if pad_token is None:
             pad_token = eos_token
 
-        try:
-            raw_json = Path(tok_json_path).read_bytes()
-        except OSError:
-            return None
-
         if lib_future is not None:
             lib = lib_future.result()
             lib_future = None
-            if lib is None:
-                return None
-            threads = num_threads if num_threads is not None else max(1, min(16, available_cpu_count()))
-            built = _build_with_tail_fallback(lib, raw_json, threads)
         else:
-            built = build_native_bpe_encoder_from_json(raw_json, num_threads=num_threads)
+            lib = _load_native_library_for(family_key=fam, has_nfc=nfc)
+        if lib is None:
+            return None
+        threads = num_threads if num_threads is not None else max(1, min(16, available_cpu_count()))
+        built = _build_with_tail_fallback(lib, raw_json, threads)
+        if built is None:
+            return None
+        encoder, meta = built
+
+        with pause_cyclic_gc():
+            added_by_id: dict[int, str] = {}
+            added_by_content: dict[str, int] = {}
+            for entry in meta.get("added_tokens") or ():
+                tid = entry.get("id")
+                content = entry.get("content")
+                if isinstance(tid, int) and isinstance(content, str):
+                    added_by_id[tid] = content
+                    added_by_content[content] = tid
+
+            # Reject if tokenizer_config.json defines extra or conflicting added/special tokens absent from tokenizer.json.
+            cfg_added = tok_cfg.get("added_tokens_decoder")
+            if isinstance(cfg_added, dict):
+                for raw_tid, entry in cfg_added.items():
+                    try:
+                        tid = int(raw_tid)
+                    except (TypeError, ValueError):
+                        encoder.close()
+                        return None
+                    content = _extract_token_str(entry)
+                    if content is None or added_by_id.get(tid) != content:
+                        encoder.close()
+                        return None
+
+            for req_tok in (eos_token, pad_token, bos_token, unk_token, *extra_specials):
+                if req_tok is not None and req_tok not in added_by_content:
+                    encoder.close()
+                    return None
+
+            eos_token_id = added_by_content[eos_token]
+            pad_token_id = added_by_content[pad_token]
+            bos_token_id = added_by_content.get(bos_token) if bos_token is not None else None
+
+            direct_tok = DirectTextTokenizer(
+                name_or_path=model_dir,
+                native_encoder=encoder,
+                raw_json=raw_json,
+                eos_token=eos_token,
+                eos_token_id=eos_token_id,
+                pad_token=pad_token,
+                bos_token=bos_token,
+                pad_token_id=pad_token_id,
+                bos_token_id=bos_token_id,
+                full_tokenizer_loader=full_tokenizer_loader,
+            )
+            transfer_raw_json = True
+            return direct_tok
     finally:
         if lib_future is not None:
             with contextlib.suppress(Exception):
                 lib_future.result()
         if lib_pool is not None:
             lib_pool.shutdown(wait=True)
-    if built is None:
-        return None
-    encoder, meta = built
-
-    with pause_cyclic_gc():
-        added_by_id: dict[int, str] = {}
-        added_by_content: dict[str, int] = {}
-        for entry in meta.get("added_tokens") or ():
-            tid = entry.get("id")
-            content = entry.get("content")
-            if isinstance(tid, int) and isinstance(content, str):
-                added_by_id[tid] = content
-                added_by_content[content] = tid
-
-        # Reject if tokenizer_config.json defines extra or conflicting added/special tokens absent from tokenizer.json.
-        cfg_added = tok_cfg.get("added_tokens_decoder")
-        if isinstance(cfg_added, dict):
-            for raw_tid, entry in cfg_added.items():
-                try:
-                    tid = int(raw_tid)
-                except (TypeError, ValueError):
-                    encoder.close()
-                    return None
-                content = _extract_token_str(entry)
-                if content is None or added_by_id.get(tid) != content:
-                    encoder.close()
-                    return None
-
-        for req_tok in (eos_token, pad_token, bos_token, unk_token, *extra_specials):
-            if req_tok is not None and req_tok not in added_by_content:
-                encoder.close()
-                return None
-
-        eos_token_id = added_by_content[eos_token]
-        pad_token_id = added_by_content[pad_token]
-        bos_token_id = added_by_content.get(bos_token) if bos_token is not None else None
-
-        return DirectTextTokenizer(
-            name_or_path=model_dir,
-            native_encoder=encoder,
-            raw_json=raw_json,
-            eos_token=eos_token,
-            eos_token_id=eos_token_id,
-            pad_token=pad_token,
-            bos_token=bos_token,
-            pad_token_id=pad_token_id,
-            bos_token_id=bos_token_id,
-            full_tokenizer_loader=full_tokenizer_loader,
-        )
+        if not transfer_raw_json:
+            _close_json_buffer(raw_json)

@@ -56,7 +56,21 @@ class ServedRewardModel(Scorer):
         # and a raise here escapes every guard up to the actor's catch-all, masking the episode.
         tokenizer = self._tokenizer_for_rendering()
         try:
-            texts = [tokenizer.apply_chat_template(scored_messages(s, term.view), tokenize=False) for s in samples]
+            convs = [scored_messages(s, term.view) for s in samples]
+            texts: list[str] | None = None
+            if len(convs) > 1:
+                try:
+                    batched = tokenizer.apply_chat_template(convs, tokenize=False)
+                    if (
+                        isinstance(batched, list)
+                        and len(batched) == len(convs)
+                        and all(isinstance(t, str) for t in batched)
+                    ):
+                        texts = batched
+                except Exception:
+                    texts = None
+            if texts is None:
+                texts = [tokenizer.apply_chat_template(c, tokenize=False) for c in convs]
         except Exception as e:
             error = self._failed("render", e)
             return [ScoreResult(None, error=error) for _ in samples]

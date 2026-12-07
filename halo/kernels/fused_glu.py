@@ -15,6 +15,7 @@ from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag
 from halo.kernels.moe_permute import sum_by_expert_offs
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 logger = logging.getLogger(__name__)
 
@@ -90,9 +91,14 @@ def silu_then_clamp_mul_eager(gate: torch.Tensor, up: torch.Tensor, limit: float
 
 def _glu_launch(n_rows: int, width: int, *, interleaved: bool = False) -> tuple[tuple[int, int], dict]:
     """Keyed on the width alone, so the EP layer's small-token warmup compiles the binary a full dispatch runs.
-    Non-interleaved uses 1024-wide tiles (128-bit vectorized loads); interleaved caps wide tiles at 512 so
-    ``2 * BLOCK_M`` stays spill-free."""
-    block_m, rows = (512, 8) if (interleaved and width > 1024) else (1024, 4)
+    Picks width-aware ``BLOCK_M`` from ``{1024, 512, 256}`` (capped at 512 for wide interleaved tiles so
+    ``2 * BLOCK_M`` stays spill-free), preferring an exact divisor and otherwise minimizing padded lanes."""
+    max_block = 512 if (interleaved and width > 1024) else 1024
+    candidates = (1024, 512, 256) if max_block == 1024 else (512, 256)
+    block_m = next((b for b in candidates if width % b == 0), None)
+    if block_m is None:
+        block_m = min(candidates, key=lambda b: (triton.cdiv(width, b) * b, -b))
+    rows = min(8, 4096 // block_m)
     return (triton.cdiv(n_rows, rows), triton.cdiv(width, block_m)), {
         "BLOCK_M": block_m,
         "ROWS": rows,
@@ -385,24 +391,79 @@ def _glu_forward(
     if n_rows == 0 or width == 0:
         return out
     has_bias = gate_bias is not None
-    grid, tile = _glu_launch(n_rows, width)
-    _glu_fwd_kernel[grid](
+    gb_buf = gate_bias if has_bias else gate
+    ub_buf = up_bias if has_bias else up
+    eids_buf = eids if has_bias else gate
+    stride_gate, stride_up = gate.stride(0), up.stride(0)
+    stride_gbias = gate_bias.stride(0) if has_bias else 0
+    stride_ubias = up_bias.stride(0) if has_bias else 0
+    (gx, gy), tile = _glu_launch(n_rows, width)
+    dev_idx = (
+        -1
+        if gate.device.type != "cuda"
+        else (torch.cuda.current_device() if gate.device.index is None else gate.device.index)
+    )
+    align_or = (
+        (
+            gate.data_ptr()
+            | up.data_ptr()
+            | gb_buf.data_ptr()
+            | ub_buf.data_ptr()
+            | eids_buf.data_ptr()
+            | out.data_ptr()
+        )
+        & 15
+    ) | ((n_rows | width | stride_gate | stride_up | stride_gbias | stride_ubias) >> 31)
+    key = (
+        _glu_fwd_kernel,
+        dev_idx,
+        gate.dtype,
+        up.dtype,
+        gb_buf.dtype,
+        ub_buf.dtype,
+        eids_buf.dtype,
+        width,
+        stride_gate,
+        stride_up,
+        stride_gbias,
+        stride_ubias,
+        combine.activation,
+        combine.clamp_activated,
+        combine.up_plus_one,
+        has_bias,
+    )
+    runtime_args = (
         gate,
         up,
-        gate_bias if has_bias else gate,
-        up_bias if has_bias else up,
-        eids if has_bias else gate,
+        gb_buf,
+        ub_buf,
+        eids_buf,
         out,
         n_rows,
         width,
-        gate.stride(0),
-        up.stride(0),
-        gate_bias.stride(0) if has_bias else 0,
-        up_bias.stride(0) if has_bias else 0,
-        **_kernel_args(combine),
-        HAS_BIAS=has_bias,
-        **tile,
+        stride_gate,
+        stride_up,
+        stride_gbias,
+        stride_ubias,
+        float(combine.alpha),
+        float(combine.limit),
     )
+    if not try_direct_launch(_glu_fwd_kernel, gx, gy, 1, key, dev_idx, align_or, runtime_args):
+        launch_triton_kernel(
+            _glu_fwd_kernel,
+            (gx, gy),
+            key,
+            dev_idx,
+            align_or,
+            runtime_args,
+            {
+                "ACTIVATION": combine.activation,
+                "CLAMP_ACTIVATED": combine.clamp_activated,
+                "UP_PLUS_ONE": combine.up_plus_one,
+                "HAS_BIAS": has_bias,
+                **tile,
+            },
+        )
     return out
 
 
@@ -422,28 +483,92 @@ def _glu_backward(
     if n_rows == 0 or width == 0:
         return
     has_bias = gate_bias is not None
-    grid, tile = _glu_launch(n_rows, width)
-    _glu_bwd_kernel[grid](
+    gb_buf = gate_bias if has_bias else gate
+    ub_buf = up_bias if has_bias else up
+    eids_buf = eids if has_bias else gate
+    dout = grad_out.contiguous().view(n_rows, width)
+    stride_gate, stride_up = gate.stride(0), up.stride(0)
+    stride_gbias = gate_bias.stride(0) if has_bias else 0
+    stride_ubias = up_bias.stride(0) if has_bias else 0
+    stride_dgate, stride_dup = dgate.stride(0), dup.stride(0)
+    (gx, gy), tile = _glu_launch(n_rows, width)
+    dev_idx = (
+        -1
+        if gate.device.type != "cuda"
+        else (torch.cuda.current_device() if gate.device.index is None else gate.device.index)
+    )
+    align_or = (
+        (
+            gate.data_ptr()
+            | up.data_ptr()
+            | gb_buf.data_ptr()
+            | ub_buf.data_ptr()
+            | eids_buf.data_ptr()
+            | dout.data_ptr()
+            | dgate.data_ptr()
+            | dup.data_ptr()
+        )
+        & 15
+    ) | ((n_rows | width | stride_gate | stride_up | stride_gbias | stride_ubias | stride_dgate | stride_dup) >> 31)
+    key = (
+        _glu_bwd_kernel,
+        dev_idx,
+        gate.dtype,
+        up.dtype,
+        gb_buf.dtype,
+        ub_buf.dtype,
+        eids_buf.dtype,
+        dout.dtype,
+        dgate.dtype,
+        dup.dtype,
+        width,
+        stride_gate,
+        stride_up,
+        stride_gbias,
+        stride_ubias,
+        stride_dgate,
+        stride_dup,
+        combine.activation,
+        combine.clamp_activated,
+        combine.up_plus_one,
+        has_bias,
+    )
+    runtime_args = (
         gate,
         up,
-        gate_bias if has_bias else gate,
-        up_bias if has_bias else up,
-        eids if has_bias else gate,
-        grad_out.contiguous().view(n_rows, width),
+        gb_buf,
+        ub_buf,
+        eids_buf,
+        dout,
         dgate,
         dup,
         n_rows,
         width,
-        gate.stride(0),
-        up.stride(0),
-        gate_bias.stride(0) if has_bias else 0,
-        up_bias.stride(0) if has_bias else 0,
-        dgate.stride(0),
-        dup.stride(0),
-        **_kernel_args(combine),
-        HAS_BIAS=has_bias,
-        **tile,
+        stride_gate,
+        stride_up,
+        stride_gbias,
+        stride_ubias,
+        stride_dgate,
+        stride_dup,
+        float(combine.alpha),
+        float(combine.limit),
     )
+    if not try_direct_launch(_glu_bwd_kernel, gx, gy, 1, key, dev_idx, align_or, runtime_args):
+        launch_triton_kernel(
+            _glu_bwd_kernel,
+            (gx, gy),
+            key,
+            dev_idx,
+            align_or,
+            runtime_args,
+            {
+                "ACTIVATION": combine.activation,
+                "CLAMP_ACTIVATED": combine.clamp_activated,
+                "UP_PLUS_ONE": combine.up_plus_one,
+                "HAS_BIAS": has_bias,
+                **tile,
+            },
+        )
 
 
 def _glu_interleaved_forward(
@@ -461,20 +586,61 @@ def _glu_interleaved_forward(
     if n_rows == 0 or width == 0:
         return out
     has_bias = bias is not None
-    grid, tile = _glu_launch(n_rows, width, interleaved=True)
-    _glu_interleaved_fwd_kernel[grid](
+    bias_buf = bias if has_bias else gate_up
+    eids_buf = eids if has_bias else gate_up
+    stride_gu = gate_up.stride(0)
+    stride_bias = bias.stride(0) if has_bias else 0
+    (gx, gy), tile = _glu_launch(n_rows, width, interleaved=True)
+    dev_idx = (
+        -1
+        if gate_up.device.type != "cuda"
+        else (torch.cuda.current_device() if gate_up.device.index is None else gate_up.device.index)
+    )
+    align_or = ((gate_up.data_ptr() | bias_buf.data_ptr() | eids_buf.data_ptr() | out.data_ptr()) & 15) | (
+        (n_rows | width | stride_gu | stride_bias) >> 31
+    )
+    key = (
+        _glu_interleaved_fwd_kernel,
+        dev_idx,
+        gate_up.dtype,
+        bias_buf.dtype,
+        eids_buf.dtype,
+        width,
+        stride_gu,
+        stride_bias,
+        combine.activation,
+        combine.clamp_activated,
+        combine.up_plus_one,
+        has_bias,
+    )
+    runtime_args = (
         gate_up,
-        bias if has_bias else gate_up,
-        eids if has_bias else gate_up,
+        bias_buf,
+        eids_buf,
         out,
         n_rows,
         width,
-        gate_up.stride(0),
-        bias.stride(0) if has_bias else 0,
-        **_kernel_args(combine),
-        HAS_BIAS=has_bias,
-        **tile,
+        stride_gu,
+        stride_bias,
+        float(combine.alpha),
+        float(combine.limit),
     )
+    if not try_direct_launch(_glu_interleaved_fwd_kernel, gx, gy, 1, key, dev_idx, align_or, runtime_args):
+        launch_triton_kernel(
+            _glu_interleaved_fwd_kernel,
+            (gx, gy),
+            key,
+            dev_idx,
+            align_or,
+            runtime_args,
+            {
+                "ACTIVATION": combine.activation,
+                "CLAMP_ACTIVATED": combine.clamp_activated,
+                "UP_PLUS_ONE": combine.up_plus_one,
+                "HAS_BIAS": has_bias,
+                **tile,
+            },
+        )
     return out
 
 
@@ -494,22 +660,68 @@ def _glu_interleaved_backward(
     if n_rows == 0 or width == 0:
         return
     has_bias = bias is not None
-    grid, tile = _glu_launch(n_rows, width, interleaved=True)
-    _glu_interleaved_bwd_kernel[grid](
+    bias_buf = bias if has_bias else gate_up
+    eids_buf = eids if has_bias else gate_up
+    dout = grad_out.contiguous().view(n_rows, width)
+    stride_gu = gate_up.stride(0)
+    stride_bias = bias.stride(0) if has_bias else 0
+    stride_dgu = dgate_up.stride(0)
+    (gx, gy), tile = _glu_launch(n_rows, width, interleaved=True)
+    dev_idx = (
+        -1
+        if gate_up.device.type != "cuda"
+        else (torch.cuda.current_device() if gate_up.device.index is None else gate_up.device.index)
+    )
+    align_or = (
+        (gate_up.data_ptr() | bias_buf.data_ptr() | eids_buf.data_ptr() | dout.data_ptr() | dgate_up.data_ptr()) & 15
+    ) | ((n_rows | width | stride_gu | stride_bias | stride_dgu) >> 31)
+    key = (
+        _glu_interleaved_bwd_kernel,
+        dev_idx,
+        gate_up.dtype,
+        bias_buf.dtype,
+        eids_buf.dtype,
+        dout.dtype,
+        dgate_up.dtype,
+        width,
+        stride_gu,
+        stride_bias,
+        stride_dgu,
+        combine.activation,
+        combine.clamp_activated,
+        combine.up_plus_one,
+        has_bias,
+    )
+    runtime_args = (
         gate_up,
-        bias if has_bias else gate_up,
-        eids if has_bias else gate_up,
-        grad_out.contiguous().view(n_rows, width),
+        bias_buf,
+        eids_buf,
+        dout,
         dgate_up,
         n_rows,
         width,
-        gate_up.stride(0),
-        bias.stride(0) if has_bias else 0,
-        dgate_up.stride(0),
-        **_kernel_args(combine),
-        HAS_BIAS=has_bias,
-        **tile,
+        stride_gu,
+        stride_bias,
+        stride_dgu,
+        float(combine.alpha),
+        float(combine.limit),
     )
+    if not try_direct_launch(_glu_interleaved_bwd_kernel, gx, gy, 1, key, dev_idx, align_or, runtime_args):
+        launch_triton_kernel(
+            _glu_interleaved_bwd_kernel,
+            (gx, gy),
+            key,
+            dev_idx,
+            align_or,
+            runtime_args,
+            {
+                "ACTIVATION": combine.activation,
+                "CLAMP_ACTIVATED": combine.clamp_activated,
+                "UP_PLUS_ONE": combine.up_plus_one,
+                "HAS_BIAS": has_bias,
+                **tile,
+            },
+        )
 
 
 class _FusedGLU(torch.autograd.Function):

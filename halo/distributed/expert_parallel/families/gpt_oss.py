@@ -18,6 +18,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
     FAMILY = GPT_OSS
 
     SUPPORTS_BIAS_BALANCING = True
+    _SUPPORTS_COMBINE_REPLAY_SKIP = True
 
     _ROUTER_ATTR = "router"
 
@@ -141,6 +142,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
         if self.expert_tp_size > 1:
             gate = self._expert_proj(sorted_tokens, "gate_proj", offs, output_dtype, recv_counts=recv_counts)
             up = self._expert_proj(sorted_tokens, "up_proj", offs, output_dtype, recv_counts=recv_counts)
+            del sorted_tokens
             gate_bias = getattr(self, "gate_proj_bias", None)
             up_bias = getattr(self, "up_proj_bias", None)
             gated = self._gptoss_glu.with_bias(
@@ -151,8 +153,10 @@ class EPGptOssMoELayer(EPMoELayerBase):
                 eids=sorted_expert_ids,
                 offs=offs,
             )
+            del gate, up
         else:
             gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype, recv_counts=recv_counts)
+            del sorted_tokens
             gate_up_bias = getattr(self, "gate_up_proj_bias", None)
             gated = self._gptoss_glu.interleaved(
                 gate_up,
@@ -160,6 +164,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
                 eids=sorted_expert_ids,
                 offs=offs,
             )
+            del gate_up
         return self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype, recv_counts=recv_counts)
 
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:

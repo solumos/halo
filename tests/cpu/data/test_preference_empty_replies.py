@@ -8,10 +8,13 @@ import logging
 import os
 from types import SimpleNamespace
 
+import pyarrow as pa
 import pytest
 from datasets import Dataset, DatasetDict, Image, Sequence
+from datasets.table import InMemoryTable
 from jinja2 import TemplateError
 
+from halo.data.pipeline.map_cache_key import CACHE_KEY_ATTR, stamp_cache_key
 from halo.data.pipeline.preferences import drop_empty_reply_pairs, is_empty_reply
 from halo.entrypoints import data_setup
 from tests.common.gloo import run_gloo_ranks
@@ -44,6 +47,8 @@ def _pair(chosen, rejected="France capital is Paris I think."):
         ({"role": "assistant", "content": " \n\t"}, True),
         ({"role": "assistant", "content": []}, True),
         ({"role": "assistant", "content": [{"type": "text", "text": "  "}]}, True),
+        ({"role": "assistant", "content": [{"type": "text"}]}, True),
+        ({"role": "assistant", "content": [{"text": " "}]}, True),
         ({"role": "assistant", "content": "", "reasoning_content": "The capital is Paris."}, True),
         ({"role": "assistant", "content": [THINK]}, True),
         ({"role": "assistant", "content": [THINK, {"type": "text", "text": " "}]}, True),
@@ -62,6 +67,8 @@ def _pair(chosen, rejected="France capital is Paris I think."):
         "blank",
         "no_chunks",
         "blank_chunk",
+        "chunk_without_text",
+        "blank_chunk_without_type",
         "reasoning_only",
         "thinking_chunk_only",
         "thinking_and_blank_text_chunks",
@@ -192,6 +199,95 @@ def test_a_split_the_filter_empties_raises():
 def test_a_split_with_no_rows_to_begin_with_is_not_refused():
     rows = Dataset.from_list([_pair(REAL)]).select([])
     assert len(drop_empty_reply_pairs(rows, "test", num_proc=None)) == 0
+
+
+def test_drop_empty_reply_pairs_vectorized_fast_path_bypasses_filter(monkeypatch):
+    """Standard string-content preference datasets use PyArrow SIMD across chunks, Unicode/control whitespace & stamps."""
+    rows = Dataset.from_list(
+        [
+            _pair(REAL),
+            _pair("  \n\t"),
+            _pair(REAL, rejected=""),
+            _pair("Lyon."),
+            _pair("\u00a0\u2003\u2028\u2029\u3000\x85"),
+            _pair("\x1c\x1d\x1e\x1f "),
+            _pair("\u200b"),
+            _pair("\ufeff"),
+            _pair("Paris\x1c."),
+        ]
+    )
+    selected = rows.select([8, 7, 6, 5, 4, 3, 2, 1, 0], keep_in_memory=True)
+    stamp_cache_key(selected, "pref_stamp_0")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            Dataset,
+            "filter",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("fast path must bypass Dataset.filter()")),
+        )
+        kept = drop_empty_reply_pairs(selected, "train", num_proc=None)
+        clean = drop_empty_reply_pairs(kept, "train", num_proc=None)
+        # Small pre-sliced view (< half backing rows) also uses the fast path cleanly.
+        tiny = drop_empty_reply_pairs(rows.select([0, 1], keep_in_memory=True), "test", num_proc=None)
+    assert [r["chosen"][-1]["content"] for r in kept] == ["Paris\x1c.", "\ufeff", "\u200b", "Lyon.", REAL]
+    assert clean is kept
+    assert getattr(kept, CACHE_KEY_ATTR, None) != "pref_stamp_0"
+    assert getattr(clean, CACHE_KEY_ATTR, None) == getattr(kept, CACHE_KEY_ATTR, None)
+    assert len(tiny) == 1 and tiny[0]["chosen"][-1]["content"] == REAL
+
+    # Multi-chunk large_list/large_string with sliced offset > 0, nulls, empty lists, null structs & reasoning_content.
+    msg_type = pa.struct(
+        [("role", pa.large_string()), ("content", pa.large_string()), ("reasoning_content", pa.string())]
+    )
+    t1 = pa.table(
+        {
+            "chosen": pa.array(
+                [
+                    [{"role": "assistant", "content": "drop_me_by_slice", "reasoning_content": None}],
+                    [{"role": "assistant", "content": "ok1", "reasoning_content": "r"}],
+                    [{"role": "assistant", "content": " ", "reasoning_content": "r"}],
+                    None,
+                ],
+                type=pa.large_list(msg_type),
+            ),
+            "rejected": pa.array(
+                [
+                    [{"role": "assistant", "content": "x", "reasoning_content": None}],
+                    [{"role": "assistant", "content": "ok2", "reasoning_content": None}],
+                    [{"role": "assistant", "content": "ok3", "reasoning_content": None}],
+                    [None],
+                ],
+                type=pa.large_list(msg_type),
+            ),
+        }
+    ).slice(1, 3)
+    t2 = pa.table(
+        {
+            "chosen": pa.array(
+                [[], [{"role": "user", "content": "", "reasoning_content": None}]], type=pa.large_list(msg_type)
+            ),
+            "rejected": pa.array(
+                [
+                    [{"role": "assistant", "content": "ok4", "reasoning_content": None}],
+                    [{"role": "assistant", "content": "ok5", "reasoning_content": None}],
+                ],
+                type=pa.large_list(msg_type),
+            ),
+        }
+    )
+    chunked = Dataset(InMemoryTable(pa.concat_tables([t1, t2])))
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            Dataset,
+            "filter",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("chunked large_list must use fast path")),
+        )
+        kept_chunked = drop_empty_reply_pairs(chunked, "train", num_proc=None)
+    assert len(kept_chunked) == 4  # only index 1 of t1 (blank assistant content) drops
+
+    # Custom format falls back cleanly to coordinated_filter.
+    formatted = Dataset.from_list([_pair(REAL), _pair("")]).with_format("python")
+    assert len(drop_empty_reply_pairs(formatted, "train", num_proc=None)) == 1
 
 
 def _worker(rank: int, tmp_dir: str) -> None:

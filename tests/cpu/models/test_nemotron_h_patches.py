@@ -32,7 +32,21 @@ from halo.models import kernel_warmups
 from halo.models.attention.backend_setup import ensure_flash_mask_memo, is_memoized_all_ones_mask, mark_all_ones_mask
 from halo.models.attention.tree import resolve_tree_plan_options
 from halo.models.families import nemotron_h
-from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.families.nemotron_h import (
+    UPSTREAM_ATTENTION_FORWARD,
+    UPSTREAM_BLOCK_FORWARD,
+    UPSTREAM_CREATE_RECURRENT_ATTENTION_MASK,
+    UPSTREAM_MAMBA2_CHUNK_SCAN,
+    UPSTREAM_MAMBA2_MIXER_FORWARD,
+    UPSTREAM_MAMBA2_MIXER_INIT,
+    UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED,
+    UPSTREAM_MLP_FORWARD,
+    UPSTREAM_MODEL_FORWARD,
+    UPSTREAM_PEFT_MAMBA_TARGET_CHECK,
+    UPSTREAM_RADIO_LAYER_SCALE_INIT,
+    UPSTREAM_RMS_NORM_GATED_FORWARD,
+    apply_nemotron_h_patches,
+)
 from halo.models.segment_markers import reject_pipeline_packed_rows, segment_markers_for
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 from tests.common.nemotron_h import write_tiny_hub_checkpoint
@@ -45,21 +59,24 @@ _MIXER = nemotron_modeling.NemotronHMamba2Mixer
 _NORM_GATED = nemotron_modeling.NemotronHRMSNormGated
 _MLP = nemotron_modeling.NemotronHMLP
 _ATTN = nemotron_modeling.NemotronHAttention
+_BLOCK = nemotron_modeling.NemotronHBlock
+_MODEL = nemotron_modeling.NemotronHModel
 _SCALE = radio_modeling.RadioLayerScale
-# The module's attributes as a fresh process holds them; workers collect before any test runs a patch.
+# Not read off the modules here: a test module collected earlier may have built a tiny Nemotron-H, which patches them.
 _STOCK_ATTRIBUTES = {
-    (nemotron_modeling, "mamba2_chunk_scan"): nemotron_modeling.mamba2_chunk_scan,
-    (nemotron_modeling, "mamba2_split_conv1d_scan_combined"): nemotron_modeling.mamba2_split_conv1d_scan_combined,
-    (nemotron_modeling, "create_recurrent_attention_mask"): nemotron_modeling.create_recurrent_attention_mask,
-    (_MIXER, "__init__"): _MIXER.__init__,
-    (_MIXER, "forward"): _MIXER.forward,
-    (_NORM_GATED, "forward"): _NORM_GATED.forward,
-    (_MLP, "forward"): _MLP.forward,
-    (_ATTN, "forward"): _ATTN.forward,
-    (_SCALE, "__init__"): _SCALE.__init__,
-    (peft_tuners_utils, "_check_lora_target_modules_mamba"): peft_tuners_utils._check_lora_target_modules_mamba,
+    (nemotron_modeling, "mamba2_chunk_scan"): UPSTREAM_MAMBA2_CHUNK_SCAN,
+    (nemotron_modeling, "mamba2_split_conv1d_scan_combined"): UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED,
+    (nemotron_modeling, "create_recurrent_attention_mask"): UPSTREAM_CREATE_RECURRENT_ATTENTION_MASK,
+    (_MIXER, "__init__"): UPSTREAM_MAMBA2_MIXER_INIT,
+    (_MIXER, "forward"): UPSTREAM_MAMBA2_MIXER_FORWARD,
+    (_NORM_GATED, "forward"): UPSTREAM_RMS_NORM_GATED_FORWARD,
+    (_MLP, "forward"): UPSTREAM_MLP_FORWARD,
+    (_ATTN, "forward"): UPSTREAM_ATTENTION_FORWARD,
+    (_BLOCK, "forward"): UPSTREAM_BLOCK_FORWARD,
+    (_MODEL, "forward"): UPSTREAM_MODEL_FORWARD,
+    (_SCALE, "__init__"): UPSTREAM_RADIO_LAYER_SCALE_INIT,
+    (peft_tuners_utils, "_check_lora_target_modules_mamba"): UPSTREAM_PEFT_MAMBA_TARGET_CHECK,
 }
-_STOCK_SCAN = nemotron_modeling.mamba2_chunk_scan
 _HEADS, _HEAD_DIM, _STATE, _GROUPS, _CHUNK = 8, 8, 8, 2, 8
 _LENGTHS = (20, 7, 33, 8, 1)
 # fp32 rounding of a sum over a chunk, against upstream's and against a document alone.
@@ -185,7 +202,7 @@ def _row_vs_alone(model, row: dict, lengths: tuple[int, ...], **kwargs) -> float
 def test_the_grouped_body_equals_upstreams(batch, length):
     """Output and every input's gradient, at each way a row meets the chunk grid."""
     inputs = _scan_inputs(batch, length, requires_grad=True)
-    upstream = _STOCK_SCAN(**inputs, **_scan_arguments())
+    upstream = UPSTREAM_MAMBA2_CHUNK_SCAN(**inputs, **_scan_arguments())
     upstream_grads = torch.autograd.grad(upstream.pow(2).sum(), list(inputs.values()))
     ours = nemotron_h._document_chunk_scan(**inputs, **_scan_arguments())
     grads = torch.autograd.grad(ours.pow(2).sum(), list(inputs.values()))
@@ -197,11 +214,11 @@ def test_the_grouped_body_equals_upstreams(batch, length):
 
 def test_the_grouped_body_carries_a_cached_state_as_upstreams():
     inputs = _scan_inputs(1, 24)
-    upstream, upstream_final = _STOCK_SCAN(**inputs, **_scan_arguments(return_final_states=True))
+    upstream, upstream_final = UPSTREAM_MAMBA2_CHUNK_SCAN(**inputs, **_scan_arguments(return_final_states=True))
     ours, final = nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(return_final_states=True))
     assert _rel(ours, upstream) < _EXACT and _rel(final, upstream_final) < _EXACT
     start = torch.randn(1, _HEADS, _HEAD_DIM, _STATE, generator=torch.Generator().manual_seed(_SEED))
-    upstream = _STOCK_SCAN(**inputs, **_scan_arguments(initial_states=start))
+    upstream = UPSTREAM_MAMBA2_CHUNK_SCAN(**inputs, **_scan_arguments(initial_states=start))
     ours = nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(initial_states=start))
     assert _rel(ours, upstream) < _EXACT
 
@@ -210,10 +227,10 @@ def test_a_document_equals_itself_alone_and_the_whole_row_does_not():
     lengths = _LENGTHS
     inputs = _scan_inputs(1, sum(lengths), requires_grad=True)
     spans = _spans_of(lengths)
-    alone = torch.cat(_alone(_STOCK_SCAN, inputs, spans), dim=1)
+    alone = torch.cat(_alone(UPSTREAM_MAMBA2_CHUNK_SCAN, inputs, spans), dim=1)
     documents = nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(), seq_idx=_seq_idx(lengths))
     assert _rel(documents, alone) < _EXACT
-    whole = _STOCK_SCAN(**inputs, **_scan_arguments())
+    whole = UPSTREAM_MAMBA2_CHUNK_SCAN(**inputs, **_scan_arguments())
     assert _rel(whole, alone) > _CROSSED
 
     tensors = list(inputs.values())
@@ -229,7 +246,7 @@ def test_documents_of_several_rows_stay_on_their_rows():
     documents = nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(), seq_idx=seq_idx)
     for row, lengths in enumerate(rows):
         spans = _spans_of(lengths, row)
-        alone = torch.cat(_alone(_STOCK_SCAN, inputs, spans), dim=1)
+        alone = torch.cat(_alone(UPSTREAM_MAMBA2_CHUNK_SCAN, inputs, spans), dim=1)
         assert _rel(documents[row : row + 1], alone) < _EXACT
 
 
@@ -239,7 +256,7 @@ def test_a_row_of_one_document_takes_no_layout(monkeypatch):
     inputs = _scan_inputs(2, 24)
     seq_idx = torch.zeros(2, 24, dtype=torch.int32)
     out = nemotron_h._document_chunk_scan(**inputs, **_scan_arguments(), seq_idx=seq_idx)
-    assert _rel(out, _STOCK_SCAN(**inputs, **_scan_arguments())) < _EXACT
+    assert _rel(out, UPSTREAM_MAMBA2_CHUNK_SCAN(**inputs, **_scan_arguments())) < _EXACT
 
 
 @pytest.mark.parametrize(
@@ -364,9 +381,9 @@ def test_autocast_leaves_the_scan_as_it_runs_outside(patched):
 
 def test_upstreams_body_moves_under_the_same_autocast():
     inputs = _scan_inputs(1, 24)
-    plain = _STOCK_SCAN(**inputs, **_scan_arguments())
+    plain = UPSTREAM_MAMBA2_CHUNK_SCAN(**inputs, **_scan_arguments())
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        cast = _STOCK_SCAN(**inputs, **_scan_arguments())
+        cast = UPSTREAM_MAMBA2_CHUNK_SCAN(**inputs, **_scan_arguments())
     assert _rel(cast.float(), plain) > 1e-3
 
 
@@ -692,7 +709,7 @@ def test_the_family_branch_applies_them(stock, config):
 
 def test_another_family_leaves_them_alone(stock):
     apply_family_patches(JambaConfig(), "sdpa")
-    assert nemotron_modeling.mamba2_chunk_scan is _STOCK_SCAN
+    assert nemotron_modeling.mamba2_chunk_scan is UPSTREAM_MAMBA2_CHUNK_SCAN
 
 
 def test_the_packing_collator_marks_the_row_and_the_model_keeps_it_apart(patched):
@@ -976,6 +993,70 @@ def test_direct_flash_resolution_gates_dense_and_varlen_and_falls_back_on_masked
         is None
     )
     assert nemotron_h._resolve_direct_flash(attn, "flash_attention_3", None, 2, 16, hidden, {"custom_arg": 1}) is None
+
+
+def test_rng_free_ckpt_wraps_clean_blocks_and_skips_hooks_or_dropout(patched):
+    model = NemotronHForCausalLM(NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)).train()
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    clean_block = model.model.layers[0]
+    clean_block._gradient_checkpointing_func._ep_scoped = True
+    nemotron_h._install_rng_free_ckpt(clean_block)
+    assert getattr(clean_block._gradient_checkpointing_func, nemotron_h._NO_RNG_CKPT_ATTR, False)
+    assert getattr(clean_block._gradient_checkpointing_func, "_ep_scoped", False)
+
+    hooked_block = model.model.layers[1]
+    handle = hooked_block.register_forward_hook(lambda mod, inp, out: out)
+    try:
+        nemotron_h._install_rng_free_ckpt(hooked_block)
+        assert not getattr(hooked_block._gradient_checkpointing_func, nemotron_h._NO_RNG_CKPT_ATTR, False)
+    finally:
+        handle.remove()
+
+    dropout_block = model.model.layers[2]
+    dropout_block.extra_drop = torch.nn.Dropout(p=0.1)
+    nemotron_h._install_rng_free_ckpt(dropout_block)
+    assert not getattr(dropout_block._gradient_checkpointing_func, nemotron_h._NO_RNG_CKPT_ATTR, False)
+
+
+def test_block_chaining_pair_roundtrip_matches_unfused_under_reentrant_gc(patched):
+    """Chained ``(residual, mixer_out)`` positional handoff across reentrant GC blocks matches unfused fwd+bwd."""
+    cfg = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    torch.manual_seed(_SEED)
+    ref = NemotronHForCausalLM(cfg).train()
+    ref.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    chained = NemotronHForCausalLM(cfg).train()
+    chained.load_state_dict(ref.state_dict())
+    chained.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+
+    ids = _row_ids(16)
+    out_ref = ref.model(input_ids=ids, use_cache=False).last_hidden_state
+    out_ref.sum().backward()
+
+    h = chained.model.embeddings(ids)
+    pos = torch.arange(h.shape[1]).unsqueeze(0)
+    prev = None
+    for idx, blk in enumerate(chained.model.layers):
+        ret_pair = idx < len(chained.model.layers) - 1
+        if prev is not None:
+            res = blk(h, None, None, pos, False, prev, _return_residual_pair=ret_pair)
+        else:
+            res = blk(
+                h, attention_mask=None, position_ids=pos, cache=None, use_cache=False, _return_residual_pair=True
+            )
+        if ret_pair:
+            h, prev = res
+        else:
+            h, prev = res, None
+    out_chained = chained.model.norm_f(h)
+    out_chained.sum().backward()
+
+    assert _rel(out_chained, out_ref) < _EXACT
+    for (name, p_ref), (_, p_ch) in zip(ref.named_parameters(), chained.named_parameters(), strict=True):
+        if p_ref.grad is None:
+            assert p_ch.grad is None, name
+        else:
+            assert p_ch.grad is not None, name
+            assert _rel(p_ch.grad, p_ref.grad) < _EXACT * 10, name
 
 
 if __name__ == "__main__":

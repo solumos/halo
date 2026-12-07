@@ -264,8 +264,9 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         upstream_off=("rms_norm",),
     ),
     # Gemma 4: the norms (fp32 normalize and weight multiply, some weightless) take torch's fused kernel.
-    # Upstream owns the rotary (off) and the head. `geglu` is taken over for `Gemma4TextMLP`, the dense
-    # MLP beside every layer's experts: upstream's swap never checks the activation.
+    # Upstream owns the rotary (off) and the text causal-LM head; `WRAPPER_CAUSAL_LM_HEADS` covers the composite
+    # `Gemma4ForConditionalGeneration` head. `geglu` is taken over for `Gemma4TextMLP`, the dense MLP beside every
+    # layer's experts. 262k vocab: fuse lm_head + CE by default to avoid materializing [B, S, 262144].
     LigerFamilySpec(
         model_types=("gemma4_text",),
         modeling_module="transformers.models.gemma4.modeling_gemma4",
@@ -273,6 +274,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
         glu_mlp=("Gemma4TextMLP",),
+        flce_default=True,
         delegates_to_upstream=True,
         upstream_off=("geglu", "rms_norm"),
     ),
@@ -402,5 +404,6 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
 # Composite wrappers whose `*ForConditionalGeneration.forward` runs `self.model(...) -> lm_head -> loss_function`
 # directly with no extra post-head terms, so `build_wrapper_lce_forward` can patch the wrapper head itself.
 WRAPPER_CAUSAL_LM_HEADS: dict[str, tuple[str, str]] = {
+    "gemma4": ("transformers.models.gemma4.modeling_gemma4", "Gemma4ForConditionalGeneration"),
     "mistral3": ("transformers.models.mistral3.modeling_mistral3", "Mistral3ForConditionalGeneration"),
 }

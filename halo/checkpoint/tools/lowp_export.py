@@ -14,15 +14,16 @@ from dataclasses import dataclass, field, replace
 from typing import NamedTuple, get_args
 
 import torch
+from safetensors import safe_open
 
 from halo.checkpoint.atomic import save_safetensors_file
 from halo.checkpoint.config_export import write_config_json
 from halo.checkpoint.format import SAFETENSORS_METADATA, SAFETENSORS_WEIGHTS_FILE
 from halo.checkpoint.reading import (
     SAFETENSORS_FLOAT_DTYPES,
+    advise_willneed,
+    checkpoint_shard_files,
     detect_model_types,
-    iter_checkpoint_shard_entries,
-    iter_checkpoint_shards,
     iter_checkpoint_tensors,
     read_checkpoint_config,
 )
@@ -79,6 +80,8 @@ _DENSE_PROJECTION = re.compile(rf"\.({'|'.join(MLP_PROJECTIONS)})\.weight$")
 # layout's.
 _MERGED_PAIRS = tuple(dict.fromkeys((MLP_PROJECTIONS, *per_expert_layouts())))
 _MAX_EXPORT_WORKERS = 4
+_PARALLEL_HEADER_MIN_SHARDS = 4
+_MAX_HEADER_WORKERS = 8
 
 
 class _TensorHeader(NamedTuple):
@@ -88,12 +91,27 @@ class _TensorHeader(NamedTuple):
     dtype: str
 
 
-def _read_checkpoint_headers(input_dir: str) -> list[_TensorHeader]:
-    """Read every tensor's shape and dtype across ``input_dir`` in one header-only pass."""
-    headers: list[_TensorHeader] = []
-    for shard, reader, name in iter_checkpoint_shard_entries(input_dir):
-        sl = reader.get_slice(name)
-        headers.append(_TensorHeader(shard, name, tuple(sl.get_shape()), sl.get_dtype()))
+def _read_shard_headers(shard: str) -> list[_TensorHeader]:
+    with safe_open(shard, framework="pt") as reader:
+        out: list[_TensorHeader] = []
+        for name in reader.keys():  # noqa: SIM118 - safe_open has .keys() but is not a mapping
+            sl = reader.get_slice(name)
+            out.append(_TensorHeader(shard, name, tuple(sl.get_shape()), sl.get_dtype()))
+        return out
+
+
+def _read_checkpoint_headers(shards: list[str]) -> list[_TensorHeader]:
+    """Read every tensor's shape and dtype across ``shards`` in one header-only pass, preserving shard order."""
+    workers = min(len(shards), _MAX_HEADER_WORKERS, available_cpu_count())
+    if len(shards) < _PARALLEL_HEADER_MIN_SHARDS or workers <= 1:
+        headers: list[_TensorHeader] = []
+        for shard in shards:
+            headers.extend(_read_shard_headers(shard))
+        return headers
+    headers = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for shard_headers in pool.map(_read_shard_headers, shards):
+            headers.extend(shard_headers)
     return headers
 
 
@@ -449,7 +467,7 @@ def _quantize(t: torch.Tensor, fmt: str, axis: int) -> BlockScaledTensor:
     return QUANTIZERS[fmt](_on_export_device(t), axis=axis)
 
 
-def _merged_global_scales(plan: _ExportPlan) -> dict[str, torch.Tensor]:
+def _merged_global_scales(plan: _ExportPlan, headers: list[_TensorHeader] | None = None) -> dict[str, torch.Tensor]:
     """Under compressed-tensors, the nvfp4 global scale each merged-layer partition is written with: the largest of its
     partitions'. vLLM decodes a merged layer under one global scale (a dense layer the largest stored divisor, a MoE
     expert its first partition's), so partitions written with their own scales, as the QAT forward quantized them,
@@ -460,20 +478,35 @@ def _merged_global_scales(plan: _ExportPlan) -> dict[str, torch.Tensor]:
     if plan.fmt != "nvfp4" or plan.export_format != COMPRESSED_TENSORS:
         return {}
     block = FORMAT_BLOCK_SIZE[plan.fmt]
-    amaxes: dict[str, dict[str, torch.Tensor]] = {}
-    for _shard, reader, name in iter_checkpoint_shard_entries(plan.input_dir):
-        key = _merged_layer_key(name)
+    if headers is None:
+        headers = _read_checkpoint_headers(checkpoint_shard_files(plan.input_dir))
+    keys_by_shard: dict[str, list[tuple[str, str]]] = {}
+    for header in headers:
+        key = _merged_layer_key(header.name)
         if key is None:
             continue
-        shape = tuple(reader.get_slice(name).get_shape())
-        if not _plan_selects_ndim(name, len(shape), plan) or len(shape) != 2 or shape[DENSE_CONTRACTION_AXIS] % block:
+        shape = header.shape
+        if (
+            not _plan_selects_ndim(header.name, len(shape), plan)
+            or len(shape) != 2
+            or shape[DENSE_CONTRACTION_AXIS] % block
+        ):
             continue
-        t = _on_export_device(reader.get_tensor(name))
-        if t.numel() == 0:
-            amaxes.setdefault(key, {})[name] = t.abs().amax()
-        else:
-            lo, hi = torch.aminmax(t)
-            amaxes.setdefault(key, {})[name] = torch.maximum(hi.abs(), lo.abs())
+        keys_by_shard.setdefault(header.shard, []).append((header.name, key))
+
+    matched_shards = list(keys_by_shard.items())
+    amaxes: dict[str, dict[str, torch.Tensor]] = {}
+    for idx, (shard_path, items) in enumerate(matched_shards):
+        if idx + 1 < len(matched_shards):
+            advise_willneed(matched_shards[idx + 1][0])
+        with safe_open(shard_path, framework="pt") as reader:
+            for name, key in items:
+                t = _on_export_device(reader.get_tensor(name))
+                if t.numel() == 0:
+                    amaxes.setdefault(key, {})[name] = t.abs().amax()
+                else:
+                    lo, hi = torch.aminmax(t)
+                    amaxes.setdefault(key, {})[name] = torch.maximum(hi.abs(), lo.abs())
     shared: dict[str, torch.Tensor] = {}
     layer_amax: dict[str, float] = {}
     stepped_down: set[str] = set()
@@ -713,7 +746,8 @@ def quantize_checkpoint(
     fused_expert_axis = _fused_expert_axis(input_dir)
     # Index-driven: a co-located adapter_model.safetensors is never quantized into the rebuilt index, and a per-rank
     # input is rejected before the output exists, which the lazy walks below would do only after.
-    headers = _read_checkpoint_headers(input_dir)
+    input_shards = checkpoint_shard_files(input_dir)
+    headers = _read_checkpoint_headers(input_shards)
     n_blocks = _backbone_block_count(headers, inc, exc) if (keep_first_blocks or keep_last_blocks) else 0
     kept_blocks = frozenset(kept_block_indices(n_blocks, keep_first_blocks, keep_last_blocks))
     _reject_unexportable_experts(
@@ -735,17 +769,20 @@ def quantize_checkpoint(
         targets = compressed_tensors_targets(engine_modules)
         reject_ambiguous_targets(targets, engine_modules, weight_modules)
     # After the header-only refusals, since it reads the merged partitions' data.
-    plan = replace(plan, merged_global_scales=_merged_global_scales(plan))
+    plan = replace(plan, merged_global_scales=_merged_global_scales(plan, headers))
     tally = _ExportTally()
     os.makedirs(output_dir, exist_ok=True)
     # One open shard at a time so every worker thread reads while its safe_open handle is live.
-    for shard, reader in iter_checkpoint_shards(input_dir):
-        shard_name = os.path.basename(shard)
-        out_tensors = _export_shard(reader, plan, tally, verify=verify)
-        save_safetensors_file(out_tensors, os.path.join(output_dir, shard_name), metadata=SAFETENSORS_METADATA)
-        for key, tensor in out_tensors.items():
-            tally.weight_map[key] = shard_name
-            tally.total_size += tensor.numel() * tensor.element_size()
+    for idx, shard in enumerate(input_shards):
+        if idx + 1 < len(input_shards):
+            advise_willneed(input_shards[idx + 1])
+        with safe_open(shard, framework="pt") as reader:
+            shard_name = os.path.basename(shard)
+            out_tensors = _export_shard(reader, plan, tally, verify=verify)
+            save_safetensors_file(out_tensors, os.path.join(output_dir, shard_name), metadata=SAFETENSORS_METADATA)
+            for key, tensor in out_tensors.items():
+                tally.weight_map[key] = shard_name
+                tally.total_size += tensor.numel() * tensor.element_size()
 
     # Refused before the index and the config are written, so the rejected export cannot be loaded.
     if verify and tally.max_relerr > _VERIFY_RELERR_TOL[fmt]:

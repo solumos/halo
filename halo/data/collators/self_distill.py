@@ -7,18 +7,31 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import torch
-from trl.trainer.utils import pad
 
-from halo.data.chat_render import tokenize_training_conversation
+from halo.data.chat_render import (
+    close_final_assistant_turn,
+    render_conversation,
+    resolve_template_conversation,
+    tokenize_rendered_batch,
+    tokenize_training_conversation,
+)
 from halo.data.collators.vlm import VLMDataCollator
 from halo.data.completion_spans import (
     SELF_DISTILL_SPAN_POLICY,
+    build_span_labels,
     build_training_labels,
     reject_untrainable_text_completions,
     resolve_span_bounds,
+    resolve_spans_or_warn,
 )
-from halo.data.turn_markers import reject_missing_response_marker, resolve_eos_token_ids
-from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS
+from halo.data.conversation import (
+    chat_template_kwargs,
+    fold_system_into_conversation,
+    reject_image_content,
+    resolve_row_tools,
+)
+from halo.data.turn_markers import reject_missing_response_marker, resolve_eos_token_ids, tokenize_response_template
+from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS, batch_encode_no_specials, reuse_vlm_image_features
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 
@@ -244,15 +257,34 @@ class SelfDistillTextCollator(SelfDistillBranchMixin):
 
     def _pad(self, rows: list[dict[str, list[int]]], prefix: str) -> dict[str, torch.Tensor]:
         side = self.tokenizer.padding_side
-        input_ids = [torch.tensor(row[f"{prefix}input_ids"]) for row in rows]
+        if side not in ("left", "right"):
+            raise ValueError(f"padding_side must be 'left' or 'right', got {side!r}")
+        left = side == "left"
+        id_key = f"{prefix}input_ids"
+        label_key = f"{prefix}labels"
+        batch_size = len(rows)
+        max_len = max((len(row[id_key]) for row in rows), default=0)
+        max_label_len = max((len(row[label_key]) for row in rows), default=0)
+
+        input_ids = torch.full((batch_size, max_len), self.tokenizer.pad_token_id, dtype=torch.long)
+        attention_mask = torch.zeros((batch_size, max_len), dtype=torch.long)
+        labels = torch.full((batch_size, max_label_len), LABEL_IGNORE_INDEX, dtype=torch.long)
+        for i, row in enumerate(rows):
+            ids = row[id_key]
+            length = len(ids)
+            if length:
+                start = max_len - length if left else 0
+                input_ids[i, start : start + length] = torch.as_tensor(ids, dtype=torch.long)
+                attention_mask[i, start : start + length] = 1
+            lbl = row[label_key]
+            lbl_len = len(lbl)
+            if lbl_len:
+                lbl_start = max_label_len - lbl_len if left else 0
+                labels[i, lbl_start : lbl_start + lbl_len] = torch.as_tensor(lbl, dtype=torch.long)
         return {
-            f"{prefix}input_ids": pad(input_ids, padding_value=self.tokenizer.pad_token_id, padding_side=side),
-            f"{prefix}attention_mask": pad([torch.ones_like(ids) for ids in input_ids], padding_side=side),
-            f"{prefix}labels": pad(
-                [torch.tensor(row[f"{prefix}labels"]) for row in rows],
-                padding_value=LABEL_IGNORE_INDEX,
-                padding_side=side,
-            ),
+            id_key: input_ids,
+            f"{prefix}attention_mask": attention_mask,
+            label_key: labels,
         }
 
 
@@ -292,16 +324,86 @@ class SelfDistillVLMDataCollator(SelfDistillBranchMixin, VLMDataCollator):
         require_aligned_responses({"labels": labels[0], "teacher_labels": labels[1]})
         return {}
 
-    def __call__(self, examples):
-        batch = super().__call__(examples)
+    def audit_batch(self, batch: dict[str, list[Any]]) -> dict[str, list[Any]]:
+        """Batched equivalent of :meth:`audit_row`: renders and tokenizes student+teacher texts together."""
+        if not self.builds_teacher_branch or not batch:
+            return {}
+        n_rows = len(next(iter(batch.values())))
+        if n_rows == 0:
+            return {}
+        histories = batch.get("history")
+        if histories is None:
+            histories = [[] for _ in range(n_rows)]
+        batch_keys = tuple(batch.keys())
+        rows = [{k: batch[k][idx] for k in batch_keys} for idx in range(n_rows)]
+        student_texts = [self._render(histories[idx], rows[idx]) for idx in range(n_rows)]
+        teacher_texts = [
+            self._render(self._teacher_history(histories[idx], rows[idx]), rows[idx]) for idx in range(n_rows)
+        ]
+        encoded_ids = batch_encode_no_specials(self.tokenizer, student_texts + teacher_texts)
+        response_token_ids = self.response_token_ids if self.train_on_completions_only else None
+        ignore_set = frozenset(self.image_token_ids) if self.image_token_ids else frozenset()
+        for idx in range(n_rows):
+            s_ids = encoded_ids[idx]
+            t_ids = encoded_ids[n_rows + idx]
+            if self.train_on_completions_only:
+                if s_ids:
+                    s_spans = resolve_spans_or_warn(
+                        s_ids,
+                        response_token_ids,
+                        self.eos_token_ids,
+                        train_on_last_assistant_only=False,
+                        span_policy=self._COMPLETION_SPAN_POLICY,
+                        response_prompt_template=self.response_prompt_template,
+                        tokenizer=self.tokenizer,
+                        row_label="example 0",
+                        span_bounds=self.span_bounds,
+                    )
+                    s_lbl = build_span_labels(s_ids, s_ids, s_spans)
+                else:
+                    s_lbl = []
+                if t_ids:
+                    t_spans = resolve_spans_or_warn(
+                        t_ids,
+                        response_token_ids,
+                        self.eos_token_ids,
+                        train_on_last_assistant_only=False,
+                        span_policy=self._COMPLETION_SPAN_POLICY,
+                        response_prompt_template=self.response_prompt_template,
+                        tokenizer=self.tokenizer,
+                        row_label="example 0",
+                        span_bounds=self.span_bounds,
+                    )
+                    t_lbl = build_span_labels(t_ids, t_ids, t_spans)
+                else:
+                    t_lbl = []
+            else:
+                s_lbl = list(s_ids)
+                t_lbl = list(t_ids)
+            if ignore_set:
+                s_lbl = [LABEL_IGNORE_INDEX if v in ignore_set else v for v in s_lbl]
+                t_lbl = [LABEL_IGNORE_INDEX if v in ignore_set else v for v in t_lbl]
+            s_sup = [v for v in s_lbl[1:] if v != LABEL_IGNORE_INDEX]
+            t_sup = [v for v in t_lbl[1:] if v != LABEL_IGNORE_INDEX]
+            if s_sup != t_sup:
+                require_aligned_responses(
+                    {
+                        "labels": torch.tensor([s_lbl], dtype=torch.long),
+                        "teacher_labels": torch.tensor([t_lbl], dtype=torch.long),
+                    }
+                )
+        return {}
 
+    def __call__(self, examples):
         if self.builds_teacher_branch:
-            # Never truncated: the hinted teacher is longer, and a cut would take response tokens the student keeps.
-            teacher_batch = self._collate(
-                examples,
-                lambda example: self._teacher_history(example.get("history", []), example),
-                "teacher branch (student history + privileged hint)",
-            )
+            with reuse_vlm_image_features(self.processor):
+                batch = super().__call__(examples)
+                # Never truncated: the hinted teacher is longer, and a cut would take response tokens the student keeps.
+                teacher_batch = self._collate(
+                    examples,
+                    lambda example: self._teacher_history(example.get("history", []), example),
+                    "teacher branch (student history + privileged hint)",
+                )
             batch["teacher_input_ids"] = teacher_batch["input_ids"]
             batch["teacher_attention_mask"] = teacher_batch["attention_mask"]
             batch["teacher_labels"] = teacher_batch["labels"]
@@ -310,9 +412,22 @@ class SelfDistillVLMDataCollator(SelfDistillBranchMixin, VLMDataCollator):
                 if key in teacher_batch:
                     batch[f"teacher_{key}"] = teacher_batch[key]
             require_aligned_responses(batch)
+        else:
+            batch = super().__call__(examples)
 
         self._add_confidence_weights(batch, examples)
         return batch
+
+
+def _reject_over_length(seq_len: int, max_length: int, branch: str) -> None:
+    if seq_len > max_length:
+        raise ValueError(
+            f"Self-distillation {branch} branch contains a {seq_len}-token sequence, "
+            f"{seq_len - max_length} tokens over max_length={max_length}. Truncating "
+            f"would cut response tokens that must stay byte-identical between student and teacher (OPD row "
+            f"alignment). Raise max_length (the teacher needs headroom for the privileged hint) or "
+            f"drop over-length rows before training."
+        )
 
 
 def _encode_branch(
@@ -334,14 +449,7 @@ def _encode_branch(
         reasoning_effort_field=collator.reasoning_effort_field,
     )
     input_ids = torch.tensor([encoded["input_ids"]])
-    if input_ids.size(1) > collator.max_length:
-        raise ValueError(
-            f"Self-distillation {branch} branch contains a {input_ids.size(1)}-token sequence, "
-            f"{input_ids.size(1) - collator.max_length} tokens over max_length={collator.max_length}. Truncating "
-            f"would cut response tokens that must stay byte-identical between student and teacher (OPD row "
-            f"alignment). Raise max_length (the teacher needs headroom for the privileged hint) or "
-            f"drop over-length rows before training."
-        )
+    _reject_over_length(input_ids.size(1), collator.max_length, branch)
     labels = build_training_labels(
         input_ids,
         collator.tokenizer,
@@ -355,10 +463,8 @@ def _encode_branch(
 
 
 def encode_self_distill_row(example: dict[str, Any], collator: SelfDistillTextCollator) -> dict[str, list[int]]:
-    """``input_ids`` and ``labels`` per branch; an over-length branch or misaligned responses raise. Mapped at prep,
-    where a raise is world-uniform. Module level, as ``num_proc`` map workers reject bound methods, and calling every
-    helper by bare name, so the map's cache key folds in their source. The collator rides ``fn_kwargs`` for its knobs,
-    which key the map through :meth:`~SelfDistillBranchMixin.cache_signature`."""
+    """``input_ids`` and ``labels`` per branch; an over-length branch or misaligned responses raise. Used for live
+    collation of unencoded rows; prep maps :func:`encode_self_distill_batch`."""
     history = example[collator.conversation_field]
     branches = [("student", "", history)]
     if collator.builds_teacher_branch:
@@ -380,6 +486,189 @@ def encode_self_distill_row(example: dict[str, Any], collator: SelfDistillTextCo
     return encoded
 
 
+def _render_self_distill_conversations(
+    collator: SelfDistillTextCollator,
+    conversations: list[list[dict[str, Any]]],
+    rows: list[dict[str, Any]],
+) -> list[str]:
+    """Render all conversations in one batched ``apply_chat_template`` call when no per-row template kwargs apply."""
+    n_convs = len(conversations)
+    if n_convs == 0:
+        return []
+    conv_label = f"conversation_field '{collator.conversation_field}'"
+    static_kwargs = {"clear_thinking": False} if collator.interleaved_thinking else {}
+    template_kwargs_list: list[dict[str, Any]] | None = None
+    if collator.tools_field or collator.reasoning_effort_field:
+        template_kwargs_list = [
+            chat_template_kwargs(
+                row,
+                interleaved_thinking=collator.interleaved_thinking,
+                tools_field=collator.tools_field,
+                reasoning_effort_field=collator.reasoning_effort_field,
+            )
+            for row in rows
+        ]
+    if template_kwargs_list is None or all(kw == static_kwargs for kw in template_kwargs_list):
+        prepared: list[Any] = []
+        for conv in conversations:
+            reject_image_content(conv, conv_label)
+            folded = fold_system_into_conversation(conv, collator.system_prompt, collator.model_supports_system_role)
+            prepared.append(resolve_template_conversation(collator.tokenizer, folded, with_tools=False))
+        rendered: list[str] | None = None
+        try:
+            out = collator.tokenizer.apply_chat_template(
+                prepared, tokenize=False, add_generation_prompt=False, **static_kwargs
+            )
+            if isinstance(out, list) and len(out) == n_convs and all(isinstance(t, str) for t in out):
+                rendered = out
+        except Exception:
+            rendered = None
+        if rendered is not None:
+            return rendered
+        # Folded already (in place when model_supports_system_role=False): render prepared directly without re-folding.
+        return [
+            collator.tokenizer.apply_chat_template(conv, tokenize=False, add_generation_prompt=False, **static_kwargs)
+            for conv in prepared
+        ]
+    return [
+        render_conversation(
+            collator.tokenizer,
+            conv,
+            row,
+            conversation_field=collator.conversation_field,
+            system_prompt=collator.system_prompt,
+            model_supports_system_role=collator.model_supports_system_role,
+            interleaved_thinking=collator.interleaved_thinking,
+            tools_field=collator.tools_field,
+            reasoning_effort_field=collator.reasoning_effort_field,
+        )
+        for conv, row in zip(conversations, rows, strict=True)
+    ]
+
+
+def _build_self_distill_labels_one(
+    ids: list[int],
+    collator: SelfDistillTextCollator,
+    response_token_ids: list[int] | None,
+    eos_token_ids: frozenset[int] | None,
+) -> list[int]:
+    if not collator.train_on_completions_only:
+        return list(ids)
+    if not ids:
+        return []
+    spans = resolve_spans_or_warn(
+        ids,
+        response_token_ids,
+        eos_token_ids,
+        train_on_last_assistant_only=False,
+        span_policy=SELF_DISTILL_SPAN_POLICY,
+        response_prompt_template=collator.response_prompt_template,
+        tokenizer=collator.tokenizer,
+        row_label="example 0",
+        span_bounds=collator.span_bounds,
+    )
+    return build_span_labels(ids, ids, spans)
+
+
+def encode_self_distill_batch(
+    batch: dict[str, list[Any]], collator: SelfDistillTextCollator
+) -> dict[str, list[list[int]]]:
+    """Batched equivalent of :func:`encode_self_distill_row`, rendering and tokenizing all student and teacher
+    branches in one pass without per-row PyTorch tensor round-trips."""
+    histories = batch[collator.conversation_field]
+    n_rows = len(histories)
+    if n_rows == 0:
+        cols = (
+            ("input_ids", "labels", "teacher_input_ids", "teacher_labels")
+            if collator.builds_teacher_branch
+            else ("input_ids", "labels")
+        )
+        return {col: [] for col in cols}
+
+    needed_cols = tuple(
+        col
+        for col in (
+            collator.answer_field,
+            collator.solution_field,
+            collator.tools_field,
+            collator.reasoning_effort_field,
+        )
+        if col and col in batch
+    )
+    rows = [{col: batch[col][idx] for col in needed_cols} for idx in range(n_rows)]
+    with_tools_per_row = [resolve_row_tools(row, collator.tools_field) is not None for row in rows]
+    if collator.builds_teacher_branch:
+        teacher_convs = [
+            teacher_history(
+                history,
+                row,
+                hint_template=collator.hint_template,
+                answer_field=collator.answer_field,
+                solution_field=collator.solution_field,
+            )
+            for history, row in zip(histories, rows, strict=True)
+        ]
+        all_convs = [*histories, *teacher_convs]
+        all_rows = [*rows, *rows]
+        all_with_tools = [*with_tools_per_row, *with_tools_per_row]
+    else:
+        all_convs = list(histories)
+        all_rows = rows
+        all_with_tools = with_tools_per_row
+
+    rendered = _render_self_distill_conversations(collator, all_convs, all_rows)
+    encoded_all = tokenize_rendered_batch(collator.tokenizer, rendered, truncation=False, padding=False)
+    for encoded, conv, with_tools in zip(encoded_all, all_convs, all_with_tools, strict=True):
+        close_final_assistant_turn(encoded, conv, collator.tokenizer, collator.eos_token_ids, with_tools=with_tools)
+
+    reject_missing_response_marker(
+        collator.response_prompt_template, collator.train_on_completions_only, "completion-only labels"
+    )
+    response_token_ids = (
+        tokenize_response_template(collator.response_prompt_template, collator.tokenizer)
+        if collator.train_on_completions_only
+        else None
+    )
+    eos_token_ids = (
+        (collator.eos_token_ids if collator.eos_token_ids is not None else resolve_eos_token_ids(collator.tokenizer))
+        if collator.train_on_completions_only
+        else None
+    )
+
+    student_ids: list[list[int]] = []
+    student_labels: list[list[int]] = []
+    teacher_ids: list[list[int]] = []
+    teacher_labels: list[list[int]] = []
+    # Validate length, build labels, and check alignment in exact row order to match encode_self_distill_row.
+    for idx in range(n_rows):
+        s_ids = encoded_all[idx]["input_ids"]
+        _reject_over_length(len(s_ids), collator.max_length, "student")
+        s_lbl = _build_self_distill_labels_one(s_ids, collator, response_token_ids, eos_token_ids)
+        student_ids.append(s_ids)
+        student_labels.append(s_lbl)
+        if collator.builds_teacher_branch:
+            t_ids = encoded_all[n_rows + idx]["input_ids"]
+            _reject_over_length(len(t_ids), collator.max_length, "teacher")
+            t_lbl = _build_self_distill_labels_one(t_ids, collator, response_token_ids, eos_token_ids)
+            s_sup = [v for v in s_lbl[1:] if v != LABEL_IGNORE_INDEX]
+            t_sup = [v for v in t_lbl[1:] if v != LABEL_IGNORE_INDEX]
+            if s_sup != t_sup:
+                require_aligned_responses({"labels": torch.tensor([s_lbl]), "teacher_labels": torch.tensor([t_lbl])})
+            teacher_ids.append(t_ids)
+            teacher_labels.append(t_lbl)
+
+    out: dict[str, list[list[int]]] = {"input_ids": student_ids, "labels": student_labels}
+    if collator.builds_teacher_branch:
+        out["teacher_input_ids"] = teacher_ids
+        out["teacher_labels"] = teacher_labels
+    return out
+
+
 def audit_self_distill_row(example: dict[str, Any], collator) -> dict[str, Any]:
     """Module-level seam for mapping ``audit_row`` with ``num_proc`` workers."""
     return collator.audit_row(example)
+
+
+def audit_self_distill_batch(batch: dict[str, list[Any]], collator) -> dict[str, list[Any]]:
+    """Module-level batched seam for mapping ``audit_batch`` with ``num_proc`` workers."""
+    return collator.audit_batch(batch)

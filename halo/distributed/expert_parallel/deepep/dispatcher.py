@@ -19,6 +19,7 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+from halo.env import uses_ep_skip_combine_replay_cache
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
 from halo.runtime.ranks import is_global_main_process
@@ -213,9 +214,14 @@ class DeepEPDispatcher:
         if slot is not None:
             # Detached aliases, not clones: DeepEP's copy epilogue lands every result in an allocator-owned
             # tensor (never a view of the shared arena) and nothing downstream writes into them in place.
+            # On the grouped-MM path at ep_size > 1 with grad enabled, Pass-2 recompute reuses Pass-1's route_sort
+            # tables and never reads recv_topk_idx.
+            skip_recv_idx = (
+                scope.grad_enabled and getattr(owner, "ep_size", 0) > 1 and getattr(owner, "_use_grouped_mm", False)
+            )
             slot.update(
                 recv_x=recv_x.detach(),
-                recv_topk_idx=recv_topk_idx.detach() if recv_topk_idx is not None else None,
+                recv_topk_idx=None if (skip_recv_idx or recv_topk_idx is None) else recv_topk_idx.detach(),
                 recv_topk_weights=recv_topk_weights.detach() if recv_topk_weights is not None else None,
                 handle=handle,
                 recv_counts=recv_counts,
@@ -242,9 +248,23 @@ class DeepEPDispatcher:
             return DeepEPCombineFunction.apply(x, topk_weights, handle, self)
         slot = scope.slot(owner, "combine")
         if scope.is_recompute:
-            return ReplayCombineFunction.apply(x, topk_weights, handle, self, slot["combined"])
+            cached = slot.get("combined")
+            if cached is None:
+                shape, dtype, device = slot["combined_meta"]
+                cached = torch.zeros(shape, dtype=dtype, device=device)
+            return ReplayCombineFunction.apply(x, topk_weights, handle, self, cached)
         combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
-        slot["combined"] = combined.detach()
+        skip_cache = (
+            uses_ep_skip_combine_replay_cache()
+            and scope.is_reentrant
+            and scope.grad_enabled
+            and getattr(owner, "_SUPPORTS_COMBINE_REPLAY_SKIP", False)
+            and getattr(owner, "expert_tp_size", 1) == 1
+        )
+        if skip_cache:
+            slot["combined_meta"] = (combined.shape, combined.dtype, combined.device)
+        else:
+            slot["combined"] = combined.detach()
         return combined
 
     def destroy(self, *, free_buffer: bool = True) -> None:

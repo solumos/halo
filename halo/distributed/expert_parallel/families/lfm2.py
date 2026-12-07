@@ -15,6 +15,7 @@ class EPLfm2MoELayer(EPSharedExpertsMoELayerBase):
 
     HF_MODULE_NAMES = ("Lfm2MoeSparseMoeBlock",)
     FAMILY = LFM2
+    _SUPPORTS_COMBINE_REPLAY_SKIP = True
 
     # Upstream ships no shared expert on this block, so the absent slot is a configuration.
     _SHARED_EXPERT_REQUIRED = False

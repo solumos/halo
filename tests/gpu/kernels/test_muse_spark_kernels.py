@@ -950,8 +950,7 @@ def _check_flce_ignored_row_compaction():
         if n_valid == 0:
             assert torch.equal(h_fus.grad, grad_ref), "all-ignored batch must yield exact zero grad_input"
         else:
-            # Single-pass unnormalized bf16 CE quantizes u_y near -V (up to 1 bf16 ULP = 7.8e-3 at octave start).
-            assert fro_rel_err(h_fus.grad, grad_ref) < 8e-3, f"n_valid={n_valid} ({reduction}) grad mismatch"
+            assert fro_rel_err(h_fus.grad, grad_ref) < 5e-3, f"n_valid={n_valid} ({reduction}) grad mismatch"
             assert torch.equal(h_fus.grad[targets == -100], torch.zeros_like(h_fus.grad[targets == -100]))
 
     # Trainable lm_head with non-16-aligned compacted rows (1025 -> padded to 1040, crosses chunk boundary):
@@ -974,6 +973,39 @@ def _check_flce_ignored_row_compaction():
     torch.testing.assert_close(loss_fus_t.detach(), loss_ref_t.detach(), rtol=2e-3, atol=2e-3)
     assert fro_rel_err(h_fus_t.grad, h_ref_t.grad) < 5e-3, "trainable head padded-compaction grad_input mismatch"
     assert fro_rel_err(w_fus_t.grad, w_ref_t.grad) < 5e-3, "trainable head padded-compaction grad_weight mismatch"
+
+    # SINGLE_PASS_UNNORM with padded vocab tail (valid_vocab < vocab_size) + non-unit grad_output (compacted + uncompacted).
+    valid_vocab = 65000
+    for n_valid_v in (777, n_rows):
+        targets_v = torch.full((n_rows,), -100, device="cuda", dtype=torch.long)
+        perm_v = torch.randperm(n_rows, device="cuda")[:n_valid_v]
+        targets_v[perm_v] = torch.randint(0, valid_vocab, (n_valid_v,), device="cuda", dtype=torch.long)
+        h_ref_v = h0.clone().requires_grad_(True)
+        logits_ref_v = torch.tanh((F.linear(h_ref_v, w[:valid_vocab]).float() * scale) / softcap) * softcap
+        loss_ref_v = F.cross_entropy(logits_ref_v, targets_v, ignore_index=-100, reduction="mean")
+        loss_ref_v.backward(torch.tensor(2.5, device="cuda", dtype=torch.float32))
+
+        h_fus_v = h0.clone().requires_grad_(True)
+        loss_fus_v, acc_fus_v, _ = _SyncFreeFusedLinearCrossEntropy.apply(
+            h_fus_v, w, targets_v, None, -100, "mean", softcap, torch.float32, True, False, scale, valid_vocab
+        )
+        loss_fus_v.backward(torch.tensor(2.5, device="cuda", dtype=torch.float32))
+        acc_ref_v = ((logits_ref_v.detach().argmax(dim=-1) == targets_v) & (targets_v != -100)).sum().float() / (
+            targets_v != -100
+        ).sum()
+        torch.testing.assert_close(loss_fus_v.detach(), loss_ref_v.detach(), rtol=2e-3, atol=2e-3)
+        torch.testing.assert_close(acc_fus_v.detach(), acc_ref_v.detach(), rtol=1e-4, atol=1e-4)
+        assert fro_rel_err(h_fus_v.grad, h_ref_v.grad) < 5e-3, (
+            f"SINGLE_PASS_UNNORM padded-vocab (n_valid={n_valid_v}) grad_input mismatch"
+        )
+
+    # Non-finite grad_output must propagate NaN to ignored rows in _scatter_or_zero_rows.
+    h_nan = h0.clone().requires_grad_(True)
+    loss_nan, _, _ = _SyncFreeFusedLinearCrossEntropy.apply(
+        h_nan, w, targets_odd, None, -100, "mean", softcap, torch.float32, False, False, scale
+    )
+    loss_nan.backward(torch.tensor(float("nan"), device="cuda", dtype=torch.float32))
+    assert torch.isnan(h_nan.grad).all(), "NaN grad_output must yield all-NaN grad_input including ignored rows"
 
 
 def _check_pass1_and_replay_ffn_residual():

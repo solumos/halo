@@ -8,6 +8,7 @@
 #include "parquet_pages.h"
 
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -534,14 +535,14 @@ ParquetReadResult *pq_read_string_columns(
         int32_t k = p_cnt < workers ? p_cnt : workers;
         size_t col_bytes = 0;
         for (int32_t i = p_start; i < p_end; i++) col_bytes += pages[sorted_page_ids[i]].uncompressed_size;
-        size_t target = (col_bytes + (size_t)k - 1u) / (size_t)k;
-
+        size_t rem_bytes = col_bytes;
         int32_t cur = p_start;
         for (int32_t s = 0; s < k && cur < p_end; s++) {
             int32_t begin = cur;
             int64_t rows = 0;
             size_t bytes = 0;
             int32_t rem_slices = k - s - 1;
+            size_t target = (rem_bytes + (size_t)(k - s) - 1u) / (size_t)(k - s);
             while (cur < p_end) {
                 const PageDesc *pt = &pages[sorted_page_ids[cur]];
                 rows += pt->num_values;
@@ -557,6 +558,7 @@ ParquetReadResult *pq_read_string_columns(
                     cur++;
                 }
             }
+            rem_bytes = (bytes < rem_bytes) ? (rem_bytes - bytes) : 0u;
             ChunkJob *jb = &jobs[num_jobs++];
             jb->col_idx = c;
             jb->is_large = col_wants_large[c] ? 1 : 0;
@@ -590,10 +592,20 @@ ParquetReadResult *pq_read_string_columns(
         pq_chunk_worker(&ctx);
     } else {
         pthread_t tids[64];
+        pthread_attr_t attr;
+        int has_attr = (pthread_attr_init(&attr) == 0);
+        if (has_attr) {
+            size_t stack_sz = 512u * 1024u;
+#ifdef PTHREAD_STACK_MIN
+            if (stack_sz < (size_t)PTHREAD_STACK_MIN) stack_sz = (size_t)PTHREAD_STACK_MIN;
+#endif
+            (void)pthread_attr_setstacksize(&attr, stack_sz);
+        }
         int32_t spawned = 0;
         for (int32_t w = 0; w < workers - 1; w++) {
-            if (pthread_create(&tids[spawned], NULL, pq_chunk_worker, &ctx) == 0) spawned++;
+            if (pthread_create(&tids[spawned], has_attr ? &attr : NULL, pq_chunk_worker, &ctx) == 0) spawned++;
         }
+        if (has_attr) pthread_attr_destroy(&attr);
         pq_chunk_worker(&ctx);
         for (int32_t w = 0; w < spawned; w++) pthread_join(tids[w], NULL);
     }

@@ -76,9 +76,8 @@ _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3), (12, 0)
 _BLOCKS_PER_PROGRAM = 16
 # FP32 params use 4 blocks/program (4096 elems = 112 KiB/CTA) for 4x more CTAs on small norms/routers and 4x less tail.
 _ADAM_FP32_BLOCKS_PER_PROGRAM = 4
-# 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
-# across its blocks take 48, and an SM fits 5 programs instead of 8.
-_ADAM_MAX_REGISTERS = 32
+# 48 regs/thread fits 5 programs/SM (40 warps/SM on SM90/SM100) without spilling per-tensor scalars to local memory.
+_ADAM_MAX_REGISTERS = 48
 # fp32 AdamW holds wider 32-bit vectors plus 4 base pointers; 4 warps (8 elems/thread = 2x v4.b32) at 64 regs fits
 # 8 programs/SM without local-memory spills and hides HBM latency across 4 independent loads.
 _ADAM_FP32_NUM_WARPS = 4
@@ -1107,7 +1106,13 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     def zero_grad(self, set_to_none: bool = True) -> None:
         # A scale deferred for gradients that are being discarded must not reach the next step's.
         self.clear_deferred_grad_scale()
-        super().zero_grad(set_to_none=set_to_none)
+        if not set_to_none:
+            super().zero_grad(set_to_none=False)
+            return
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.grad is not None:
+                    p.grad = None
 
     def _resolve_slot_scale(
         self,

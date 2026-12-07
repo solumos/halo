@@ -106,8 +106,9 @@ typedef struct {
     int32_t  merged;
 } MergeSlot;
 
+/* 16-byte vocab slot (4 slots per 64B cache line; hash_tag == 0 marks an empty slot). */
 typedef struct {
-    uint64_t hash;
+    uint32_t hash_tag;
     uint32_t off;
     uint32_t len;
     int32_t  id;
@@ -396,22 +397,33 @@ static inline uint64_t hash_bytes(const uint8_t *p, size_t len) {
     return h | 1ULL; /* reserve 0 for empty slot */
 }
 
-static inline int vocab_seg_lookup(
+static inline uint32_t vocab_hash_tag(uint64_t h) {
+    return (uint32_t)(h >> 16) | 1u;
+}
+
+static inline int vocab_seg_lookup_h(
     const VocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
-    const uint8_t *arena, const uint8_t *key, size_t len, int32_t *out_id
+    const uint8_t *arena, const uint8_t *key, size_t len, uint64_t h, int32_t *out_id
 ) {
-    uint64_t h = hash_bytes(key, len);
+    uint32_t tag = vocab_hash_tag(h);
     uint32_t base = ((uint32_t)(h >> 60) & seg_and) << seg_shift;
     uint32_t pos = (uint32_t)h & seg_mask;
     for (;;) {
         const VocabSlot *sl = &slots[base + pos];
-        if (sl->hash == 0) return 0;
-        if (sl->hash == h && sl->len == (uint32_t)len && memcmp(arena + sl->off, key, len) == 0) {
+        if (sl->hash_tag == 0u) return 0;
+        if (sl->hash_tag == tag && sl->len == (uint32_t)len && memcmp(arena + sl->off, key, len) == 0) {
             *out_id = sl->id;
             return 1;
         }
         pos = (pos + 1u) & seg_mask;
     }
+}
+
+static inline int vocab_seg_lookup(
+    const VocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
+    const uint8_t *arena, const uint8_t *key, size_t len, int32_t *out_id
+) {
+    return vocab_seg_lookup_h(slots, seg_mask, seg_shift, seg_and, arena, key, len, hash_bytes(key, len), out_id);
 }
 
 /* Decode one valid non-ASCII UTF-8 codepoint at s[p..end). Returns byte length (2..4), or 0 if invalid. */
