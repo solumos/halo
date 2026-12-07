@@ -530,11 +530,50 @@ int bpe_locate_model_fields(
 int bpe_merge_stack_ids(const BpeModel *m, int32_t *syms, int n);
 int bpe_merge_stack_ascii(const BpeModel *m, const uint8_t *word, int n, int32_t *syms);
 
-/* bpe_word.c */
+static inline int bpe_emit_cache_slot(
+    const BpeWorkerCache *cache, const WordCacheSlot *sl, IdVec *out
+) {
+    uint16_t vn = sl->val_len;
+    if (idvec_reserve(out, (int64_t)vn) != 0) return -1;
+    if (__builtin_expect(vn == 1u, 1)) {
+        out->data[out->len++] = sl->val0;
+        return 0;
+    }
+    if (vn == 2u) {
+        out->data[out->len] = sl->val0;
+        out->data[out->len + 1] = sl->val1;
+        out->len += 2;
+        return 0;
+    }
+    if (vn == 3u) {
+        out->data[out->len] = sl->val0;
+        out->data[out->len + 1] = sl->val1;
+        out->data[out->len + 2] = sl->val2;
+        out->len += 3;
+        return 0;
+    }
+    const int32_t *src = cache->val_arena + sl->val0;
+    int32_t *dst = out->data + out->len;
+    if (vn == 4u) {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+        dst[3] = src[3];
+    } else {
+        memcpy(dst, src, (size_t)vn * sizeof(int32_t));
+    }
+    out->len += (int64_t)vn;
+    return 0;
+}
+
+/* bpe_word.c / bpe_direct.c */
 size_t bpe_sp_map_initial_symbols(const BpeModel *m, const uint8_t *word, size_t wlen, int32_t *syms);
 int bpe_direct_vocab_lookup(
     const DirectVocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
     const uint8_t *arena, const uint8_t *key, size_t len, int32_t *out_id
+);
+int bpe_encode_word_long(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, IdVec *out
 );
 int bpe_encode_word_slow(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, size_t avail, IdVec *out
@@ -618,6 +657,64 @@ BpePackedResult *bpe_pack_bfd(
 void bpe_packed_result_free(BpePackedResult *res);
 
 /* bpe_pack_chat.c */
+typedef struct {
+    const void *list_offsets;
+    int32_t list_is_large;
+    int64_t list_arr_offset;
+    int64_t num_rows;
+    const void *role_offsets;
+    const uint8_t *role_data;
+    const uint8_t *role_validity;
+    int32_t role_is_large;
+    int64_t role_arr_offset;
+    const void *content_offsets;
+    const uint8_t *content_data;
+    const uint8_t *content_validity;
+    int32_t content_is_large;
+    int64_t content_arr_offset;
+} ChatArrowChunkDesc;
+
+typedef struct {
+    int32_t mode;
+    int32_t add_generation_prompt;
+    const uint8_t *bos;
+    size_t bos_len;
+    const uint8_t *strip_bos;
+    size_t strip_bos_len;
+    const uint8_t *default_sys_block;
+    size_t default_sys_block_len;
+    const uint8_t *prefix_joined;
+    size_t prefix_joined_len;
+    const uint8_t *rs_line;
+    size_t rs_line_len;
+    const uint8_t *sys_meta;
+    size_t sys_meta_len;
+    const uint8_t *system_prompt;
+    size_t system_prompt_len;
+} ChatRenderTemplateParams;
+
+typedef struct {
+    uint8_t *data;
+    int64_t *offsets;
+    uint8_t *flags;
+    int64_t num_rows;
+    int64_t total_bytes;
+} ChatRenderOutChunk;
+
+typedef struct {
+    int32_t num_out_chunks;
+    int32_t status;
+    ChatRenderOutChunk *chunks;
+} ChatRenderResult;
+
+ChatRenderResult *bpe_render_muse_chat_arrow(
+    const ChatArrowChunkDesc *in_chunks,
+    int32_t num_in_chunks,
+    const ChatRenderTemplateParams *params,
+    int32_t num_threads
+);
+void bpe_chat_render_result_free(ChatRenderResult *res);
+
 int32_t bpe_finalize_chat_ids(
     const int32_t *in_ids, const int32_t *in_offs, int32_t num_rows,
     int32_t bos_id, const int32_t *row_closer_id, int32_t max_length,

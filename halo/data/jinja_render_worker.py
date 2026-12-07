@@ -89,6 +89,107 @@ def has_fast_template_renderer(template_str: str | None) -> bool:
     return digest in (_MUSE_SPARK_TEMPLATE_SHA256, _MUSE_GLIMMER_TEMPLATE_SHA256)
 
 
+def resolve_muse_fast_template_params(
+    template_str: str,
+    special_tokens: dict[str, Any],
+    static_kwargs: dict[str, Any],
+    *,
+    system_prompt: str | None = None,
+    supports_system: bool = True,
+    strip_bos_token: str | None = None,
+    add_generation_prompt: bool = False,
+) -> dict[str, Any] | None:
+    """Return precomputed UTF-8 byte parameters for the C99 Arrow Meta Muse chat renderer, or ``None``."""
+    if not supports_system:
+        return None
+    if system_prompt is not None and (not isinstance(system_prompt, str) or not system_prompt.isascii()):
+        return None
+    render_ctx = {
+        **_BASE_RENDER_KWARGS,
+        **special_tokens,
+        **static_kwargs,
+        "add_generation_prompt": bool(add_generation_prompt),
+    }
+    if render_ctx.get("tools"):
+        return None
+    bos = render_ctx.get("bos_token")
+    if not isinstance(bos, str):
+        return None
+    digest = hashlib.sha256(template_str.encode("utf-8")).hexdigest()
+    bos_b = bos.encode("utf-8")
+    strip_b = strip_bos_token.encode("utf-8") if isinstance(strip_bos_token, str) and strip_bos_token else b""
+    sys_prompt_b = system_prompt.encode("utf-8") if system_prompt else b""
+
+    if digest == _MUSE_SPARK_TEMPLATE_SHA256:
+        effort = render_ctx.get("reasoning_effort") or "xhigh"
+        if not isinstance(effort, str) or effort not in _MUSE_SPARK_EFFORT_MAP:
+            return None
+        cutoff_date = render_ctx.get("cutoff_date", "2026-01-04")
+        current_date = render_ctx.get("current_date")
+        if not isinstance(cutoff_date, str) or (current_date is not None and not isinstance(current_date, str)):
+            return None
+        prefix_parts = ["You are a helpful AI assistant.", f"Knowledge cutoff: {cutoff_date}."]
+        if current_date:
+            prefix_parts.append(f"Current date: {current_date}.")
+        rs_line = f"Reasoning strength: {_MUSE_SPARK_EFFORT_MAP[effort]}."
+        default_sys_block = (
+            f"{bos}<|start|>system<|message|>"
+            + "\n\n".join([*prefix_parts, rs_line, _MUSE_SPARK_VALID_RECIPIENTS])
+            + "<|eot|>"
+        )
+        prefix_joined = "\n\n".join(prefix_parts)
+        default_sys_b = default_sys_block.encode("utf-8")
+        # Both branches emit bos_b at byte 0; strip upfront when strip_b == bos_b to skip per-row memmove.
+        if strip_b and strip_b == bos_b:
+            bos_b = b""
+            default_sys_b = default_sys_b[len(strip_b) :]
+            strip_b = b""
+        return {
+            "mode": 1,
+            "add_generation_prompt": bool(add_generation_prompt),
+            "bos": bos_b,
+            "strip_bos": strip_b,
+            "default_sys_block": default_sys_b,
+            "prefix_joined": prefix_joined.encode("utf-8"),
+            "rs_line": rs_line.encode("utf-8"),
+            "sys_meta": _MUSE_SPARK_VALID_RECIPIENTS.encode("utf-8"),
+            "system_prompt": sys_prompt_b,
+        }
+
+    if digest == _MUSE_GLIMMER_TEMPLATE_SHA256:
+        if render_ctx.get("response_format"):
+            return None
+        rs = render_ctx.get("reasoning_effort") or render_ctx.get("reasoning_strength") or "high"
+        kc = render_ctx.get("knowledge_cutoff") or "2026-01-04"
+        cd = render_ctx.get("current_date")
+        if not isinstance(rs, str) or not isinstance(kc, str) or (cd is not None and not isinstance(cd, str)):
+            return None
+        rs_line = f"Reasoning strength: {rs}."
+        date_line = f"\nCurrent date: {cd}." if cd else ""
+        default_sys_block = (
+            f"{bos}<|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: {kc}.{date_line}"
+            f"\n\n{rs_line}\n\n{_MUSE_GLIMMER_SYS_META}<|eot|>"
+        )
+        default_sys_b = default_sys_block.encode("utf-8")
+        if strip_b and strip_b == bos_b:
+            bos_b = b""
+            default_sys_b = default_sys_b[len(strip_b) :]
+            strip_b = b""
+        return {
+            "mode": 2,
+            "add_generation_prompt": bool(add_generation_prompt),
+            "bos": bos_b,
+            "strip_bos": strip_b,
+            "default_sys_block": default_sys_b,
+            "prefix_joined": b"",
+            "rs_line": rs_line.encode("utf-8"),
+            "sys_meta": _MUSE_GLIMMER_SYS_META.encode("utf-8"),
+            "system_prompt": sys_prompt_b,
+        }
+
+    return None
+
+
 def build_fast_template_renderer(
     template_str: str, render_ctx: dict[str, Any]
 ) -> Callable[[list[dict[str, Any]]], str | None] | None:

@@ -798,6 +798,38 @@ def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strate
 _DEFAULT_PACK_BATCHES = _pack_batches
 
 
+def is_default_pack_batches() -> bool:
+    """Whether ``_pack_batches`` has not been monkeypatched by a test."""
+    return _pack_batches is _DEFAULT_PACK_BATCHES
+
+
+def pack_arrow_table_batches(table: pa.Table, seq_length: int, strategy: str, num_workers: int = 1) -> pa.Table:
+    """Pack an in-memory Arrow table in exact ``PACK_BATCH_ROWS`` batches matching :func:`coordinated_pack` bit-for-bit."""
+    if strategy not in _TRL_PACKERS:
+        raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
+    if "attention_mask" in table.column_names:
+        table = table.drop(["attention_mask"])
+    n_rows = table.num_rows
+    if n_rows == 0:
+        empty_cols = [pa.array([], type=table.schema.field(name).type) for name in table.column_names]
+        empty_cols.append(pa.array([], type=pa.list_(pa.int32())))
+        return pa.Table.from_arrays(empty_cols, names=[*table.column_names, "seq_lengths"])
+    bounds = [(start, min(PACK_BATCH_ROWS, n_rows - start)) for start in range(0, n_rows, PACK_BATCH_ROWS)]
+    workers = min(max(1, num_workers), len(bounds))
+    if workers > 1:
+        if strategy in ("bfd", "bfd_split"):
+            warm_native_chat_pack()
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            packed_slices = list(
+                pool.map(lambda span: pack_arrow_table(table.slice(span[0], span[1]), seq_length, strategy), bounds)
+            )
+    else:
+        packed_slices = [
+            pack_arrow_table(table.slice(start, length), seq_length, strategy) for start, length in bounds
+        ]
+    return packed_slices[0] if len(packed_slices) == 1 else pa.concat_tables(packed_slices)
+
+
 def _extract_backing_arrow_table(dataset: Dataset) -> tuple[pa.Table, pa.Array | None] | None:
     """Return ``(table, indices)`` for ``dataset`` without eagerly materializing ``table.take(indices)``."""
     table = getattr(dataset.data, "table", None)

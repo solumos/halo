@@ -5,15 +5,18 @@ from __future__ import annotations
 
 import os
 import warnings
+from pathlib import Path
 from types import SimpleNamespace
 
 import datasets
 import numpy as np
+import pyarrow as pa
 import pytest
 from datasets import Dataset, DatasetDict, Features, Sequence, Value
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, processors
 from transformers import PreTrainedTokenizerFast
 
+from halo.data import jinja_render_worker as jinja_worker_mod
 from halo.data.chat_render import probe_tokenizer_specials
 from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
@@ -31,6 +34,7 @@ from halo.data.preprocessed.bpe_encoder import (
     build_chat_labels_array,
     finalize_chat_ids_array,
     finalize_chat_ids_chunks,
+    render_muse_chat_table_native,
 )
 from halo.data.preprocessed.chat_tokenization import tokenize_chat_dataset_fast
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -729,6 +733,206 @@ def test_prepare_chat_text_split_fast_path_parity_caching_and_pack_chain(tmp_pat
     assert nocache_train._fingerprint != nocache_test._fingerprint
     assert nocache_train["input_ids"] == ref_train["input_ids"]
     assert nocache_test["input_ids"] == ref_test["input_ids"]
+
+
+def test_c99_muse_chat_renderer_matches_jinja_and_falls_back_on_edge_cases() -> None:
+    """Wave 22B 16-thread C99 Arrow Meta Muse renderer matches Python/Jinja bit-for-bit across Spark/Glimmer,
+    multi-chunk sliced offsets, large_list/large_string, escaping, system_prompt, and falls back on non-standard rows."""
+    repo_root = Path(__file__).resolve().parents[3]
+    spark_tpl = (repo_root / "jinja-templates/muse-spark/muse-spark-fixed-date.jinja").read_text(encoding="utf-8")
+    glimmer_tpl = (repo_root / "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja").read_text(
+        encoding="utf-8"
+    )
+    base_convs = [
+        [],
+        [{"role": "user", "content": "Hello!"}],
+        [
+            {"role": "user", "content": "Check <|eot|> <image> <video> <audio> <<image> tags."},
+            {"role": "assistant", "content": "Escaped <|start|> ok."},
+            {"role": "user", "content": ""},
+            {"role": "assistant", "content": None},
+        ],
+        [
+            {
+                "role": "system",
+                "content": "Use Reasoning effort: low. Reasoning Effort / reasoning effort / REASONING EFFORT.",
+            },
+            {"role": "user", "content": "Q1"},
+            {"role": "assistant", "content": "A1"},
+        ],
+        [
+            {"role": "system", "content": "Keep reasoning strength: medium."},
+            {"role": "user", "content": "Q2"},
+            {"role": "assistant", "content": "A2"},
+        ],
+    ]
+    rows = [base_convs[i % len(base_convs)] for i in range(320)]
+    c0 = pa.array(rows[:100])
+    c1_full = pa.array(rows[90:220])
+    c1 = c1_full.slice(10, 120)
+    c2 = pa.array(
+        rows[220:],
+        type=pa.large_list(pa.struct([("role", pa.large_string()), ("content", pa.large_string())])),
+    )
+    tbl_std = pa.Table.from_arrays([pa.chunked_array([c0, c1])], names=["messages"])
+    tbl_large = pa.Table.from_arrays([pa.chunked_array([c2])], names=["messages"])
+
+    specials = {"bos_token": "<|endoftext|>"}
+    for tpl in (spark_tpl, glimmer_tpl):
+        for sys_prompt in (None, "Be concise."):
+            for strip_bos in (None, "<|endoftext|>", "<|start|>"):
+                for tbl in (tbl_std, tbl_large):
+                    params = jinja_worker_mod.resolve_muse_fast_template_params(
+                        tpl,
+                        specials,
+                        {},
+                        system_prompt=sys_prompt,
+                        supports_system=True,
+                        strip_bos_token=strip_bos,
+                        add_generation_prompt=False,
+                    )
+                    assert params is not None
+                    got_col, got_flags = render_muse_chat_table_native(tbl, "messages", params, num_threads=4)
+                    ref_col, ref_flags = jinja_worker_mod.render_chat_table_in_process_fast(
+                        tbl,
+                        template_str=tpl,
+                        special_tokens=specials,
+                        static_kwargs={},
+                        conv_field="messages",
+                        system_prompt=sys_prompt,
+                        supports_system=True,
+                        strip_bos_token=strip_bos,
+                        wire_form_ok=True,
+                    )
+                    assert got_col.to_pylist() == ref_col.to_pylist()
+                    assert np.array_equal(got_flags, ref_flags)
+
+    dev_tbl = pa.table(
+        {"messages": [[{"role": "developer", "content": "Dev rules"}, {"role": "user", "content": "hi"}]]}
+    )
+    for sp_text in (None, "Use <|eot|> and Reasoning effort: low."):
+        spark_params = jinja_worker_mod.resolve_muse_fast_template_params(
+            spark_tpl, specials, {}, system_prompt=sp_text, strip_bos_token="<|endoftext|>"
+        )
+        assert spark_params is not None
+        got_dev, got_dev_f = render_muse_chat_table_native(dev_tbl, "messages", spark_params, num_threads=2)
+        ref_dev, ref_dev_f = jinja_worker_mod.render_chat_table_in_process_fast(
+            dev_tbl,
+            template_str=spark_tpl,
+            special_tokens=specials,
+            static_kwargs={},
+            conv_field="messages",
+            system_prompt=sp_text,
+            supports_system=True,
+            strip_bos_token="<|endoftext|>",
+            wire_form_ok=True,
+        )
+        assert got_dev.to_pylist() == ref_dev.to_pylist() and np.array_equal(got_dev_f, ref_dev_f)
+
+    # Non-ASCII system_prompt must return None from resolve_muse_fast_template_params; all-empty content chunk works.
+    assert (
+        jinja_worker_mod.resolve_muse_fast_template_params(
+            spark_tpl, specials, {}, system_prompt="Be concise café", strip_bos_token="<|endoftext|>"
+        )
+        is None
+    )
+    empty_content_tbl = pa.table(
+        {"messages": [[{"role": "user", "content": ""}, {"role": "assistant", "content": ""}]]}
+    )
+    got_ec, _ = render_muse_chat_table_native(empty_content_tbl, "messages", spark_params, num_threads=1)
+    assert got_ec is not None and len(got_ec) == 1
+
+    for bad_rows in (
+        [[{"role": "system", "content": "Non-ASCII café"}, {"role": "user", "content": "hi"}]],
+        [[{"role": "tool", "content": "out"}]],
+        [[{"role": None, "content": "hi"}]],
+        [
+            [
+                {"role": "user", "content": "q", "reasoning_content": None},
+                {"role": "assistant", "content": "a", "reasoning_content": "think"},
+            ]
+        ],
+    ):
+        bad_tbl = pa.table({"messages": bad_rows})
+        assert render_muse_chat_table_native(bad_tbl, "messages", spark_params, num_threads=2) is None
+    all_null_extra = pa.table(
+        {
+            "messages": [
+                [
+                    {"role": "user", "content": "q", "reasoning_content": None},
+                    {"role": "assistant", "content": "a", "reasoning_content": None},
+                ]
+            ]
+        }
+    )
+    got_ex, _ = render_muse_chat_table_native(all_null_extra, "messages", spark_params, num_threads=2)
+    assert got_ex is not None and len(got_ex) == 1
+
+
+def test_fused_prepare_chat_text_split_packing_matches_unfused_bit_for_bit(tmp_path, monkeypatch) -> None:
+    """Wave 22C fused prepare_chat_text_split(pack_strategy=...) matches separate tokenize + coordinated_pack
+    bit-for-bit across bfd/wrapped, pack_eval=True/False, caching, and empty splits."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    tok = _build_chat_fast_tokenizer(adds_leading_bos=True)
+    train_convs = [
+        [
+            {"role": "user", "content": f"q{i} " * (1 + (i % 5))},
+            {"role": "assistant", "content": f"a{i} " * (1 + (i % 3))},
+        ]
+        for i in range(40)
+    ]
+    train_convs.append([{"role": "user", "content": "z " * 120}, {"role": "assistant", "content": "drop"}])
+    test_convs = [
+        [{"role": "user", "content": f"eval q{i}"}, {"role": "assistant", "content": f"eval a{i}"}] for i in range(10)
+    ]
+    ds = DatasetDict(
+        {"train": Dataset.from_dict({"messages": train_convs}), "test": Dataset.from_dict({"messages": test_convs})}
+    )
+    args = SimpleNamespace(
+        conversation_field="messages",
+        system_prompt=None,
+        model_supports_system_role=True,
+        interleaved_thinking=False,
+        tools_field=None,
+        reasoning_effort_field=None,
+    )
+    cfg = SimpleNamespace(max_length=128, dataset_num_proc=2)
+
+    unfused_train, unfused_test = data_setup_mod.prepare_chat_text_split(
+        ds, tok, args, cfg, None, None, desc="fused pack ref"
+    )
+    for strategy in ("bfd", "bfd_split", "wrapped"):
+        ref_train = coordinated_pack(unfused_train, seq_length=128, strategy=strategy, split="train", num_proc=2)
+        ref_test = coordinated_pack(unfused_test, seq_length=128, strategy=strategy, split="eval", num_proc=2)
+
+        fused_train, fused_test = data_setup_mod.prepare_chat_text_split(
+            ds, tok, args, cfg, None, None, desc=f"fused {strategy}", pack_strategy=strategy, pack_eval=True
+        )
+        assert fused_train.column_names == ["input_ids", "seq_lengths"]
+        assert fused_test.column_names == ["input_ids", "seq_lengths"]
+        assert fused_train["input_ids"] == ref_train["input_ids"]
+        assert fused_train["seq_lengths"] == ref_train["seq_lengths"]
+        assert fused_test["input_ids"] == ref_test["input_ids"]
+        assert fused_test["seq_lengths"] == ref_test["seq_lengths"]
+
+        fused_t2, unpacked_e2 = data_setup_mod.prepare_chat_text_split(
+            ds, tok, args, cfg, None, None, desc=f"fused {strategy} noeval", pack_strategy=strategy, pack_eval=False
+        )
+        assert fused_t2["input_ids"] == ref_train["input_ids"]
+        assert unpacked_e2.column_names == ["input_ids", "attention_mask"]
+        assert unpacked_e2["input_ids"] == unfused_test["input_ids"]
+
+    all_long = DatasetDict(
+        {
+            "train": Dataset.from_dict({"messages": [[{"role": "user", "content": "x " * 120}]]}),
+            "test": Dataset.from_dict({"messages": [[{"role": "user", "content": "y " * 120}]]}),
+        }
+    )
+    empty_t, empty_e = data_setup_mod.prepare_chat_text_split(
+        all_long, tok, args, cfg, None, None, desc="fused empty", pack_strategy="bfd", pack_eval=True
+    )
+    assert len(empty_t) == 0 and len(empty_e) == 0
+    assert empty_t.column_names == ["input_ids", "seq_lengths"]
 
 
 if __name__ == "__main__":

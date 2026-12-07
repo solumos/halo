@@ -47,7 +47,7 @@ from halo.env import is_accelerate_fsdp_launch, is_accelerate_launch
 from halo.kernels.selective_log_softmax import scoped_compact_full_logits, scoped_fused_selective_log_softmax
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
-from halo.models.kernel_warmups import warmup_hints_scope
+from halo.models.kernel_warmups import KernelWarmupScope, kernel_warmup_scope, warmup_hints_scope
 from halo.runtime.collectives import barrier
 from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input
@@ -200,18 +200,23 @@ def main():
         is_accelerate_launch() and not is_accelerate_fsdp_launch() and not parallelism_config.has_custom_parallelism
     )
     grpo_compact_logits = bool(grpo_full_logits and not is_ddp_launch)
-    with warmup_hints_scope(
-        use_peft=None if (model_config.use_peft and has_modules_to_save) else bool(model_config.use_peft),
-        lora_rank=int(model_config.lora_r) if model_config.use_peft else None,
-        has_images=False,
-        needs_varlen=grpo_needs_varlen,
-        uses_head_ce=False,
-        needs_full_logits=grpo_full_logits,
-        max_seq_len=grpo_max_seq,
-        max_batch_size=grpo_max_bsz,
-        needs_no_grad=grpo_needs_no_grad,
-        is_cp_mode=bool(parallelism_config.is_cp_mode),
-        compact_full_logits=grpo_compact_logits,
+    with (
+        kernel_warmup_scope(
+            KernelWarmupScope(warm_non_causal=False, warm_short_rows=True, warm_varlen=grpo_needs_varlen)
+        ),
+        warmup_hints_scope(
+            use_peft=None if (model_config.use_peft and has_modules_to_save) else bool(model_config.use_peft),
+            lora_rank=int(model_config.lora_r) if model_config.use_peft else None,
+            has_images=False,
+            needs_varlen=grpo_needs_varlen,
+            uses_head_ce=False,
+            needs_full_logits=grpo_full_logits,
+            max_seq_len=grpo_max_seq,
+            max_batch_size=grpo_max_bsz,
+            needs_no_grad=grpo_needs_no_grad,
+            is_cp_mode=bool(parallelism_config.is_cp_mode),
+            compact_full_logits=grpo_compact_logits,
+        ),
     ):
         model, tokenizer = load_model_and_tokenizer(
             context, offline_grpo_config, model_config, args, attn_default=requested_attn

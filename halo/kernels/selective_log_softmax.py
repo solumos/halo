@@ -27,6 +27,8 @@ _BLOCK_SIZE = 4096
 _NUM_WARPS = 8
 _LOG2E = tl.constexpr(1.4426950408889634)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_LIVE_BWD_MAX_RATIO = 0.85
+_LIVE_BWD_VRAM_MARGIN_BYTES = 2 * 1024 * 1024 * 1024
 
 # Single-slot per-thread registry mapping the most recent zero-padded scattered logits tensor to its [B, L] active mask.
 _zero_padded_logits = threading.local()
@@ -367,7 +369,7 @@ def _selective_log_softmax_fwd_impl(
     has_active_mask = active_mask is not None
     active_mask_flat = active_mask.to(torch.uint8).contiguous().reshape(-1) if has_active_mask else index_flat
 
-    out = torch.empty(index.shape, device=logits.device, dtype=logits.dtype)
+    out = torch.empty(index.shape, device=logits.device, dtype=torch.float32)
     lse = torch.empty(n_rows, device=logits.device, dtype=torch.float32) if write_lse else None
     lse_arg = lse if lse is not None else out
 
@@ -455,6 +457,7 @@ class _FusedSelectiveLogSoftmax(torch.autograd.Function):
         t_start: int = 0,
         t_end: int = -1,
         inplace_state: _InplaceBwdState | None = None,
+        live_bridge: _LiveRowGradBridge | None = None,
     ) -> torch.Tensor:
         logits_view = logits[:, t_start:t_end, :] if t_end >= 0 else logits
         out, lse, index_flat, row_mask_flat = _selective_log_softmax_fwd_impl(
@@ -477,6 +480,9 @@ class _FusedSelectiveLogSoftmax(torch.autograd.Function):
         ctx.inplace_state = (
             inplace_state if (inplace_state is not None and logits.data_ptr() == inplace_state.data_ptr) else None
         )
+        ctx.live_bridge = (
+            live_bridge if (live_bridge is not None and logits.data_ptr() == live_bridge.data_ptr) else None
+        )
         return out
 
     @staticmethod
@@ -495,6 +501,51 @@ class _FusedSelectiveLogSoftmax(torch.autograd.Function):
 
         if t_end >= 0:
             full_seq = logits.shape[1]
+            live_bridge = ctx.live_bridge
+            if (
+                live_bridge is not None
+                and live_bridge.active
+                and logits.is_contiguous()
+                and logits.data_ptr() == live_bridge.data_ptr
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                live_bridge.active = False
+                bsz = logits.shape[0]
+                slice_len = t_end - t_start
+                n_total = bsz * full_seq
+                live_mask = grad_out_flat != 0
+                if has_row_mask:
+                    live_mask = live_mask & (row_mask_flat != 0)
+                live_s_rows = torch.nonzero(live_mask, as_tuple=False).squeeze(-1)
+                n_live = int(live_s_rows.numel())
+                if n_live == 0:
+                    live_bridge.live_idx = live_s_rows
+                    live_bridge.grad_live = None
+                    live_bridge.grad_ready = True
+                    return logits.detach(), None, None, None, None, None, None, None, None, None, None
+                if n_live <= int(_LIVE_BWD_MAX_RATIO * n_total):
+                    avail_bytes = _cuda_available_bytes(logits.device)
+                    grad_live_bytes = n_live * vocab_size * logits.element_size()
+                    if avail_bytes >= grad_live_bytes + _LIVE_BWD_VRAM_MARGIN_BYTES:
+                        b_idx = live_s_rows // slice_len
+                        t_idx = (live_s_rows % slice_len) + t_start
+                        live_c_rows = b_idx * full_seq + t_idx
+                        grad_live = _launch_live_selective_log_softmax_bwd(
+                            grad_out_flat,
+                            logits.reshape(n_total, vocab_size),
+                            live_c_rows,
+                            live_s_rows,
+                            index_flat,
+                            lse,
+                            logit_scale=logit_scale,
+                            inv_scale_cap=inv_scale_cap,
+                            softcap=softcap,
+                            has_softcap=has_softcap,
+                        )
+                        live_bridge.live_idx = live_c_rows
+                        live_bridge.grad_live = grad_live
+                        live_bridge.grad_ready = True
+                        return logits.detach(), None, None, None, None, None, None, None, None, None, None
             inplace_state = ctx.inplace_state
             if (
                 inplace_state is not None
@@ -594,7 +645,7 @@ class _FusedSelectiveLogSoftmax(torch.autograd.Function):
                     args,
                     {"HAS_ROW_MASK": has_row_mask, "HAS_SOFTCAP": has_softcap, "BLOCK": block, "num_warps": num_warps},
                 )
-        return grad_logits, None, None, None, None, None, None, None, None, None
+        return grad_logits, None, None, None, None, None, None, None, None, None, None
 
 
 @triton.jit(do_not_specialize=["vocab_size", "full_end", "log_vocab", "inv_scale_cap", "softcap"])
@@ -805,7 +856,7 @@ def _compact_selective_log_softmax_fwd_impl(
     index_flat = index.contiguous().reshape(-1)
     has_row_mask = row_mask is not None
     row_mask_flat = (row_mask != 0).to(torch.uint8).contiguous().reshape(-1) if has_row_mask else index_flat
-    out = torch.empty(index.shape, device=compact.device, dtype=compact.dtype)
+    out = torch.empty(index.shape, device=compact.device, dtype=torch.float32)
     lse = torch.empty(n_rows, device=compact.device, dtype=torch.float32) if write_lse else None
     lse_arg = lse if lse is not None else out
 
@@ -874,6 +925,163 @@ def _compact_selective_log_softmax_fwd_impl(
     return out, lse, index_flat, row_mask_flat
 
 
+@triton.jit(
+    do_not_specialize=[
+        "vocab_size",
+        "full_end",
+        "logit_scale",
+        "inv_scale_cap",
+        "softcap",
+    ]
+)
+def _live_selective_log_softmax_bwd_kernel(
+    grad_out_ptr,
+    logits_2d_ptr,
+    live_c_rows_ptr,
+    live_s_rows_ptr,
+    index_ptr,
+    lse_ptr,
+    grad_live_ptr,
+    vocab_size,
+    full_end,
+    logit_scale,
+    inv_scale_cap,
+    softcap,
+    HAS_SOFTCAP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    k = tl.program_id(0).to(tl.int64)
+    out_dtype = grad_live_ptr.dtype.element_ty
+    c_row = tl.load(live_c_rows_ptr + k).to(tl.int64)
+    s_row = tl.load(live_s_rows_ptr + k).to(tl.int64)
+    row_ptr = logits_2d_ptr + c_row * vocab_size
+    drow_ptr = grad_live_ptr + k * vocab_size
+    offs = tl.arange(0, BLOCK)
+
+    g = tl.load(grad_out_ptr + s_row).to(tl.float32)
+    lse = tl.load(lse_ptr + s_row)
+    lse_log2 = lse * _LOG2E
+    softcap_log2 = softcap * _LOG2E
+    g_scale = g * logit_scale
+    y = tl.load(index_ptr + s_row).to(tl.int64)
+    y_ok = (y >= 0) & (y < vocab_size)
+    z_y = tl.load(row_ptr + y, mask=y_ok, other=0.0).to(tl.float32)
+    if HAS_SOFTCAP:
+        th_y = _fast_tanh(z_y * inv_scale_cap)
+        p_y = tl.math.exp2(softcap_log2 * th_y - lse_log2)
+        dz_y = (g_scale - g_scale * p_y) * (1.0 - th_y * th_y)
+    else:
+        p_y = tl.math.exp2((z_y - lse) * _LOG2E)
+        dz_y = g - g * p_y
+    for col in range(0, full_end, BLOCK):
+        cols = col + offs
+        z_raw = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
+        if HAS_SOFTCAP:
+            th = _fast_tanh(z_raw * inv_scale_cap)
+            p = tl.math.exp2(softcap_log2 * th - lse_log2)
+            dz = (-g_scale * p) * (1.0 - th * th)
+        else:
+            p = tl.math.exp2((z_raw - lse) * _LOG2E)
+            dz = -g * p
+        tl.store(drow_ptr + cols, dz.to(out_dtype), eviction_policy="evict_first")
+    if full_end < vocab_size:
+        cols = full_end + offs
+        mask = cols < vocab_size
+        z_raw = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        if HAS_SOFTCAP:
+            th = _fast_tanh(z_raw * inv_scale_cap)
+            p = tl.math.exp2(softcap_log2 * th - lse_log2)
+            dz = (-g_scale * p) * (1.0 - th * th)
+        else:
+            p = tl.math.exp2((z_raw - lse) * _LOG2E)
+            dz = -g * p
+        tl.store(drow_ptr + cols, dz.to(out_dtype), mask=mask, eviction_policy="evict_first")
+    tl.debug_barrier()
+    if y_ok:
+        tl.store(drow_ptr + y, dz_y.to(out_dtype))
+
+
+def _cuda_available_bytes(device: torch.device) -> int:
+    """Driver free VRAM plus PyTorch caching-allocator reserved-but-unallocated blocks."""
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+    return int(free_bytes + cached_free)
+
+
+def _launch_live_selective_log_softmax_bwd(
+    grad_out_flat: torch.Tensor,
+    logits_2d: torch.Tensor,
+    live_c_rows: torch.Tensor,
+    live_s_rows: torch.Tensor,
+    index_flat: torch.Tensor,
+    lse: torch.Tensor,
+    *,
+    logit_scale: float,
+    inv_scale_cap: float,
+    softcap: float,
+    has_softcap: bool,
+) -> torch.Tensor:
+    n_live = int(live_c_rows.numel())
+    vocab_size = logits_2d.shape[-1]
+    grad_live = torch.empty((n_live, vocab_size), device=logits_2d.device, dtype=logits_2d.dtype)
+    if n_live == 0:
+        return grad_live
+    if live_s_rows.dtype != live_c_rows.dtype:
+        live_s_rows = live_s_rows.to(live_c_rows.dtype)
+    block, num_warps = _select_block(vocab_size)
+    full_end = (vocab_size // block) * block
+    dev_idx = logits_2d.device.index or 0
+    align_or = (
+        (
+            grad_out_flat.data_ptr()
+            | logits_2d.data_ptr()
+            | live_c_rows.data_ptr()
+            | live_s_rows.data_ptr()
+            | index_flat.data_ptr()
+            | lse.data_ptr()
+            | grad_live.data_ptr()
+        )
+        & 15
+    ) | ((n_live | vocab_size | logits_2d.shape[0]) >> 31)
+    key = (
+        _live_selective_log_softmax_bwd_kernel,
+        dev_idx,
+        grad_out_flat.dtype,
+        logits_2d.dtype,
+        live_c_rows.dtype,
+        live_s_rows.dtype,
+        index_flat.dtype,
+        has_softcap,
+        block,
+        num_warps,
+    )
+    args = (
+        grad_out_flat,
+        logits_2d,
+        live_c_rows,
+        live_s_rows,
+        index_flat,
+        lse,
+        grad_live,
+        vocab_size,
+        full_end,
+        logit_scale,
+        inv_scale_cap,
+        softcap,
+    )
+    if not try_direct_launch(_live_selective_log_softmax_bwd_kernel, n_live, 1, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _live_selective_log_softmax_bwd_kernel,
+            (n_live,),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {"HAS_SOFTCAP": has_softcap, "BLOCK": block, "num_warps": num_warps},
+        )
+    return grad_live
+
+
 @dataclass(slots=True)
 class _InplaceBwdState:
     """Tracks single-consumer eligibility for overwriting ``_CompactLogits._compact`` in place during backward."""
@@ -882,6 +1090,93 @@ class _InplaceBwdState:
     claimed: bool
     data_ptr: int
     consumed: bool = False
+
+
+@dataclass(slots=True)
+class _LiveRowGradBridge:
+    """Carries live-row backward gradients from ``selective_log_softmax`` to :class:`_DeferredHeadLinear` so dead
+    ``grad_out == 0`` rows skip both vocab zero-writes and ``lm_head`` backward GEMMs."""
+
+    active: bool
+    claimed: bool
+    data_ptr: int = 0
+    grad_fn_id: int = 0
+    grad_ready: bool = False
+    live_idx: torch.Tensor | None = None
+    grad_live: torch.Tensor | None = None
+
+
+class _DeferredHeadLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, hidden: torch.Tensor, weight: torch.Tensor, bridge: _LiveRowGradBridge) -> torch.Tensor:
+        out = F.linear(hidden, weight)
+        bridge.data_ptr = out.data_ptr()
+        ctx.save_for_backward(hidden, weight)
+        ctx.bridge = bridge
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        hidden, weight = ctx.saved_tensors
+        bridge = ctx.bridge
+        h_2d = hidden.reshape(-1, hidden.shape[-1])
+        if bridge is not None and bridge.grad_ready:
+            live_idx = bridge.live_idx
+            grad_live = bridge.grad_live
+            bridge.live_idx = None
+            bridge.grad_live = None
+            bridge.grad_ready = False
+            n_live = int(live_idx.numel()) if live_idx is not None else 0
+            if n_live == 0:
+                d_h = (
+                    torch.zeros_like(hidden, memory_format=torch.contiguous_format)
+                    if ctx.needs_input_grad[0]
+                    else None
+                )
+                d_w = torch.zeros_like(weight) if ctx.needs_input_grad[1] else None
+                return d_h, d_w, None
+            assert grad_live is not None and live_idx is not None
+            d_h = None
+            if ctx.needs_input_grad[0]:
+                w_mm = weight if weight.dtype == grad_live.dtype else weight.to(grad_live.dtype)
+                d_h_live = torch.mm(grad_live, w_mm)
+                if d_h_live.dtype != hidden.dtype:
+                    d_h_live = d_h_live.to(hidden.dtype)
+                d_h_2d = torch.zeros_like(h_2d, memory_format=torch.contiguous_format)
+                d_h_2d.index_copy_(0, live_idx, d_h_live)
+                d_h = d_h_2d.view_as(hidden)
+            d_w = None
+            if ctx.needs_input_grad[1]:
+                h_live = h_2d.index_select(0, live_idx)
+                if h_live.dtype != grad_live.dtype:
+                    h_live = h_live.to(grad_live.dtype)
+                d_w = torch.mm(grad_live.t(), h_live)
+                if d_w.dtype != weight.dtype:
+                    d_w = d_w.to(weight.dtype)
+            return d_h, d_w, None
+
+        go_2d = grad_output.reshape(-1, grad_output.shape[-1])
+        d_h = None
+        if ctx.needs_input_grad[0]:
+            w_mm = weight if weight.dtype == go_2d.dtype else weight.to(go_2d.dtype)
+            d_h_2d = torch.mm(go_2d, w_mm)
+            d_h = (d_h_2d.to(hidden.dtype) if d_h_2d.dtype != hidden.dtype else d_h_2d).view_as(hidden)
+        d_w = None
+        if ctx.needs_input_grad[1]:
+            h_mm = h_2d if h_2d.dtype == go_2d.dtype else h_2d.to(go_2d.dtype)
+            d_w = torch.mm(go_2d.t(), h_mm)
+            if d_w.dtype != weight.dtype:
+                d_w = d_w.to(weight.dtype)
+        return d_h, d_w, None
+
+
+def deferred_head_linear(hidden: torch.Tensor, weight: torch.Tensor) -> tuple[torch.Tensor, _LiveRowGradBridge]:
+    """Run bias-free ``F.linear(hidden, weight)`` paired with a live-row backward bridge for ``_CompactLogits``."""
+    bridge = _LiveRowGradBridge(active=True, claimed=False)
+    out = _DeferredHeadLinear.apply(hidden, weight, bridge)
+    bridge.grad_fn_id = id(out.grad_fn) if out.grad_fn is not None else 0
+    return out, bridge
 
 
 class _FusedCompactSelectiveLogSoftmax(torch.autograd.Function):
@@ -900,6 +1195,7 @@ class _FusedCompactSelectiveLogSoftmax(torch.autograd.Function):
         softcap: float = 0.0,
         has_softcap: bool = False,
         inplace_state: _InplaceBwdState | None = None,
+        live_bridge: _LiveRowGradBridge | None = None,
     ) -> torch.Tensor:
         compact_c = compact.contiguous()
         active_c = active_idx.contiguous()
@@ -929,6 +1225,13 @@ class _FusedCompactSelectiveLogSoftmax(torch.autograd.Function):
             and compact_c.data_ptr() == inplace_state.data_ptr
             else None
         )
+        ctx.live_bridge = (
+            live_bridge
+            if live_bridge is not None
+            and compact_c.data_ptr() == compact.data_ptr()
+            and compact_c.data_ptr() == live_bridge.data_ptr
+            else None
+        )
         return out
 
     @staticmethod
@@ -945,6 +1248,52 @@ class _FusedCompactSelectiveLogSoftmax(torch.autograd.Function):
         inv_scale_cap = (logit_scale / softcap) if has_softcap else 0.0
         n_act, vocab_size = compact_c.shape
         grad_out_flat = grad_out.contiguous().reshape(-1)
+
+        live_bridge = ctx.live_bridge
+        if (
+            live_bridge is not None
+            and live_bridge.active
+            and compact_c.is_contiguous()
+            and compact_c.data_ptr() == live_bridge.data_ptr
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            live_bridge.active = False
+            b_pos = active_c // full_seq
+            t_pos = active_c % full_seq
+            in_slice = (t_pos >= t_start) & (t_pos < t_end)
+            s_rows_all = (b_pos * (t_end - t_start) + (t_pos - t_start)).clamp(0, max(0, grad_out_flat.numel() - 1))
+            live_mask = in_slice & (grad_out_flat[s_rows_all] != 0)
+            if has_row_mask:
+                live_mask = live_mask & (row_mask_flat[s_rows_all] != 0)
+            live_c_rows = torch.nonzero(live_mask, as_tuple=False).squeeze(-1)
+            n_live = int(live_c_rows.numel())
+            if n_live == 0:
+                live_bridge.live_idx = live_c_rows
+                live_bridge.grad_live = None
+                live_bridge.grad_ready = True
+                return compact_c.detach(), None, None, None, None, None, None, None, None, None, None, None, None
+            if n_live <= int(_LIVE_BWD_MAX_RATIO * n_act):
+                avail_bytes = _cuda_available_bytes(compact_c.device)
+                grad_live_bytes = n_live * vocab_size * compact_c.element_size()
+                if avail_bytes >= grad_live_bytes + _LIVE_BWD_VRAM_MARGIN_BYTES:
+                    live_s_rows = s_rows_all[live_c_rows]
+                    grad_live = _launch_live_selective_log_softmax_bwd(
+                        grad_out_flat,
+                        compact_c,
+                        live_c_rows,
+                        live_s_rows,
+                        index_flat,
+                        lse,
+                        logit_scale=logit_scale,
+                        inv_scale_cap=inv_scale_cap,
+                        softcap=softcap,
+                        has_softcap=has_softcap,
+                    )
+                    live_bridge.live_idx = live_c_rows
+                    live_bridge.grad_live = grad_live
+                    live_bridge.grad_ready = True
+                    return compact_c.detach(), None, None, None, None, None, None, None, None, None, None, None, None
+
         inplace_state = ctx.inplace_state
         if (
             inplace_state is not None
@@ -1016,7 +1365,7 @@ class _FusedCompactSelectiveLogSoftmax(torch.autograd.Function):
                 args,
                 {"HAS_ROW_MASK": has_row_mask, "HAS_SOFTCAP": has_softcap, "BLOCK": block, "num_warps": num_warps},
             )
-        return grad_compact, None, None, None, None, None, None, None, None, None, None, None
+        return grad_compact, None, None, None, None, None, None, None, None, None, None, None, None
 
 
 class _CompactLogits:
@@ -1040,6 +1389,7 @@ class _CompactLogits:
         "_softcap",
         "_transform_fn",
         "_inplace_state",
+        "_live_bridge",
     )
 
     def __init__(
@@ -1054,6 +1404,7 @@ class _CompactLogits:
         softcap: float | None = None,
         transform_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
         inplace_state: _InplaceBwdState | None = None,
+        live_bridge: _LiveRowGradBridge | None = None,
     ) -> None:
         self._compact = compact
         self._active_idx = active_idx
@@ -1065,6 +1416,7 @@ class _CompactLogits:
         self._softcap = softcap
         self._transform_fn = transform_fn
         self._inplace_state = inplace_state
+        self._live_bridge = live_bridge
 
     @property
     def shape(self) -> torch.Size:
@@ -1112,6 +1464,8 @@ class _CompactLogits:
             if self._inplace_state.consumed:
                 raise RuntimeError("Cannot detach _CompactLogits after backward consumed its buffer in place.")
             self._inplace_state.allowed = False
+        if self._live_bridge is not None:
+            self._live_bridge.active = False
         return _CompactLogits(
             self._compact.detach(),
             self._active_idx,
@@ -1129,6 +1483,8 @@ class _CompactLogits:
             if self._inplace_state.consumed:
                 raise RuntimeError("Cannot read _CompactLogits after backward consumed its buffer in place.")
             self._inplace_state.allowed = False
+        if self._live_bridge is not None:
+            self._live_bridge.active = False
         if self._inv_idx_2d is None:
             raw = (
                 self._compact
@@ -1169,6 +1525,7 @@ class _CompactLogits:
                 self._softcap,
                 self._transform_fn,
                 self._inplace_state,
+                self._live_bridge,
             )
         return self._materialize()[key]
 
@@ -1234,12 +1591,14 @@ def _flatten_compact_logits(obj: _CompactLogits):
         obj._softcap,
         obj._transform_fn,
         obj._inplace_state,
+        obj._live_bridge,
     )
 
 
 def _unflatten_compact_logits(children, context):
     leaf = children[0]
-    inplace_state = context[-1]
+    inplace_state = context[-2]
+    live_bridge = context[-1]
     if inplace_state is not None and (
         not isinstance(leaf, torch.Tensor)
         or leaf.data_ptr() != inplace_state.data_ptr
@@ -1247,8 +1606,18 @@ def _unflatten_compact_logits(children, context):
         or not leaf.is_contiguous()
     ):
         inplace_state.allowed = False
-        context = (*context[:-1], None)
-    return _CompactLogits(leaf, *context)
+        inplace_state = None
+    if live_bridge is not None and (
+        not isinstance(leaf, torch.Tensor)
+        or leaf.data_ptr() != live_bridge.data_ptr
+        or id(leaf.grad_fn) != live_bridge.grad_fn_id
+        or bool(getattr(leaf, "_backward_hooks", None))
+        or not leaf.requires_grad
+        or not leaf.is_contiguous()
+    ):
+        live_bridge.active = False
+        live_bridge = None
+    return _CompactLogits(leaf, *context[:-2], inplace_state, live_bridge)
 
 
 torch_pytree.register_pytree_node(_CompactLogits, _flatten_compact_logits, _unflatten_compact_logits)
@@ -1264,6 +1633,7 @@ def build_compact_logits(
     softcap: float | None = None,
     transform_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     consume_in_bwd: bool = False,
+    live_bridge: _LiveRowGradBridge | None = None,
 ) -> _CompactLogits:
     """Wrap active-row logits ``[N_act, V]`` as a zero-scatter ``[B, L, V]`` view with optional fused softcap.
     When ``consume_in_bwd=True`` (fresh unaliased non-leaf, non-view ``nn.Linear`` output), single-consumer backward
@@ -1288,6 +1658,15 @@ def build_compact_logits(
         inplace_state=_InplaceBwdState(allowed=True, claimed=False, data_ptr=compact.data_ptr())
         if allow_inplace
         else None,
+        live_bridge=live_bridge
+        if (
+            live_bridge is not None
+            and compact.requires_grad
+            and compact.data_ptr() == live_bridge.data_ptr
+            and id(compact.grad_fn) == live_bridge.grad_fn_id
+            and not getattr(compact, "_backward_hooks", None)
+        )
+        else None,
     )
 
 
@@ -1298,6 +1677,7 @@ def build_deferred_softcap_logits(
     softcap: float,
     transform_fn: Callable[[torch.Tensor], torch.Tensor],
     consume_in_bwd: bool = False,
+    live_bridge: _LiveRowGradBridge | None = None,
 ) -> _CompactLogits:
     """Wrap dense raw logits ``[B, L, V]`` so :func:`fused_selective_log_softmax` fuses ``(logit_scale, softcap)`` in
     one pass without materializing intermediate transformed logits or softcap backward buffers. When
@@ -1332,6 +1712,15 @@ def build_deferred_softcap_logits(
         inplace_state=_InplaceBwdState(allowed=True, claimed=False, data_ptr=raw_logits.data_ptr())
         if allow_inplace
         else None,
+        live_bridge=live_bridge
+        if (
+            live_bridge is not None
+            and raw_logits.requires_grad
+            and raw_logits.data_ptr() == live_bridge.data_ptr
+            and id(raw_logits.grad_fn) == live_bridge.grad_fn_id
+            and not getattr(raw_logits, "_backward_hooks", None)
+        )
+        else None,
     )
 
 
@@ -1361,8 +1750,8 @@ def fused_selective_log_softmax(
     *,
     fallback: Callable[..., torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """Drop-in fused Triton ``selective_log_softmax`` matching TRL's contract (compute-dtype output, optional
-    ``row_mask``), with exact fallback off CUDA or on unsupported shapes/dtypes."""
+    """Drop-in fused Triton ``selective_log_softmax`` matching TRL's contract (fp32 log-probs on CUDA matching TRL's
+    Triton kernel, compute-dtype fallback off CUDA, optional ``row_mask``)."""
     if isinstance(logits, _CompactLogits):
         compact = logits._compact
         has_softcap = logits._softcap is not None and float(logits._softcap) > 0.0
@@ -1410,6 +1799,17 @@ def fused_selective_log_softmax(
                         inplace_state = None
                     else:
                         inplace_state.claimed = True
+                live_bridge = logits._live_bridge
+                if live_bridge is not None:
+                    if (
+                        live_bridge.claimed
+                        or id(compact.grad_fn) != live_bridge.grad_fn_id
+                        or bool(getattr(compact, "_backward_hooks", None))
+                    ):
+                        live_bridge.active = False
+                        live_bridge = None
+                    else:
+                        live_bridge.claimed = True
                 return _FusedCompactSelectiveLogSoftmax.apply(
                     compact,
                     logits._active_idx,
@@ -1423,6 +1823,7 @@ def fused_selective_log_softmax(
                     softcap,
                     has_softcap,
                     inplace_state,
+                    live_bridge,
                 )
             if compact.ndim == 3 and compact.stride(-1) == 1:
                 inplace_state = logits._inplace_state
@@ -1450,6 +1851,17 @@ def fused_selective_log_softmax(
                         inplace_state = None
                     else:
                         inplace_state.claimed = True
+                live_bridge = logits._live_bridge
+                if live_bridge is not None:
+                    if (
+                        live_bridge.claimed
+                        or id(compact.grad_fn) != live_bridge.grad_fn_id
+                        or bool(getattr(compact, "_backward_hooks", None))
+                    ):
+                        live_bridge.active = False
+                        live_bridge = None
+                    else:
+                        live_bridge.claimed = True
                 return _FusedSelectiveLogSoftmax.apply(
                     compact,
                     index,
@@ -1461,6 +1873,7 @@ def fused_selective_log_softmax(
                     logits._t_start,
                     logits._t_end,
                     inplace_state,
+                    live_bridge,
                 )
         logits = logits._materialize()
     if (
@@ -1546,6 +1959,18 @@ def build_selective_log_softmax_warmup_units(
                 compact, active_idx, inv_slice, 2, 0, 2, idx, None, ls, sc, hsc
             )
             torch.autograd.grad(out_c.sum(), (compact,))
+            _launch_live_selective_log_softmax_bwd(
+                torch.ones((2,), device=dev, dtype=torch.float32),
+                compact.detach(),
+                torch.zeros((1,), device=dev, dtype=torch.int64),
+                torch.zeros((1,), device=dev, dtype=torch.int64),
+                idx.reshape(-1),
+                torch.zeros((2,), device=dev, dtype=torch.float32),
+                logit_scale=ls,
+                inv_scale_cap=(ls / sc) if hsc else 0.0,
+                softcap=sc,
+                has_softcap=hsc,
+            )
             if wng:
                 with torch.no_grad():
                     _compact_selective_log_softmax_fwd_impl(

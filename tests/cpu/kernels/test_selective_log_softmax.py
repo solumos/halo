@@ -377,5 +377,75 @@ def test_resolve_unpad_stats_cpu_parity():
         assert (n_real, max_s, min_s, safe_pad, n_kept) == expected
 
 
+def test_deferred_head_linear_live_bridge_and_invalidation_cpu():
+    """Wave 22D _DeferredHeadLinear matches F.linear on fallback, live-compacted backward, and n_live==0 (returning
+    exact zeros for d_w so FSDP2 post-accumulate-grad hooks fire), and invalidates live_bridge on detach/materialize."""
+    torch.manual_seed(19)
+    n_rows, hidden, vocab = 6, 8, 13
+    h_base = torch.randn(n_rows, hidden)
+    w_base = torch.randn(vocab, hidden)
+    go_full = torch.randn(n_rows, vocab)
+    live_idx = torch.tensor([1, 4], dtype=torch.long)
+    go_sparse = torch.zeros_like(go_full)
+    go_sparse[live_idx] = go_full[live_idx]
+
+    # 1. Fallback path (live_bridge.grad_ready == False) matches F.linear bit-for-bit.
+    h_ref = h_base.clone().requires_grad_(True)
+    w_ref = w_base.clone().requires_grad_(True)
+    y_ref = F.linear(h_ref, w_ref)
+    y_ref.backward(go_sparse)
+
+    h_fb = h_base.clone().requires_grad_(True)
+    w_fb = w_base.clone().requires_grad_(True)
+    y_fb, br_fb = slsm.deferred_head_linear(h_fb, w_fb)
+    assert torch.equal(y_fb, y_ref)
+    y_fb.backward(go_sparse)
+    torch.testing.assert_close(h_fb.grad, h_ref.grad)
+    torch.testing.assert_close(w_fb.grad, w_ref.grad)
+
+    # 2. Live-compacted path (grad_ready == True) skips dead rows and matches F.linear exactly.
+    h_lv = h_base.clone().requires_grad_(True)
+    w_lv = w_base.clone().requires_grad_(True)
+    y_lv, br_lv = slsm.deferred_head_linear(h_lv, w_lv)
+    br_lv.live_idx = live_idx
+    br_lv.grad_live = go_sparse[live_idx].clone()
+    br_lv.grad_ready = True
+    # Pass garbage dummy grad_output to prove backward reads bridge.grad_live instead.
+    y_lv.backward(torch.full_like(y_lv, 999.0))
+    assert not br_lv.grad_ready and br_lv.grad_live is None and br_lv.live_idx is None
+    torch.testing.assert_close(h_lv.grad, h_ref.grad)
+    torch.testing.assert_close(w_lv.grad, w_ref.grad)
+
+    # 3. n_live == 0 must return exact zero tensors (NOT None) for both d_h and d_w.
+    h_z = h_base.clone().requires_grad_(True)
+    w_z = w_base.clone().requires_grad_(True)
+    y_z, br_z = slsm.deferred_head_linear(h_z, w_z)
+    br_z.live_idx = torch.empty((0,), dtype=torch.long)
+    br_z.grad_live = None
+    br_z.grad_ready = True
+    y_z.backward(torch.full_like(y_z, 999.0))
+    assert h_z.grad is not None and torch.equal(h_z.grad, torch.zeros_like(h_z))
+    assert w_z.grad is not None and torch.equal(w_z.grad, torch.zeros_like(w_z))
+
+    # 4. _CompactLogits detach() and _materialize() must disable live_bridge.
+    h3 = torch.randn(2, 3, hidden, requires_grad=True)
+    w3 = w_base.clone().requires_grad_(True)
+    y3, br3 = slsm.deferred_head_linear(h3, w3)
+    wrap3 = slsm.build_deferred_softcap_logits(
+        y3, logit_scale=0.2, softcap=20.0, transform_fn=lambda x: x, live_bridge=br3
+    )
+    assert wrap3._live_bridge is br3 and br3.active
+    _ = wrap3.detach()
+    assert not br3.active
+
+    y4, br4 = slsm.deferred_head_linear(h3, w3)
+    wrap4 = slsm.build_deferred_softcap_logits(
+        y4, logit_scale=0.2, softcap=20.0, transform_fn=lambda x: x, live_bridge=br4
+    )
+    assert br4.active
+    _ = wrap4._materialize()
+    assert not br4.active
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

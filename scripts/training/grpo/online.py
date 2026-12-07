@@ -64,7 +64,7 @@ from halo.model_loading.parallel.peft_setup import configure_adapter_training
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.models.attention.selection import resolve_attn_implementation
 from halo.models.introspection.config_access import config_model_types
-from halo.models.kernel_warmups import warmup_hints_scope
+from halo.models.kernel_warmups import KernelWarmupScope, kernel_warmup_scope, warmup_hints_scope
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import llama_4_query_scale_start
 from halo.rewards.graders.verifiable import RLVR_GRADERS
@@ -404,16 +404,21 @@ def main():
         or bool(args.use_sdpg)
         or getattr(grpo_config, "routing_replay", None) is not None
     )
-    with warmup_hints_scope(
-        use_peft=None if (model_config.use_peft and has_modules_to_save) else bool(model_config.use_peft),
-        lora_rank=int(model_config.lora_r) if model_config.use_peft else None,
-        has_images=False,
-        needs_varlen=not rows_forward_densely,
-        uses_head_ce=False,
-        needs_full_logits=not bool(args.use_chunked_grpo_logprobs),
-        max_seq_len=online_max_seq_len,
-        max_batch_size=1 if rows_forward_densely else online_max_bsz,
-        needs_no_grad=needs_no_grad,
+    with (
+        kernel_warmup_scope(
+            KernelWarmupScope(warm_non_causal=False, warm_short_rows=True, warm_varlen=not rows_forward_densely)
+        ),
+        warmup_hints_scope(
+            use_peft=None if (model_config.use_peft and has_modules_to_save) else bool(model_config.use_peft),
+            lora_rank=int(model_config.lora_r) if model_config.use_peft else None,
+            has_images=False,
+            needs_varlen=not rows_forward_densely,
+            uses_head_ce=False,
+            needs_full_logits=not bool(args.use_chunked_grpo_logprobs),
+            max_seq_len=online_max_seq_len,
+            max_batch_size=1 if rows_forward_densely else online_max_bsz,
+            needs_no_grad=needs_no_grad,
+        ),
     ):
         model, tokenizer = load_model_and_tokenizer(
             context, grpo_config, model_config, args, attn_default=requested_attn

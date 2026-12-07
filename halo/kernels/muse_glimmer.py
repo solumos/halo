@@ -94,19 +94,17 @@ def _centered_norm_res_add_fwd_kernel(
     mask = cols < hidden
     row_base = row * hidden
     if EVEN_H:
+        res = tl.load(res_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
         x = tl.load(x_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
     else:
+        res = tl.load(res_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         x = tl.load(x_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    s = _load_centered_scale(w_ptr, cols, mask, EVEN_H, ADD_IN_WEIGHT_DTYPE)
     rstd = tl.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + eps)
     if WRITE_RSTD:
         tl.store(rstd_ptr + row, rstd, eviction_policy="evict_first")
-    s = _load_centered_scale(w_ptr, cols, mask, EVEN_H, ADD_IN_WEIGHT_DTYPE)
     out_dtype = out_ptr.dtype.element_ty
     normed = (x * rstd * s).to(out_dtype).to(tl.float32)
-    if EVEN_H:
-        res = tl.load(res_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
-    else:
-        res = tl.load(res_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     out = (res + normed).to(out_dtype)
     if EVEN_H:
         tl.store(out_ptr + row_base + cols, out, eviction_policy="evict_first")
@@ -214,34 +212,31 @@ def _centered_norm_res_add_centered_norm_fwd_kernel(
     cols = tl.arange(0, BLOCK)
     mask = cols < hidden
     row_base = row * hidden
-    out_dtype = res_out_ptr.dtype.element_ty
-    if EVEN_H:
-        x = tl.load(x_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
-    else:
-        x = tl.load(x_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-    rstd1 = tl.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + eps1)
-    s1 = _load_centered_scale(w1_ptr, cols, mask, EVEN_H, ADD_IN_WEIGHT_DTYPE)
-    norm1 = (x * rstd1 * s1).to(out_dtype).to(tl.float32)
     if EVEN_H:
         res = tl.load(res_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
+        x = tl.load(x_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
     else:
         res = tl.load(res_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        x = tl.load(x_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    s1 = _load_centered_scale(w1_ptr, cols, mask, EVEN_H, ADD_IN_WEIGHT_DTYPE)
+    s2 = _load_centered_scale(w2_ptr, cols, mask, EVEN_H, ADD_IN_WEIGHT_DTYPE)
+
+    out_dtype = res_out_ptr.dtype.element_ty
+    rstd1 = tl.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + eps1)
+    norm1 = (x * rstd1 * s1).to(out_dtype).to(tl.float32)
     res_out = (res + norm1).to(out_dtype)
-    if EVEN_H:
-        tl.store(res_out_ptr + row_base + cols, res_out, eviction_policy="evict_first")
-    else:
-        tl.store(res_out_ptr + row_base + cols, res_out, mask=mask, eviction_policy="evict_first")
     res_f = res_out.to(tl.float32)
     rstd2 = tl.rsqrt(tl.sum(res_f * res_f, axis=0) * inv_hidden + eps2)
-    s2 = _load_centered_scale(w2_ptr, cols, mask, EVEN_H, ADD_IN_WEIGHT_DTYPE)
     norm2 = (res_f * rstd2 * s2).to(out_dtype)
 
     if WRITE_RSTD:
         tl.store(rstd1_ptr + row, rstd1, eviction_policy="evict_first")
         tl.store(rstd2_ptr + row, rstd2, eviction_policy="evict_first")
     if EVEN_H:
+        tl.store(res_out_ptr + row_base + cols, res_out, eviction_policy="evict_first")
         tl.store(norm_out_ptr + row_base + cols, norm2, eviction_policy="evict_first")
     else:
+        tl.store(res_out_ptr + row_base + cols, res_out, mask=mask, eviction_policy="evict_first")
         tl.store(norm_out_ptr + row_base + cols, norm2, mask=mask, eviction_policy="evict_first")
 
 
@@ -276,11 +271,11 @@ def _centered_norm_res_add_centered_norm_bwd_kernel(
     pid = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     mask = cols < hidden
+    s1 = _load_centered_scale(w1_ptr, cols, mask, EVEN_H, ADD_IN_WEIGHT_DTYPE)
+    s2 = _load_centered_scale(w2_ptr, cols, mask, EVEN_H, ADD_IN_WEIGHT_DTYPE)
     dres_dtype = dres_ptr.dtype.element_ty
     dx_dtype = dx_ptr.dtype.element_ty
 
-    # Keep Stage 1 (norm2/res_f/s2/dnorm_o/dres_o) and Stage 2 (norm1/x/s1) live ranges disjoint so H=6656
-    # (BLOCK=8192, 16 warps) holds <=5 live fp32 vectors/thread and avoids local-memory register spills.
     if WRITE_W1 or WRITE_W2:
         row_start = pid * rows_per_block
         row_end = tl.minimum(row_start + rows_per_block, n_rows)
@@ -288,42 +283,50 @@ def _centered_norm_res_add_centered_norm_bwd_kernel(
         dw2_acc = tl.zeros([BLOCK], dtype=tl.float32)
         for row in range(row_start, row_end):
             row_base = row * hidden
+            if EVEN_H:
+                x = tl.load(x_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
+                res_f = tl.load(res_out_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
+                dres_o = (
+                    tl.load(dres_out_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
+                    if HAS_DRES_OUT
+                    else tl.zeros([BLOCK], dtype=tl.float32)
+                )
+                dnorm_o = (
+                    tl.load(dnorm_out_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
+                    if HAS_DNORM_OUT
+                    else tl.zeros([BLOCK], dtype=tl.float32)
+                )
+            else:
+                x = tl.load(x_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                res_f = tl.load(res_out_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                dres_o = (
+                    tl.load(dres_out_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+                    if HAS_DRES_OUT
+                    else tl.zeros([BLOCK], dtype=tl.float32)
+                )
+                dnorm_o = (
+                    tl.load(dnorm_out_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+                    if HAS_DNORM_OUT
+                    else tl.zeros([BLOCK], dtype=tl.float32)
+                )
+            rstd1 = tl.load(rstd1_ptr + row, eviction_policy="evict_first")
+            rstd2 = tl.load(rstd2_ptr + row, eviction_policy="evict_first")
             if HAS_DNORM_OUT:
-                if EVEN_H:
-                    res_f = tl.load(res_out_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
-                    dnorm_o = tl.load(dnorm_out_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
-                else:
-                    res_f = tl.load(
-                        res_out_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first"
-                    ).to(tl.float32)
-                    dnorm_o = tl.load(
-                        dnorm_out_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first"
-                    ).to(tl.float32)
-                rstd2 = tl.load(rstd2_ptr + row, eviction_policy="evict_first")
                 if WRITE_W2:
                     dw2_acc += dnorm_o * (res_f * rstd2)
-                s2 = _load_centered_scale(w2_ptr, cols, mask, EVEN_H, ADD_IN_WEIGHT_DTYPE)
                 g2s2 = dnorm_o * s2
                 c2 = tl.sum(g2s2 * res_f, axis=0) * inv_hidden * rstd2 * rstd2
-                d_res_total = (g2s2 - res_f * c2) * rstd2
-                if HAS_DRES_OUT:
-                    if EVEN_H:
-                        d_res_total += tl.load(dres_out_ptr + row_base + cols, eviction_policy="evict_first").to(
-                            tl.float32
-                        )
-                    else:
-                        d_res_total += tl.load(
-                            dres_out_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first"
-                        ).to(tl.float32)
-            elif HAS_DRES_OUT:
-                if EVEN_H:
-                    d_res_total = tl.load(dres_out_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
-                else:
-                    d_res_total = tl.load(
-                        dres_out_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first"
-                    ).to(tl.float32)
+                d_res_total = dres_o + (g2s2 - res_f * c2) * rstd2
             else:
-                d_res_total = tl.zeros([BLOCK], dtype=tl.float32)
+                d_res_total = dres_o
             if WRITE_RES:
                 if EVEN_H:
                     tl.store(dres_ptr + row_base + cols, d_res_total.to(dres_dtype), eviction_policy="evict_first")
@@ -334,25 +337,16 @@ def _centered_norm_res_add_centered_norm_bwd_kernel(
                         mask=mask,
                         eviction_policy="evict_first",
                     )
-            if WRITE_W1 or WRITE_X:
+            if WRITE_W1:
+                dw1_acc += d_res_total * (x * rstd1)
+            if WRITE_X:
+                g1s1 = d_res_total * s1
+                c1 = tl.sum(g1s1 * x, axis=0) * inv_hidden * rstd1 * rstd1
+                dx = ((g1s1 - x * c1) * rstd1).to(dx_dtype)
                 if EVEN_H:
-                    x = tl.load(x_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
+                    tl.store(dx_ptr + row_base + cols, dx, eviction_policy="evict_first")
                 else:
-                    x = tl.load(x_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
-                        tl.float32
-                    )
-                rstd1 = tl.load(rstd1_ptr + row, eviction_policy="evict_first")
-                if WRITE_W1:
-                    dw1_acc += d_res_total * (x * rstd1)
-                if WRITE_X:
-                    s1 = _load_centered_scale(w1_ptr, cols, mask, EVEN_H, ADD_IN_WEIGHT_DTYPE)
-                    g1s1 = d_res_total * s1
-                    c1 = tl.sum(g1s1 * x, axis=0) * inv_hidden * rstd1 * rstd1
-                    dx = ((g1s1 - x * c1) * rstd1).to(dx_dtype)
-                    if EVEN_H:
-                        tl.store(dx_ptr + row_base + cols, dx, eviction_policy="evict_first")
-                    else:
-                        tl.store(dx_ptr + row_base + cols, dx, mask=mask, eviction_policy="evict_first")
+                    tl.store(dx_ptr + row_base + cols, dx, mask=mask, eviction_policy="evict_first")
         if WRITE_W1:
             if EVEN_H:
                 tl.store(dw1_part_ptr + pid * hidden + cols, dw1_acc, eviction_policy="evict_first")
@@ -368,50 +362,50 @@ def _centered_norm_res_add_centered_norm_bwd_kernel(
     if pid >= n_rows:
         return
     row_base = pid * hidden
+    if EVEN_H:
+        x = tl.load(x_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
+        res_f = tl.load(res_out_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
+        dres_o = (
+            tl.load(dres_out_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
+            if HAS_DRES_OUT
+            else tl.zeros([BLOCK], dtype=tl.float32)
+        )
+        dnorm_o = (
+            tl.load(dnorm_out_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
+            if HAS_DNORM_OUT
+            else tl.zeros([BLOCK], dtype=tl.float32)
+        )
+    else:
+        x = tl.load(x_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        res_f = tl.load(res_out_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+            tl.float32
+        )
+        dres_o = (
+            tl.load(dres_out_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            if HAS_DRES_OUT
+            else tl.zeros([BLOCK], dtype=tl.float32)
+        )
+        dnorm_o = (
+            tl.load(dnorm_out_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            if HAS_DNORM_OUT
+            else tl.zeros([BLOCK], dtype=tl.float32)
+        )
+    rstd1 = tl.load(rstd1_ptr + pid, eviction_policy="evict_first")
+    rstd2 = tl.load(rstd2_ptr + pid, eviction_policy="evict_first")
     if HAS_DNORM_OUT:
-        if EVEN_H:
-            res_f = tl.load(res_out_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
-            dnorm_o = tl.load(dnorm_out_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
-        else:
-            res_f = tl.load(res_out_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
-                tl.float32
-            )
-            dnorm_o = tl.load(dnorm_out_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
-                tl.float32
-            )
-        rstd2 = tl.load(rstd2_ptr + pid, eviction_policy="evict_first")
-        s2 = _load_centered_scale(w2_ptr, cols, mask, EVEN_H, ADD_IN_WEIGHT_DTYPE)
         g2s2 = dnorm_o * s2
         c2 = tl.sum(g2s2 * res_f, axis=0) * inv_hidden * rstd2 * rstd2
-        d_res_total = (g2s2 - res_f * c2) * rstd2
-        if HAS_DRES_OUT:
-            if EVEN_H:
-                d_res_total += tl.load(dres_out_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
-            else:
-                d_res_total += tl.load(
-                    dres_out_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first"
-                ).to(tl.float32)
-    elif HAS_DRES_OUT:
-        if EVEN_H:
-            d_res_total = tl.load(dres_out_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
-        else:
-            d_res_total = tl.load(
-                dres_out_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first"
-            ).to(tl.float32)
+        d_res_total = dres_o + (g2s2 - res_f * c2) * rstd2
     else:
-        d_res_total = tl.zeros([BLOCK], dtype=tl.float32)
+        d_res_total = dres_o
     if WRITE_RES:
         if EVEN_H:
             tl.store(dres_ptr + row_base + cols, d_res_total.to(dres_dtype), eviction_policy="evict_first")
         else:
             tl.store(dres_ptr + row_base + cols, d_res_total.to(dres_dtype), mask=mask, eviction_policy="evict_first")
     if WRITE_X:
-        if EVEN_H:
-            x = tl.load(x_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
-        else:
-            x = tl.load(x_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        rstd1 = tl.load(rstd1_ptr + pid, eviction_policy="evict_first")
-        s1 = _load_centered_scale(w1_ptr, cols, mask, EVEN_H, ADD_IN_WEIGHT_DTYPE)
         g1s1 = d_res_total * s1
         c1 = tl.sum(g1s1 * x, axis=0) * inv_hidden * rstd1 * rstd1
         dx = ((g1s1 - x * c1) * rstd1).to(dx_dtype)
@@ -419,65 +413,6 @@ def _centered_norm_res_add_centered_norm_bwd_kernel(
             tl.store(dx_ptr + row_base + cols, dx, eviction_policy="evict_first")
         else:
             tl.store(dx_ptr + row_base + cols, dx, mask=mask, eviction_policy="evict_first")
-
-
-@triton.jit(do_not_specialize=["n_blocks", "hidden"])
-def _reduce_dw_part_kernel(
-    dw1_part_ptr,
-    dw1_out_ptr,
-    dw2_part_ptr,
-    dw2_out_ptr,
-    n_blocks,
-    hidden,
-    TWO_WEIGHTS: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    col_start = tl.program_id(0).to(tl.int64) * BLOCK
-    cols = col_start + tl.arange(0, BLOCK)
-    mask = cols < hidden
-    acc1 = tl.zeros([BLOCK], dtype=tl.float32)
-    acc2 = tl.zeros([BLOCK], dtype=tl.float32)
-    for b in range(0, n_blocks):
-        off = b * hidden + cols
-        acc1 += tl.load(dw1_part_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first")
-        if TWO_WEIGHTS:
-            acc2 += tl.load(dw2_part_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first")
-    tl.store(dw1_out_ptr + cols, acc1.to(dw1_out_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
-    if TWO_WEIGHTS:
-        tl.store(dw2_out_ptr + cols, acc2.to(dw2_out_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
-
-
-def _reduce_dw_parts(
-    dw1_part: torch.Tensor,
-    w1_dtype: torch.dtype,
-    dw2_part: torch.Tensor | None = None,
-    w2_dtype: torch.dtype | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Sum ``[n_blocks, hidden]`` partial fp32 weight grads and cast to ``w_dtype`` in one direct Triton launch."""
-    n_blocks, hidden = dw1_part.shape
-    dw1_out = torch.empty((hidden,), device=dw1_part.device, dtype=w1_dtype)
-    two_weights = dw2_part is not None and w2_dtype is not None
-    dw2_out = torch.empty((hidden,), device=dw1_part.device, dtype=w2_dtype) if two_weights else dw1_out
-    dw2_in = dw2_part if two_weights else dw1_part
-    block = 256
-    grid_x = triton.cdiv(hidden, block)
-    dev_idx = (dw1_part.device.index or 0) if dw1_part.is_cuda else -1
-    align_or = ((dw1_part.data_ptr() | dw1_out.data_ptr() | dw2_in.data_ptr() | dw2_out.data_ptr()) & 15) | (
-        (n_blocks | hidden) >> 31
-    )
-    key = (_reduce_dw_part_kernel, dev_idx, dw1_out.dtype, dw2_out.dtype, two_weights, block)
-    args = (dw1_part, dw1_out, dw2_in, dw2_out, n_blocks, hidden)
-    if not try_direct_launch(_reduce_dw_part_kernel, grid_x, 1, 1, key, dev_idx, align_or, args):
-        launch_triton_kernel(
-            _reduce_dw_part_kernel,
-            (grid_x,),
-            key,
-            dev_idx,
-            align_or,
-            args,
-            {"TWO_WEIGHTS": two_weights, "BLOCK": block, "num_warps": 4},
-        )
-    return dw1_out, (dw2_out if two_weights else None)
 
 
 @triton.jit(do_not_specialize=["n_elem"])
@@ -716,7 +651,7 @@ class _CenteredRMSNormResidualAdd(torch.autograd.Function):
             block, even_h, num_warps = _norm_launch(hidden)
             dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
             if need_w:
-                n_blocks = max(1, min(triton.cdiv(n_rows, 8), _MAX_WEIGHT_GRAD_BLOCKS, n_rows))
+                n_blocks = max(1, min(triton.cdiv(n_rows, 16), _MAX_WEIGHT_GRAD_BLOCKS, n_rows))
                 rows_per_block = triton.cdiv(n_rows, n_blocks)
                 n_blocks = triton.cdiv(n_rows, rows_per_block)
                 dw_part = torch.empty((n_blocks, hidden), device=x_2d.device, dtype=torch.float32)
@@ -770,7 +705,7 @@ class _CenteredRMSNormResidualAdd(torch.autograd.Function):
                     },
                 )
             if need_w:
-                dw, _ = _reduce_dw_parts(dw_part, ctx.w_dtype)
+                dw = dw_part.sum(dim=0).to(ctx.w_dtype)
         elif need_w:
             dw = torch.zeros_like(w_1d, dtype=ctx.w_dtype)
         return dres, dx.view(ctx.x_shape) if need_x else None, dw, None
@@ -919,7 +854,7 @@ class _CenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
             block, even_h, num_warps = _norm_launch(hidden)
             dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
             if need_w1 or need_w2:
-                n_blocks = max(1, min(triton.cdiv(n_rows, 8), _MAX_WEIGHT_GRAD_BLOCKS, n_rows))
+                n_blocks = max(1, min(triton.cdiv(n_rows, 16), _MAX_WEIGHT_GRAD_BLOCKS, n_rows))
                 rows_per_block = triton.cdiv(n_rows, n_blocks)
                 n_blocks = triton.cdiv(n_rows, rows_per_block)
                 dw1_part = (
@@ -1015,12 +950,10 @@ class _CenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
                         "num_warps": num_warps,
                     },
                 )
-            if need_w1 and need_w2:
-                dw1, dw2 = _reduce_dw_parts(dw1_part, ctx.w1_dtype, dw2_part, ctx.w2_dtype)
-            elif need_w1:
-                dw1, _ = _reduce_dw_parts(dw1_part, ctx.w1_dtype)
-            elif need_w2:
-                dw2, _ = _reduce_dw_parts(dw2_part, ctx.w2_dtype)
+            if need_w1:
+                dw1 = dw1_part.sum(dim=0).to(ctx.w1_dtype)
+            if need_w2:
+                dw2 = dw2_part.sum(dim=0).to(ctx.w2_dtype)
         else:
             if need_w1:
                 dw1 = torch.zeros_like(w1_1d, dtype=ctx.w1_dtype)

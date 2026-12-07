@@ -45,6 +45,7 @@ from halo.data.jinja_render_worker import (
     extract_slim_arrow_table,
     has_fast_template_renderer,
     render_chat_table_in_process_fast,
+    resolve_muse_fast_template_params,
     run_jinja_render_subprocesses,
 )
 from halo.data.pipeline.coordinated_map import get_scratch_cache_dir, resolve_map_num_proc, run_load_rank_first
@@ -54,6 +55,7 @@ from halo.data.preprocessed.bpe_encoder import (
     build_native_bpe_encoder,
     finalize_chat_ids_array,
     finalize_chat_ids_chunks,
+    render_muse_chat_table_native,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.text_tokenization import (
@@ -296,6 +298,21 @@ def _render_all_rows(
             slim_table = extract_slim_arrow_table(slim_ds)
             if slim_table is not None:
                 template_str, special_tokens = fast_spec
+                native_params = resolve_muse_fast_template_params(
+                    template_str,
+                    special_tokens,
+                    static_kwargs,
+                    system_prompt=render_kwargs.get("system_prompt"),
+                    supports_system=render_kwargs.get("model_supports_system_role", True),
+                    strip_bos_token=strip_bos_token,
+                    add_generation_prompt=False,
+                )
+                if native_params is not None:
+                    native_out = render_muse_chat_table_native(
+                        slim_table, conv_field, native_params, num_threads=num_proc
+                    )
+                    if native_out is not None:
+                        return native_out
                 fast_out = render_chat_table_in_process_fast(
                     slim_table,
                     template_str=template_str,
@@ -721,6 +738,7 @@ def tokenize_chat_split_to_table(
     eos_token_ids: frozenset[int],
     render_kwargs: dict[str, Any],
     num_proc: int,
+    include_attention_mask: bool = True,
     train_on_completions_only: bool = False,
     assistant_message_template: str | None = None,
     response_token_ids: list[int] | None = None,
@@ -728,8 +746,11 @@ def tokenize_chat_split_to_table(
     span_policy: dict[str, bool] | None = None,
 ) -> pa.Table:
     """Render, C99-encode, length-filter, and optionally label one chat split into a ``pa.Table``."""
-    empty_cols: list[pa.Array] = [pa.array([], type=_IDS_TYPE), pa.array([], type=_MASK_TYPE)]
-    empty_names = ["input_ids", "attention_mask"]
+    empty_cols: list[pa.Array] = [pa.array([], type=_IDS_TYPE)]
+    empty_names = ["input_ids"]
+    if include_attention_mask:
+        empty_cols.append(pa.array([], type=_MASK_TYPE))
+        empty_names.append("attention_mask")
     if train_on_completions_only:
         empty_cols.append(pa.array([], type=_IDS_TYPE))
         empty_names.append("labels")
@@ -898,9 +919,11 @@ def tokenize_chat_split_to_table(
 
         offs_pa = pa.array(final_offs, type=pa.int32())
         ids_pa = pa.ListArray.from_arrays(offs_pa, pa.array(final_ids, type=pa.int32()))
-        mask_pa = pa.ListArray.from_arrays(offs_pa, get_shared_ones_array(len(final_ids)))
-        columns: list[pa.Array] = [ids_pa, mask_pa]
-        col_names = ["input_ids", "attention_mask"]
+        columns: list[pa.Array] = [ids_pa]
+        col_names = ["input_ids"]
+        if include_attention_mask:
+            columns.append(pa.ListArray.from_arrays(offs_pa, get_shared_ones_array(len(final_ids))))
+            col_names.append("attention_mask")
 
         if train_on_completions_only:
             assert response_token_ids is not None

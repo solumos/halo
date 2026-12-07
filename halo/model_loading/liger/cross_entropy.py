@@ -49,6 +49,7 @@ from halo.kernels.selective_log_softmax import (
     build_compact_logits,
     build_deferred_softcap_logits,
     build_selective_log_softmax_warmup_units,
+    deferred_head_linear,
     is_compact_full_logits_enabled,
     register_zero_padded_logits,
     uses_fused_selective_log_softmax,
@@ -4294,6 +4295,34 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                 and transform.vocab_size is None
                 and transform.hidden_scale is None
             ):
+                can_use_deferred_linear = (
+                    labels is None
+                    and shift_labels is None
+                    and not use_cache
+                    and cache is None
+                    and is_compact_full_logits_enabled()
+                    and torch.is_grad_enabled()
+                    and not torch.compiler.is_compiling()
+                    and not nn.modules.module._global_forward_hooks
+                    and not nn.modules.module._global_forward_pre_hooks
+                    and not nn.modules.module._global_backward_hooks
+                    and not nn.modules.module._global_backward_pre_hooks
+                    and not self.lm_head._forward_hooks
+                    and not self.lm_head._forward_pre_hooks
+                    and not self.lm_head._backward_hooks
+                    and not self.lm_head._backward_pre_hooks
+                    and not hasattr(self.lm_head, "unshard")
+                    and not hasattr(self.lm_head, "base_layer")
+                    and getattr(self.lm_head, "bias", None) is None
+                    and isinstance(self.lm_head, nn.Linear)
+                    and "forward" not in vars(self.lm_head)
+                    and type(self.lm_head).forward is nn.Linear.forward
+                    and not hasattr(self.lm_head.weight, "_local_tensor")
+                    and self.lm_head.weight.is_cuda
+                    and self.lm_head.weight.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                    and float(transform.softcap) > 0.0
+                )
+                live_bridge = None
                 if packed_direct:
                     orig_bsz, orig_seq = unpad_orig_shape
                     kept_bsz = orig_bsz
@@ -4308,7 +4337,10 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                         in_tail = (unpad_packed_indices % orig_seq) >= tail_start
                         packed_sel, inv_packed = _build_active_row_maps_sync_free(in_tail, n_kept_active)
                         h_active = _PackedKeptSelect.apply(unpad_hidden, packed_sel, inv_packed)
-                    raw_logits = self.lm_head(h_active)
+                    if can_use_deferred_linear and (h_active.requires_grad or self.lm_head.weight.requires_grad):
+                        raw_logits, live_bridge = deferred_head_linear(h_active, self.lm_head.weight)
+                    else:
+                        raw_logits = self.lm_head(h_active)
                     use_active_head_compact = True
                 else:
                     kept_bsz, kept_seq = kept_hidden_states.shape[0], kept_hidden_states.shape[1]
@@ -4326,7 +4358,14 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                         kept_mask_flat = kept_mask.reshape(-1)
                         active_idx, inv_idx = _build_active_row_maps_sync_free(kept_mask_flat, n_kept_active)
                         h_active = kept_hidden_states.reshape(total_kept_rows, -1).index_select(0, active_idx)
-                        raw_logits = self.lm_head(h_active)
+                        if can_use_deferred_linear and (h_active.requires_grad or self.lm_head.weight.requires_grad):
+                            raw_logits, live_bridge = deferred_head_linear(h_active, self.lm_head.weight)
+                        else:
+                            raw_logits = self.lm_head(h_active)
+                    elif can_use_deferred_linear and (
+                        kept_hidden_states.requires_grad or self.lm_head.weight.requires_grad
+                    ):
+                        raw_logits, live_bridge = deferred_head_linear(kept_hidden_states, self.lm_head.weight)
                     else:
                         raw_logits = self.lm_head(kept_hidden_states)
                 can_defer_softcap = (
@@ -4358,6 +4397,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                             and not raw_logits.is_leaf
                             and not raw_logits._is_view()
                         ),
+                        live_bridge=live_bridge,
                     )
                 elif can_defer_softcap and not use_active_head_compact and raw_logits.ndim == 3:
                     can_consume_dense = (
@@ -4382,6 +4422,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                             t, _ls, _sc, inplace=False
                         ),
                         consume_in_bwd=can_consume_dense,
+                        live_bridge=live_bridge,
                     )
                 else:
                     if (

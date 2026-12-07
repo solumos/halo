@@ -245,6 +245,77 @@ class _BpeBatchesResult(ctypes.Structure):
     ]
 
 
+class _ChatArrowChunkDesc(ctypes.Structure):
+    _fields_ = [
+        ("list_offsets", ctypes.c_void_p),
+        ("list_is_large", ctypes.c_int32),
+        ("list_arr_offset", ctypes.c_int64),
+        ("num_rows", ctypes.c_int64),
+        ("role_offsets", ctypes.c_void_p),
+        ("role_data", ctypes.c_void_p),
+        ("role_validity", ctypes.c_void_p),
+        ("role_is_large", ctypes.c_int32),
+        ("role_arr_offset", ctypes.c_int64),
+        ("content_offsets", ctypes.c_void_p),
+        ("content_data", ctypes.c_void_p),
+        ("content_validity", ctypes.c_void_p),
+        ("content_is_large", ctypes.c_int32),
+        ("content_arr_offset", ctypes.c_int64),
+    ]
+
+
+class _ChatRenderTemplateParams(ctypes.Structure):
+    _fields_ = [
+        ("mode", ctypes.c_int32),
+        ("add_generation_prompt", ctypes.c_int32),
+        ("bos", ctypes.c_void_p),
+        ("bos_len", ctypes.c_size_t),
+        ("strip_bos", ctypes.c_void_p),
+        ("strip_bos_len", ctypes.c_size_t),
+        ("default_sys_block", ctypes.c_void_p),
+        ("default_sys_block_len", ctypes.c_size_t),
+        ("prefix_joined", ctypes.c_void_p),
+        ("prefix_joined_len", ctypes.c_size_t),
+        ("rs_line", ctypes.c_void_p),
+        ("rs_line_len", ctypes.c_size_t),
+        ("sys_meta", ctypes.c_void_p),
+        ("sys_meta_len", ctypes.c_size_t),
+        ("system_prompt", ctypes.c_void_p),
+        ("system_prompt_len", ctypes.c_size_t),
+    ]
+
+
+class _ChatRenderOutChunk(ctypes.Structure):
+    _fields_ = [
+        ("data", ctypes.c_void_p),
+        ("offsets", ctypes.c_void_p),
+        ("flags", ctypes.c_void_p),
+        ("num_rows", ctypes.c_int64),
+        ("total_bytes", ctypes.c_int64),
+    ]
+
+
+class _ChatRenderResult(ctypes.Structure):
+    _fields_ = [
+        ("num_out_chunks", ctypes.c_int32),
+        ("status", ctypes.c_int32),
+        ("chunks", ctypes.POINTER(_ChatRenderOutChunk)),
+    ]
+
+
+class _ChatRenderOwner:
+    """Lifetime anchor freeing C chat-render output buffers when Arrow releases all references."""
+
+    def __init__(self, lib: ctypes.CDLL, res_ptr: ctypes.POINTER(_ChatRenderResult)) -> None:
+        self._lib = lib
+        self._res_ptr = res_ptr
+
+    def __del__(self) -> None:
+        if self._res_ptr:
+            self._lib.bpe_chat_render_result_free(self._res_ptr)
+            self._res_ptr = None
+
+
 class _MultiPackedOwner:
     """Lifetime anchor freeing C multi-column packed buffers when Arrow releases all references."""
 
@@ -491,6 +562,17 @@ def _configure_chat_pack_signatures(lib: ctypes.CDLL) -> None:
         c_u8_p,
     ]
     lib.bpe_build_chat_labels.restype = ctypes.c_int32
+
+    lib.bpe_render_muse_chat_arrow.argtypes = [
+        ctypes.POINTER(_ChatArrowChunkDesc),
+        ctypes.c_int32,
+        ctypes.POINTER(_ChatRenderTemplateParams),
+        ctypes.c_int32,
+    ]
+    lib.bpe_render_muse_chat_arrow.restype = ctypes.POINTER(_ChatRenderResult)
+
+    lib.bpe_chat_render_result_free.argtypes = [ctypes.POINTER(_ChatRenderResult)]
+    lib.bpe_chat_render_result_free.restype = None
 
 
 def _compile_and_load_so(
@@ -2070,6 +2152,170 @@ def build_chat_labels_array(
     if rc != 0:
         raise MemoryError("Native C99 chat label construction failed.")
     return out_labels, out_miss
+
+
+def _bytes_ptr(buf: bytes, keep_alive: list[Any]) -> tuple[int, int]:
+    if not buf:
+        return 0, 0
+    arr = np.frombuffer(buf, dtype=np.uint8)
+    keep_alive.append(buf)
+    keep_alive.append(arr)
+    return int(arr.ctypes.data), len(buf)
+
+
+def render_muse_chat_table_native(
+    table: pa.Table,
+    conv_field: str,
+    template_params: dict[str, Any],
+    *,
+    num_threads: int = 1,
+) -> tuple[pa.ChunkedArray, np.ndarray] | None:
+    """Render plain Arrow ``list<struct<role, content>>`` Meta Muse chats across C99 pthreads, or return ``None``."""
+    n_rows = table.num_rows
+    if n_rows == 0:
+        return pa.chunked_array([], type=pa.large_string()), np.empty(0, dtype=np.uint8)
+    lib = _load_native_chat_pack_library()
+    if lib is None:
+        return None
+
+    col = table.column(conv_field)
+    descs: list[_ChatArrowChunkDesc] = []
+    keep_alive: list[Any] = [col]
+    for chunk in col.chunks:
+        if len(chunk) == 0:
+            continue
+        if chunk.null_count != 0:
+            return None
+        ctype = chunk.type
+        if pa.types.is_list(ctype):
+            list_is_large = 0
+        elif pa.types.is_large_list(ctype):
+            list_is_large = 1
+        else:
+            return None
+        struct_arr = chunk.values
+        if not pa.types.is_struct(struct_arr.type) or struct_arr.null_count != 0:
+            return None
+        stype = struct_arr.type
+        field_names = [stype.field(i).name for i in range(stype.num_fields)]
+        if "role" not in field_names or "content" not in field_names:
+            return None
+        for fname in field_names:
+            if fname not in ("role", "content") and struct_arr.field(fname).null_count != len(struct_arr):
+                return None
+
+        role_arr = struct_arr.field("role")
+        content_arr = struct_arr.field("content")
+        if pa.types.is_string(role_arr.type):
+            role_is_large = 0
+        elif pa.types.is_large_string(role_arr.type):
+            role_is_large = 1
+        else:
+            return None
+        if pa.types.is_string(content_arr.type):
+            content_is_large = 0
+        elif pa.types.is_large_string(content_arr.type):
+            content_is_large = 1
+        else:
+            return None
+
+        l_bufs = chunk.buffers()
+        r_bufs = role_arr.buffers()
+        c_bufs = content_arr.buffers()
+        if len(l_bufs) < 2 or l_bufs[1] is None:
+            return None
+        keep_alive.extend((chunk, struct_arr, role_arr, content_arr, l_bufs, r_bufs, c_bufs))
+
+        r_val = r_bufs[0].address if (role_arr.null_count > 0 and r_bufs[0] is not None) else 0
+        c_val = c_bufs[0].address if (content_arr.null_count > 0 and c_bufs[0] is not None) else 0
+        r_off = r_bufs[1].address if (len(r_bufs) > 1 and r_bufs[1] is not None) else 0
+        r_dat = r_bufs[2].address if (len(r_bufs) > 2 and r_bufs[2] is not None) else 0
+        c_off = c_bufs[1].address if (len(c_bufs) > 1 and c_bufs[1] is not None) else 0
+        c_dat = c_bufs[2].address if (len(c_bufs) > 2 and c_bufs[2] is not None) else 0
+        if len(struct_arr) > 0 and (r_off == 0 or c_off == 0):
+            return None
+
+        descs.append(
+            _ChatArrowChunkDesc(
+                list_offsets=l_bufs[1].address,
+                list_is_large=list_is_large,
+                list_arr_offset=chunk.offset,
+                num_rows=len(chunk),
+                role_offsets=r_off,
+                role_data=r_dat,
+                role_validity=r_val,
+                role_is_large=role_is_large,
+                role_arr_offset=role_arr.offset,
+                content_offsets=c_off,
+                content_data=c_dat,
+                content_validity=c_val,
+                content_is_large=content_is_large,
+                content_arr_offset=content_arr.offset,
+            )
+        )
+
+    if not descs:
+        return pa.chunked_array([], type=pa.large_string()), np.empty(0, dtype=np.uint8)
+
+    bos_p, bos_l = _bytes_ptr(template_params["bos"], keep_alive)
+    sbo_p, sbo_l = _bytes_ptr(template_params["strip_bos"], keep_alive)
+    dsb_p, dsb_l = _bytes_ptr(template_params["default_sys_block"], keep_alive)
+    pfj_p, pfj_l = _bytes_ptr(template_params["prefix_joined"], keep_alive)
+    rsl_p, rsl_l = _bytes_ptr(template_params["rs_line"], keep_alive)
+    smt_p, smt_l = _bytes_ptr(template_params["sys_meta"], keep_alive)
+    spr_p, spr_l = _bytes_ptr(template_params["system_prompt"], keep_alive)
+
+    c_params = _ChatRenderTemplateParams(
+        mode=int(template_params["mode"]),
+        add_generation_prompt=1 if template_params.get("add_generation_prompt") else 0,
+        bos=bos_p,
+        bos_len=bos_l,
+        strip_bos=sbo_p,
+        strip_bos_len=sbo_l,
+        default_sys_block=dsb_p,
+        default_sys_block_len=dsb_l,
+        prefix_joined=pfj_p,
+        prefix_joined_len=pfj_l,
+        rs_line=rsl_p,
+        rs_line_len=rsl_l,
+        sys_meta=smt_p,
+        sys_meta_len=smt_l,
+        system_prompt=spr_p,
+        system_prompt_len=spr_l,
+    )
+    desc_arr = (_ChatArrowChunkDesc * len(descs))(*descs)
+    res_ptr = lib.bpe_render_muse_chat_arrow(desc_arr, len(descs), ctypes.byref(c_params), int(num_threads))
+    if not res_ptr:
+        raise MemoryError("Native C99 Meta Muse chat rendering failed to allocate result.")
+    status = int(res_ptr.contents.status)
+    if status != 0:
+        lib.bpe_chat_render_result_free(res_ptr)
+        if status == -1:
+            raise MemoryError("Native C99 Meta Muse chat rendering ran out of memory.")
+        return None
+
+    owner = _ChatRenderOwner(lib, res_ptr)
+    num_out = int(res_ptr.contents.num_out_chunks)
+    text_chunks: list[pa.Array] = []
+    flags_out = np.empty(n_rows, dtype=np.uint8)
+    flag_pos = 0
+    for idx in range(num_out):
+        oc = res_ptr.contents.chunks[idx]
+        oc_rows = int(oc.num_rows)
+        if oc_rows <= 0:
+            continue
+        off_buf = pa.foreign_buffer(int(oc.offsets), (oc_rows + 1) * 8, base=owner)
+        data_buf = (
+            pa.foreign_buffer(int(oc.data), int(oc.total_bytes), base=owner)
+            if oc.total_bytes > 0
+            else pa.py_buffer(b"")
+        )
+        text_chunks.append(pa.Array.from_buffers(pa.large_string(), oc_rows, [None, off_buf, data_buf]))
+        flag_view = np.ctypeslib.as_array((ctypes.c_uint8 * oc_rows).from_address(int(oc.flags)))
+        flags_out[flag_pos : flag_pos + oc_rows] = flag_view
+        flag_pos += oc_rows
+
+    return pa.chunked_array(text_chunks, type=pa.large_string()), flags_out
 
 
 def _parse_json_metadata(
