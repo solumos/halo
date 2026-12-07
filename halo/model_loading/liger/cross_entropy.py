@@ -2974,10 +2974,16 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             "attentions": outputs.attentions,
             "router_logits": getattr(outputs, "router_logits", None),
         }
+        extra_attrs = tuple(
+            attr
+            for attr in ("image_outputs", "audio_outputs", "image_hidden_states", "audio_hidden_states")
+            if hasattr(outputs, attr)
+        )
+        if not extra_attrs:
+            return LigerMoeCausalLMOutputWithPast(token_accuracy=token_accuracy, **output_kwargs)
         result = LigerMoeCausalLMOutputWithPast(token_accuracy=token_accuracy, **output_kwargs)
-        for attr in ("image_outputs", "audio_outputs", "image_hidden_states", "audio_hidden_states"):
-            if hasattr(outputs, attr):
-                setattr(result, attr, getattr(outputs, attr))
+        for attr in extra_attrs:
+            setattr(result, attr, getattr(outputs, attr))
         return result
 
     return lce_forward

@@ -377,7 +377,7 @@ def test_wrapper_lce_head_preserves_multimodal_signature_and_image_outputs():
 
         # Numerical forward/backward parity on a tiny Gemma4ForConditionalGeneration (with final_logit_softcapping).
         torch.manual_seed(0)
-        model = tiny_family_model(TINY_MOE_VLM_FAMILIES["gemma4"])
+        model = tiny_family_model(TINY_MOE_VLM_FAMILIES["gemma4"], overrides={"final_logit_softcapping": 30.0})
         model.train()
         vocab = model.config.text_config.vocab_size
         input_ids = torch.randint(0, vocab, (2, 6))
