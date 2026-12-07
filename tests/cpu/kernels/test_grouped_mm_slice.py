@@ -123,8 +123,8 @@ class TestSliceGroupedMM(unittest.TestCase):
                 self.is_cuda = True
 
         rows_e8 = max(_SLICE_MM_MIN_ROWS, _SLICE_MM_MIN_ROWS_PER_EXPERT * _SLICE_MM_MAX_EXPERTS)
-        mat_a = _FakeCudaTensor((rows_e8, 16))
-        mat_b = _FakeCudaTensor((_SLICE_MM_MAX_EXPERTS, 16, 16))
+        mat_a = _FakeCudaTensor((rows_e8, 2048))
+        mat_b = _FakeCudaTensor((_SLICE_MM_MAX_EXPERTS, 2048, 2048))
         counts = (rows_e8 // _SLICE_MM_MAX_EXPERTS,) * _SLICE_MM_MAX_EXPERTS
 
         # Default-ON unless HALO_EP_SLICE_MM=0.
@@ -135,16 +135,20 @@ class TestSliceGroupedMM(unittest.TestCase):
             self.assertFalse(_can_use_slice_mm(mat_a, mat_b, counts))
         with env_pinned("HALO_EP_SLICE_MM", "1"):
             self.assertTrue(_can_use_slice_mm(mat_a, mat_b, counts))
+            # Narrow E=16 experts (min(K, N) < 1536, e.g. Gemma 4 M=704) stay on F.grouped_mm.
+            self.assertFalse(
+                _can_use_slice_mm(_FakeCudaTensor((rows_e8, 704)), _FakeCudaTensor((16, 704, 2048)), counts)
+            )
             # E=4 (EP8 on 32-expert MoE) engages at 16,384 sorted rows; E=16 (EP8 on 128-expert MoE) needs 49,152.
             self.assertTrue(_can_use_slice_mm(_FakeCudaTensor((16384, 16)), _FakeCudaTensor((4, 16, 16)), (4096,) * 4))
-            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((16384, 16)), mat_b, (1024,) * _SLICE_MM_MAX_EXPERTS))
+            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((16384, 2048)), mat_b, (1024,) * _SLICE_MM_MAX_EXPERTS))
             # Too few rows
-            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((1024, 16)), mat_b, (64,) * _SLICE_MM_MAX_EXPERTS))
+            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((1024, 2048)), mat_b, (64,) * _SLICE_MM_MAX_EXPERTS))
             # Too many local experts
             self.assertFalse(
                 _can_use_slice_mm(
-                    _FakeCudaTensor((rows_e8, 16)),
-                    _FakeCudaTensor((_SLICE_MM_MAX_EXPERTS + 1, 16, 16)),
+                    _FakeCudaTensor((rows_e8, 2048)),
+                    _FakeCudaTensor((_SLICE_MM_MAX_EXPERTS + 1, 2048, 2048)),
                     counts + (0,),
                 )
             )

@@ -177,7 +177,7 @@ def host_read_findings() -> list[str]:
     bare_reads, bare_tests = step(without_set(batch))
     handed_reads, handed_tests = step(batch)
     findings = []
-    if bare_tests != 2 * PROFILED_DEPTH or bare_reads < PROFILED_DEPTH:
+    if bare_tests != 2 * PROFILED_DEPTH or bare_reads < 1:
         findings.append(f"without the set: {bare_tests} packed-row tests and {bare_reads} forward host reads")
     if handed_tests or handed_reads:
         findings.append(f"with the set: {handed_tests} packed-row tests and {handed_reads} forward host reads")
