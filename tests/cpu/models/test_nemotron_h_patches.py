@@ -47,6 +47,7 @@ from halo.models.families.nemotron_h import (
     UPSTREAM_RMS_NORM_GATED_FORWARD,
     apply_nemotron_h_patches,
 )
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.segment_markers import reject_pipeline_packed_rows, segment_markers_for
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 from tests.common.nemotron_h import write_tiny_hub_checkpoint
@@ -1057,6 +1058,121 @@ def test_block_chaining_pair_roundtrip_matches_unfused_under_reentrant_gc(patche
         else:
             assert p_ch.grad is not None, name
             assert _rel(p_ch.grad, p_ref.grad) < _EXACT * 10, name
+
+
+def test_recompute_skip_terminal_linear_and_add_match_exact_grads_and_guard_unsafe_paths(patched, monkeypatch):
+    """Scoped reentrant GC skips terminal ``down_proj`` and residual add in Pass-2 recompute with exact grads, while
+    refusing non-reentrant GC, unscoped calls, anomaly detection, hooks, subclassed linears, and routed experts."""
+    cfg = NemotronHConfig(
+        **{
+            **TINY_NEMOTRON_H_CONFIG,
+            "num_hidden_layers": 3,
+            "layers_block_type": ["mamba", "mlp", "moe"],
+        }
+    )
+    torch.manual_seed(_SEED)
+    ref = NemotronHForCausalLM(cfg).train()
+    gc_model = NemotronHForCausalLM(cfg).train()
+    gc_model.load_state_dict(ref.state_dict())
+    enable_scoped_gradient_checkpointing(gc_model, gradient_checkpointing_kwargs={"use_reentrant": True})
+
+    skipped_linear_ids: list[int] = []
+    skipped_adds = 0
+    orig_skip_lin = nemotron_h._SkipFwdLinear.apply
+    orig_skip_add = nemotron_h._SkipFwdAdd.apply
+
+    def spy_lin(x, w):
+        skipped_linear_ids.append(id(w))
+        return orig_skip_lin(x, w)
+
+    def spy_add(a, b):
+        nonlocal skipped_adds
+        skipped_adds += 1
+        return orig_skip_add(a, b)
+
+    monkeypatch.setattr(nemotron_h._SkipFwdLinear, "apply", staticmethod(spy_lin))
+    monkeypatch.setattr(nemotron_h._SkipFwdAdd, "apply", staticmethod(spy_add))
+
+    ids = _row_ids(12)
+    out_ref = ref.model(input_ids=ids, use_cache=False).last_hidden_state
+    out_ref.sum().backward()
+
+    out_gc = gc_model.model(input_ids=ids, use_cache=False).last_hidden_state
+    assert skipped_linear_ids == [] and skipped_adds == 0, "Pass 1 must never skip forward ops"
+    out_gc.sum().backward()
+
+    mlp_block = gc_model.model.layers[1]
+    moe_block = gc_model.model.layers[2]
+    expected_w_ids = {id(mlp_block.mixer.down_proj.weight), id(moe_block.mixer.shared_experts.down_proj.weight)}
+    assert set(skipped_linear_ids) == expected_w_ids, "only dense MLP and MoE shared_experts down_proj should skip"
+    assert skipped_adds == len(gc_model.model.layers)
+    assert torch.allclose(out_gc, out_ref, atol=1e-6, rtol=1e-5)
+    for (name, p_ref), (_, p_gc) in zip(ref.named_parameters(), gc_model.named_parameters(), strict=True):
+        if p_ref.grad is None:
+            assert p_gc.grad is None, name
+        else:
+            assert p_gc.grad is not None, name
+            assert _rel(p_gc.grad, p_ref.grad) < _EXACT * 10, name
+
+    # Non-reentrant GC must refuse skipping.
+    nr_model = NemotronHForCausalLM(cfg).train()
+    nr_model.load_state_dict(ref.state_dict())
+    enable_scoped_gradient_checkpointing(nr_model, gradient_checkpointing_kwargs={"use_reentrant": False})
+    skipped_linear_ids.clear()
+    skipped_adds = 0
+    nr_model.model(input_ids=ids, use_cache=False).last_hidden_state.sum().backward()
+    assert skipped_linear_ids == [] and skipped_adds == 0
+
+    # Anomaly detection and user forward hooks must refuse skipping.
+    skipped_linear_ids.clear()
+    skipped_adds = 0
+    with torch.autograd.detect_anomaly():
+        gc_model.model(input_ids=ids, use_cache=False).last_hidden_state.sum().backward()
+    assert skipped_linear_ids == [] and skipped_adds == 0
+
+    handle = mlp_block.mixer.down_proj.register_forward_hook(lambda mod, inp, out: out)
+    try:
+        skipped_linear_ids.clear()
+        gc_model.model(input_ids=ids, use_cache=False).last_hidden_state.sum().backward()
+        assert id(mlp_block.mixer.down_proj.weight) not in skipped_linear_ids
+    finally:
+        handle.remove()
+
+
+def test_fused_nope_qkv_linear_uses_contiguous_weight_alias_in_grad_mode(patched):
+    """``_FusedNoPEQKVLinear`` uses the zero-copy contiguous QKV alias in forward and produces exact gradients."""
+    torch.manual_seed(_SEED)
+    hidden = 16
+    dq, dk, dv = 16, 8, 8
+    backing = torch.randn(dq + dk + dv, hidden)
+    w_q = backing[:dq].clone().detach().requires_grad_(True)
+    w_k = backing[dq : dq + dk].clone().detach().requires_grad_(True)
+    w_v = backing[dq + dk :].clone().detach().requires_grad_(True)
+    # Build contiguous back-to-back views sharing one storage (as FSDP2 unsharded params do).
+    shared_buf = backing.clone().requires_grad_(True)
+    w_q_v = shared_buf[:dq]
+    w_k_v = shared_buf[dq : dq + dk]
+    w_v_v = shared_buf[dq + dk :]
+    with torch.no_grad():
+        assert nemotron_h._try_alias_cat3_dim0_no_grad(w_q_v, w_k_v, w_v_v) is not None
+
+    x_ref = torch.randn(2, 6, hidden, requires_grad=True)
+    x_fused = x_ref.detach().clone().requires_grad_(True)
+    q_r = torch.nn.functional.linear(x_ref, w_q)
+    k_r = torch.nn.functional.linear(x_ref, w_k)
+    v_r = torch.nn.functional.linear(x_ref, w_v)
+    q_f, k_f, v_f = nemotron_h._FusedNoPEQKVLinear.apply(x_fused, w_q_v, w_k_v, w_v_v)
+    assert torch.allclose(q_f, q_r, atol=1e-6)
+    assert torch.allclose(k_f, k_r, atol=1e-6)
+    assert torch.allclose(v_f, v_r, atol=1e-6)
+
+    gq, gk, gv = torch.randn_like(q_r), torch.randn_like(k_r), torch.randn_like(v_r)
+    (q_r * gq).sum().add((k_r * gk).sum()).add((v_r * gv).sum()).backward()
+    (q_f * gq).sum().add((k_f * gk).sum()).add((v_f * gv).sum()).backward()
+    assert torch.allclose(x_fused.grad, x_ref.grad, atol=1e-5)
+    assert torch.allclose(shared_buf.grad[:dq], w_q.grad, atol=1e-5)
+    assert torch.allclose(shared_buf.grad[dq : dq + dk], w_k.grad, atol=1e-5)
+    assert torch.allclose(shared_buf.grad[dq + dk :], w_v.grad, atol=1e-5)
 
 
 if __name__ == "__main__":
