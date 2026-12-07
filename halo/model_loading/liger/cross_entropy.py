@@ -2864,7 +2864,9 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             kwargs["output_router_logits"] = router_logits_flag
 
         loss_only = {
-            k: kwargs.pop(k) for k in ("num_items_in_batch", "return_token_accuracy", "use_token_scaling") if k in kwargs
+            k: kwargs.pop(k)
+            for k in ("num_items_in_batch", "return_token_accuracy", "use_token_scaling")
+            if k in kwargs
         }
 
         # Hoist label shifting + active-row nonzero (and async flash-mask check) BEFORE self.model(...) so neither sync
