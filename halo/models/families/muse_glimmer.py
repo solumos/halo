@@ -31,6 +31,7 @@ from halo.kernels.muse_glimmer import (
     silu_mul_lora_a_fwd,
 )
 from halo.kernels.muse_spark import centered_rms_norm, qk_rms_norm_rope_bthd
+from halo.kernels.selective_log_softmax import build_true_indices_sync_free
 from halo.models.attention.backend_setup import (
     USES_UNPAD_STATS_ATTR,
     WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO,
@@ -358,6 +359,53 @@ class _FusedMultiProjLinear(torch.autograd.Function):
                 else:
                     dx_2d.addmm_(g_2d, w)
             d_weights.append(torch.mm(g_2d.T, x_2d) if (needs_w and x_2d is not None) else None)
+        dx = dx_2d.view(x.shape) if dx_2d is not None else None
+        return (dx, *d_weights)
+
+
+class _FusedContigMultiProjLinear(torch.autograd.Function):
+    """Non-stacking multi-projection linear: runs independent contiguous ``F.linear`` forwards (zero split-view
+    copies) while fusing backward into one ``mm`` + ``addmm_`` chain (eliminating 3 ``AddBackward0`` kernels and
+    transient ``dx`` buffers per attention layer) followed by back-to-back ``dW`` GEMMs while ``x_2d`` stays L2-hot."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, *weights: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        ctx.save_for_backward(x, *weights)
+        return tuple(F.linear(x, w) for w in weights)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, *grads: torch.Tensor | None):
+        saved = ctx.saved_tensors
+        x, weights = saved[0], saved[1:]
+        needs_x = ctx.needs_input_grad[0]
+        needs_w_all = ctx.needs_input_grad[1:]
+        g_2ds: list[torch.Tensor | None] = []
+        dx_2d: torch.Tensor | None = None
+        for grad, w in zip(grads, weights, strict=True):
+            if grad is None:
+                g_2ds.append(None)
+                continue
+            if grad.dtype != x.dtype:
+                grad = grad.to(x.dtype)
+            g_2d = grad.reshape(-1, w.shape[0])
+            if 0 in g_2d.stride():
+                g_2d = g_2d.contiguous()
+            g_2ds.append(g_2d)
+            if needs_x:
+                if dx_2d is None:
+                    dx_2d = torch.mm(g_2d, w)
+                else:
+                    dx_2d.addmm_(g_2d, w)
+        x_2d: torch.Tensor | None = None
+        if any(needs_w_all):
+            x_2d = x.reshape(-1, x.shape[-1])
+            if 0 in x_2d.stride():
+                x_2d = x_2d.contiguous()
+        d_weights = [
+            torch.mm(g_2d.T, x_2d) if (needs_w and g_2d is not None and x_2d is not None) else None
+            for g_2d, needs_w in zip(g_2ds, needs_w_all, strict=True)
+        ]
         dx = dx_2d.view(x.shape) if dx_2d is not None else None
         return (dx, *d_weights)
 
@@ -1060,13 +1108,22 @@ def _project_attn_qkv_gate(
     three = _project_multi_lora((module.q_proj, module.k_proj, module.v_proj), hidden_states)
     if three is not None:
         return three[0], three[1], three[2], module.gate_proj(hidden_states)
-    # Keep TP colwise AllReduce coalescing (cuts 4->1 backward AllReduces/layer); non-TP runs each projection
-    # directly so v_raw and gate_logits remain contiguous without split-view copies.
-    tp_attn = _extract_tp_colwise_group(hidden_states, (module.q_proj, module.k_proj, module.v_proj, module.gate_proj))
+    # Keep TP colwise AllReduce coalescing (cuts 4->1 backward AllReduces/layer) and fuse backward dx/dW across
+    # q/k/v/gate without stacking forward weights (keeping v_raw and gate_logits contiguous).
+    attn_projs = (module.q_proj, module.k_proj, module.v_proj, module.gate_proj)
+    tp_attn = _extract_tp_colwise_group(hidden_states, attn_projs)
     if tp_attn is not None:
         sum_grad_cls, tp_group, local_weights = tp_attn
         x_tp = sum_grad_cls.apply(hidden_states, tp_group)
+        if torch.is_grad_enabled() and not torch.compiler.is_compiling():
+            return _FusedContigMultiProjLinear.apply(x_tp, *local_weights)
         return tuple(F.linear(x_tp, lw) for lw in local_weights)
+    if (
+        torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and _can_stack_linears(hidden_states, attn_projs, min_rows=1)
+    ):
+        return _FusedContigMultiProjLinear.apply(hidden_states, *(p.weight for p in attn_projs))
     return (
         module.q_proj(hidden_states),
         module.k_proj(hidden_states),
@@ -1686,7 +1743,7 @@ def _build_model_forward(original):
             elif safe_pad and min_seqlen > 0 and 0 < n_real <= int(WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO * total_tokens):
                 if position_embeddings is None:
                     position_embeddings = self.rotary_emb(hidden_states, position_ids)
-                unpad_indices = torch.nonzero(mask_bool.reshape(-1), as_tuple=False).flatten()
+                unpad_indices = build_true_indices_sync_free(mask_bool, n_real)
                 unpad_mask_bool = mask_bool
                 unpad_keep_tail = keep_tail
                 unpad_kept_active = n_kept_active
@@ -1942,6 +1999,7 @@ def _collect_muse_glimmer_warmup_units(model: nn.Module) -> list[Callable[[], No
                 post_res,
                 warm_trainable=warm_train,
                 warm_frozen=warm_frozen,
+                warm_frozen_l0=hints.input_requires_grad is not True,
                 warm_softcap=warm_softcap,
                 warm_no_grad=warm_no_grad,
             )

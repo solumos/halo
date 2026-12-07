@@ -107,19 +107,19 @@ void *bpe_merge_parse_worker(void *arg) {
         if (s[pos] == '[') {
             pos++;
             skip_ws(s, end, &pos);
-            if (bpe_parse_json_string_view(s, end, &pos, &p1, &l1, &sc1) != 0) { t->err = -1; break; }
+            if (bpe_parse_json_string_view_fast(s, end, &pos, &p1, &l1, &sc1) != 0) { t->err = -1; break; }
             skip_ws(s, end, &pos);
             if (pos >= end || s[pos] != ',') { t->err = -1; break; }
             pos++;
             skip_ws(s, end, &pos);
-            if (bpe_parse_json_string_view(s, end, &pos, &p2, &l2, &sc2) != 0) { t->err = -1; break; }
+            if (bpe_parse_json_string_view_fast(s, end, &pos, &p2, &l2, &sc2) != 0) { t->err = -1; break; }
             skip_ws(s, end, &pos);
             if (pos >= end || s[pos] != ']') { t->err = -1; break; }
             pos++;
         } else if (s[pos] == '"') {
             const uint8_t *p_all = NULL;
             size_t l_all = 0;
-            if (bpe_parse_json_string_view(s, end, &pos, &p_all, &l_all, &sc1) != 0) { t->err = -1; break; }
+            if (bpe_parse_json_string_view_fast(s, end, &pos, &p_all, &l_all, &sc1) != 0) { t->err = -1; break; }
             const uint8_t *sp = (const uint8_t *)memchr(p_all, ' ', l_all);
             if (!sp) { t->err = -1; break; }
             p1 = p_all;

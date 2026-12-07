@@ -357,9 +357,11 @@ def _supports_config_only_meta_shell(
     )
 
 
-def _apply_shell_path_metadata(model: nn.Module, model_name_or_path: str) -> None:
+def _apply_shell_path_metadata(model: nn.Module, model_name_or_path: str, *, allow_repo_id: bool = False) -> None:
     """Match ``from_pretrained``'s ``name_or_path`` attributes on a config-built shell."""
-    if os.path.isdir(model_name_or_path):
+    if os.path.isdir(model_name_or_path) or (
+        allow_repo_id and isinstance(model_name_or_path, str) and model_name_or_path
+    ):
         model.name_or_path = model_name_or_path
         cfg = getattr(model, "config", None)
         if cfg is not None and not getattr(cfg, "_name_or_path", ""):
@@ -399,7 +401,7 @@ def instantiate_on_meta(
             )
         else:
             model.eval()
-            _apply_shell_path_metadata(model, model_name_or_path)
+            _apply_shell_path_metadata(model, model_name_or_path, allow_repo_id=True)
             _restore_checkpoint_generation_config(model, model_name_or_path, revision)
             return model
     if not config_only:

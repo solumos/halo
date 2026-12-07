@@ -463,8 +463,18 @@ def extract_jinja_render_spec(
     if specials is None:
         return None
     try:
-        compiled = _compile_jinja_template(template_str)
         render_ctx = {**_BASE_RENDER_KWARGS, **specials, **static_kwargs}
+        fast_render = build_fast_template_renderer(template_str, render_ctx)
+        if fast_render is not None and sample_conversations:
+            fast_ok = True
+            for conv, expected in zip(sample_conversations, expected_renders, strict=True):
+                got = fast_render(conv)
+                if got is None or got != expected:
+                    fast_ok = False
+                    break
+            if fast_ok:
+                return template_str, specials
+        compiled = _compile_jinja_template(template_str)
         for conv, expected in zip(sample_conversations, expected_renders, strict=True):
             got = compiled.render(messages=conv, **render_ctx)
             if got != expected:

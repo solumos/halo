@@ -995,12 +995,14 @@ def _resolve_fixed_shape_pack_gqa_choices(
     has_ulysses_cp: bool,
     scope,
 ) -> tuple[str, ...]:
-    """Narrow ``("0", "1")`` to FA4's single runtime ``pack_gqa`` choice on fixed-shape dense non-CP causal runs when
-    FA4's heuristic exposes verified keyword parameters, else keep ``pack_choices`` unchanged."""
+    """Narrow ``("0", "1")`` to FA4's single runtime ``pack_gqa`` choice on fixed-shape dense causal runs (including
+    Ulysses CP when ``scope.cp_size`` is known, since Ulysses gathers the full global sequence before calling dense
+    FA4) when FA4's heuristic exposes verified keyword parameters, else keep ``pack_choices`` unchanged."""
+    cp_size = int(getattr(scope, "cp_size", 1) or 1)
     if (
         len(pack_choices) <= 1
         or use_varlen
-        or has_ulysses_cp
+        or (has_ulysses_cp and (cp_size <= 1 or heads % cp_size != 0 or kv_heads % cp_size != 0))
         or not causal
         or scope.batch_size is None
         or scope.min_tokens is None
@@ -1018,16 +1020,19 @@ def _resolve_fixed_shape_pack_gqa_choices(
         local_seq = scope.min_tokens // scope.batch_size
         if local_seq <= 0:
             return pack_choices
+        eff_seq = local_seq * cp_size if has_ulysses_cp else local_seq
+        eff_heads = heads // cp_size if has_ulysses_cp else heads
+        eff_kv_heads = kv_heads // cp_size if has_ulysses_cp else kv_heads
         sig = inspect.signature(heuristic)
         known = {
             "batch_size": scope.batch_size,
-            "seqlen_q": local_seq,
-            "seqlen_k": local_seq,
-            "seqlen": local_seq,
-            "num_heads": heads,
-            "nheads": heads,
-            "num_heads_kv": kv_heads,
-            "nheads_kv": kv_heads,
+            "seqlen_q": eff_seq,
+            "seqlen_k": eff_seq,
+            "seqlen": eff_seq,
+            "num_heads": eff_heads,
+            "nheads": eff_heads,
+            "num_heads_kv": eff_kv_heads,
+            "nheads_kv": eff_kv_heads,
             "head_dim": head_dim,
             "headdim": head_dim,
             "causal": causal,

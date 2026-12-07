@@ -11,7 +11,7 @@ import re
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 import torch
 import torch.nn as nn
@@ -50,6 +50,7 @@ ALLOW_MISSING_CHECKPOINT_KEYS_ENV = "HALO_ALLOW_MISSING_CHECKPOINT_KEYS"
 # accelerate's switch under an FSDP launch for materializing weights on each node's local rank 0 only; transformers
 # reads it inside ``from_pretrained``.
 _FSDP_CPU_RAM_EFFICIENT_LOADING = "FSDP_CPU_RAM_EFFICIENT_LOADING"
+_DEFAULT_ADVISE_WILLNEED = advise_willneed
 
 
 def unexpected_missing_keys(
@@ -679,53 +680,98 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
     should_advise = bool(active_shards) and (target_device.type == "cuda" or local_rank == 0)
     advise_pool = ThreadPoolExecutor(max_workers=1) if should_advise else None
     try:
-        if advise_pool is not None:
-            advise_pool.submit(advise_willneed, os.path.join(local_dir, active_shards[0]))
         if target_device.type == "cuda":
             h2d = PinnedH2DTransfer(target_device, stage_threads=workers)
+            cuda_readahead = 2
+            max_open_fds = 64
 
-            def _flush_pending(fd_cur: int, pending_items: list, pending_specs: list) -> None:
+            def _flush_pending(pending_items: list, pending_specs: list, on_yield_idx=None) -> None:
                 if not pending_items:
                     return
-                for p_item, p_tensor in zip(pending_items, h2d.iter_pread_to_cuda(fd_cur, pending_specs), strict=True):
+                for (p_shard_idx, p_item), p_tensor in zip(
+                    pending_items, h2d.iter_pread_multi_fd_to_cuda(pending_specs), strict=True
+                ):
+                    if on_yield_idx is not None:
+                        on_yield_idx(p_shard_idx)
                     _install_loaded(p_item[0], p_tensor, p_item[6], p_item[7], p_item[3], p_item[8])
                 pending_items.clear()
                 pending_specs.clear()
 
             try:
-                for idx, shard in enumerate(active_shards):
-                    shard_path = os.path.join(local_dir, shard)
-                    if advise_pool is not None and idx + 1 < len(active_shards):
-                        advise_pool.submit(advise_willneed, os.path.join(local_dir, active_shards[idx + 1]))
-                    items = _ordered_shard_items(shard)
-                    fd = os.open(shard_path, os.O_RDONLY)
+                for win_start in range(0, len(active_shards), max_open_fds):
+                    win_shards = active_shards[win_start : win_start + max_open_fds]
+                    open_fds: list[int] = []
                     try:
+                        for shard in win_shards:
+                            open_fds.append(os.open(os.path.join(local_dir, shard), os.O_RDONLY))
+                        advised_up_to = min(len(win_shards), cuda_readahead)
+                        if advise_pool is not None:
+                            for a_idx in range(advised_up_to):
+                                s_path = os.path.join(local_dir, win_shards[a_idx])
+                                if advise_willneed is _DEFAULT_ADVISE_WILLNEED:
+                                    advise_pool.submit(advise_willneed, s_path, fd=open_fds[a_idx])
+                                else:
+                                    advise_pool.submit(advise_willneed, s_path)
+
+                        def _advance_win_advise(
+                            cur_idx: int,
+                            _win_shards: list[str] = win_shards,
+                            _open_fds: list[int] = open_fds,
+                        ) -> None:
+                            nonlocal advised_up_to
+                            if advise_pool is None:
+                                return
+                            target_ahead = min(len(_win_shards), cur_idx + cuda_readahead + 1)
+                            while advised_up_to < target_ahead:
+                                s_path = os.path.join(local_dir, _win_shards[advised_up_to])
+                                if advise_willneed is _DEFAULT_ADVISE_WILLNEED:
+                                    advise_pool.submit(advise_willneed, s_path, fd=_open_fds[advised_up_to])
+                                else:
+                                    advise_pool.submit(advise_willneed, s_path)
+                                advised_up_to += 1
+
                         contig_items = []
                         contig_specs = []
-                        for item in items:
-                            if item[8][0] == "shard1":
-                                _flush_pending(fd, contig_items, contig_specs)
-                                keys, src_dtype, target_dtype, shape, abs_off, _nbytes, is_param, req_grad, tp_spec = (
-                                    item
-                                )
-                                local_cols = shape[1] // tp_size
-                                col_tensor = h2d.pread_col_slice_to_cuda(
-                                    fd,
-                                    abs_off,
-                                    (shape[0], shape[1]),
-                                    tp_rank * local_cols,
-                                    local_cols,
-                                    src_dtype,
-                                    target_dtype,
-                                )
-                                _install_loaded(keys, col_tensor, is_param, req_grad, shape, tp_spec)
-                            else:
-                                read_off, read_bytes, read_shape = _resolve_contiguous_read(item)
-                                contig_items.append(item)
-                                contig_specs.append((read_off, read_bytes, read_shape, item[1], item[2]))
-                        _flush_pending(fd, contig_items, contig_specs)
+                        for local_idx, (shard, fd) in enumerate(zip(win_shards, open_fds, strict=True)):
+                            for item in _ordered_shard_items(shard):
+                                if item[8][0] == "shard1":
+                                    _flush_pending(contig_items, contig_specs, _advance_win_advise)
+                                    _advance_win_advise(local_idx)
+                                    (
+                                        keys,
+                                        src_dtype,
+                                        target_dtype,
+                                        shape,
+                                        abs_off,
+                                        _nbytes,
+                                        is_param,
+                                        req_grad,
+                                        tp_spec,
+                                    ) = item
+                                    local_cols = shape[1] // tp_size
+                                    col_tensor = h2d.pread_col_slice_to_cuda(
+                                        fd,
+                                        abs_off,
+                                        (shape[0], shape[1]),
+                                        tp_rank * local_cols,
+                                        local_cols,
+                                        src_dtype,
+                                        target_dtype,
+                                    )
+                                    _install_loaded(keys, col_tensor, is_param, req_grad, shape, tp_spec)
+                                else:
+                                    read_off, read_bytes, read_shape = _resolve_contiguous_read(item)
+                                    contig_items.append((local_idx, item))
+                                    contig_specs.append((fd, read_off, read_bytes, read_shape, item[1], item[2]))
+                        _flush_pending(contig_items, contig_specs, _advance_win_advise)
                     finally:
-                        os.close(fd)
+                        # Wait for any queued fadvise calls on this window's fds before closing them.
+                        if advise_pool is not None:
+                            with suppress(Exception):
+                                advise_pool.submit(lambda: None).result()
+                        for fd_to_close in open_fds:
+                            with suppress(OSError):
+                                os.close(fd_to_close)
             finally:
                 h2d.close()
             moved_buffers: dict[int, torch.Tensor] = {}
@@ -751,6 +797,8 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
                             moved_buffers[id(attr_val)] = moved
                         mod.__dict__[attr_name] = moved
         else:
+            if advise_pool is not None:
+                advise_pool.submit(advise_willneed, os.path.join(local_dir, active_shards[0]))
 
             def _read_one(fd: int, item):
                 keys, src_dtype, target_dtype, shape, abs_off, nbytes, is_param, req_grad, tp_spec = item

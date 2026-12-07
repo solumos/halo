@@ -216,6 +216,19 @@ def main():
             needs_no_grad=grpo_needs_no_grad,
             is_cp_mode=bool(parallelism_config.is_cp_mode),
             compact_full_logits=grpo_compact_logits,
+            input_requires_grad=True if offline_grpo_config.gradient_checkpointing else None,
+            reentrant_lora_no_eval=(
+                True
+                if (
+                    offline_grpo_config.gradient_checkpointing
+                    and grpo_use_reentrant
+                    and model_config.use_peft
+                    and not has_modules_to_save
+                    and not grpo_eval_enabled
+                    and offline_grpo_config.kl_beta == 0.0
+                )
+                else None
+            ),
         ),
     ):
         model, tokenizer = load_model_and_tokenizer(

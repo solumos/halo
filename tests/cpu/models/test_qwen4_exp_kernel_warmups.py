@@ -221,5 +221,28 @@ def test_disjoint_stride_and_flock_coordinated_warmup_units(tmp_path, monkeypatc
         assert sorted(per_rank_seen[r]) == [0, 1, 2, 3]
 
 
+def test_warm_registered_kernels_lpt_orders_heaviest_first(monkeypatch):
+    """warm_registered_kernels stable-sorts pooled units descending by _halo_warmup_weight before coordination."""
+    order: list[str] = []
+
+    def _u(name: str, weight: int):
+        def _fn():
+            order.append(name)
+
+        if weight:
+            _fn._halo_warmup_weight = weight
+        return _fn
+
+    monkeypatch.setattr(kernel_warmups, "_warmups", [])
+    monkeypatch.setattr(
+        kernel_warmups,
+        "_warmup_unit_collectors",
+        [lambda _m: [_u("light", 2), _u("default0", 0), _u("heavy_a", 10), _u("mid", 5), _u("heavy_b", 10)]],
+    )
+    monkeypatch.setattr(kernel_warmups, "get_local_world_size", lambda: 1)
+    kernel_warmups.warm_registered_kernels(torch.nn.Linear(1, 1))
+    assert order == ["heavy_a", "heavy_b", "mid", "light", "default0"]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

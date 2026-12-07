@@ -5,12 +5,12 @@
  * returns an error code on any unsupported encoding or layout so Python falls back to PyArrow.
  */
 
+#define _DEFAULT_SOURCE
 #include "parquet_pages.h"
 
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -45,7 +45,7 @@ typedef struct {
 } DictJob;
 
 typedef struct {
-    const uint8_t *file_base;
+    int            fd;
     const DictJob *jobs;
     DictTable     *dicts;
     int32_t        num_dicts;
@@ -53,11 +53,9 @@ typedef struct {
     int32_t        error_code;
 } DictWorkerCtx;
 
-static int32_t pq_decode_one_dict(const uint8_t *file_base, const DictJob *dj, DictTable *dt) {
-    if (dj->has_crc) {
-        uint32_t actual = pq_crc32_ieee(file_base + dj->file_off, dj->compressed_size);
-        if ((int32_t)actual != dj->crc) return PQ_ERR_CORRUPT;
-    }
+static int32_t pq_decode_one_dict(
+    int fd, const DictJob *dj, DictTable *dt, uint8_t **comp_buf, size_t *comp_cap
+) {
     dt->num_values = dj->num_values;
     dt->buf = (uint8_t *)malloc(dj->uncompressed_size ? dj->uncompressed_size : 1u);
     dt->str_offs = (uint32_t *)malloc((size_t)(dj->num_values ? dj->num_values : 1) * sizeof(uint32_t));
@@ -65,14 +63,31 @@ static int32_t pq_decode_one_dict(const uint8_t *file_base, const DictJob *dj, D
     if (!dt->buf || !dt->str_offs || !dt->str_lens) return PQ_ERR_OOM;
 
     if (dj->codec == PQ_CODEC_SNAPPY) {
-        if (pq_snappy_decompress(
-                file_base + dj->file_off, dj->compressed_size, dt->buf, dj->uncompressed_size
-            ) != 0) {
+        if (dj->compressed_size > *comp_cap) {
+            uint8_t *nb = (uint8_t *)realloc(*comp_buf, dj->compressed_size);
+            if (!nb) return PQ_ERR_OOM;
+            *comp_buf = nb;
+            *comp_cap = dj->compressed_size;
+        }
+        if (dj->compressed_size > 0 && pq_pread_full(fd, *comp_buf, dj->compressed_size, dj->file_off) != 0) {
+            return PQ_ERR_IO;
+        }
+        if (dj->has_crc) {
+            uint32_t actual = pq_crc32_ieee(*comp_buf, dj->compressed_size);
+            if ((int32_t)actual != dj->crc) return PQ_ERR_CORRUPT;
+        }
+        if (pq_snappy_decompress(*comp_buf, dj->compressed_size, dt->buf, dj->uncompressed_size) != 0) {
             return PQ_ERR_CORRUPT;
         }
     } else {
         if (dj->compressed_size != dj->uncompressed_size) return PQ_ERR_CORRUPT;
-        if (dj->uncompressed_size > 0) memcpy(dt->buf, file_base + dj->file_off, dj->uncompressed_size);
+        if (dj->uncompressed_size > 0 && pq_pread_full(fd, dt->buf, dj->uncompressed_size, dj->file_off) != 0) {
+            return PQ_ERR_IO;
+        }
+        if (dj->has_crc) {
+            uint32_t actual = pq_crc32_ieee(dt->buf, dj->compressed_size);
+            if ((int32_t)actual != dj->crc) return PQ_ERR_CORRUPT;
+        }
     }
 
     size_t p = 0;
@@ -91,18 +106,22 @@ static int32_t pq_decode_one_dict(const uint8_t *file_base, const DictJob *dj, D
 
 static void *pq_dict_worker(void *arg) {
     DictWorkerCtx *ctx = (DictWorkerCtx *)arg;
+    uint8_t *comp_buf = NULL;
+    size_t comp_cap = 0;
     for (;;) {
-        if (__atomic_load_n(&ctx->error_code, __ATOMIC_ACQUIRE) != PQ_OK) return NULL;
+        if (__atomic_load_n(&ctx->error_code, __ATOMIC_ACQUIRE) != PQ_OK) break;
         int32_t idx = __atomic_fetch_add(&ctx->next_dict, 1, __ATOMIC_ACQ_REL);
-        if (idx >= ctx->num_dicts) return NULL;
+        if (idx >= ctx->num_dicts) break;
         const DictJob *dj = &ctx->jobs[idx];
-        int32_t rc = pq_decode_one_dict(ctx->file_base, dj, &ctx->dicts[dj->dict_idx]);
+        int32_t rc = pq_decode_one_dict(ctx->fd, dj, &ctx->dicts[dj->dict_idx], &comp_buf, &comp_cap);
         if (rc != PQ_OK) {
             int32_t expected = PQ_OK;
             __atomic_compare_exchange_n(&ctx->error_code, &expected, rc, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-            return NULL;
+            break;
         }
     }
+    free(comp_buf);
+    return NULL;
 }
 
 static inline int32_t zigzag_i32(uint64_t n) {
@@ -357,6 +376,43 @@ int pq_parse_page_header(const uint8_t *buf, size_t len, size_t *pos, ParsedPage
     }
 }
 
+static int pq_parse_page_header_fd(int fd, size_t limit, size_t *file_pos, ParsedPageHeader *h) {
+    if (*file_pos >= limit) return -1;
+    size_t remain = limit - *file_pos;
+    uint8_t stack_buf[4096];
+    size_t want = remain < sizeof(stack_buf) ? remain : sizeof(stack_buf);
+    if (pq_pread_full(fd, stack_buf, want, *file_pos) != 0) return -1;
+    size_t local_pos = 0;
+    if (pq_parse_page_header(stack_buf, want, &local_pos, h) == 0) {
+        *file_pos += local_pos;
+        return 0;
+    }
+    if (want == remain) return -1;
+    const size_t max_hdr_cap = 16u * 1024u * 1024u;
+    size_t max_want = remain < max_hdr_cap ? remain : max_hdr_cap;
+    size_t cap = 8192u;
+    while (want < max_want) {
+        size_t next_want = max_want < cap ? max_want : cap;
+        uint8_t *heap_buf = (uint8_t *)malloc(next_want);
+        if (!heap_buf) return -1;
+        if (pq_pread_full(fd, heap_buf, next_want, *file_pos) != 0) {
+            free(heap_buf);
+            return -1;
+        }
+        local_pos = 0;
+        int ok = pq_parse_page_header(heap_buf, next_want, &local_pos, h);
+        free(heap_buf);
+        if (ok == 0) {
+            *file_pos += local_pos;
+            return 0;
+        }
+        want = next_want;
+        if (cap > (SIZE_MAX >> 1)) break;
+        cap *= 2u;
+    }
+    return -1;
+}
+
 /* ---------------------- Public C API ------------------------------------- */
 
 void pq_result_free(ParquetReadResult *res) {
@@ -401,13 +457,6 @@ ParquetReadResult *pq_read_string_columns(
         return res;
     }
     size_t file_size = (size_t)st.st_size;
-    void *mapped = mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (mapped == MAP_FAILED) { res->error_code = PQ_ERR_IO; return res; }
-#if defined(POSIX_MADV_SEQUENTIAL)
-    (void)posix_madvise(mapped, file_size, POSIX_MADV_SEQUENTIAL);
-#endif
-    const uint8_t *file_base = (const uint8_t *)mapped;
 
     DictTable *dicts = NULL;
     DictJob *dict_jobs = NULL;
@@ -421,6 +470,7 @@ ParquetReadResult *pq_read_string_columns(
     ChunkJob *jobs = NULL;
     int32_t *job_order = NULL;
     int32_t num_jobs = 0;
+    size_t max_comp_size = 0;
     size_t max_uncomp_size = 0;
     int32_t rc = PQ_OK;
 
@@ -455,7 +505,7 @@ ParquetReadResult *pq_read_string_columns(
             }
             size_t dpos = (size_t)cd->dict_offset;
             ParsedPageHeader dh;
-            if (pq_parse_page_header(file_base, file_size, &dpos, &dh) != 0) { rc = PQ_ERR_CORRUPT; goto cleanup; }
+            if (pq_parse_page_header_fd(fd, file_size, &dpos, &dh) != 0) { rc = PQ_ERR_CORRUPT; goto cleanup; }
             if (dh.page_type != PQ_PAGE_DICTIONARY ||
                 (dh.encoding != PQ_ENC_PLAIN && dh.encoding != PQ_ENC_PLAIN_DICTIONARY) ||
                 dh.compressed_size < 0 || dh.uncompressed_size < 0 || dh.num_values < 0 ||
@@ -480,7 +530,7 @@ ParquetReadResult *pq_read_string_columns(
         int64_t values_seen = 0;
         while (values_seen < cd->num_values && cursor < chunk_end) {
             ParsedPageHeader ph;
-            if (pq_parse_page_header(file_base, chunk_end, &cursor, &ph) != 0) { rc = PQ_ERR_CORRUPT; goto cleanup; }
+            if (pq_parse_page_header_fd(fd, chunk_end, &cursor, &ph) != 0) { rc = PQ_ERR_CORRUPT; goto cleanup; }
             if ((ph.page_type != PQ_PAGE_DATA && ph.page_type != PQ_PAGE_DATA_V2) ||
                 (ph.encoding != PQ_ENC_PLAIN && ph.encoding != PQ_ENC_RLE_DICTIONARY &&
                  ph.encoding != PQ_ENC_PLAIN_DICTIONARY) ||
@@ -523,6 +573,7 @@ ParquetReadResult *pq_read_string_columns(
             pt->file_off = cursor;
             pt->compressed_size = (size_t)ph.compressed_size;
             pt->uncompressed_size = (size_t)ph.uncompressed_size;
+            if ((size_t)ph.compressed_size > max_comp_size) max_comp_size = (size_t)ph.compressed_size;
             if ((size_t)ph.uncompressed_size > max_uncomp_size) max_uncomp_size = (size_t)ph.uncompressed_size;
             col_page_counts[cd->col_idx]++;
 
@@ -541,13 +592,16 @@ ParquetReadResult *pq_read_string_columns(
     if (num_dicts > 0) {
         int32_t d_workers = (num_dicts < workers) ? num_dicts : workers;
         if (d_workers <= 1) {
+            uint8_t *d_comp = NULL;
+            size_t d_cap = 0;
             for (int32_t d = 0; d < num_dicts; d++) {
-                rc = pq_decode_one_dict(file_base, &dict_jobs[d], &dicts[dict_jobs[d].dict_idx]);
-                if (rc != PQ_OK) goto cleanup;
+                rc = pq_decode_one_dict(fd, &dict_jobs[d], &dicts[dict_jobs[d].dict_idx], &d_comp, &d_cap);
+                if (rc != PQ_OK) { free(d_comp); goto cleanup; }
             }
+            free(d_comp);
         } else {
             DictWorkerCtx dctx;
-            dctx.file_base = file_base;
+            dctx.fd = fd;
             dctx.jobs = dict_jobs;
             dctx.dicts = dicts;
             dctx.num_dicts = num_dicts;
@@ -666,13 +720,14 @@ ParquetReadResult *pq_read_string_columns(
     if (workers > num_jobs) workers = num_jobs;
     WorkerCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
-    ctx.file_base = file_base;
+    ctx.fd = fd;
     ctx.pages = pages;
     ctx.sorted_page_ids = sorted_page_ids;
     ctx.dicts = dicts;
     ctx.jobs = jobs;
     ctx.job_order = job_order;
     ctx.num_jobs = num_jobs;
+    ctx.max_comp_size = max_comp_size;
     ctx.max_uncomp_size = max_uncomp_size;
     ctx.out_chunks = res->out_chunks;
     ctx.next_job = 0;
@@ -722,7 +777,7 @@ cleanup:
         }
         free(dicts);
     }
-    munmap(mapped, file_size);
+    close(fd);
 
     if (rc != PQ_OK) {
         if (res->out_chunks) {

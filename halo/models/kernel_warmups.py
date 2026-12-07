@@ -42,6 +42,8 @@ class WarmupHints:
     return_token_accuracy: bool | None = None
     is_cp_mode: bool | None = None
     compact_full_logits: bool | None = None
+    input_requires_grad: bool | None = None
+    reentrant_lora_no_eval: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,7 @@ class KernelWarmupScope:
     min_tokens: int | None = None
     max_tokens: int | None = None
     seq_len_is_pow2: bool | None = None
+    cp_size: int = 1
 
 
 _DEFAULT_WARMUP_HINTS = WarmupHints()
@@ -88,6 +91,8 @@ def warmup_hints_scope(
     return_token_accuracy: bool | None = None,
     is_cp_mode: bool | None = None,
     compact_full_logits: bool | None = None,
+    input_requires_grad: bool | None = None,
+    reentrant_lora_no_eval: bool | None = None,
 ) -> Iterator[None]:
     """Scope warm-up hints around model loading so rank-rotated load-time warm-ups skip unreachable variants."""
     token = _warmup_hints.set(
@@ -104,6 +109,8 @@ def warmup_hints_scope(
             return_token_accuracy=return_token_accuracy,
             is_cp_mode=is_cp_mode,
             compact_full_logits=compact_full_logits,
+            input_requires_grad=input_requires_grad,
+            reentrant_lora_no_eval=reentrant_lora_no_eval,
         )
     )
     try:
@@ -257,6 +264,8 @@ def warm_registered_kernels(model: nn.Module) -> None:
         pooled_units: list[Callable[[], None]] = []
         for collector in _warmup_unit_collectors:
             pooled_units.extend(collector(model))
+        # LPT scheduling (stable sort): claim heaviest Triton compiles first so 8 ranks never stall behind a tail unit.
+        pooled_units.sort(key=lambda fn: getattr(fn, "_halo_warmup_weight", 0), reverse=True)
         run_coordinated_warmup_units(pooled_units, cache_dir_env="TRITON_CACHE_DIR", lock_prefix="triton")
         for warmup in _warmups:
             warmup(model)

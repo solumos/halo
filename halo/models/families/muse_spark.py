@@ -34,6 +34,7 @@ from halo.kernels.muse_spark import (
     rms_norm_sigmoid_gate,
     rms_norm_sigmoid_gate_lora_a,
 )
+from halo.kernels.selective_log_softmax import build_true_indices_sync_free
 from halo.log import warn_once
 from halo.models.attention.backend_setup import (
     USES_UNPAD_STATS_ATTR,
@@ -1346,7 +1347,7 @@ def _build_model_forward(original):
             elif safe_pad and min_seqlen > 0 and 0 < n_real <= int(WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO * total_tokens):
                 if position_embeddings is None:
                     position_embeddings = self.rotary_emb(hidden_states, position_ids)
-                unpad_indices = torch.nonzero(mask_bool.reshape(-1), as_tuple=False).flatten()
+                unpad_indices = build_true_indices_sync_free(mask_bool, n_real)
                 unpad_mask_bool = mask_bool
                 unpad_keep_tail = keep_tail
                 unpad_kept_active = n_kept_active
@@ -1679,7 +1680,10 @@ def _collect_muse_spark_warmup_units(model: nn.Module) -> list[Callable[[], None
                 ep_router_layouts=ep_routers,
                 warm_trainable=warm_trainable,
                 warm_frozen=warm_frozen,
+                warm_frozen_res=hints.input_requires_grad is not True,
                 warm_no_grad=hints.needs_no_grad is not False,
+                warm_ffn_res_plain_ng=hints.reentrant_lora_no_eval is not True,
+                warm_frozen_sw=hints.input_requires_grad is not True,
                 lora_rank=hints.lora_rank or 32,
                 max_seq_len=hints.max_seq_len,
                 max_batch_size=hints.max_batch_size,

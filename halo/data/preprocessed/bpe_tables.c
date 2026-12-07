@@ -108,13 +108,13 @@ void *bpe_vocab_parse_worker(void *arg) {
         if (pos >= end) break;
         if (s[pos] == '}') { t->err = -1; return NULL; }
         size_t koff = t->arena.len;
-        if (bpe_parse_json_string(s, end, &pos, &t->arena) != 0) { t->err = -1; return NULL; }
+        if (bpe_parse_json_string_fast(s, end, &pos, &t->arena) != 0) { t->err = -1; return NULL; }
         size_t klen = t->arena.len - koff;
         skip_ws(s, end, &pos);
         if (pos >= end || s[pos] != ':') { t->err = -1; return NULL; }
         pos++;
         int32_t tid = 0;
-        if (bpe_parse_json_int32(s, end, &pos, &tid) != 0 || tid < 0) { t->err = -1; return NULL; }
+        if (bpe_parse_json_int32_fast(s, end, &pos, &tid) != 0 || tid < 0) { t->err = -1; return NULL; }
         if (t->count == t->cap) {
             size_t ncap = t->cap * 2;
             RawVocabRec *nr = (RawVocabRec *)realloc(t->recs, ncap * sizeof(RawVocabRec));

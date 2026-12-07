@@ -716,5 +716,31 @@ def test_in_process_fast_offline_grpo_and_rlvr_online_cover_small_splits_and_fal
     assert got_reason["completions"] == ref_rc
 
 
+def test_extract_jinja_render_spec_skips_jinja_compile_on_muse_fast_path(monkeypatch) -> None:
+    """Verified Meta Muse fast-path templates bypass eager Jinja2 sandbox compilation in extract_jinja_render_spec."""
+    repo_root = Path(__file__).resolve().parents[3]
+    for rel in (
+        "jinja-templates/muse-spark/muse-spark-fixed-date.jinja",
+        "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja",
+    ):
+        tpl = (repo_root / rel).read_text(encoding="utf-8")
+        tok = _build_local_chat_tokenizer()
+        tok.chat_template = tpl
+        probe = [[{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "World"}]]
+        expected = [tok.apply_chat_template(probe[0], tokenize=False, add_generation_prompt=False)]
+        monkeypatch.setattr(
+            worker_mod,
+            "_compile_jinja_template",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not compile Jinja on Muse fast path")),
+        )
+        spec = worker_mod.extract_jinja_render_spec(
+            tok,
+            sample_conversations=probe,
+            expected_renders=expected,
+            static_kwargs={"add_generation_prompt": False},
+        )
+        assert spec is not None and spec[0] == tpl
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

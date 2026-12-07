@@ -327,23 +327,72 @@ class PinnedH2DTransfer:
             self._cast_scratch = torch.empty(_PINNED_CHUNK_BYTES, dtype=torch.uint8, device=self._device)
         dst_flat = dst.reshape(-1)
         chunk_max_elems = _PINNED_CHUNK_BYTES // elem_bytes
-        for elem_off in range(0, numel, chunk_max_elems):
-            chunk_elems = min(chunk_max_elems, numel - elem_off)
-            chunk_bytes = chunk_elems * elem_bytes
+        if numel <= chunk_max_elems:
+            chunk_bytes = numel * elem_bytes
             slot_idx, start = self._reserve_slot_slice(chunk_bytes, stream)
             staged = self._slots[slot_idx][start : start + chunk_bytes]
             pread_into_buffer(
                 fd,
                 staged,
-                file_off + elem_off * elem_bytes,
+                file_off,
                 self._pool,
                 self._stage_threads,
                 dst_mv=self._slot_mvs[slot_idx][start : start + chunk_bytes],
             )
             scratch_bytes = self._cast_scratch[:chunk_bytes]
             scratch_bytes.copy_(staged, non_blocking=True)
-            dst_flat[elem_off : elem_off + chunk_elems].copy_(scratch_bytes.view(src_dtype))
+            dst_flat.copy_(scratch_bytes.view(src_dtype))
             self._commit_slot_slice(slot_idx, chunk_bytes, stream)
+            return dst
+        cur_futs: list | None = None
+        next_futs: list | None = None
+        try:
+            cur_slot = self._reserve_full_slot(stream)
+            cur_elems = min(chunk_max_elems, numel)
+            cur_bytes = cur_elems * elem_bytes
+            cur_futs = _submit_pread_into_buffer(
+                fd,
+                self._slots[cur_slot][:cur_bytes],
+                file_off,
+                self._pool,
+                self._stage_threads,
+                dst_mv=self._slot_mvs[cur_slot][:cur_bytes],
+            )
+            elem_off = 0
+            while elem_off < numel:
+                _wait_pread_futures(cur_futs)
+                cur_futs = None
+                scratch_bytes = self._cast_scratch[:cur_bytes]
+                scratch_bytes.copy_(self._slots[cur_slot][:cur_bytes], non_blocking=True)
+                dst_flat[elem_off : elem_off + cur_elems].copy_(scratch_bytes.view(src_dtype))
+                self._events[cur_slot].record(stream)
+                self._used[cur_slot] = True
+                next_elem_off = elem_off + cur_elems
+                if next_elem_off < numel:
+                    next_slot = self._reserve_full_slot(stream)
+                    next_elems = min(chunk_max_elems, numel - next_elem_off)
+                    next_bytes = next_elems * elem_bytes
+                    next_futs = _submit_pread_into_buffer(
+                        fd,
+                        self._slots[next_slot][:next_bytes],
+                        file_off + next_elem_off * elem_bytes,
+                        self._pool,
+                        self._stage_threads,
+                        dst_mv=self._slot_mvs[next_slot][:next_bytes],
+                    )
+                elem_off = next_elem_off
+                if elem_off < numel:
+                    cur_slot = next_slot
+                    cur_elems = next_elems
+                    cur_bytes = next_bytes
+                    cur_futs = next_futs
+                    next_futs = None
+        finally:
+            for pending in (cur_futs, next_futs):
+                if pending:
+                    for fut in pending:
+                        with suppress(BaseException):
+                            fut.result()
         return dst
 
     def pread_col_slice_to_cuda(
@@ -462,123 +511,193 @@ class PinnedH2DTransfer:
                             fut.result()
         return dst
 
-    def iter_pread_to_cuda(
+    def iter_pread_multi_fd_to_cuda(
         self,
-        fd: int,
-        items: list[tuple[int, int, tuple[int, ...], torch.dtype, torch.dtype]],
+        items: list[tuple[int, int, int, tuple[int, ...], torch.dtype, torch.dtype]],
     ) -> Iterator[torch.Tensor]:
-        """Stream ``(file_off, nbytes, shape, src_dtype, dst_dtype)`` items from ``fd`` into CUDA, coalescing adjacent
-        small/medium ascending spans (``< 16 MiB``, gap ``<= 64 KiB``, span ``<= 64 MiB``) into one ``os.preadv`` and
-        overlapping the next span/tensor's ``os.preadv`` with the current span's PCIe H2D DMA."""
-        runs: list[tuple[int, int, list[tuple[int, int, tuple[int, ...], torch.dtype, torch.dtype]]]] = []
+        """Stream ``(fd, file_off, nbytes, shape, src_dtype, dst_dtype)`` items across arbitrarily sized tensors and
+        multiple open shard file descriptors into CUDA with one continuous 64 MiB ring-buffer pipeline (coalescing
+        adjacent same-fd spans ``< 16 MiB`` and overlapping every chunk's ``os.preadv`` with the prior chunk's H2D
+        DMA, cast, and parameter install — including across ``> 64 MiB`` tensor and shard boundaries)."""
+        # Each op is either ("empty", shape, dst_dtype), ("span", fd, span_start, span_bytes, run_items),
+        # or ("chunk", fd, file_off, chunk_bytes, elem_off, chunk_elems, shape, src_dtype, dst_dtype, is_first, is_last).
+        ops: list[tuple] = []
         idx = 0
         total = len(items)
+        needs_cast = False
         while idx < total:
-            file_off, nbytes, shape, src_dtype, dst_dtype = items[idx]
-            if nbytes <= 0 or nbytes >= _COALESCE_ITEM_MAX_BYTES:
-                runs.append((file_off, nbytes, [items[idx]]))
+            fd, file_off, nbytes, shape, src_dtype, dst_dtype = items[idx]
+            if dst_dtype != src_dtype:
+                needs_cast = True
+            numel = math.prod(shape)
+            if numel == 0 or nbytes <= 0:
+                ops.append(("empty", shape, dst_dtype))
                 idx += 1
                 continue
-            run_end_idx = idx + 1
-            span_start = file_off
-            span_end = file_off + nbytes
-            while run_end_idx < total:
-                nxt_off, nxt_bytes, _, _, _ = items[run_end_idx]
-                if (
-                    nxt_bytes <= 0
-                    or nxt_bytes >= _COALESCE_ITEM_MAX_BYTES
-                    or nxt_off < span_end
-                    or nxt_off - span_end > _COALESCE_MAX_GAP_BYTES
-                    or (nxt_off + nxt_bytes) - span_start > _COALESCE_MAX_SPAN_BYTES
-                ):
-                    break
-                span_end = nxt_off + nxt_bytes
-                run_end_idx += 1
-            runs.append((span_start, span_end - span_start, items[idx:run_end_idx]))
-            idx = run_end_idx
+            if nbytes < _COALESCE_ITEM_MAX_BYTES:
+                run_end_idx = idx + 1
+                span_start = file_off
+                span_end = file_off + nbytes
+                while run_end_idx < total:
+                    nxt_fd, nxt_off, nxt_bytes, nxt_shape, nxt_src, nxt_dst = items[run_end_idx]
+                    if (
+                        nxt_fd != fd
+                        or nxt_bytes <= 0
+                        or math.prod(nxt_shape) == 0
+                        or nxt_bytes >= _COALESCE_ITEM_MAX_BYTES
+                        or nxt_off < span_end
+                        or nxt_off - span_end > _COALESCE_MAX_GAP_BYTES
+                        or (nxt_off + nxt_bytes) - span_start > _COALESCE_MAX_SPAN_BYTES
+                    ):
+                        break
+                    if nxt_dst != nxt_src:
+                        needs_cast = True
+                    span_end = nxt_off + nxt_bytes
+                    run_end_idx += 1
+                ops.append(("span", fd, span_start, span_end - span_start, items[idx:run_end_idx]))
+                idx = run_end_idx
+                continue
+            elem_bytes = src_dtype.itemsize
+            chunk_max_elems = _PINNED_CHUNK_BYTES // elem_bytes
+            for elem_off in range(0, numel, chunk_max_elems):
+                chunk_elems = min(chunk_max_elems, numel - elem_off)
+                chunk_bytes = chunk_elems * elem_bytes
+                ops.append(
+                    (
+                        "chunk",
+                        fd,
+                        file_off + elem_off * elem_bytes,
+                        chunk_bytes,
+                        elem_off,
+                        chunk_elems,
+                        shape,
+                        src_dtype,
+                        dst_dtype,
+                        elem_off == 0,
+                        elem_off + chunk_elems >= numel,
+                    )
+                )
+            idx += 1
 
         stream = torch.cuda.current_stream(self._device)
-        if (
-            any(item_dst != item_src for _, _, run_items in runs for _, _, _, item_src, item_dst in run_items)
-            and self._cast_scratch is None
-        ):
+        if needs_cast and self._cast_scratch is None:
             self._cast_scratch = torch.empty(_PINNED_CHUNK_BYTES, dtype=torch.uint8, device=self._device)
 
-        # Prefetch run r+1 into the next full pinned slot whenever both fit in one pinned chunk (<= 64 MiB).
-        prefetched: tuple[int, int, list | None] | None = None
+        n_ops = len(ops)
 
-        def _can_prefetch(run_idx: int) -> bool:
-            if run_idx >= len(runs):
-                return False
-            _, span_bytes, _ = runs[run_idx]
-            return 0 < span_bytes <= _PINNED_CHUNK_BYTES
+        def _next_readable(start_idx: int) -> int:
+            for k in range(start_idx, n_ops):
+                if ops[k][0] != "empty":
+                    return k
+            return -1
 
-        def _start_prefetch(run_idx: int) -> tuple[int, int, list | None]:
-            span_start, span_bytes, _ = runs[run_idx]
+        def _start_prefetch(op_idx: int) -> tuple[int, int, list | None]:
+            op = ops[op_idx]
+            op_fd, op_off, op_bytes = op[1], op[2], op[3]
             slot_idx = self._reserve_full_slot(stream)
             futs = _submit_pread_into_buffer(
-                fd,
-                self._slots[slot_idx][:span_bytes],
-                span_start,
+                op_fd,
+                self._slots[slot_idx][:op_bytes],
+                op_off,
                 self._pool,
                 self._stage_threads,
-                dst_mv=self._slot_mvs[slot_idx][:span_bytes],
+                dst_mv=self._slot_mvs[slot_idx][:op_bytes],
             )
-            return slot_idx, span_bytes, futs
+            return op_idx, slot_idx, futs
 
+        prefetched: tuple[int, int, list | None] | None = None
+        cur_dst: torch.Tensor | None = None
         try:
-            for r_idx, (span_start, span_bytes, run_items) in enumerate(runs):
-                if span_bytes <= 0 or span_bytes > _PINNED_CHUNK_BYTES:
-                    if prefetched is not None:
-                        _wait_pread_futures(prefetched[2])
-                        prefetched = None
-                    file_off, _nbytes, shape, src_dtype, dst_dtype = run_items[0]
-                    yield self.pread_to_cuda(fd, file_off, shape, src_dtype, dst_dtype)
+            for op_idx, op in enumerate(ops):
+                kind = op[0]
+                if kind == "empty":
+                    yield torch.empty(op[1], dtype=op[2], device=self._device)
                     continue
-
-                if prefetched is not None:
-                    slot_idx, _, cur_futs = prefetched
+                op_fd, op_off, op_bytes = op[1], op[2], op[3]
+                if prefetched is not None and prefetched[0] == op_idx:
+                    _, slot_idx, cur_futs = prefetched
                     prefetched = None
                     _wait_pread_futures(cur_futs)
                 else:
                     slot_idx = self._reserve_full_slot(stream)
                     pread_into_buffer(
-                        fd,
-                        self._slots[slot_idx][:span_bytes],
-                        span_start,
+                        op_fd,
+                        self._slots[slot_idx][:op_bytes],
+                        op_off,
                         self._pool,
                         self._stage_threads,
-                        dst_mv=self._slot_mvs[slot_idx][:span_bytes],
+                        dst_mv=self._slot_mvs[slot_idx][:op_bytes],
                     )
-                staged = self._slots[slot_idx][:span_bytes]
-                run_tensors: list[torch.Tensor] = []
+                staged = self._slots[slot_idx][:op_bytes]
                 issued = False
-                try:
-                    for item_off, item_bytes, item_shape, item_src, item_dst in run_items:
-                        rel = item_off - span_start
-                        src_slice = staged[rel : rel + item_bytes]
-                        dst = torch.empty(item_shape, dtype=item_dst, device=self._device)
+                if kind == "span":
+                    run_items = op[4]
+                    run_tensors: list[torch.Tensor] = []
+                    try:
+                        for _, item_off, item_bytes, item_shape, item_src, item_dst in run_items:
+                            rel = item_off - op_off
+                            src_slice = staged[rel : rel + item_bytes]
+                            dst = torch.empty(item_shape, dtype=item_dst, device=self._device)
+                            issued = True
+                            if item_dst == item_src:
+                                dst.reshape(-1).view(torch.uint8).copy_(src_slice, non_blocking=True)
+                            else:
+                                assert self._cast_scratch is not None
+                                scratch_bytes = self._cast_scratch[:item_bytes]
+                                scratch_bytes.copy_(src_slice, non_blocking=True)
+                                dst.reshape(-1).copy_(scratch_bytes.view(item_src))
+                            run_tensors.append(dst)
+                    finally:
+                        if issued:
+                            self._events[slot_idx].record(stream)
+                            self._used[slot_idx] = True
+                    nxt_idx = _next_readable(op_idx + 1)
+                    if nxt_idx >= 0:
+                        prefetched = _start_prefetch(nxt_idx)
+                    yield from run_tensors
+                else:
+                    _, _, _, chunk_bytes, elem_off, chunk_elems, shape, src_dtype, dst_dtype, is_first, is_last = op
+                    try:
+                        if is_first:
+                            cur_dst = torch.empty(shape, dtype=dst_dtype, device=self._device)
+                        assert cur_dst is not None
                         issued = True
-                        if item_dst == item_src:
-                            dst.reshape(-1).view(torch.uint8).copy_(src_slice, non_blocking=True)
+                        if dst_dtype == src_dtype:
+                            byte_off = elem_off * src_dtype.itemsize
+                            cur_dst.reshape(-1).view(torch.uint8)[byte_off : byte_off + chunk_bytes].copy_(
+                                staged, non_blocking=True
+                            )
                         else:
                             assert self._cast_scratch is not None
-                            scratch_bytes = self._cast_scratch[:item_bytes]
-                            scratch_bytes.copy_(src_slice, non_blocking=True)
-                            dst.reshape(-1).copy_(scratch_bytes.view(item_src))
-                        run_tensors.append(dst)
-                finally:
-                    if issued:
-                        self._events[slot_idx].record(stream)
-                        self._used[slot_idx] = True
-                if _can_prefetch(r_idx + 1):
-                    prefetched = _start_prefetch(r_idx + 1)
-                yield from run_tensors
+                            scratch_bytes = self._cast_scratch[:chunk_bytes]
+                            scratch_bytes.copy_(staged, non_blocking=True)
+                            cur_dst.reshape(-1)[elem_off : elem_off + chunk_elems].copy_(scratch_bytes.view(src_dtype))
+                    finally:
+                        if issued:
+                            self._events[slot_idx].record(stream)
+                            self._used[slot_idx] = True
+                    nxt_idx = _next_readable(op_idx + 1)
+                    if nxt_idx >= 0:
+                        prefetched = _start_prefetch(nxt_idx)
+                    if is_last:
+                        assert cur_dst is not None
+                        done = cur_dst
+                        cur_dst = None
+                        yield done
         finally:
             if prefetched is not None and prefetched[2]:
                 for fut in prefetched[2]:
                     with suppress(BaseException):
                         fut.result()
+
+    def iter_pread_to_cuda(
+        self,
+        fd: int,
+        items: list[tuple[int, int, tuple[int, ...], torch.dtype, torch.dtype]],
+    ) -> Iterator[torch.Tensor]:
+        """Stream ``(file_off, nbytes, shape, src_dtype, dst_dtype)`` items from ``fd`` into CUDA through the
+        continuous 64 MiB chunk pipeline."""
+        yield from self.iter_pread_multi_fd_to_cuda([(fd, *it) for it in items])
 
     def copy(self, tensor: torch.Tensor) -> torch.Tensor:
         if tensor.device.type != "cpu":

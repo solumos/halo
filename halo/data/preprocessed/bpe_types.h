@@ -518,6 +518,69 @@ int bpe_parse_json_string_view(
     const uint8_t *s, size_t len, size_t *pos, const uint8_t **out_ptr, size_t *out_len, ByteBuf *scratch
 );
 int bpe_parse_json_int32(const uint8_t *s, size_t len, size_t *pos, int32_t *out);
+
+static inline int bpe_parse_json_string_fast(const uint8_t *s, size_t len, size_t *pos, ByteBuf *out) {
+    size_t i = *pos;
+    if (__builtin_expect(i < len && s[i] == '"', 1)) {
+        size_t start = ++i;
+        while (i < len) {
+            uint8_t c = s[i];
+            if (c == '"') {
+                size_t slen = i - start;
+                if (slen > 0) {
+                    if (bpe_bytebuf_reserve(out, slen) != 0) return -1;
+                    memcpy(out->buf + out->len, s + start, slen);
+                    out->len += slen;
+                }
+                *pos = i + 1;
+                return 0;
+            }
+            if (__builtin_expect(c == '\\' || c < 0x20u, 0)) break;
+            i++;
+        }
+    }
+    return bpe_parse_json_string(s, len, pos, out);
+}
+
+static inline int bpe_parse_json_string_view_fast(
+    const uint8_t *s, size_t len, size_t *pos, const uint8_t **out_ptr, size_t *out_len, ByteBuf *scratch
+) {
+    size_t i = *pos;
+    if (__builtin_expect(i < len && s[i] == '"', 1)) {
+        size_t start = ++i;
+        while (i < len) {
+            uint8_t c = s[i];
+            if (c == '"') {
+                *out_ptr = s + start;
+                *out_len = i - start;
+                *pos = i + 1;
+                return 0;
+            }
+            if (__builtin_expect(c == '\\' || c < 0x20u, 0)) break;
+            i++;
+        }
+    }
+    return bpe_parse_json_string_view(s, len, pos, out_ptr, out_len, scratch);
+}
+
+static inline int bpe_parse_json_int32_fast(const uint8_t *s, size_t len, size_t *pos, int32_t *out) {
+    size_t i = *pos;
+    while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
+    if (__builtin_expect(i < len && (unsigned)(s[i] - '0') <= 9u, 1)) {
+        uint32_t v = (uint32_t)(s[i++] - '0');
+        int digits = 1;
+        while (i < len && (unsigned)(s[i] - '0') <= 9u && digits < 9) {
+            v = v * 10u + (uint32_t)(s[i++] - '0');
+            digits++;
+        }
+        if (__builtin_expect(i >= len || (unsigned)(s[i] - '0') > 9u, 1)) {
+            *pos = i;
+            *out = (int32_t)v;
+            return 0;
+        }
+    }
+    return bpe_parse_json_int32(s, len, pos, out);
+}
 size_t bpe_count_unescaped_quotes(const uint8_t *s, size_t start, size_t end);
 size_t bpe_find_entry_sync(const uint8_t *s, size_t start, size_t end, uint8_t entry_marker, int ins);
 int bpe_locate_model_fields(

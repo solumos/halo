@@ -446,6 +446,7 @@ def _resolve_sft_warmup_scope(
         min_tokens=min_tokens,
         max_tokens=max_tokens,
         seq_len_is_pow2=seq_len_is_pow2,
+        cp_size=max(1, int(getattr(parallelism_config, "cp_size", 1))),
     )
 
 
@@ -660,6 +661,18 @@ def main():
             needs_no_grad=sft_needs_no_grad,
             return_token_accuracy=bool(getattr(sft_config, "use_liger_kernel", False)),
             is_cp_mode=bool(parallelism_config.is_cp_mode),
+            input_requires_grad=True if sft_config.gradient_checkpointing else None,
+            reentrant_lora_no_eval=(
+                True
+                if (
+                    sft_config.gradient_checkpointing
+                    and sft_use_reentrant
+                    and model_config.use_peft
+                    and not has_modules_to_save
+                    and not sft_eval_enabled
+                )
+                else None
+            ),
         ),
     ):
         policy = load_policy_model(

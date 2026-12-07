@@ -144,7 +144,9 @@ void *bpe_direct_decode_worker(void *arg) {
                 const BpeModel *m = t->model;
                 int out_n;
                 uint8_t hi = 0;
-                for (int j = 0; j < dlen; j++) hi |= dec_buf.buf[j];
+                if (!ascii_only_verify) {
+                    for (int j = 0; j < dlen; j++) hi |= dec_buf.buf[j];
+                }
                 if ((hi & 0x80u) == 0u && m->ascii_pair != NULL) {
                     if (dlen == 2) continue;
                     out_n = bpe_merge_stack_ascii(m, dec_buf.buf, dlen, syms);

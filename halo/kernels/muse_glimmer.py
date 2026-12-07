@@ -1363,6 +1363,7 @@ def build_muse_glimmer_warmup_units(
     *,
     warm_trainable: bool = True,
     warm_frozen: bool = True,
+    warm_frozen_l0: bool = True,
     warm_softcap: bool = True,
     warm_no_grad: bool = True,
 ) -> list:
@@ -1381,6 +1382,7 @@ def build_muse_glimmer_warmup_units(
                 r_o, n_o = centered_rms_norm_residual_add_centered_rms_norm(res, x, w1, w2, e1, e2)
                 torch.autograd.grad((r_o, n_o), (res, x, w1, w2), (torch.ones_like(r_o), torch.ones_like(n_o)))
 
+            _warm_sandwich_train._halo_warmup_weight = 8
             units.append(_warm_sandwich_train)
         if warm_frozen:
 
@@ -1392,15 +1394,20 @@ def build_muse_glimmer_warmup_units(
                 r_f, n_f = centered_rms_norm_residual_add_centered_rms_norm(res, x, w1, w2, e1, e2)
                 torch.autograd.grad((r_f, n_f), (res, x), (torch.ones_like(r_f), torch.ones_like(n_f)))
 
-            def _warm_sandwich_frozen_l0(h=hidden, e1=eps1, e2=eps2):
-                res = torch.zeros(1, h, device=device, dtype=dtype)
-                x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-                w1 = torch.zeros(h, device=device, dtype=weight_dtype)
-                w2 = torch.zeros(h, device=device, dtype=weight_dtype)
-                r_l0, n_l0 = centered_rms_norm_residual_add_centered_rms_norm(res, x, w1, w2, e1, e2)
-                torch.autograd.grad((r_l0, n_l0), (x,), (torch.ones_like(r_l0), torch.ones_like(n_l0)))
+            _warm_sandwich_frozen._halo_warmup_weight = 8
+            units.append(_warm_sandwich_frozen)
+            if warm_frozen_l0:
 
-            units.extend((_warm_sandwich_frozen, _warm_sandwich_frozen_l0))
+                def _warm_sandwich_frozen_l0(h=hidden, e1=eps1, e2=eps2):
+                    res = torch.zeros(1, h, device=device, dtype=dtype)
+                    x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
+                    w1 = torch.zeros(h, device=device, dtype=weight_dtype)
+                    w2 = torch.zeros(h, device=device, dtype=weight_dtype)
+                    r_l0, n_l0 = centered_rms_norm_residual_add_centered_rms_norm(res, x, w1, w2, e1, e2)
+                    torch.autograd.grad((r_l0, n_l0), (x,), (torch.ones_like(r_l0), torch.ones_like(n_l0)))
+
+                _warm_sandwich_frozen_l0._halo_warmup_weight = 8
+                units.append(_warm_sandwich_frozen_l0)
         if warm_no_grad:
 
             def _warm_sandwich_ng(h=hidden, e1=eps1, e2=eps2):
@@ -1411,6 +1418,7 @@ def build_muse_glimmer_warmup_units(
                 with torch.no_grad():
                     centered_rms_norm_residual_add_centered_rms_norm(res, x, w1, w2, e1, e2)
 
+            _warm_sandwich_ng._halo_warmup_weight = 5
             units.append(_warm_sandwich_ng)
 
     for hidden, eps in sorted(post_res_layouts):
@@ -1425,6 +1433,7 @@ def build_muse_glimmer_warmup_units(
                 o = centered_rms_norm_residual_add(res, x, w, e)
                 torch.autograd.grad(o, (res, x, w), torch.ones_like(o))
 
+            _warm_post_res_train._halo_warmup_weight = 7
             units.append(_warm_post_res_train)
         if warm_frozen:
 
@@ -1435,6 +1444,7 @@ def build_muse_glimmer_warmup_units(
                 o_f = centered_rms_norm_residual_add(res, x, w, e)
                 torch.autograd.grad(o_f, (res, x), torch.ones_like(o_f))
 
+            _warm_post_res_frozen._halo_warmup_weight = 7
             units.append(_warm_post_res_frozen)
         if warm_no_grad:
 
@@ -1445,6 +1455,7 @@ def build_muse_glimmer_warmup_units(
                 with torch.no_grad():
                     centered_rms_norm_residual_add(res, x, w, e)
 
+            _warm_post_res_ng._halo_warmup_weight = 4
             units.append(_warm_post_res_ng)
 
     if warm_softcap:
@@ -1461,6 +1472,7 @@ def build_muse_glimmer_warmup_units(
             with torch.no_grad():
                 scatter_active_rows(x, a_idx, inv, 2)
 
+        _warm_sc._halo_warmup_weight = 4
         units.append(_warm_sc)
 
     return units

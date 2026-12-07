@@ -741,7 +741,7 @@ BpeModel *bpe_model_create(
     if (v_segmented) {
         size_t max_seg = 0;
         for (int s = 0; s < 16; s++) if (v_seg_totals[s] > max_seg) max_seg = v_seg_totals[s];
-        v_seg_sz = next_pow2_u32((max_seg * 5u) / 4u + 64u);
+        v_seg_sz = next_pow2_u32(max_seg * 2u + 64u);
         v_seg_mask = v_seg_sz - 1u;
         v_seg_shift = log2_pow2_u32(v_seg_sz);
         v_seg_and = 15u;
@@ -889,7 +889,7 @@ BpeModel *bpe_model_create(
     if (m_segmented) {
         size_t max_seg = 0;
         for (int s = 0; s < 16; s++) if (m_seg_totals[s] > max_seg) max_seg = m_seg_totals[s];
-        uint32_t seg_sz = next_pow2_u32((max_seg * 5u) / 4u + 64u);
+        uint32_t seg_sz = next_pow2_u32(max_seg * 2u + 64u);
         m->merges = (MergeSlot *)alloc_hash_table((size_t)seg_sz * 16u * sizeof(MergeSlot), 0);
         if (!m->merges) goto fail_all;
         m->merge_seg_mask = seg_sz - 1u;
@@ -983,7 +983,7 @@ BpeModel *bpe_model_create(
             if (d_segmented) {
                 size_t max_seg = 0;
                 for (int s = 0; s < 16; s++) if (d_seg_totals[s] > max_seg) max_seg = d_seg_totals[s];
-                uint32_t d_seg_sz = next_pow2_u32((max_seg * 5u) / 4u + 64u);
+                uint32_t d_seg_sz = next_pow2_u32(max_seg * 2u + 64u);
                 m->direct_vocab = (DirectVocabSlot *)alloc_hash_table(
                     (size_t)d_seg_sz * 16u * sizeof(DirectVocabSlot), 0
                 );

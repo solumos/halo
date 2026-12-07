@@ -9,6 +9,7 @@ import inspect
 import math
 import os
 import threading
+import weakref
 from collections.abc import Callable, Iterator
 from types import MethodType
 from typing import NamedTuple
@@ -3427,6 +3428,11 @@ def _extract_tp_vocab_parallel_head(head: nn.Module | None):
     return dist_mod, mesh.get_group(), int(mesh.get_local_rank()), world, w_local
 
 
+_vp_agreed_budget: dict[tuple[int, int, int, int, int], tuple[weakref.ReferenceType | None, int]] = {}
+_vp_probe_count: dict[tuple[int, int, int, int, int], int] = {}
+_VP_BUDGET_CACHE_CAP = 64
+
+
 class _FusedVocabParallelSoftcapCE(torch.autograd.Function):
     """Vocab-parallel single-pass chunked bounded-softcap FLCE over a 1-D ``Shard(0)`` TP ``lm_head``: computes local
     ``[C, V_local]`` logits once (zero checkpoint recompute, zero ``[C, V]`` vocab AllGather), reduces 16–32 KiB per
@@ -3446,6 +3452,7 @@ class _FusedVocabParallelSoftcapCE(torch.autograd.Function):
         group,
         rank: int,
         world: int,
+        loss_divisor: torch.Tensor | float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         n_active, hidden_size = h_act.shape
         v_local = w_local.shape[0]
@@ -3463,7 +3470,6 @@ class _FusedVocabParallelSoftcapCE(torch.autograd.Function):
                 torch.zeros((v_local, hidden_size), dtype=w_local.dtype, device=device) if w_needs_grad else None
             )
             ctx.save_for_backward(grad_input, grad_weight)
-            ctx.logit_scale = float(logit_scale)
             if acc_sum is not None:
                 ctx.mark_non_differentiable(acc_sum)
             return loss_sum, acc_sum
@@ -3497,39 +3503,63 @@ class _FusedVocabParallelSoftcapCE(torch.autograd.Function):
             and not torch.compiler.is_compiling()
             and torch.cuda.get_sync_debug_mode() == 0
         ):
-            cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
-            cuda_free, _ = torch.cuda.mem_get_info(device)
-            live_free = cached_free + cuda_free
-            dev_idx_mem = device.index if device.index is not None else torch.cuda.current_device()
-            total_mem = _device_total_memory(dev_idx_mem)
-            max_safe_bytes = _VP_MAX_LOGITS_ELEMS * h_mm.element_size()
-            if (
-                total_mem >= _FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES
-                and full_vp_bytes > _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES
-                and live_free >= _FLCE_TRAINED_XXL_MIN_FREE_BYTES
-            ):
-                local_budget = min(_FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES, max_safe_bytes)
-            elif (
-                total_mem >= _FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES
-                and full_vp_bytes > _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES
-                and live_free >= _FLCE_TRAINED_XL_MIN_FREE_BYTES
-            ):
-                local_budget = min(_FLCE_XL_VRAM_LOGITS_BUDGET_BYTES, max_safe_bytes)
-            elif (
-                total_mem >= _FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES
-                and live_free >= _FLCE_TRAINED_LARGE_MIN_FREE_BYTES
-            ):
-                local_budget = min(_FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES, max_safe_bytes)
-            elif live_free >= _FLCE_LOW_VRAM_MIN_FREE_BYTES:
-                local_budget = min(_FLCE_LOGITS_BUDGET_BYTES, max_safe_bytes)
-            elif live_free < _FLCE_TIGHT_VRAM_MIN_FREE_BYTES:
-                local_budget = _FLCE_TIGHT_VRAM_BUDGET_BYTES
+            # TP ranks execute identical (n_active, v_local, elem_size) shapes in lockstep. Probe on Step 1 AND Step 2
+            # (after AdamW optimizer states and gradient buffers reach steady state), then reuse the TP-agreed budget
+            # on Step 3+ without mem_get_info + all_reduce + .item() forward-end GPU drains.
+            vp_key = (id(group), _TP_CHUNK_LOGITS_BUDGET_BYTES, n_active, v_local, h_mm.element_size())
+            cached_entry = _vp_agreed_budget.get(vp_key)
+            cached_budget = (
+                cached_entry[1]
+                if cached_entry is not None and (cached_entry[0] is None or cached_entry[0]() is group)
+                else None
+            )
+            if cached_budget is not None:
+                vp_budget = cached_budget
             else:
-                local_budget = _TP_CHUNK_LOGITS_BUDGET_BYTES
-            # All TP ranks must run the exact same number of chunk collectives: take the TP-group minimum budget.
-            budget_t = torch.tensor([local_budget], dtype=torch.int64, device=device)
-            dist_mod.all_reduce(budget_t, op=dist_mod.ReduceOp.MIN, group=group)
-            vp_budget = int(budget_t.item())
+                cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+                cuda_free, _ = torch.cuda.mem_get_info(device)
+                live_free = cached_free + cuda_free
+                dev_idx_mem = device.index if device.index is not None else torch.cuda.current_device()
+                total_mem = _device_total_memory(dev_idx_mem)
+                max_safe_bytes = _VP_MAX_LOGITS_ELEMS * h_mm.element_size()
+                if (
+                    total_mem >= _FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES
+                    and full_vp_bytes > _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES
+                    and live_free >= _FLCE_TRAINED_XXL_MIN_FREE_BYTES
+                ):
+                    local_budget = min(_FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES, max_safe_bytes)
+                elif (
+                    total_mem >= _FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES
+                    and full_vp_bytes > _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES
+                    and live_free >= _FLCE_TRAINED_XL_MIN_FREE_BYTES
+                ):
+                    local_budget = min(_FLCE_XL_VRAM_LOGITS_BUDGET_BYTES, max_safe_bytes)
+                elif (
+                    total_mem >= _FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES
+                    and live_free >= _FLCE_TRAINED_LARGE_MIN_FREE_BYTES
+                ):
+                    local_budget = min(_FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES, max_safe_bytes)
+                elif live_free >= _FLCE_LOW_VRAM_MIN_FREE_BYTES:
+                    local_budget = min(_FLCE_LOGITS_BUDGET_BYTES, max_safe_bytes)
+                elif live_free < _FLCE_TIGHT_VRAM_MIN_FREE_BYTES:
+                    local_budget = _FLCE_TIGHT_VRAM_BUDGET_BYTES
+                else:
+                    local_budget = _TP_CHUNK_LOGITS_BUDGET_BYTES
+                # All TP ranks must run the exact same number of chunk collectives: take the TP-group minimum budget.
+                budget_t = torch.tensor([local_budget], dtype=torch.int64, device=device)
+                dist_mod.all_reduce(budget_t, op=dist_mod.ReduceOp.MIN, group=group)
+                vp_budget = int(budget_t.item())
+                seen = _vp_probe_count.get(vp_key, 0) + 1
+                if len(_vp_probe_count) >= _VP_BUDGET_CACHE_CAP:
+                    _vp_probe_count.clear()
+                    _vp_agreed_budget.clear()
+                _vp_probe_count[vp_key] = seen
+                if seen >= 2:
+                    try:
+                        group_ref: weakref.ReferenceType | None = weakref.ref(group)
+                    except TypeError:
+                        group_ref = None
+                    _vp_agreed_budget[vp_key] = (group_ref, vp_budget)
 
         chunk_rows = _flce_chunk_size(n_active, hidden_size, v_local, h_mm.element_size(), budget_bytes=vp_budget)
         z_storage = torch.empty((chunk_rows, v_local), dtype=h_mm.dtype, device=device)
@@ -3556,6 +3586,18 @@ class _FusedVocabParallelSoftcapCE(torch.autograd.Function):
             h_target_storage = None
 
         inv_softcap = float(logit_scale) / float(softcap)
+        denom_t: torch.Tensor | None = None
+        if loss_divisor is not None:
+            if torch.is_tensor(loss_divisor):
+                denom_t = loss_divisor.to(device=device, dtype=torch.float32)
+                pre_scale: torch.Tensor | float = torch.where(
+                    denom_t > 0, float(logit_scale) / denom_t.clamp(min=1), 0.0
+                )
+            else:
+                denom_f = float(loss_divisor)
+                pre_scale = (float(logit_scale) / denom_f) if denom_f > 0.0 else 0.0
+        else:
+            pre_scale = float(logit_scale)
         loss_sum = torch.zeros((), device=device, dtype=torch.float32)
         acc_sum = torch.zeros((), device=device, dtype=torch.float32) if return_token_accuracy else None
         w_mm_t = w_mm.t()
@@ -3603,7 +3645,9 @@ class _FusedVocabParallelSoftcapCE(torch.autograd.Function):
                 loss_sum = loss_sum + (torch.log(d_global) - tgt_global).sum()
 
                 if needs_grad:
-                    inv_d = torch.reciprocal(d_global)
+                    inv_d = torch.reciprocal(d_global) * pre_scale
+                    assert dy_c is not None
+                    dy_c.mul_(pre_scale)
                     y_local_raw = y_c - v_start
                     owns_y = (y_local_raw >= 0) & (y_local_raw < v_local)
                     y_safe = torch.where(owns_y, y_local_raw, 0)
@@ -3664,17 +3708,25 @@ class _FusedVocabParallelSoftcapCE(torch.autograd.Function):
         )
         del grad_weight_accum
 
+        if loss_divisor is not None:
+            if denom_t is not None:
+                loss_out = torch.where(denom_t > 0, loss_sum / denom_t.clamp(min=1), loss_sum * 0.0)
+            else:
+                denom_f = float(loss_divisor)
+                loss_out = (loss_sum / denom_f) if denom_f > 0.0 else (loss_sum * 0.0)
+        else:
+            loss_out = loss_sum
+
         ctx.save_for_backward(grad_input, grad_weight)
-        ctx.logit_scale = float(logit_scale)
         if acc_sum is not None:
             ctx.mark_non_differentiable(acc_sum)
-        return loss_sum, acc_sum
+        return loss_out, acc_sum
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_loss: torch.Tensor, _grad_acc: torch.Tensor | None):
         grad_input, grad_weight = ctx.saved_tensors
-        scale = grad_loss.float() * ctx.logit_scale
+        scale = grad_loss.float()
         if grad_input is not None and ctx.needs_input_grad[0]:
             _scale_flat_or_2d(grad_input, scale)
         else:
@@ -3683,7 +3735,7 @@ class _FusedVocabParallelSoftcapCE(torch.autograd.Function):
             _scale_flat_or_2d(grad_weight, scale)
         else:
             grad_weight = None
-        return grad_input, grad_weight, None, None, None, None, None, None, None, None, None
+        return (grad_input, grad_weight, *((None,) * (len(ctx.needs_input_grad) - 2)))
 
 
 def _tp_chunked_softcap_ce_loss(
@@ -3750,8 +3802,12 @@ def _tp_chunked_softcap_ce_loss(
             )
             else None
         )
+        vp_applied_divisor = False
         if vp_info is not None:
             dist_mod, group, rank, world, w_local = vp_info
+            vp_divisor: torch.Tensor | float = (
+                num_items_in_batch if num_items_in_batch is not None else float(max(n_active, 1))
+            )
             loss_sum, acc_sum = _FusedVocabParallelSoftcapCE.apply(
                 h_act,
                 w_local,
@@ -3764,7 +3820,9 @@ def _tp_chunked_softcap_ce_loss(
                 group,
                 rank,
                 world,
+                vp_divisor,
             )
+            vp_applied_divisor = True
         elif torch.is_grad_enabled() and n_active * vocab_size * elem_size <= _TP_DIRECT_LOGITS_BUDGET_BYTES:
             raw = model.lm_head(h_act)
             loss_sum, acc_sum = _FusedSoftcapCEInplace.apply(
@@ -3821,7 +3879,9 @@ def _tp_chunked_softcap_ce_loss(
                 if acc_sum is not None:
                     acc_sum = acc_sum + ac.detach()
 
-    if num_items_in_batch is not None:
+    if n_active > 0 and vp_applied_divisor:
+        loss = loss_sum
+    elif num_items_in_batch is not None:
         denom = (
             num_items_in_batch.to(device=loss_sum.device, dtype=loss_sum.dtype)
             if torch.is_tensor(num_items_in_batch)

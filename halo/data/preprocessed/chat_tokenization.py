@@ -439,6 +439,30 @@ def _render_all_rows(
         return pa.chunked_array(text_chunks), np.concatenate(flag_chunks)
 
 
+def _all_rendered_rows_non_empty(col: pa.ChunkedArray) -> bool:
+    """Zero-copy Arrow offset-diff check that every string row in ``col`` is non-null and non-empty."""
+    if col.null_count != 0:
+        return False
+    for chunk in col.chunks:
+        n = len(chunk)
+        if n == 0:
+            continue
+        t = chunk.type
+        if pa.types.is_string(t):
+            dtype = np.int32
+        elif pa.types.is_large_string(t):
+            dtype = np.int64
+        else:
+            return False
+        bufs = chunk.buffers()
+        if len(bufs) < 2 or bufs[1] is None:
+            return False
+        offs = np.frombuffer(bufs[1], dtype=dtype, offset=chunk.offset * np.dtype(dtype).itemsize, count=n + 1)
+        if not bool(np.all(offs[1:] > offs[:-1])):
+            return False
+    return True
+
+
 def _encode_rendered_column(
     rendered_col: pa.ChunkedArray,
     row_flags: np.ndarray,
@@ -455,22 +479,26 @@ def _encode_rendered_column(
     if n_rows == 0:
         return [], [], np.empty(0, dtype=np.uint8)
 
-    byte_lens = pc.binary_length(rendered_col).combine_chunks().to_numpy(zero_copy_only=False)
-    non_empty_mask = byte_lens > 0
-    all_non_empty = bool(np.all(non_empty_mask))
-    if not all_non_empty:
-        if bos_id < 0:
-            if not np.any(non_empty_mask):
-                return [], [], np.empty(0, dtype=np.uint8)
-            rendered_col = rendered_col.filter(pa.array(non_empty_mask))
-            row_flags = row_flags[non_empty_mask]
-            n_rows = len(row_flags)
-            all_non_empty = True
-            encode_col = rendered_col
-        else:
-            encode_col = rendered_col.filter(pa.array(non_empty_mask))
-    else:
+    if _all_rendered_rows_non_empty(rendered_col):
+        all_non_empty = True
         encode_col = rendered_col
+    else:
+        byte_lens = pc.binary_length(rendered_col).combine_chunks().to_numpy(zero_copy_only=False)
+        non_empty_mask = byte_lens > 0
+        all_non_empty = bool(np.all(non_empty_mask))
+        if not all_non_empty:
+            if bos_id < 0:
+                if not np.any(non_empty_mask):
+                    return [], [], np.empty(0, dtype=np.uint8)
+                rendered_col = rendered_col.filter(pa.array(non_empty_mask))
+                row_flags = row_flags[non_empty_mask]
+                n_rows = len(row_flags)
+                all_non_empty = True
+                encode_col = rendered_col
+            else:
+                encode_col = rendered_col.filter(pa.array(non_empty_mask))
+        else:
+            encode_col = rendered_col
 
     if native_encoder is not None and len(encode_col) > 0:
         with unpadded_untruncated(backend):
@@ -972,8 +1000,19 @@ def tokenize_chat_split_to_table(
 
         return pa.Table.from_arrays(columns, names=col_names)
 
-    # Bound per-slice tokens well under INT32_MAX so Arrow int32 list offsets never overflow on giant corpora.
-    chunk_rows = max(1024, min(50_000, (1 << 28) // max(1, max_length)))
+    # Bound per-slice tokens strictly under INT32_MAX so Arrow int32 ListArray offsets can never overflow.
+    # When the entire un-indexed table fits below 1 GiB (e.g. 207k UltraChat ~700 MB -> ~200M tokens), run in
+    # 1 slice even at max_length=32768 so BpeWorkerCache stays warm; on larger or skewed corpora keep strict
+    # per-slice worst-case max_length bounds.
+    max_safe_rows = max(1, ((1 << 31) - 1) // max(1, max_length))
+    backing_table = (
+        getattr(getattr(dataset, "_data", None), "table", None) if getattr(dataset, "_indices", None) is None else None
+    )
+    raw_bytes = int(backing_table.nbytes) if isinstance(backing_table, pa.Table) else 0
+    if raw_bytes > 0 and total > 0 and (raw_bytes + total * 512) < (1 << 30):
+        chunk_rows = total
+    else:
+        chunk_rows = min(max_safe_rows, max(1024, min(50_000, (1 << 28) // max(1, max_length))))
     tables: list[pa.Table] = []
     encoder_box: list[NativeBpeEncoder | None] = [None]
     encoder_built = [False]
