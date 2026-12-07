@@ -575,8 +575,21 @@ def _finish_single_pass_grad_input_kernel(
     col_base = tl.program_id(1) * COLS_PER_CTA
     col_end = tl.minimum(col_base + COLS_PER_CTA, n_cols)
     g_row_ptr = grad_ptr + row * grad_stride
-    w_row_ptr = w_ptr + y_raw * w_stride
     g_dtype = grad_ptr.dtype.element_ty
+    if dy_c == 0.0:
+        if EVEN_COLS:
+            for col_start in range(col_base, col_end, BLOCK_SIZE):
+                cols = col_start + tl.arange(0, BLOCK_SIZE)
+                g = tl.load(g_row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
+                tl.store(g_row_ptr + cols, (g * inv_d).to(g_dtype), eviction_policy="evict_first")
+        else:
+            for col_start in range(col_base, col_end, BLOCK_SIZE):
+                cols = col_start + tl.arange(0, BLOCK_SIZE)
+                mask = cols < col_end
+                g = tl.load(g_row_ptr + cols, mask=mask, eviction_policy="evict_first").to(tl.float32)
+                tl.store(g_row_ptr + cols, (g * inv_d).to(g_dtype), mask=mask, eviction_policy="evict_first")
+        return
+    w_row_ptr = w_ptr + y_raw * w_stride
     if EVEN_COLS:
         for col_start in range(col_base, col_end, BLOCK_SIZE):
             cols = col_start + tl.arange(0, BLOCK_SIZE)
@@ -3118,6 +3131,443 @@ def _is_tp_sharded_full_head(head: nn.Module | None) -> bool:
     return "tp" in mesh_dims
 
 
+@triton.jit(
+    do_not_specialize=["y_stride", "stats_stride", "v_start", "n_cols", "ignore_index", "softcap", "inv_softcap"]
+)
+def _vp_single_pass_softcap_ce_kernel(
+    x_ptr,
+    x_stride,
+    y_ptr,
+    y_stride,
+    stats_ptr,
+    stats_stride,
+    dy_coeff_ptr,
+    v_start,
+    n_cols,
+    ignore_index,
+    softcap,
+    inv_softcap,
+    HAS_GRADIENTS: tl.constexpr,
+    RETURN_TOKEN_ACCURACY: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Single-pass vocab-parallel bounded-softcap CE over one TP shard ``[C, V_local]``: writes unnormalized
+    ``u = exp(eff) * (1 - tanh^2)`` in place when ``HAS_GRADIENTS`` and emits per-row ``[d_local, target_eff]``
+    (plus ``[local_max_log2, local_y_best]`` for exact smallest-index cross-rank accuracy) for a tiny collective."""
+    row = tl.program_id(0).to(tl.int64)
+    row_ptr = x_ptr + row * x_stride
+    x_dtype = x_ptr.dtype.element_ty
+    y = tl.load(y_ptr + row * y_stride).to(tl.int64)
+    y_local = y - v_start
+    owns_y = (y != ignore_index) & (y_local >= 0) & (y_local < n_cols)
+    softcap_log2 = softcap * _LOG2E
+    x_y = tl.load(row_ptr + tl.where(owns_y, y_local, 0), mask=owns_y, other=0.0).to(tl.float32)
+    t_y = _fast_tanh(x_y * inv_softcap)
+    target_eff = tl.where(owns_y, softcap * t_y, 0.0)
+    x_y_eff_log2 = tl.where(owns_y, softcap_log2 * t_y, -float("inf"))
+    dy_c = tl.where(owns_y, -(1.0 - t_y * t_y), 0.0)
+
+    offs = tl.arange(0, BLOCK_SIZE)
+    d_vec = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+    if RETURN_TOKEN_ACCURACY:
+        max_vec = tl.full((BLOCK_SIZE,), -float("inf"), dtype=tl.float32)
+        beaten_vec = tl.zeros((BLOCK_SIZE,), dtype=tl.int1)
+
+    full_end = (n_cols // BLOCK_SIZE) * BLOCK_SIZE
+    for start in range(0, full_end, BLOCK_SIZE):
+        tile_ptr = row_ptr + start
+        x = tl.load(tile_ptr + offs, eviction_policy="evict_first").to(tl.float32)
+        t = _fast_tanh(x * inv_softcap)
+        x_eff = softcap_log2 * t
+        e = tl.math.exp2(x_eff)
+        d_vec += e
+        if HAS_GRADIENTS:
+            u = (e * (1.0 - t * t)).to(x_dtype)
+            tl.store(tile_ptr + offs, u, eviction_policy="evict_first")
+        if RETURN_TOKEN_ACCURACY:
+            max_vec = tl.maximum(max_vec, x_eff)
+            if owns_y:
+                if start + BLOCK_SIZE <= y_local:
+                    tile_beaten = x_eff >= x_y_eff_log2
+                elif start < y_local:
+                    tile_beaten = (x_eff > x_y_eff_log2) | ((x_eff == x_y_eff_log2) & (offs < (y_local - start)))
+                else:
+                    tile_beaten = x_eff > x_y_eff_log2
+                beaten_vec = beaten_vec | tile_beaten
+
+    if full_end < n_cols:
+        tile_ptr = row_ptr + full_end
+        mask = offs < (n_cols - full_end)
+        x = tl.load(tile_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        t = _fast_tanh(x * inv_softcap)
+        x_eff = softcap_log2 * t
+        e = tl.where(mask, tl.math.exp2(x_eff), 0.0)
+        d_vec += e
+        if HAS_GRADIENTS:
+            u = (e * (1.0 - t * t)).to(x_dtype)
+            tl.store(tile_ptr + offs, u, mask=mask, eviction_policy="evict_first")
+        if RETURN_TOKEN_ACCURACY:
+            max_vec = tl.maximum(max_vec, tl.where(mask, x_eff, -float("inf")))
+            if owns_y:
+                if full_end + BLOCK_SIZE <= y_local:
+                    tile_beaten = mask & (x_eff >= x_y_eff_log2)
+                elif full_end < y_local:
+                    tile_beaten = mask & (
+                        (x_eff > x_y_eff_log2) | ((x_eff == x_y_eff_log2) & (offs < (y_local - full_end)))
+                    )
+                else:
+                    tile_beaten = mask & (x_eff > x_y_eff_log2)
+                beaten_vec = beaten_vec | tile_beaten
+
+    d_local = tl.sum(d_vec, axis=0)
+    st_ptr = stats_ptr + row * stats_stride
+    tl.store(st_ptr, d_local)
+    tl.store(st_ptr + 1, target_eff)
+    if RETURN_TOKEN_ACCURACY:
+        local_max = tl.max(max_vec, axis=0)
+        y_beaten = (x_y_eff_log2 != x_y_eff_log2) | (tl.max(beaten_vec.to(tl.int32), axis=0) != 0)
+        local_y_best = tl.where(owns_y & (~y_beaten), 1.0, 0.0)
+        tl.store(st_ptr + 2, local_max)
+        tl.store(st_ptr + 3, local_y_best)
+    if HAS_GRADIENTS:
+        tl.store(dy_coeff_ptr + row, dy_c)
+
+
+def _launch_vp_single_pass_softcap_ce(
+    z_chunk: torch.Tensor,
+    y_chunk: torch.Tensor,
+    stats_chunk: torch.Tensor,
+    dy_coeff: torch.Tensor | None,
+    v_start: int,
+    ignore_index: int,
+    softcap: float,
+    inv_softcap: float,
+    *,
+    has_gradients: bool,
+    return_token_accuracy: bool,
+) -> None:
+    n_rows, v_local = z_chunk.shape
+    if n_rows == 0 or v_local == 0:
+        return
+    block_size = min(_SOFTCAP_CE_SINGLE_PASS_BLOCK_SIZE, triton.next_power_of_2(v_local))
+    num_warps = 8 if block_size >= 2048 else 4
+    dy_arg = dy_coeff if (has_gradients and dy_coeff is not None) else stats_chunk
+    x_s = z_chunk.stride(-2)
+    y_s = y_chunk.stride(-1)
+    st_s = stats_chunk.stride(-2)
+    dev_idx = z_chunk.device.index if z_chunk.is_cuda else -1
+    align_or = ((z_chunk.data_ptr() | y_chunk.data_ptr() | stats_chunk.data_ptr() | dy_arg.data_ptr() | x_s) & 15) | (
+        (x_s | y_s | st_s | v_local) >> 31
+    )
+    if v_start < -(1 << 31) or v_start >= (1 << 31) or ignore_index < -(1 << 31) or ignore_index >= (1 << 31):
+        align_or |= 1
+    key = (
+        _vp_single_pass_softcap_ce_kernel,
+        dev_idx,
+        z_chunk.dtype,
+        y_chunk.dtype,
+        stats_chunk.dtype,
+        dy_arg.dtype,
+        has_gradients,
+        return_token_accuracy,
+        block_size,
+        num_warps,
+    )
+    args = (
+        z_chunk,
+        x_s,
+        y_chunk,
+        y_s,
+        stats_chunk,
+        st_s,
+        dy_arg,
+        int(v_start),
+        v_local,
+        ignore_index,
+        float(softcap),
+        float(inv_softcap),
+    )
+    if not try_direct_launch(_vp_single_pass_softcap_ce_kernel, n_rows, 1, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _vp_single_pass_softcap_ce_kernel,
+            (n_rows,),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "HAS_GRADIENTS": has_gradients,
+                "RETURN_TOKEN_ACCURACY": return_token_accuracy,
+                "BLOCK_SIZE": block_size,
+                "num_warps": num_warps,
+            },
+        )
+
+
+def _extract_tp_vocab_parallel_head(head: nn.Module | None):
+    """Extract ``(dist, group, rank, world, w_local)`` from a bias-free, 1-D ``Shard(0)`` ``local_linears`` TP
+    ``lm_head`` without importing ``torch.distributed``; returns ``None`` if any precondition is unmet."""
+    if head is None or getattr(head, "bias", None) is not None or hasattr(head, "quant_format"):
+        return None
+    if not _is_tp_sharded_full_head(head):
+        return None
+    w = head.weight
+    mesh = getattr(w, "device_mesh", None)
+    if mesh is None or getattr(mesh, "ndim", 0) != 1:
+        return None
+    world = int(mesh.size())
+    if world < 2:
+        return None
+    placements = getattr(w, "placements", None)
+    if (
+        placements is None
+        or len(placements) != 1
+        or type(placements[0]).__name__ != "Shard"
+        or getattr(placements[0], "dim", None) != 0
+    ):
+        return None
+    fwd = vars(head).get("forward")
+    fn = getattr(fwd, "__func__", None)
+    if fn is None or getattr(fn, "__module__", "") != "halo.distributed.tensor_parallel.local_linears":
+        return None
+    globs = getattr(fn, "__globals__", None)
+    dist_mod = globs.get("dist") if isinstance(globs, dict) else None
+    if (
+        dist_mod is None
+        or not hasattr(dist_mod, "all_gather_into_tensor")
+        or not hasattr(dist_mod, "all_reduce")
+        or not hasattr(dist_mod, "ReduceOp")
+    ):
+        return None
+    w_local = w.to_local()
+    if (
+        w_local.ndim != 2
+        or w_local.shape[0] <= 0
+        or w_local.shape[0] * world != int(head.out_features)
+        or not w_local.is_cuda
+        or w_local.dtype not in (torch.bfloat16, torch.float32)
+        or w_local.stride(-1) != 1
+    ):
+        return None
+    return dist_mod, mesh.get_group(), int(mesh.get_local_rank()), world, w_local
+
+
+class _FusedVocabParallelSoftcapCE(torch.autograd.Function):
+    """Vocab-parallel single-pass chunked bounded-softcap FLCE over a 1-D ``Shard(0)`` TP ``lm_head``: computes local
+    ``[C, V_local]`` logits once (zero checkpoint recompute, zero ``[C, V]`` vocab AllGather), reduces 16–32 KiB per
+    chunk across TP ranks, accumulates ``d_h`` and ``d_w_local`` in forward, and runs one coalesced ``d_h`` AllReduce."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        h_act: torch.Tensor,
+        w_local: torch.Tensor,
+        y_act: torch.Tensor,
+        logit_scale: float,
+        softcap: float,
+        ignore_index: int,
+        return_token_accuracy: bool,
+        dist_mod,
+        group,
+        rank: int,
+        world: int,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        n_active, hidden_size = h_act.shape
+        v_local = w_local.shape[0]
+        v_start = rank * v_local
+        device = h_act.device
+        h_needs_grad = ctx.needs_input_grad[0]
+        w_needs_grad = ctx.needs_input_grad[1]
+        needs_grad = h_needs_grad or w_needs_grad
+
+        if n_active == 0:
+            loss_sum = torch.zeros((), device=device, dtype=torch.float32)
+            acc_sum = torch.zeros((), device=device, dtype=torch.float32) if return_token_accuracy else None
+            grad_input = torch.zeros((0, hidden_size), dtype=h_act.dtype, device=device) if h_needs_grad else None
+            grad_weight = (
+                torch.zeros((v_local, hidden_size), dtype=w_local.dtype, device=device) if w_needs_grad else None
+            )
+            ctx.save_for_backward(grad_input, grad_weight)
+            ctx.logit_scale = float(logit_scale)
+            if acc_sum is not None:
+                ctx.mark_non_differentiable(acc_sum)
+            return loss_sum, acc_sum
+
+        if (
+            torch.is_autocast_enabled()
+            and device.type == "cuda"
+            and (compute_dtype := torch.get_autocast_dtype("cuda")) in (torch.bfloat16, torch.float32)
+            and h_act.dtype in (torch.bfloat16, torch.float32)
+            and w_local.dtype in (torch.bfloat16, torch.float32)
+        ):
+            w_mm = w_local if w_local.dtype == compute_dtype else w_local.to(compute_dtype)
+            h_mm = h_act if h_act.dtype == compute_dtype else h_act.to(compute_dtype)
+        else:
+            w_mm = w_local if w_local.dtype == h_act.dtype else w_local.to(h_act.dtype)
+            h_mm = h_act
+        if not h_mm.is_contiguous():
+            h_mm = h_mm.contiguous()
+        if not w_mm.is_contiguous():
+            w_mm = w_mm.contiguous()
+        y_contig = y_act if y_act.is_contiguous() else y_act.contiguous()
+
+        chunk_rows = _flce_chunk_size(
+            n_active, hidden_size, v_local, h_mm.element_size(), budget_bytes=_TP_CHUNK_LOGITS_BUDGET_BYTES
+        )
+        z_storage = torch.empty((chunk_rows, v_local), dtype=h_mm.dtype, device=device)
+        stat_cols = 4 if return_token_accuracy else 2
+        stats_storage = torch.empty((chunk_rows, stat_cols), dtype=torch.float32, device=device)
+        all_stats_storage = (
+            torch.empty((world * chunk_rows * stat_cols,), dtype=torch.float32, device=device)
+            if return_token_accuracy
+            else None
+        )
+        row_arange = torch.arange(chunk_rows, device=device) if return_token_accuracy else None
+        dy_coeff_storage = torch.empty((chunk_rows,), dtype=torch.float32, device=device) if needs_grad else None
+        grad_input = torch.empty((n_active, hidden_size), dtype=h_act.dtype, device=device) if h_needs_grad else None
+
+        sm_major = _cuda_major(device.index if device.index is not None else torch.cuda.current_device())
+        if w_needs_grad:
+            gw_dtype = torch.float32 if (sm_major >= 8 or w_local.dtype == torch.float32) else w_local.dtype
+            grad_weight_accum = torch.empty((v_local, hidden_size), dtype=gw_dtype, device=device)
+            h_scaled_storage = torch.empty((chunk_rows, hidden_size), dtype=h_mm.dtype, device=device)
+            h_target_storage = torch.empty((chunk_rows, hidden_size), dtype=gw_dtype, device=device)
+        else:
+            grad_weight_accum = None
+            h_scaled_storage = None
+            h_target_storage = None
+
+        inv_softcap = float(logit_scale) / float(softcap)
+        loss_sum = torch.zeros((), device=device, dtype=torch.float32)
+        acc_sum = torch.zeros((), device=device, dtype=torch.float32) if return_token_accuracy else None
+        w_mm_t = w_mm.t()
+
+        with torch.amp.autocast(device.type, enabled=False):
+            for start in range(0, n_active, chunk_rows):
+                end = min(start + chunk_rows, n_active)
+                c_rows = end - start
+                h_c = h_mm[start:end]
+                y_c = y_contig[start:end]
+                z_c = z_storage[:c_rows]
+                torch.mm(h_c, w_mm_t, out=z_c)
+
+                stats_c = stats_storage[:c_rows]
+                dy_c = dy_coeff_storage[:c_rows] if dy_coeff_storage is not None else None
+                _launch_vp_single_pass_softcap_ce(
+                    z_c,
+                    y_c,
+                    stats_c,
+                    dy_c,
+                    v_start,
+                    ignore_index,
+                    softcap,
+                    inv_softcap,
+                    has_gradients=needs_grad,
+                    return_token_accuracy=return_token_accuracy,
+                )
+
+                if return_token_accuracy:
+                    all_st = all_stats_storage[: world * c_rows * stat_cols].view(world, c_rows, stat_cols)
+                    dist_mod.all_gather_into_tensor(all_st, stats_c, group=group)
+                    d_global = all_st[:, :, 0].sum(dim=0)
+                    tgt_global = all_st[:, :, 1].sum(dim=0)
+                    local_maxs = all_st[:, :, 2]
+                    global_max = local_maxs.max(dim=0).values
+                    eq_max = local_maxs == global_max.unsqueeze(0)
+                    win_rank = eq_max.to(torch.int32).argmax(dim=0)
+                    acc_sum = (
+                        acc_sum + torch.where(eq_max.any(dim=0), all_st[win_rank, row_arange[:c_rows], 3], 0.0).sum()
+                    )
+                else:
+                    dist_mod.all_reduce(stats_c, op=dist_mod.ReduceOp.SUM, group=group)
+                    d_global = stats_c[:, 0]
+                    tgt_global = stats_c[:, 1]
+                loss_sum = loss_sum + (torch.log(d_global) - tgt_global).sum()
+
+                if needs_grad:
+                    inv_d = torch.reciprocal(d_global)
+                    y_local_raw = y_c - v_start
+                    owns_y = (y_local_raw >= 0) & (y_local_raw < v_local)
+                    y_safe = torch.where(owns_y, y_local_raw, 0)
+                    if grad_input is not None:
+                        gi_c = grad_input[start:end]
+                        if z_c.dtype == gi_c.dtype:
+                            torch.mm(z_c, w_mm, out=gi_c)
+                        else:
+                            gi_c.copy_(torch.mm(z_c, w_mm).to(gi_c.dtype))
+                        _finish_single_pass_grad_input(gi_c, w_mm, y_safe, inv_d, dy_c, ignore_index, no_ignore=True)
+                    if grad_weight_accum is not None:
+                        hs_c = h_scaled_storage[:c_rows]
+                        ht_c = h_target_storage[:c_rows]
+                        _scale_hidden_for_single_pass_dw(
+                            h_c, hs_c, ht_c, y_safe, inv_d, dy_c, ignore_index, no_ignore=True
+                        )
+                        z_t = z_c.t()
+                        is_first = start == 0
+                        if sm_major >= 8 and grad_weight_accum.dtype == torch.float32 and z_t.dtype == torch.bfloat16:
+                            if is_first:
+                                torch.mm(z_t, hs_c, out_dtype=torch.float32, out=grad_weight_accum)
+                            else:
+                                torch.addmm(
+                                    grad_weight_accum, z_t, hs_c, out_dtype=torch.float32, out=grad_weight_accum
+                                )
+                        elif grad_weight_accum.dtype == z_t.dtype:
+                            if is_first:
+                                torch.mm(z_t, hs_c, out=grad_weight_accum)
+                            else:
+                                torch.addmm(grad_weight_accum, z_t, hs_c, out=grad_weight_accum)
+                        else:
+                            prod = torch.mm(z_t, hs_c).to(grad_weight_accum.dtype)
+                            if is_first:
+                                grad_weight_accum.copy_(prod)
+                            else:
+                                grad_weight_accum.add_(prod)
+                        y_idx = y_safe if y_safe.dtype == torch.int64 else y_safe.to(torch.int64)
+                        grad_weight_accum.index_add_(0, y_idx, ht_c)
+
+        del (
+            z_storage,
+            stats_storage,
+            all_stats_storage,
+            dy_coeff_storage,
+            h_scaled_storage,
+            h_target_storage,
+            w_mm,
+            h_mm,
+        )
+        if grad_input is not None:
+            dist_mod.all_reduce(grad_input, op=dist_mod.ReduceOp.SUM, group=group)
+        grad_weight = (
+            None
+            if grad_weight_accum is None
+            else (
+                grad_weight_accum if grad_weight_accum.dtype == w_local.dtype else grad_weight_accum.to(w_local.dtype)
+            )
+        )
+        del grad_weight_accum
+
+        ctx.save_for_backward(grad_input, grad_weight)
+        ctx.logit_scale = float(logit_scale)
+        if acc_sum is not None:
+            ctx.mark_non_differentiable(acc_sum)
+        return loss_sum, acc_sum
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_loss: torch.Tensor, _grad_acc: torch.Tensor | None):
+        grad_input, grad_weight = ctx.saved_tensors
+        scale = grad_loss.float() * ctx.logit_scale
+        if grad_input is not None and ctx.needs_input_grad[0]:
+            _scale_flat_or_2d(grad_input, scale)
+        else:
+            grad_input = None
+        if grad_weight is not None and ctx.needs_input_grad[1]:
+            _scale_flat_or_2d(grad_weight, scale)
+        else:
+            grad_weight = None
+        return grad_input, grad_weight, None, None, None, None, None, None, None, None, None
+
+
 def _tp_chunked_softcap_ce_loss(
     model: nn.Module,
     transform: HeadTransform,
@@ -3167,8 +3617,37 @@ def _tp_chunked_softcap_ce_loss(
             y_act = flat_targets
         vocab_size = int(model.lm_head.out_features)
         elem_size = h_act.element_size()
-        active_logits_bytes = n_active * vocab_size * elem_size
-        if torch.is_grad_enabled() and active_logits_bytes <= _TP_DIRECT_LOGITS_BUDGET_BYTES:
+        vp_info = (
+            _extract_tp_vocab_parallel_head(model.lm_head)
+            if (
+                0.0 < softcap <= 35.0
+                and vocab_size <= (1 << 20)
+                and math.isfinite(logit_scale)
+                and h_act.dtype in (torch.bfloat16, torch.float32)
+                and not (
+                    torch.is_autocast_enabled()
+                    and torch.get_autocast_dtype("cuda") not in (torch.bfloat16, torch.float32)
+                )
+                and (not model.lm_head.weight.requires_grad or not torch.are_deterministic_algorithms_enabled())
+            )
+            else None
+        )
+        if vp_info is not None:
+            dist_mod, group, rank, world, w_local = vp_info
+            loss_sum, acc_sum = _FusedVocabParallelSoftcapCE.apply(
+                h_act,
+                w_local,
+                y_act,
+                logit_scale,
+                softcap,
+                ignore_index,
+                return_token_accuracy,
+                dist_mod,
+                group,
+                rank,
+                world,
+            )
+        elif torch.is_grad_enabled() and n_active * vocab_size * elem_size <= _TP_DIRECT_LOGITS_BUDGET_BYTES:
             raw = model.lm_head(h_act)
             loss_sum, acc_sum = _FusedSoftcapCEInplace.apply(
                 raw, y_act, logit_scale, softcap, ignore_index, return_token_accuracy, True
@@ -4147,17 +4626,78 @@ def warm_softcap_ce_kernels(model: nn.Module) -> None:
 
     if warm_ce and is_tp_head:
         v_tp = min(_SOFTCAP_CE_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
+        head_fn = getattr(vars(head).get("forward"), "__func__", None)
+        is_local_linears_tp = (
+            head_fn is not None
+            and getattr(head_fn, "__module__", "") == "halo.distributed.tensor_parallel.local_linears"
+        )
+        can_vp_warm = (
+            is_local_linears_tp
+            and getattr(head, "bias", None) is None
+            and not hasattr(head, "quant_format")
+            and softcap <= 35.0
+            and vocab_size <= (1 << 20)
+            and dtype in (torch.bfloat16, torch.float32)
+        )
+        if can_vp_warm:
+            mesh = getattr(head.weight, "device_mesh", None)
+            mesh_dims = getattr(mesh, "mesh_dim_names", None) or ()
+            tp_size = int(mesh.size(mesh_dims.index("tp"))) if "tp" in mesh_dims else 2
+            v_local_warm = max(1, vocab_size // max(1, tp_size))
+            v_vp = min(_SOFTCAP_CE_SINGLE_PASS_BLOCK_SIZE, triton.next_power_of_2(v_local_warm))
+            h_warm = max(1, int(head.in_features))
 
-        def _warm_tp_inplace(v=v_tp, sc=softcap, ls=logit_scale, dev=device, dt=dtype, accs=acc_choices):
-            y = torch.tensor([LABEL_IGNORE_INDEX, 0, min(1, v - 1), min(2, v - 1)], device=dev, dtype=torch.long)
-            for ret_acc in accs:
-                for compute_grad in (True, False):
-                    z = torch.zeros((4, v), device=dev, dtype=dt, requires_grad=compute_grad)
-                    loss_sum, _ = _FusedSoftcapCEInplace.apply(z, y, ls, sc, LABEL_IGNORE_INDEX, ret_acc, compute_grad)
-                    if compute_grad:
-                        torch.autograd.grad(loss_sum, (z,))
+            def _warm_vp_single_pass(
+                v=v_vp, h=h_warm, sc=softcap, ls=logit_scale, dev=device, dt=dtype, accs=acc_choices
+            ):
+                y = torch.tensor([0, min(1, v - 1), min(2, v - 1), v + 1], device=dev, dtype=torch.long)
+                inv_sc = ls / sc
+                for ret_acc in accs:
+                    stats = torch.empty((4, 4 if ret_acc else 2), device=dev, dtype=torch.float32)
+                    dy_c = torch.empty((4,), device=dev, dtype=torch.float32)
+                    for has_g in (True, False):
+                        z = torch.zeros((4, v), device=dev, dtype=dt)
+                        _launch_vp_single_pass_softcap_ce(
+                            z,
+                            y,
+                            stats,
+                            dy_c if has_g else None,
+                            0,
+                            LABEL_IGNORE_INDEX,
+                            sc,
+                            inv_sc,
+                            has_gradients=has_g,
+                            return_token_accuracy=ret_acc,
+                        )
+                gi = torch.zeros((4, h), device=dev, dtype=dt)
+                w = torch.zeros((4, h), device=dev, dtype=dt)
+                y_s = torch.zeros((4,), device=dev, dtype=torch.long)
+                inv_d = torch.ones((4,), device=dev, dtype=torch.float32)
+                dy_z = torch.tensor([-1.0, 0.0, -1.0, 0.0], device=dev, dtype=torch.float32)
+                _finish_single_pass_grad_input(gi, w, y_s, inv_d, dy_z, LABEL_IGNORE_INDEX, no_ignore=True)
+                hs = torch.empty((4, h), device=dev, dtype=dt)
+                ht = torch.empty((4, h), device=dev, dtype=torch.float32)
+                _scale_hidden_for_single_pass_dw(gi, hs, ht, y_s, inv_d, dy_z, LABEL_IGNORE_INDEX, no_ignore=True)
+                _scale_flat_or_2d(
+                    torch.zeros((_SCALE_COLS_PER_CTA,), device=dev, dtype=dt),
+                    torch.ones((), device=dev, dtype=torch.float32),
+                )
 
-        units.append(_warm_tp_inplace)
+            units.append(_warm_vp_single_pass)
+        else:
+
+            def _warm_tp_inplace(v=v_tp, sc=softcap, ls=logit_scale, dev=device, dt=dtype, accs=acc_choices):
+                y = torch.tensor([LABEL_IGNORE_INDEX, 0, min(1, v - 1), min(2, v - 1)], device=dev, dtype=torch.long)
+                for ret_acc in accs:
+                    for compute_grad in (True, False):
+                        z = torch.zeros((4, v), device=dev, dtype=dt, requires_grad=compute_grad)
+                        loss_sum, _ = _FusedSoftcapCEInplace.apply(
+                            z, y, ls, sc, LABEL_IGNORE_INDEX, ret_acc, compute_grad
+                        )
+                        if compute_grad:
+                            torch.autograd.grad(loss_sum, (z,))
+
+            units.append(_warm_tp_inplace)
     else:
         warm_frozen = warm_ce and hints.use_peft is not False and can_single_pass
         warm_trainable = warm_ce and (hints.use_peft is not True or not can_single_pass)

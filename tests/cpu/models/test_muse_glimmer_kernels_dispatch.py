@@ -701,7 +701,12 @@ def test_ulysses_cp_skips_fa4_varlen_and_fused_stacked_linear_backward_parity(mo
     cute_cp = install_compile_counting_cute(monkeypatch)
     warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
     assert cute_cp.compiled
-    assert not any(k.varlen for k in cute_cp.compiled), "CP Ulysses model must skip dead FA4 varlen warmups"
+    assert not any(k.varlen and k.causal for k in cute_cp.compiled), (
+        "CP Ulysses model must skip dead causal FA4 varlen warmups"
+    )
+    assert any(k.varlen and not k.causal for k in cute_cp.compiled), (
+        "vision tower must still warm non-causal FA4 varlen when has_images is not False"
+    )
 
     # _FusedStackedLinear backward parity (zero w_cat via mm + addmm_).
     torch.manual_seed(31)
@@ -729,6 +734,128 @@ def test_ulysses_cp_skips_fa4_varlen_and_fused_stacked_linear_backward_parity(mo
                 assert wf.grad is None
             else:
                 torch.testing.assert_close(wf.grad, wr.grad, rtol=1e-5, atol=1e-5)
+
+
+def test_extract_tp_vocab_parallel_head_accepts_and_rejects():
+    """_extract_tp_vocab_parallel_head accepts bias-free 1-D Shard(0) local_linears CUDA bf16/fp32 heads and
+    rejects biased, 2-D FSDP+TP, non-Shard(0), world<2, non-divisible, fp16, hooked, or non-local_linears heads."""
+
+    class Shard:
+        def __init__(self, dim: int):
+            self.dim = dim
+
+    class Replicate:
+        pass
+
+    class _FakeDist:
+        class ReduceOp:
+            SUM = "sum"
+
+        @staticmethod
+        def all_gather_into_tensor(*_a, **_kw):
+            pass
+
+        @staticmethod
+        def all_reduce(*_a, **_kw):
+            pass
+
+    class _FakeGroup:
+        pass
+
+    class _FakeMesh:
+        def __init__(self, group, *, ndim: int = 1, size: int = 2, rank: int = 1, names=("tp",)):
+            self._group = group
+            self.ndim = ndim
+            self._size = size
+            self._rank = rank
+            self.mesh_dim_names = names
+
+        def size(self) -> int:
+            return self._size
+
+        def get_local_rank(self) -> int:
+            return self._rank
+
+        def get_group(self):
+            return self._group
+
+    class _FakeCudaLocal(torch.Tensor):
+        @staticmethod
+        def __new__(cls, raw: torch.Tensor, *, is_cuda: bool = True):
+            obj = torch.Tensor._make_subclass(cls, raw, require_grad=raw.requires_grad)
+            obj._fake_is_cuda = is_cuda
+            return obj
+
+        @property
+        def is_cuda(self) -> bool:
+            return self._fake_is_cuda
+
+    class _FakeDTensorW(torch.Tensor):
+        @staticmethod
+        def __new__(cls, local: torch.Tensor, mesh, placements, *, is_cuda: bool = True):
+            obj = torch.Tensor._make_subclass(cls, local, require_grad=local.requires_grad)
+            obj._local_tensor = local
+            obj.device_mesh = mesh
+            obj.placements = placements
+            obj._fake_is_cuda = is_cuda
+            return obj
+
+        @property
+        def is_cuda(self) -> bool:
+            return self._fake_is_cuda
+
+        def to_local(self) -> torch.Tensor:
+            return self._local_tensor
+
+    def _make_local_fwd():
+        ns = {"dist": _FakeDist}
+        exec("def forward(linear, x):\n    return x\n", ns)
+        fn = ns["forward"]
+        fn.__module__ = "halo.distributed.tensor_parallel.local_linears"
+        return fn
+
+    grp = _FakeGroup()
+    m1 = _FakeMesh(grp, ndim=1, size=2, rank=1)
+    fwd_fn = _make_local_fwd()
+
+    shard0 = (Shard(0),)
+
+    def _build_head(
+        *,
+        out_features: int = 16,
+        local_rows: int = 8,
+        dtype: torch.dtype = torch.bfloat16,
+        mesh=m1,
+        placements=shard0,
+        bias: bool = False,
+        local_fwd: bool = True,
+        is_cuda: bool = True,
+    ):
+        head = nn.Linear(8, out_features, bias=bias, dtype=dtype)
+        local = _FakeCudaLocal(torch.empty((local_rows, 8), dtype=dtype), is_cuda=is_cuda)
+        head._parameters["weight"] = _FakeDTensorW(local, mesh, placements, is_cuda=is_cuda)
+        if local_fwd:
+            head.forward = MethodType(fwd_fn, head)
+        return head, local
+
+    ok_head, ok_local = _build_head()
+    extracted = liger_ce._extract_tp_vocab_parallel_head(ok_head)
+    assert extracted is not None
+    d_mod, g_out, r_out, w_out, wl_out = extracted
+    assert d_mod is _FakeDist and g_out is grp and r_out == 1 and w_out == 2 and wl_out is ok_local
+
+    assert liger_ce._extract_tp_vocab_parallel_head(_build_head(bias=True)[0]) is None
+    assert liger_ce._extract_tp_vocab_parallel_head(_build_head(dtype=torch.float16)[0]) is None
+    assert liger_ce._extract_tp_vocab_parallel_head(_build_head(is_cuda=False)[0]) is None
+    assert liger_ce._extract_tp_vocab_parallel_head(_build_head(local_fwd=False)[0]) is None
+    assert liger_ce._extract_tp_vocab_parallel_head(_build_head(local_rows=7)[0]) is None
+    assert liger_ce._extract_tp_vocab_parallel_head(_build_head(placements=(Shard(1),))[0]) is None
+    assert liger_ce._extract_tp_vocab_parallel_head(_build_head(placements=(Replicate(),))[0]) is None
+    assert (
+        liger_ce._extract_tp_vocab_parallel_head(_build_head(mesh=_FakeMesh(grp, ndim=2, names=("dp", "tp")))[0])
+        is None
+    )
+    assert liger_ce._extract_tp_vocab_parallel_head(_build_head(mesh=_FakeMesh(grp, size=1))[0]) is None
 
 
 if __name__ == "__main__":

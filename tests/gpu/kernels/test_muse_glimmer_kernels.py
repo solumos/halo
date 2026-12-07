@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import os
+import threading
 
 import torch
 import torch.nn.functional as F
@@ -823,6 +824,145 @@ def _check_scatter_active_rows_and_tp_softcap_ce():
         assert loss_z.item() == 0.0 and acc_z.item() == 0.0
         assert torch.count_nonzero(h_z.grad).item() == 0
         assert torch.count_nonzero(head_z.weight.grad).item() == 0
+
+    # Wave 15B: Vocab-parallel single-pass softcap FLCE (_FusedVocabParallelSoftcapCE) simulated across 2 TP ranks
+    # on 1 GPU, covering bf16/fp32, 16-aligned non-pow2 v_half (4112 -> hits try_direct_launch + tail mask), partial
+    # last chunk (37 % 16 != 0), return_token_accuracy=True/False, exact cross-rank smallest-index argmax tie-breaking,
+    # frozen head / frozen backbone, bf16 autocast with fp32 weight, and torch.no_grad().
+    for dtype, autocast_bf16 in (
+        (torch.bfloat16, False),
+        (torch.float32, False),
+        (torch.float32, True),
+    ):
+        v_full, v_half = 8224, 4112
+        h_dim, n_act = 64, 37
+        w_full = torch.randn(v_full, h_dim, device="cuda", dtype=dtype) * 0.05
+        h_dtype = torch.bfloat16 if autocast_bf16 else dtype
+        h_base = torch.randn(n_act, h_dim, device="cuda", dtype=h_dtype)
+        # Force an exact cross-rank tie on row 0 (rank 0 col 5 == rank 1 col 7) and row 1 (same, target on rank 0).
+        w_full[v_half + 7] = w_full[5]
+        h_base[0] = w_full[5].to(h_dtype) * 5.0
+        h_base[1] = w_full[5].to(h_dtype) * 5.0
+        y_vp = torch.randint(0, v_full, (n_act,), device="cuda", dtype=torch.long)
+        y_vp[0] = v_half + 7  # loses tie to rank 0 col 5 -> must count as incorrect
+        y_vp[1] = 5  # wins tie over rank 1 col 7 -> must count as correct
+
+        # Reference eager fp32 full-vocab softcap CE.
+        h_ref = h_base.clone().requires_grad_(True)
+        w_ref = w_full.clone().requires_grad_(True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=autocast_bf16):
+            raw_vp_ref = F.linear(h_ref, w_ref)
+        eff_vp = SOFTCAP * torch.tanh(raw_vp_ref.float() * (LOGIT_SCALE / SOFTCAP))
+        loss_vp_ref = F.cross_entropy(eff_vp, y_vp, reduction="sum") / float(n_act)
+        loss_vp_ref.backward()
+        acc_vp_ref = (eff_vp.detach().argmax(dim=-1) == y_vp).float().sum()
+
+        for ret_acc in (True, False):
+            prev_chunk = liger_ce._TP_CHUNK_LOGITS_BUDGET_BYTES
+            try:
+                # Force 3 chunks (16, 16, 5) so the partial last chunk is exercised.
+                liger_ce._TP_CHUNK_LOGITS_BUDGET_BYTES = 16 * v_half * h_base.element_size()
+
+                w_shards = [w_full[:v_half].clone(), w_full[v_half:].clone()]
+
+                def _run_vp_sim(do_grad: bool, *, req_h: bool = True, req_w: bool = True):
+                    # Run both TP ranks on one GPU synchronized with CUDA stream sync + threading.Barrier.
+                    barrier = threading.Barrier(2)
+                    shared_ag: list[torch.Tensor | None] = [None, None]
+                    shared_ar: list[torch.Tensor | None] = [None, None]
+                    results: list[tuple] = [(), ()]
+
+                    class _SimDist:
+                        class ReduceOp:
+                            SUM = "sum"
+
+                        @staticmethod
+                        def all_gather_into_tensor(out, inp, group=None):
+                            r = group
+                            shared_ag[r] = inp.clone()
+                            torch.cuda.current_stream().synchronize()
+                            barrier.wait()
+                            out[0].copy_(shared_ag[0])
+                            out[1].copy_(shared_ag[1])
+                            torch.cuda.current_stream().synchronize()
+                            barrier.wait()
+
+                        @staticmethod
+                        def all_reduce(tensor, op=None, group=None):
+                            r = group
+                            shared_ar[r] = tensor.clone()
+                            torch.cuda.current_stream().synchronize()
+                            barrier.wait()
+                            tensor.copy_(shared_ar[0] + shared_ar[1])
+                            torch.cuda.current_stream().synchronize()
+                            barrier.wait()
+
+                    errors: list[BaseException] = []
+
+                    def _worker(rank: int):
+                        try:
+                            torch.cuda.set_device(0)
+                            h_r = h_base.clone().requires_grad_(do_grad and req_h)
+                            w_r = w_shards[rank].clone().requires_grad_(do_grad and req_w)
+                            with (
+                                torch.set_grad_enabled(do_grad),
+                                torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=autocast_bf16),
+                            ):
+                                ls, ac = liger_ce._FusedVocabParallelSoftcapCE.apply(
+                                    h_r, w_r, y_vp, LOGIT_SCALE, SOFTCAP, -100, ret_acc, _SimDist, rank, rank, 2
+                                )
+                                loss_r = ls / float(n_act)
+                                if do_grad and (req_h or req_w):
+                                    loss_r.backward()
+                            results[rank] = (loss_r.detach(), ac, h_r.grad, w_r.grad)
+                        except BaseException as exc:
+                            errors.append(exc)
+                            barrier.abort()
+
+                    t0 = threading.Thread(target=_worker, args=(0,))
+                    t1 = threading.Thread(target=_worker, args=(1,))
+                    t0.start()
+                    t1.start()
+                    t0.join()
+                    t1.join()
+                    if errors:
+                        raise errors[0]
+                    return results
+
+                res_grad = _run_vp_sim(True)
+                res_nograd = _run_vp_sim(False)
+                res_frozen_w = _run_vp_sim(True, req_h=True, req_w=False) if (ret_acc and not autocast_bf16) else None
+                res_frozen_h = _run_vp_sim(True, req_h=False, req_w=True) if (ret_acc and not autocast_bf16) else None
+            finally:
+                liger_ce._TP_CHUNK_LOGITS_BUDGET_BYTES = prev_chunk
+
+            for r in (0, 1):
+                l_g, a_g, dh_g, dw_g = res_grad[r]
+                l_ng, a_ng, _, _ = res_nograd[r]
+                rel_g = abs(l_g.item() - loss_vp_ref.item()) / max(abs(loss_vp_ref.item()), 1e-6)
+                rel_ng = abs(l_ng.item() - loss_vp_ref.item()) / max(abs(loss_vp_ref.item()), 1e-6)
+                tol = 2e-3 if (dtype == torch.bfloat16 or autocast_bf16) else 1e-4
+                assert rel_g < tol, f"vp_ce r={r} {dtype} ac={autocast_bf16} acc={ret_acc} loss rel={rel_g}"
+                assert rel_ng < tol, f"vp_ce nograd r={r} {dtype} ac={autocast_bf16} acc={ret_acc} loss rel={rel_ng}"
+                if ret_acc:
+                    assert abs(a_g.item() - acc_vp_ref.item()) < 1e-6, f"vp_ce acc {a_g.item()} vs {acc_vp_ref.item()}"
+                    assert abs(a_ng.item() - acc_vp_ref.item()) < 1e-6
+                else:
+                    assert a_g is None and a_ng is None
+                min_cos = 0.999 if (dtype == torch.bfloat16 or autocast_bf16) else 0.9999
+                assert dh_g is not None and dw_g is not None
+                assert dh_g.dtype == h_base.dtype and dw_g.dtype == w_full.dtype
+                assert cos_sim(dh_g, h_ref.grad, label=f"vp_ce r={r} {dtype} dh") > min_cos
+                w_slice = w_ref.grad[:v_half] if r == 0 else w_ref.grad[v_half:]
+                assert cos_sim(dw_g, w_slice, label=f"vp_ce r={r} {dtype} dw") > min_cos
+                if res_frozen_w is not None:
+                    _, _, fw_dh, fw_dw = res_frozen_w[r]
+                    assert fw_dw is None and fw_dh is not None
+                    assert cos_sim(fw_dh, h_ref.grad, label=f"vp_ce frozen_w r={r} dh") > min_cos
+                if res_frozen_h is not None:
+                    _, _, fh_dh, fh_dw = res_frozen_h[r]
+                    assert fh_dh is None and fh_dw is not None
+                    assert cos_sim(fh_dw, w_slice, label=f"vp_ce frozen_h r={r} dw") > min_cos
 
 
 def _benchmark_release_shapes():

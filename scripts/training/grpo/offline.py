@@ -238,15 +238,9 @@ def main():
     map_kwargs = {"num_proc": resolve_map_num_proc(offline_grpo_config.dataset_num_proc)}
     tpl_kwargs = template_column_kwargs(args)
 
-    def _render_split(split_name: str, split_ds):
+    def _render_split(split_name: str, split_ds, spec):
         if split_ds is None:
             return None
-        num_proc = map_kwargs["num_proc"]
-        spec = (
-            resolve_offline_grpo_subprocess_spec(split_ds, tokenizer, num_workers=num_proc, **tpl_kwargs)
-            if not dataset_presharded
-            else None
-        )
         if spec is not None:
             _, template_str, special_tokens, _ = spec
             cache_extras = {
@@ -272,7 +266,33 @@ def main():
             **map_kwargs,
         )
 
-    ds_processed = {split_name: _render_split(split_name, split_ds) for split_name, split_ds in ds.items()}
+    sub_specs = (
+        {
+            split_name: (
+                resolve_offline_grpo_subprocess_spec(
+                    split_ds, tokenizer, num_workers=map_kwargs["num_proc"], **tpl_kwargs
+                )
+                if split_ds is not None
+                else None
+            )
+            for split_name, split_ds in ds.items()
+        }
+        if not dataset_presharded
+        else {}
+    )
+    if any(spec is not None for spec in sub_specs.values()):
+        ds_processed = {
+            split_name: _render_split(split_name, split_ds, sub_specs.get(split_name))
+            for split_name, split_ds in ds.items()
+        }
+    else:
+        ds_processed = coordinated_map(
+            ds,
+            partial(render_offline_grpo_batch, tokenizer=tokenizer, **tpl_kwargs),
+            desc="Applying chat templates",
+            batched=True,
+            **map_kwargs,
+        )
 
     # Only when the callback will consume it: the prep tokenizes the whole test split.
     generate_dataset = (
