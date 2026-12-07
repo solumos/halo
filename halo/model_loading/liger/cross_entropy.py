@@ -844,11 +844,7 @@ def _segmented_target_add_grad_weight(
     n_rows, n_cols = hidden.shape
     if n_rows == 0 or n_cols == 0:
         return
-    if (
-        target.dtype != torch.int32
-        and grad_weight.shape[0] < (1 << 31)
-        and -(1 << 31) <= ignore_index < (1 << 31)
-    ):
+    if target.dtype != torch.int32 and grad_weight.shape[0] < (1 << 31) and -(1 << 31) <= ignore_index < (1 << 31):
         sort_in = target.to(torch.int32)
     else:
         sort_in = target

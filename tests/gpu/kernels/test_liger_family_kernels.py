@@ -808,9 +808,7 @@ def run(ctx) -> dict:
         )
 
     log("\n--- RMSNorm ---")
-    record_check(
-        checks, "hybrid_gemma_rms_norm_zero_ulp", lambda: _check_hybrid_gemma_rms_norm_zero_ulp(ctx.device)
-    )
+    record_check(checks, "hybrid_gemma_rms_norm_zero_ulp", lambda: _check_hybrid_gemma_rms_norm_zero_ulp(ctx.device))
     for spec in NATIVE_SPECS:
         if spec.rms_norm:
             record_check(
