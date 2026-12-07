@@ -56,8 +56,8 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
 # Transient logits budget for sync-free FLCE: bounded <= 512 MiB by default (1/2/5 GiB on >=120 GiB GPUs with
-# >=3/8/20 GiB free when training lm_head; 1/2/4/8 GiB with >=3/6/12/24 GiB free when lm_head is frozen under LoRA),
-# and stepped down to 256/128 MiB under tight memory so peak-headroom runs never OOM on the final loss step.
+# >=3/8/20 GiB free and 8 GiB on >=220 GiB GPUs with >=24 GiB free when training lm_head; 1/2/4/8 GiB with
+# >=3/6/12/24 GiB free when lm_head is frozen under LoRA), stepped down to 256/128 MiB under tight memory.
 _FLCE_LOGITS_BUDGET_BYTES = 512 * 1024 * 1024
 _FLCE_LOW_VRAM_BUDGET_BYTES = 256 * 1024 * 1024
 _FLCE_TIGHT_VRAM_BUDGET_BYTES = 128 * 1024 * 1024
@@ -74,13 +74,13 @@ _FLCE_FROZEN_HEAD_XXL_MIN_FREE_BYTES = 24 * 1024 * 1024 * 1024
 _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES = 1024 * 1024 * 1024
 _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES = 2048 * 1024 * 1024
 _FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES = 5 * 1024 * 1024 * 1024
-_FLCE_TRAINED_B300_VRAM_THRESHOLD_BYTES = 200 * 1024**3
-_FLCE_TRAINED_B300_LOGITS_BUDGET_BYTES = 8 * 1024 * 1024 * 1024
-_FLCE_TRAINED_B300_MIN_FREE_BYTES = 24 * 1024 * 1024 * 1024
+_FLCE_MAX_VRAM_LOGITS_BUDGET_BYTES = 8 * 1024 * 1024 * 1024
 _FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES = 120 * 1024**3
+_FLCE_TRAINED_MAX_VRAM_THRESHOLD_BYTES = 220 * 1024**3
 _FLCE_TRAINED_LARGE_MIN_FREE_BYTES = 3 * 1024 * 1024 * 1024
 _FLCE_TRAINED_XL_MIN_FREE_BYTES = 8 * 1024 * 1024 * 1024
 _FLCE_TRAINED_XXL_MIN_FREE_BYTES = 20 * 1024 * 1024 * 1024
+_FLCE_TRAINED_MAX_MIN_FREE_BYTES = 24 * 1024 * 1024 * 1024
 _FLCE_APPLICABLE_PARAMS = frozenset(inspect.signature(_UPSTREAM_FLCE).parameters)
 _SCALE_BLOCK_SIZE = 4096
 _SCALE_COLS_PER_CTA = 16384
@@ -1749,11 +1749,8 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 up_med_budget, up_med_min = _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES, _FLCE_TRAINED_LARGE_MIN_FREE_BYTES
                 up_large_budget, up_large_min = _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES, _FLCE_TRAINED_XL_MIN_FREE_BYTES
                 up_xl_budget, up_xl_min = _FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES, _FLCE_TRAINED_XXL_MIN_FREE_BYTES
-                if total_mem >= _FLCE_TRAINED_B300_VRAM_THRESHOLD_BYTES:
-                    up_xxl_budget, up_xxl_min = (
-                        _FLCE_TRAINED_B300_LOGITS_BUDGET_BYTES,
-                        _FLCE_TRAINED_B300_MIN_FREE_BYTES,
-                    )
+                if total_mem >= _FLCE_TRAINED_MAX_VRAM_THRESHOLD_BYTES:
+                    up_xxl_budget, up_xxl_min = _FLCE_MAX_VRAM_LOGITS_BUDGET_BYTES, _FLCE_TRAINED_MAX_MIN_FREE_BYTES
                 else:
                     up_xxl_budget, up_xxl_min = 0, 0
             want_large = can_upgrade and full_logits_bytes > up_med_budget

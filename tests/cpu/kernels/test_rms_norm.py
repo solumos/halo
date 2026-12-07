@@ -6,8 +6,11 @@ from __future__ import annotations
 
 import pytest
 import torch
+import triton
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers import rms_norm as liger_rms_norm_mod
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 
 from halo.kernels.rms_norm import (
     _dual_llama_rms_norm_split_bwd_kernel,
@@ -17,6 +20,7 @@ from halo.kernels.rms_norm import (
     fused_rms_norm,
     is_narrow_rms_norm,
     supports_fused_rms_norm,
+    supports_residual_add_rms_norm,
     uses_fused_rms_norm,
 )
 from halo.model_loading.liger.fused_modules import patch_liger_rms_norm
@@ -399,6 +403,65 @@ def test_fused_rms_norm_accepts_out_dtype():
     with torch.no_grad():
         y_ng = fused_rms_norm(x.detach(), w, 1e-6, casting_mode="gemma", out_dtype=torch.bfloat16)
     assert y_ng.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("capability", [90, 100, 103])
+def test_dual_rms_bwd_hoisted_loads_has_zero_spills(capability):
+    """Mistral 4 ``dual_rms`` backward (1024/256/64) with hoisted Q/KV/ROT loads compiles at ``num_warps=4`` with 0
+    ``.local`` register spills on SM90/100/103."""
+    src = ASTSource(
+        fn=_dual_llama_rms_norm_split_bwd_kernel,
+        signature={
+            "dy_q_ptr": "*bf16",
+            "dy_kv_ptr": "*bf16",
+            "dy_rot_ptr": "*bf16",
+            "x_ptr": "*bf16",
+            "wq_ptr": "*fp32",
+            "wkv_ptr": "*fp32",
+            "rstd_q_ptr": "*fp32",
+            "rstd_kv_ptr": "*fp32",
+            "dx_ptr": "*bf16",
+            "dw_part_ptr": "*fp32",
+            "n_rows": "i32",
+            "dy_q_row_stride": "i32",
+            "dy_kv_row_stride": "i32",
+            "dy_rot_row_stride": "i32",
+            "x_row_stride": "i32",
+            "d_q": "i32",
+            "d_kv": "i32",
+            "d_rot": "i32",
+            "rows_per_cta": "i32",
+        },
+        constexprs={
+            "BLOCK_Q": 1024,
+            "BLOCK_KV": 256,
+            "BLOCK_ROT": 64,
+            "EVEN_Q": True,
+            "EVEN_KV": True,
+            "EVEN_ROT": True,
+            "HAS_DQ": True,
+            "HAS_DKV": True,
+            "HAS_DROT": True,
+            "COMPUTE_DX": True,
+            "COMPUTE_DW_Q": True,
+            "COMPUTE_DW_KV": True,
+        },
+    )
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 4})
+    ptx = compiled.asm["ptx"]
+    assert ".local" not in ptx, f"SM{capability} hoisted dual_rms bwd spilled to .local"
+
+
+def test_supports_residual_add_rms_norm_gemma_threshold(monkeypatch):
+    """Same-dtype Gemma residual+RMSNorm engages at >= 20 MiB (T=4096 @ H=2880) and skips T<=2048."""
+    monkeypatch.setattr("halo.kernels.rms_norm.supports_fused_rms_norm", lambda x, w: True)
+    w_bf16 = torch.empty(2880, dtype=torch.bfloat16, device="meta")
+    w_fp32 = torch.empty(2880, dtype=torch.float32, device="meta")
+    x_2k = torch.empty(1, 2048, 2880, dtype=torch.bfloat16, device="meta")
+    x_4k = torch.empty(1, 4096, 2880, dtype=torch.bfloat16, device="meta")
+    assert not supports_residual_add_rms_norm(x_2k, w_bf16, casting_mode="gemma")
+    assert supports_residual_add_rms_norm(x_4k, w_bf16, casting_mode="gemma")
+    assert supports_residual_add_rms_norm(x_2k, w_fp32, casting_mode="gemma")
 
 
 if __name__ == "__main__":

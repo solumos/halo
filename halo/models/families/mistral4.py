@@ -476,6 +476,14 @@ def patch_mistral4_attention() -> None:
     patch_layer_forward(attn_cls, _build_forward(attn_cls.forward))
 
 
+def _is_bf16_config(config) -> bool:
+    """True when ``config`` declares bf16 as its model dtype (e.g. ``fp32_non_ep_params`` under FSDP2 bf16)."""
+    return getattr(config, "dtype", None) in (torch.bfloat16, "bfloat16") or getattr(config, "torch_dtype", None) in (
+        torch.bfloat16,
+        "bfloat16",
+    )
+
+
 def _mla_layouts(model: nn.Module) -> set[tuple]:
     layouts = set()
     for module in model.modules():
@@ -485,8 +493,12 @@ def _mla_layouts(model: nn.Module) -> set[tuple]:
         if not weight.is_cuda:
             continue
         num_local_heads = module.kv_b_proj.out_features // (module.qk_nope_head_dim + module.v_head_dim)
-        # fp32_non_ep_params holds fp32 masters while FSDP2/autocast computes attention in bf16; warm both dtypes.
-        dtypes = (torch.bfloat16, torch.float32) if weight.dtype == torch.float32 else (weight.dtype,)
+        # fp32_non_ep_params holds fp32 masters while FSDP2/autocast computes attention in bf16; skip pure-fp32 warmup
+        # when the model config declares bf16 so startup avoids ~16 unused Triton compilations.
+        if weight.dtype == torch.float32:
+            dtypes = (torch.bfloat16,) if _is_bf16_config(module.config) else (torch.bfloat16, torch.float32)
+        else:
+            dtypes = (weight.dtype,)
         for compute_dtype in dtypes:
             layouts.add(
                 (
@@ -964,26 +976,41 @@ def patch_mistral4_model() -> None:
 def _rms_norm_layouts(model: nn.Module) -> set[tuple]:
     layouts = set()
     fused_norms = set()
+    dual_norms = set()
+    bf16_cfg = _is_bf16_config(getattr(model, "config", None)) or _is_bf16_config(
+        getattr(getattr(model, "config", None), "text_config", None)
+    )
+    mla_fused = uses_mistral4_mla_kernels()
     for module in model.modules():
         if isinstance(module, mistral4_modeling.Mistral4DecoderLayer):
             fused_norms.add(module.post_attention_layernorm)
             fused_norms.add(module.input_layernorm)
         elif isinstance(module, mistral4_modeling.Mistral4Model):
             fused_norms.add(module.norm)
+        elif mla_fused and isinstance(module, mistral4_modeling.Mistral4Attention) and module.q_lora_rank is not None:
+            dual_norms.add(module.q_a_layernorm)
+            dual_norms.add(module.kv_a_layernorm)
     for module in model.modules():
-        if not isinstance(module, mistral4_modeling.Mistral4RMSNorm):
+        if not isinstance(module, mistral4_modeling.Mistral4RMSNorm) or module in dual_norms:
             continue
         weight = getattr(module, "weight", None)
         if weight is None or not weight.is_cuda:
             continue
         hidden = weight.shape[0]
         fused = module in fused_norms
-        # fp32_non_ep_params holds fp32 masters while FSDP2 mixed precision casts forward weights to bf16; warm both.
-        pairs = (
-            ((torch.bfloat16, torch.bfloat16), (torch.bfloat16, torch.float32), (torch.float32, torch.float32))
-            if weight.dtype == torch.float32
-            else ((weight.dtype, weight.dtype),)
-        )
+        # fp32_non_ep_params holds fp32 masters while FSDP2 mixed precision casts forward weights to bf16; warm
+        # (bf16, bf16) + (bf16, fp32), and pure (fp32, fp32) only when the config is not bf16.
+        if weight.dtype == torch.float32:
+            if bf16_cfg:
+                pairs = ((torch.bfloat16, torch.bfloat16), (torch.bfloat16, torch.float32))
+            else:
+                pairs = (
+                    (torch.bfloat16, torch.bfloat16),
+                    (torch.bfloat16, torch.float32),
+                    (torch.float32, torch.float32),
+                )
+        else:
+            pairs = ((weight.dtype, weight.dtype),)
         for act_dtype, weight_dtype in pairs:
             layouts.add((weight.device, act_dtype, weight_dtype, hidden, fused))
     return layouts
@@ -1000,9 +1027,13 @@ def _dual_qkv_a_norm_layouts(model: nn.Module) -> set[tuple]:
             continue
         if w_q.dtype == torch.float32 or w_kv.dtype == torch.float32:
             triples = (
-                (torch.bfloat16, torch.bfloat16, torch.bfloat16),
-                (torch.bfloat16, torch.float32, torch.float32),
-                (torch.float32, torch.float32, torch.float32),
+                ((torch.bfloat16, torch.bfloat16, torch.bfloat16), (torch.bfloat16, torch.float32, torch.float32))
+                if _is_bf16_config(module.config)
+                else (
+                    (torch.bfloat16, torch.bfloat16, torch.bfloat16),
+                    (torch.bfloat16, torch.float32, torch.float32),
+                    (torch.float32, torch.float32, torch.float32),
+                )
             )
         else:
             triples = ((w_q.dtype, w_q.dtype, w_kv.dtype),)

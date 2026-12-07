@@ -39,6 +39,9 @@ from tests.common.models import (
 from tests.common.numerics import cos_sim, max_abs_rel_err, max_or_nan
 from tests.common.rank_log import log
 
+# Required before any cuBLAS call when _check_flce_single_pass_trained_head enables deterministic algorithms.
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+
 SEED = 42
 BATCH, SEQ, HIDDEN, INTERMEDIATE, HEAD_DIM = 2, 64, 256, 512, 128
 NORM_EPS = 1e-5
@@ -562,7 +565,8 @@ def _check_flce_single_pass_trained_head(device) -> None:
     (``loss_divisor`` / ``WORLD_SIZE > 1`` / non-unit & zero ``grad_output`` / ``logit_scale``), CUDA autocast with
     fp32 master weights, ``int32`` targets, weight-only grad, bf16 non-swamping fallback, and deterministic mode."""
     torch.manual_seed(SEED + 17)
-    n_rows, hidden, vocab = 640, 256, 32768
+    # 1024 * 32768 = 33.55M >= _COMPACT_MIN_LOGITS (32M) so compaction genuinely runs on every compacted case.
+    n_rows, hidden, vocab = 1024, 256, 32768
     x0 = torch.randn(n_rows, hidden, device=device, dtype=torch.bfloat16)
     w0 = torch.randn(vocab, hidden, device=device, dtype=torch.bfloat16) * 0.02
     # Zipfian hot-token targets (~20% token 0) + ~33% ignored rows to stress both index_add_ and compaction.
@@ -696,12 +700,14 @@ def _check_flce_single_pass_trained_head(device) -> None:
     finally:
         torch.cuda.set_sync_debug_mode(prev_debug)
     assert torch.isfinite(wn.grad).all(), "NaN on ignored hidden row polluted grad_weight"
-    assert torch.isfinite(xn.grad[1:]).all(), "NaN on ignored hidden row polluted active grad_input"
+    assert torch.isfinite(xn.grad).all(), "NaN on ignored hidden row polluted grad_input"
+    torch.testing.assert_close(xn.grad, xz.grad, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(wn.grad, wz.grad, rtol=1e-2, atol=1e-2)
     # FP32 inputs (high-precision check).
     _run_compare(x0.float(), w0.float(), y0, accum_dtype=None, rtol=1e-4, atol=1e-4)
     # Deterministic mode must fall back cleanly to 2-pass without index_add_ RuntimeError.
     prev_det = torch.are_deterministic_algorithms_enabled()
+    prev_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
     try:
         torch.use_deterministic_algorithms(True)
         x_det = x0[:64].clone().requires_grad_(True)
@@ -712,7 +718,7 @@ def _check_flce_single_pass_trained_head(device) -> None:
         loss_det.backward()
         assert torch.isfinite(x_det.grad).all() and torch.isfinite(w_det.grad).all()
     finally:
-        torch.use_deterministic_algorithms(prev_det)
+        torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn_only)
     # Verify H=2816 (11*256) uses 4-warp 1024-wide row-scale tile rather than 1-warp 256.
     assert ce_mod._resolve_row_scale_tile(2816) == (ce_mod._SCALE_COLS_PER_CTA, 1024, 4, False)
     log("  flce_single_pass_trained_head (hot-token, valid_vocab, autocast, pre-scale, NaN-ignored, det): PASS")
