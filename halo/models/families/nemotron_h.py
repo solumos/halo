@@ -145,11 +145,12 @@ class _SkipFwdLinear(torch.autograd.Function):
             dx = torch.empty_like(x) if ctx.needs_input_grad[0] else None
             dw = torch.zeros_like(weight) if ctx.needs_input_grad[1] else None
             return dx, dw
-        g2d = grad_output.reshape(-1, out_features)
-        if g2d.dtype != weight.dtype:
-            g2d = g2d.to(weight.dtype)
-        dx = torch.mm(g2d, weight).view_as(x) if ctx.needs_input_grad[0] else None
-        dw = torch.mm(g2d.t(), x.reshape(-1, in_features)) if ctx.needs_input_grad[1] else None
+        with torch.amp.autocast(weight.device.type, enabled=False):
+            g2d = grad_output.reshape(-1, out_features)
+            if g2d.dtype != weight.dtype:
+                g2d = g2d.to(weight.dtype)
+            dx = torch.mm(g2d, weight).view_as(x) if ctx.needs_input_grad[0] else None
+            dw = torch.mm(g2d.t(), x.reshape(-1, in_features)) if ctx.needs_input_grad[1] else None
         return dx, dw
 
 
@@ -180,6 +181,7 @@ def _call_maybe_skip_linear(proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
         getattr(_skip_terminal_tls, "target_id", 0) == id(proj)
         and type(proj) is nn.Linear
         and proj.bias is None
+        and type(x) is torch.Tensor
         and x.dtype == proj.weight.dtype
         and type(proj.weight.data) is torch.Tensor
         and not (torch.is_autocast_enabled(x.device.type) and x.dtype != torch.get_autocast_dtype(x.device.type))
@@ -1444,6 +1446,8 @@ def _patch_block_and_model() -> None:
                 return residual, hidden_states
             if (
                 skip_terminal
+                and type(residual) is torch.Tensor
+                and type(hidden_states) is torch.Tensor
                 and residual.shape == hidden_states.shape
                 and residual.dtype == hidden_states.dtype
                 and residual.device == hidden_states.device

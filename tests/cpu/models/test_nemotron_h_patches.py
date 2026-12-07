@@ -1138,6 +1138,27 @@ def test_recompute_skip_terminal_linear_and_add_match_exact_grads_and_guard_unsa
     finally:
         handle.remove()
 
+    # Unscoped block calls (no active RecomputeScope) and subclassed nn.Linear must refuse skipping.
+    skipped_linear_ids.clear()
+    skipped_adds = 0
+    x_standalone = torch.randn(1, 12, cfg.hidden_size, requires_grad=True)
+    ref.model.layers[1](x_standalone).sum().backward()
+    assert skipped_linear_ids == [] and skipped_adds == 0
+
+    class _SubLinear(torch.nn.Linear):
+        pass
+
+    orig_down = mlp_block.mixer.down_proj
+    sub_down = _SubLinear(orig_down.in_features, orig_down.out_features, bias=False)
+    sub_down.weight.data.copy_(orig_down.weight.data)
+    mlp_block.mixer.down_proj = sub_down
+    try:
+        skipped_linear_ids.clear()
+        gc_model.model(input_ids=ids, use_cache=False).last_hidden_state.sum().backward()
+        assert id(sub_down.weight) not in skipped_linear_ids
+    finally:
+        mlp_block.mixer.down_proj = orig_down
+
 
 def test_fused_nope_qkv_linear_uses_contiguous_weight_alias_in_grad_mode(patched):
     """``_FusedNoPEQKVLinear`` uses the zero-copy contiguous QKV alias in forward and produces exact gradients."""
@@ -1162,6 +1183,7 @@ def test_fused_nope_qkv_linear_uses_contiguous_weight_alias_in_grad_mode(patched
     k_r = torch.nn.functional.linear(x_ref, w_k)
     v_r = torch.nn.functional.linear(x_ref, w_v)
     q_f, k_f, v_f = nemotron_h._FusedNoPEQKVLinear.apply(x_fused, w_q_v, w_k_v, w_v_v)
+    assert q_f.untyped_storage().data_ptr() == k_f.untyped_storage().data_ptr() == v_f.untyped_storage().data_ptr()
     assert torch.allclose(q_f, q_r, atol=1e-6)
     assert torch.allclose(k_f, k_r, atol=1e-6)
     assert torch.allclose(v_f, v_r, atol=1e-6)

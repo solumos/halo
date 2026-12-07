@@ -2909,7 +2909,11 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                         shift_labels = shift_labels.contiguous()
                     vocab_est = int(self.lm_head.weight.shape[0]) if hasattr(self, "lm_head") else 0
                     n_label_rows = shift_labels.numel()
-                    if n_label_rows >= _COMPACT_MIN_ROWS and n_label_rows * vocab_est >= _COMPACT_MIN_LOGITS:
+                    if (
+                        not loss_only.get("use_token_scaling")
+                        and n_label_rows >= _COMPACT_MIN_ROWS
+                        and n_label_rows * vocab_est >= _COMPACT_MIN_LOGITS
+                    ):
                         loss_only["_precomputed_active"] = _launch_async_label_compaction(shift_labels, ignore_idx)
                 else:
                     if shift_labels is None:
