@@ -328,16 +328,11 @@ def test_resolve_direct_flash_accepts_inert_and_single_doc_varlen_kwargs(monkeyp
         is None
     )
     assert (
-        mistral4_family._resolve_direct_flash(
-            mod, None, pos, 1, 16, torch.bfloat16, {"output_attentions": True}
-        )
+        mistral4_family._resolve_direct_flash(mod, None, pos, 1, 16, torch.bfloat16, {"output_attentions": True})
         is None
     )
     assert (
-        mistral4_family._resolve_direct_flash(
-            mod, None, pos, 1, 16, torch.bfloat16, {"sliding_window": 128}
-        )
-        is None
+        mistral4_family._resolve_direct_flash(mod, None, pos, 1, 16, torch.bfloat16, {"sliding_window": 128}) is None
     )
 
 
