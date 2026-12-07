@@ -60,7 +60,9 @@ _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES = 2048 * 1024 * 1024
 _FLCE_XL_VRAM_MIN_FREE_BYTES = 6 * 1024 * 1024 * 1024
 _FLCE_XL_VRAM_THRESHOLD_BYTES = 220 * 1024**3
 _FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES = 4096 * 1024 * 1024
-_FLCE_XXL_VRAM_MIN_FREE_BYTES = 20 * 1024 * 1024 * 1024
+_FLCE_XXL_VRAM_MIN_FREE_BYTES = 16 * 1024 * 1024 * 1024
+_FLCE_MAX_VRAM_LOGITS_BUDGET_BYTES = 7 * 1024 * 1024 * 1024
+_FLCE_MAX_VRAM_MIN_FREE_BYTES = 24 * 1024 * 1024 * 1024
 _FLCE_COMPACT_MIN_ROWS = 256
 _FLCE_COMPACT_MAX_ACTIVE_RATIO = 0.90
 _FLCE_WORK_ROWS_ALIGN = 16
@@ -118,7 +120,7 @@ def _device_sm_count(device_index: int) -> int:
 def _flce_logits_budget_bytes(device_index: int, *, weight_requires_grad: bool = True) -> int:
     total_mem = _device_total_memory(device_index)
     if total_mem >= _FLCE_XL_VRAM_THRESHOLD_BYTES:
-        top_budget, top_min_free = _FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES, _FLCE_XXL_VRAM_MIN_FREE_BYTES
+        top_budget, top_min_free = _FLCE_MAX_VRAM_LOGITS_BUDGET_BYTES, _FLCE_MAX_VRAM_MIN_FREE_BYTES
     elif not weight_requires_grad:
         top_budget, top_min_free = _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES, _FLCE_XL_VRAM_MIN_FREE_BYTES
     elif total_mem >= _FLCE_LARGE_VRAM_THRESHOLD_BYTES:
@@ -145,6 +147,8 @@ def _flce_logits_budget_bytes(device_index: int, *, weight_requires_grad: bool =
         return _FLCE_LOW_VRAM_BUDGET_BYTES
     if avail_mem >= top_min_free:
         return top_budget
+    if total_mem >= _FLCE_XL_VRAM_THRESHOLD_BYTES and avail_mem >= _FLCE_XXL_VRAM_MIN_FREE_BYTES:
+        return _FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES
     if (not weight_requires_grad or total_mem >= _FLCE_XL_VRAM_THRESHOLD_BYTES) and (
         avail_mem >= _FLCE_XL_VRAM_MIN_FREE_BYTES
     ):

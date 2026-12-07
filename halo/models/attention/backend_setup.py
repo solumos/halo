@@ -551,7 +551,9 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
             with torch.no_grad():
                 call(q, k, v)
             q, k, v = (t.requires_grad_() for t in (q, k, v))
-            for choice in pack_choices:
+            # MHA (heads == kv_heads) never packs GQA in FA4 backward, so skip the redundant pack_gqa="1" pass.
+            choices = ("0",) if q_shape[-2] == kv_shape[-2] and len(pack_choices) > 1 else pack_choices
+            for choice in choices:
                 with env_pinned(FA4_BWD_PACK_GQA_ENV, choice):
                     out = call(q, k, v)
                     (out[0] if isinstance(out, tuple) else out).sum().backward()

@@ -289,5 +289,41 @@ def test_backend_setup_all_mask_semantics_and_complex_guard():
         assert not hasattr(bad, backend_setup._ASYNC_FLASH_MASK_ATTR)
 
 
+def test_warmup_layouts_skip_pure_fp32_and_dual_norms_on_bf16_config(monkeypatch):
+    """Under a bf16 config with fp32 master weights, warmup layouts omit pure-fp32 kernels and skip standalone
+    ``q_a_layernorm``/``kv_a_layernorm`` norms handled by ``fused_dual_llama_rms_norm_split``."""
+    cfg_bf16 = _tiny_config(num_hidden_layers=1)
+    cfg_bf16.dtype = torch.bfloat16
+    model_bf16 = m4.Mistral4Model(cfg_bf16).float()
+
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
+    monkeypatch.setenv("HALO_MISTRAL4_MLA_KERNELS", "1")
+
+    mla_bf16 = mistral4_family._mla_layouts(model_bf16)
+    assert {layout[1] for layout in mla_bf16} == {torch.bfloat16}
+
+    rms_bf16 = mistral4_family._rms_norm_layouts(model_bf16)
+    assert {layout[3] for layout in rms_bf16} == {cfg_bf16.hidden_size}
+    assert {(layout[1], layout[2]) for layout in rms_bf16} == {
+        (torch.bfloat16, torch.bfloat16),
+        (torch.bfloat16, torch.float32),
+    }
+
+    dual_bf16 = mistral4_family._dual_qkv_a_norm_layouts(model_bf16)
+    assert {(layout[1], layout[2], layout[3]) for layout in dual_bf16} == {
+        (torch.bfloat16, torch.bfloat16, torch.bfloat16),
+        (torch.bfloat16, torch.float32, torch.float32),
+    }
+
+    # Pure-fp32 config retains fp32 warmup layouts.
+    cfg_fp32 = _tiny_config(num_hidden_layers=1)
+    cfg_fp32.dtype = torch.float32
+    model_fp32 = m4.Mistral4Model(cfg_fp32).float()
+    assert {layout[1] for layout in mistral4_family._mla_layouts(model_fp32)} == {torch.bfloat16, torch.float32}
+    assert (torch.float32, torch.float32) in {
+        (layout[1], layout[2]) for layout in mistral4_family._rms_norm_layouts(model_fp32)
+    }
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

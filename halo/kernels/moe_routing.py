@@ -30,9 +30,9 @@ def _moe_routing_fwd_kernel(
     topk_idx_ptr,
     raw_scores_ptr,
     topk_weights_ptr,
-    num_experts,
     norm_eps,
     routed_scaling_factor,
+    NUM_EXPERTS: tl.constexpr,
     TOP_K: tl.constexpr,
     K_PAD: tl.constexpr,
     E_PAD: tl.constexpr,
@@ -43,12 +43,12 @@ def _moe_routing_fwd_kernel(
     SAVE_FOR_BWD: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    row_stride = E_PAD if EVEN_E else num_experts
+    row_stride: tl.constexpr = E_PAD if EVEN_E else NUM_EXPERTS
     cols = tl.arange(0, E_PAD)
     if EVEN_E:
         logits = tl.load(logits_ptr + row * row_stride + cols, eviction_policy="evict_first").to(tl.float32)
     else:
-        col_mask = cols < num_experts
+        col_mask = cols < NUM_EXPERTS
         logits = tl.load(
             logits_ptr + row * row_stride + cols,
             mask=col_mask,
@@ -110,9 +110,9 @@ def _moe_routing_bwd_kernel(
     raw_scores_ptr,
     logits_ptr,
     grad_logits_ptr,
-    num_experts,
     norm_eps,
     routed_scaling_factor,
+    NUM_EXPERTS: tl.constexpr,
     TOP_K: tl.constexpr,
     E_PAD: tl.constexpr,
     EVEN_E: tl.constexpr,
@@ -121,10 +121,10 @@ def _moe_routing_bwd_kernel(
     HAS_LOGITS: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    row_stride = E_PAD if EVEN_E else num_experts
+    row_stride: tl.constexpr = E_PAD if EVEN_E else NUM_EXPERTS
     cols = tl.arange(0, E_PAD)
     if not EVEN_E:
-        col_mask = cols < num_experts
+        col_mask = cols < NUM_EXPERTS
 
     base_k = row * TOP_K
     sum_r = 0.0
@@ -240,7 +240,6 @@ def _launch_moe_routing_fwd(
             topk_idx,
             raw_buf,
             topk_weights,
-            num_experts,
             float(norm_eps),
             float(routed_scaling_factor),
         )
@@ -257,6 +256,7 @@ def _launch_moe_routing_fwd(
                 align_or,
                 runtime_args,
                 {
+                    "NUM_EXPERTS": num_experts,
                     "TOP_K": top_k,
                     "K_PAD": k_pad,
                     "E_PAD": e_pad,
@@ -349,7 +349,6 @@ class _FusedMoERouting(torch.autograd.Function):
                 raw_scores,
                 logits_buf,
                 grad_logits,
-                num_experts,
                 ctx.norm_eps,
                 ctx.routed_scaling_factor,
             )
@@ -365,6 +364,7 @@ class _FusedMoERouting(torch.autograd.Function):
                     align_or,
                     runtime_args,
                     {
+                        "NUM_EXPERTS": num_experts,
                         "TOP_K": ctx.top_k,
                         "E_PAD": e_pad,
                         "EVEN_E": num_experts == e_pad,

@@ -38,6 +38,16 @@ _STAGE_THREADS = 4
 _PARALLEL_STAGE_MIN_BYTES = 8 * 2**20
 _SUBSLOT_ALIGN_BYTES = 64
 _READAHEAD_SHARDS = 2
+_READAHEAD_COALESCE_GAP_BYTES = 256 * 2**10
+
+
+def _stage_worker_count() -> int:
+    try:
+        local_world = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
+    except ValueError:
+        local_world = 1
+    cpus = os.cpu_count() or _STAGE_THREADS
+    return max(1, min(_STAGE_THREADS, cpus // local_world))
 
 
 def _copy_byte_slice(dst: torch.Tensor, src: torch.Tensor, start: int, end: int) -> None:
@@ -57,7 +67,8 @@ class _PinnedH2DTransfer:
         self._used = [False] * _PINNED_SLOTS
         self._cursor = 0
         self._slot_offset = 0
-        self._pool = ThreadPoolExecutor(max_workers=_STAGE_THREADS)
+        self._workers = _stage_worker_count()
+        self._pool = ThreadPoolExecutor(max_workers=self._workers)
 
     def _advance_slot(self, stream: torch.cuda.Stream) -> None:
         if self._slot_offset > 0:
@@ -71,10 +82,10 @@ class _PinnedH2DTransfer:
 
     def _stage_into(self, staged: torch.Tensor, src_chunk: torch.Tensor) -> None:
         size = src_chunk.numel()
-        if size < _PARALLEL_STAGE_MIN_BYTES or _STAGE_THREADS <= 1:
+        if size < _PARALLEL_STAGE_MIN_BYTES or self._workers <= 1:
             staged.copy_(src_chunk)
             return
-        stripe = (size + _STAGE_THREADS - 1) // _STAGE_THREADS
+        stripe = (size + self._workers - 1) // self._workers
         futures = [
             self._pool.submit(_copy_byte_slice, staged, src_chunk, start, min(start + stripe, size))
             for start in range(0, size, stripe)
@@ -125,22 +136,73 @@ class _PinnedH2DTransfer:
             self._used.clear()
 
 
-def _shard_key_offsets(shard_path: str) -> dict[str, int]:
-    """Read only the JSON header of a safetensors shard to map tensor keys to their starting file byte offset."""
+def _shard_key_spans(shard_path: str) -> tuple[int, dict[str, tuple[int, int]]]:
+    """Read only the JSON header of a safetensors shard, returning ``(data_start, {key: (start, end)})``."""
     try:
         with open(shard_path, "rb") as fh:
             raw_len = fh.read(8)
             if len(raw_len) != 8:
-                return {}
+                return 0, {}
             header_len = struct.unpack("<Q", raw_len)[0]
             header = json.loads(fh.read(header_len))
     except (OSError, ValueError, struct.error):
-        return {}
-    return {
-        key: int(meta["data_offsets"][0])
+        return 0, {}
+    data_start = 8 + header_len
+    spans = {
+        key: (int(meta["data_offsets"][0]), int(meta["data_offsets"][1]))
         for key, meta in header.items()
-        if isinstance(meta, dict) and "data_offsets" in meta and meta["data_offsets"]
+        if isinstance(meta, dict) and "data_offsets" in meta and len(meta["data_offsets"]) == 2
     }
+    return data_start, spans
+
+
+def _shard_readahead_ranges(
+    data_start: int,
+    spans: dict[str, tuple[int, int]],
+    plans: Iterable[WeightPlan],
+) -> list[tuple[int, int]] | None:
+    """File byte ``(offset, length)`` slices this rank will read from a shard, coalesced across small gaps.
+    Returns ``None`` when header spans are unavailable so callers fall back to whole-shard readahead."""
+    if not spans:
+        return None
+    intervals: list[tuple[int, int]] = []
+    for plan in plans:
+        for disk_key in plan.disk_keys:
+            span = spans.get(disk_key)
+            if span is None:
+                continue
+            start, end = span
+            total_bytes = end - start
+            if total_bytes <= 0:
+                continue
+            if (
+                plan.action == WeightAction.EXPERT_SHARD
+                and plan.shard_dim == 0
+                and plan.shard_total > 0
+                and total_bytes % plan.shard_total == 0
+            ):
+                per_expert = total_bytes // plan.shard_total
+                raw_start = data_start + start + plan.shard_start * per_expert
+                raw_end = data_start + start + plan.shard_end * per_expert
+            else:
+                raw_start = data_start + start
+                raw_end = data_start + end
+            if raw_end > raw_start:
+                intervals.append((raw_start, raw_end))
+    if not intervals:
+        return None
+    intervals.sort()
+    merged: list[tuple[int, int]] = []
+    cur_start, cur_end = intervals[0]
+    for nxt_start, nxt_end in intervals[1:]:
+        if nxt_start <= cur_end + _READAHEAD_COALESCE_GAP_BYTES:
+            if nxt_end > cur_end:
+                cur_end = nxt_end
+        else:
+            merged.append((cur_start, cur_end - cur_start))
+            cur_start, cur_end = nxt_start, nxt_end
+    merged.append((cur_start, cur_end - cur_start))
+    return merged
 
 
 def _rotated_shard_order(shard_files: list[str]) -> list[str]:
@@ -309,17 +371,27 @@ class SafetensorsWeightLoader:
             is_param_by_key = {
                 plan.model_key: isinstance(_target_tensor(model, plan.model_key), nn.Parameter) for plan in live
             }
+            shard_spans: dict[str, dict[str, tuple[int, int]]] = {}
+
+            def _advise_shard(name: str) -> None:
+                path = os.path.join(self._model_path, name)
+                data_start, spans = _shard_key_spans(path)
+                shard_spans[name] = spans
+                advise_willneed(path, ranges=_shard_readahead_ranges(data_start, spans, by_shard[name]))
+
             for ahead in shard_order[:_READAHEAD_SHARDS]:
-                advise_willneed(os.path.join(self._model_path, ahead))
+                _advise_shard(ahead)
             expert_sharded = 0
             for shard_idx, shard_file in enumerate(shard_order):
                 if shard_idx + _READAHEAD_SHARDS < len(shard_order):
-                    advise_willneed(os.path.join(self._model_path, shard_order[shard_idx + _READAHEAD_SHARDS]))
+                    _advise_shard(shard_order[shard_idx + _READAHEAD_SHARDS])
                 shard_plans = by_shard[shard_file]
+                spans = shard_spans.pop(shard_file, None)
                 if len(shard_plans) > 1:
-                    offsets = _shard_key_offsets(os.path.join(self._model_path, shard_file))
-                    if offsets:
-                        shard_plans = sorted(shard_plans, key=lambda p: offsets.get(p.disk_key, 0))
+                    if spans is None:
+                        _, spans = _shard_key_spans(os.path.join(self._model_path, shard_file))
+                    if spans:
+                        shard_plans = sorted(shard_plans, key=lambda p: spans.get(p.disk_key, (0, 0))[0])
                 for plan in shard_plans:
                     # Ops act on non-shard dims (asserted at planning), so the ranged reads stay valid.
                     tensor = materialize_weight_plan(plan, self._read)

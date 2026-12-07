@@ -460,6 +460,9 @@ def _dual_llama_rms_norm_split_bwd_kernel(
     for row in range(start_row, end_row):
         x_off = row * x_row_stride
         dx_off = row * dx_row_stride
+        kv_off = x_off + d_q
+        dx_kv_off = dx_off + d_q
+        # Issue Q, KV, and ROT global loads before the Q reduction barrier so HBM latency overlaps across slices.
         if HAS_DQ and (COMPUTE_DX or COMPUTE_DW_Q):
             if EVEN_Q:
                 xq_raw = tl.load(x_ptr + x_off + cols_q, eviction_policy="evict_first")
@@ -470,6 +473,33 @@ def _dual_llama_rms_norm_split_bwd_kernel(
                     dy_q_ptr + row * dy_q_row_stride + cols_q, mask=mask_q, other=0.0, eviction_policy="evict_first"
                 )
             rstd_q = tl.load(rstd_q_ptr + row)
+        if HAS_DKV and (COMPUTE_DX or COMPUTE_DW_KV):
+            if EVEN_KV:
+                xkv_raw = tl.load(x_ptr + kv_off + cols_kv, eviction_policy="evict_first")
+                dykv_raw = tl.load(dy_kv_ptr + row * dy_kv_row_stride + cols_kv, eviction_policy="evict_first")
+            else:
+                xkv_raw = tl.load(x_ptr + kv_off + cols_kv, mask=mask_kv, other=0.0, eviction_policy="evict_first")
+                dykv_raw = tl.load(
+                    dy_kv_ptr + row * dy_kv_row_stride + cols_kv,
+                    mask=mask_kv,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+            rstd_kv = tl.load(rstd_kv_ptr + row)
+        if COMPUTE_DX and HAS_DROT:
+            if EVEN_ROT:
+                drot = tl.load(dy_rot_ptr + row * dy_rot_row_stride + cols_rot, eviction_policy="evict_first").to(
+                    dx_dtype
+                )
+            else:
+                drot = tl.load(
+                    dy_rot_ptr + row * dy_rot_row_stride + cols_rot,
+                    mask=mask_rot,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(dx_dtype)
+
+        if HAS_DQ and (COMPUTE_DX or COMPUTE_DW_Q):
             xq = xq_raw.to(tl.float32)
             dyq = dyq_raw.to(tl.float32)
             if COMPUTE_DW_Q:
@@ -489,21 +519,7 @@ def _dual_llama_rms_norm_split_bwd_kernel(
             else:
                 tl.store(dx_ptr + dx_off + cols_q, zero_q, mask=mask_q)
 
-        kv_off = x_off + d_q
-        dx_kv_off = dx_off + d_q
         if HAS_DKV and (COMPUTE_DX or COMPUTE_DW_KV):
-            if EVEN_KV:
-                xkv_raw = tl.load(x_ptr + kv_off + cols_kv, eviction_policy="evict_first")
-                dykv_raw = tl.load(dy_kv_ptr + row * dy_kv_row_stride + cols_kv, eviction_policy="evict_first")
-            else:
-                xkv_raw = tl.load(x_ptr + kv_off + cols_kv, mask=mask_kv, other=0.0, eviction_policy="evict_first")
-                dykv_raw = tl.load(
-                    dy_kv_ptr + row * dy_kv_row_stride + cols_kv,
-                    mask=mask_kv,
-                    other=0.0,
-                    eviction_policy="evict_first",
-                )
-            rstd_kv = tl.load(rstd_kv_ptr + row)
             xkv = xkv_raw.to(tl.float32)
             dykv = dykv_raw.to(tl.float32)
             if COMPUTE_DW_KV:
@@ -527,17 +543,8 @@ def _dual_llama_rms_norm_split_bwd_kernel(
             dx_rot_off = dx_kv_off + d_kv
             if HAS_DROT:
                 if EVEN_ROT:
-                    drot = tl.load(dy_rot_ptr + row * dy_rot_row_stride + cols_rot, eviction_policy="evict_first").to(
-                        dx_dtype
-                    )
                     tl.store(dx_ptr + dx_rot_off + cols_rot, drot)
                 else:
-                    drot = tl.load(
-                        dy_rot_ptr + row * dy_rot_row_stride + cols_rot,
-                        mask=mask_rot,
-                        other=0.0,
-                        eviction_policy="evict_first",
-                    ).to(dx_dtype)
                     tl.store(dx_ptr + dx_rot_off + cols_rot, drot, mask=mask_rot)
             else:
                 zero_rot = tl.zeros([BLOCK_ROT], dtype=tl.float32).to(dx_dtype)

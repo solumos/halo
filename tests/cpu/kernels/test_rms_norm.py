@@ -395,5 +395,52 @@ def test_dual_rms_fwd_one_warp_has_zero_spills_and_zero_barriers(capability):
     assert "bar.sync" not in ptx, f"SM{capability} 1-warp dual_rms fwd emitted bar.sync"
 
 
+@pytest.mark.parametrize("capability", [90, 100, 103])
+def test_dual_rms_bwd_hoisted_loads_has_zero_spills(capability):
+    """Mistral 4 ``dual_rms`` backward (1024/256/64) with hoisted Q/KV/ROT loads compiles at ``num_warps=4`` with 0
+    ``.local`` register spills on SM90/100/103."""
+    src = ASTSource(
+        fn=_dual_llama_rms_norm_split_bwd_kernel,
+        signature={
+            "dy_q_ptr": "*bf16",
+            "dy_kv_ptr": "*bf16",
+            "dy_rot_ptr": "*bf16",
+            "x_ptr": "*bf16",
+            "wq_ptr": "*fp32",
+            "wkv_ptr": "*fp32",
+            "rstd_q_ptr": "*fp32",
+            "rstd_kv_ptr": "*fp32",
+            "dx_ptr": "*bf16",
+            "dw_part_ptr": "*fp32",
+            "n_rows": "i32",
+            "dy_q_row_stride": "i32",
+            "dy_kv_row_stride": "i32",
+            "dy_rot_row_stride": "i32",
+            "x_row_stride": "i32",
+            "d_q": "i32",
+            "d_kv": "i32",
+            "d_rot": "i32",
+            "rows_per_cta": "i32",
+        },
+        constexprs={
+            "BLOCK_Q": 1024,
+            "BLOCK_KV": 256,
+            "BLOCK_ROT": 64,
+            "EVEN_Q": True,
+            "EVEN_KV": True,
+            "EVEN_ROT": True,
+            "HAS_DQ": True,
+            "HAS_DKV": True,
+            "HAS_DROT": True,
+            "COMPUTE_DX": True,
+            "COMPUTE_DW_Q": True,
+            "COMPUTE_DW_KV": True,
+        },
+    )
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 64), options={"num_warps": 4})
+    ptx = compiled.asm["ptx"]
+    assert ".local" not in ptx, f"SM{capability} hoisted dual_rms bwd spilled to .local"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
