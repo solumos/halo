@@ -17,7 +17,11 @@ from halo.configs.script_arguments import ModelArguments
 from halo.data.collators.preference import DirectDataCollatorForRewardPreference
 from halo.data.conversation import reject_image_content
 from halo.data.pipeline.coordinated_map import resolve_map_num_proc
-from halo.data.pipeline.preferences import drop_empty_reply_pairs_from_splits
+from halo.data.pipeline.preferences import (
+    drop_empty_reply_pairs_from_splits,
+    prepare_text_reward_dataset,
+    prepare_vlm_reward_dataset,
+)
 from halo.data.render_columns import alias_images_column, alias_tools_column
 from halo.data.vlm_detection import reject_unsupported_media_across_ranks
 from halo.entrypoints.data_setup import (
@@ -118,11 +122,41 @@ def main():
         processing_class = install_resolved_tokenizer(load_vlm_processor(model_config), tokenizer)
     apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm)
 
-    # No pre-tokenization on either branch: TRL tokenizes the raw columns and filters over-length rows, and the VLM
-    # branch renders pairs in its own map. Neither template sees a pair with an empty reply.
-    train_dataset, eval_dataset = drop_empty_reply_pairs_from_splits(
-        ds, resolve_map_num_proc(reward_config.dataset_num_proc)
-    )
+    # Pre-tokenize text reward rows into chosen_ids/rejected_ids and pre-render VLM rows so TRL skips per-row maps.
+    map_num_proc = resolve_map_num_proc(reward_config.dataset_num_proc)
+    train_dataset, eval_dataset = drop_empty_reply_pairs_from_splits(ds, map_num_proc)
+    if is_vlm:
+        train_dataset = prepare_vlm_reward_dataset(
+            train_dataset,
+            processing_class,
+            max_length=reward_config.max_length,
+            num_proc=map_num_proc,
+            split_name="train",
+        )
+        if eval_dataset is not None:
+            eval_dataset = prepare_vlm_reward_dataset(
+                eval_dataset,
+                processing_class,
+                max_length=reward_config.max_length,
+                num_proc=map_num_proc,
+                split_name="eval",
+            )
+    elif reward_config.chat_template_path is None and reward_config.eos_token is None:
+        train_dataset = prepare_text_reward_dataset(
+            train_dataset,
+            tokenizer,
+            max_length=reward_config.max_length,
+            num_proc=map_num_proc,
+            split_name="train",
+        )
+        if eval_dataset is not None:
+            eval_dataset = prepare_text_reward_dataset(
+                eval_dataset,
+                tokenizer,
+                max_length=reward_config.max_length,
+                num_proc=map_num_proc,
+                split_name="eval",
+            )
 
     log_script_dataset_examples({"train": train_dataset, "test": eval_dataset}, tokenizer, args, reward_config)
 

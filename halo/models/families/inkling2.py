@@ -21,6 +21,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from torch.autograd.function import once_differentiable
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.hardware import supports_flash_attention
 from halo.kernels.inkling2_attention import (
     FactorizedRelativeBias,
     should_factorize_relative_bias,
@@ -157,6 +158,17 @@ def _get_zero_scalar(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     return zero
 
 
+def _supports_fp32_out_mm(device: torch.device, compute_dtype: torch.dtype, target_dtype: torch.dtype) -> bool:
+    """Direct FP32 GEMM epilogue on SM80+ CUDA avoids a bf16/fp16 -> fp32 gradient cast per LoRA matrix."""
+    return (
+        device.type == "cuda"
+        and getattr(torch.version, "hip", None) is None
+        and target_dtype == torch.float32
+        and compute_dtype in (torch.bfloat16, torch.float16)
+        and supports_flash_attention()
+    )
+
+
 def _scaled_mm(
     mat1: torch.Tensor,
     mat2: torch.Tensor,
@@ -164,8 +176,16 @@ def _scaled_mm(
     *,
     zero: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Compute ``scaling * (mat1 @ mat2)``, folding non-unit ``scaling`` into the cuBLAS epilogue."""
+    if out_dtype is not None:
+        if out is not None:
+            raise ValueError("_scaled_mm does not combine out= with out_dtype=")
+        if scaling == 1.0:
+            return torch.mm(mat1, mat2, out_dtype=out_dtype)
+        z = _get_zero_scalar(mat1.device, out_dtype) if zero is None else zero
+        return torch.addmm(z, mat1, mat2, beta=0.0, alpha=scaling, out_dtype=out_dtype)
     if scaling == 1.0:
         return torch.mm(mat1, mat2, out=out) if out is not None else torch.mm(mat1, mat2)
     z = _get_zero_scalar(mat1.device, mat1.dtype) if zero is None else zero
@@ -461,17 +481,23 @@ class _FusedFrozenBaseLoraLinear(torch.autograd.Function):
         zero = None if scaling == 1.0 else _get_zero_scalar(dy_2d.device, dy_2d.dtype)
         grad_b = None
         if need_b:
-            grad_b = _scaled_mm(dy_2d.t(), h, scaling, zero=zero)
-            if grad_b.dtype != b_dtype:
-                grad_b = grad_b.to(b_dtype)
+            if _supports_fp32_out_mm(dy_2d.device, compute_dtype, b_dtype):
+                grad_b = _scaled_mm(dy_2d.t(), h, scaling, out_dtype=torch.float32)
+            else:
+                grad_b = _scaled_mm(dy_2d.t(), h, scaling, zero=zero)
+                if grad_b.dtype != b_dtype:
+                    grad_b = grad_b.to(b_dtype)
         dh = None
         if need_a or need_x:
             dh = _scaled_mm(dy_2d, b, scaling, zero=zero)
         grad_a = None
         if need_a:
-            grad_a = torch.mm(dh.t(), x_2d)
-            if grad_a.dtype != a_dtype:
-                grad_a = grad_a.to(a_dtype)
+            if _supports_fp32_out_mm(dy_2d.device, compute_dtype, a_dtype):
+                grad_a = torch.mm(dh.t(), x_2d, out_dtype=torch.float32)
+            else:
+                grad_a = torch.mm(dh.t(), x_2d)
+                if grad_a.dtype != a_dtype:
+                    grad_a = grad_a.to(a_dtype)
         grad_x = None
         if need_x:
             if dy_2d.shape[0] >= _LORA_FIRST_MIN_TOKENS:
@@ -917,11 +943,14 @@ class _FusedSharedInputProjections(torch.autograd.Function):
             if rank > 0:
                 pos = lora_pos[idx]
                 if need_b:
-                    if zero is None and scaling != 1.0:
-                        zero = _get_zero_scalar(dy.device, compute_dtype)
-                    gb = _scaled_mm(dy.t(), h_slices[pos], scaling, zero=zero)
-                    if gb.dtype != b_dtype:
-                        gb = gb.to(b_dtype)
+                    if _supports_fp32_out_mm(dy.device, compute_dtype, b_dtype):
+                        gb = _scaled_mm(dy.t(), h_slices[pos], scaling, out_dtype=torch.float32)
+                    else:
+                        if zero is None and scaling != 1.0:
+                            zero = _get_zero_scalar(dy.device, compute_dtype)
+                        gb = _scaled_mm(dy.t(), h_slices[pos], scaling, zero=zero)
+                        if gb.dtype != b_dtype:
+                            gb = gb.to(b_dtype)
                     grad_tensors[off + 2] = gb
                 if need_a or need_x:
                     if zero is None and scaling != 1.0:
@@ -962,7 +991,10 @@ class _FusedSharedInputProjections(torch.autograd.Function):
                     else torch.cat([active_dh[i] for i, _, _ in active_lora_need_a], dim=1)
                 )
                 ga_ranks = [active_dh[i].shape[1] for i, _, _ in active_lora_need_a]
-            ga_cat = torch.mm(dh_a.t(), x_2d)
+            fp32_a = _supports_fp32_out_mm(x_2d.device, compute_dtype, torch.float32) and all(
+                a_dtype == torch.float32 for _, _, a_dtype in active_lora_need_a
+            )
+            ga_cat = torch.mm(dh_a.t(), x_2d, out_dtype=torch.float32) if fp32_a else torch.mm(dh_a.t(), x_2d)
             ga_slices = (ga_cat,) if len(ga_ranks) == 1 else torch.split(ga_cat, ga_ranks, dim=0)
             for (_, grad_idx, a_dtype), ga in zip(active_lora_need_a, ga_slices, strict=True):
                 grad_tensors[grad_idx] = ga if ga.dtype == a_dtype else ga.to(a_dtype)
@@ -1722,6 +1754,7 @@ def _decoder_layer_blocks_forward(
                 cache=cache,
                 **extra,
             )
+            del q_in, k_in, v_in
             attn_out_needs_grad = hidden_states.requires_grad
         else:
             if self.attention_input is None:
@@ -1747,6 +1780,7 @@ def _decoder_layer_blocks_forward(
                 cache=cache,
                 **extra,
             )
+            del attn_in
             attn_out_needs_grad = hidden_states.requires_grad
         if (
             use_cross
@@ -3273,6 +3307,7 @@ def _run_fused_gated_attention(
             overwrite_gate=fresh_output_gate,
             **kwargs,
         )
+    del query_states, key_states, value_states, position_bias, sinks, sinks_raw, output_gate
     attn_output = attn_output.reshape(*input_shape, -1)
     if not attn_output.is_contiguous():
         attn_output = attn_output.contiguous()
@@ -3281,6 +3316,7 @@ def _run_fused_gated_attention(
             attn_output = fused_sigmoid_gate_mul(attn_output, gate_logits)
         else:
             attn_output = (attn_output.float() * torch.sigmoid(gate_logits.float())).to(attn_output.dtype)
+        del gate_logits
     if (
         o_spec is not None
         and attn_output.device == hidden_states.device

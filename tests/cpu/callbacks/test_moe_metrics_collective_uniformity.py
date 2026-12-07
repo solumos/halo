@@ -146,5 +146,19 @@ def test_count_step_accepts_stacked_2d_tensor_and_metrics_match():
     assert metrics["moe/num_layers"] == 2.0
 
 
+def test_non_main_rank_joins_collective_but_skips_metric_reduction(recording_dist, monkeypatch):
+    """Non-main ranks still join all_reduce to avoid deadlocks, while skipping the D2H metric reduction."""
+    called = []
+    monkeypatch.setattr(moe_metrics, "is_global_main_process", lambda: False)
+    monkeypatch.setattr(moe_metrics, "compute_moe_load_metrics", lambda *a, **kw: called.append(True) or {})
+    cb = _callback([torch.tensor([3.0, 1.0, 2.0, 2.0])])
+    cb.on_step_end(args=None, state=_State(global_step=1), control=None)
+
+    assert recording_dist.calls == [(2,), (1, 4)], "non-main rank must join dims agreement and all_reduce"
+    assert called == [], "non-main rank must skip compute_moe_load_metrics D2H transfer"
+    assert cb._pending == {}
+    assert [row.tolist() for row in cb._run_counts] == [[3, 1, 2, 2]]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

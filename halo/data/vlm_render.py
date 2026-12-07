@@ -13,7 +13,7 @@ from typing import Any, NamedTuple, get_type_hints
 
 import numpy as np
 import torch
-from datasets import Features, Sequence, Value
+from datasets import Dataset, Features, Sequence, Value
 from datasets import Image as ImageFeature
 from datasets.utils.file_utils import is_local_path, xopen
 from PIL import ExifTags, Image
@@ -32,6 +32,7 @@ from halo.data.conversation import (
     fold_system_into_conversation,
     reject_unsupported_media_parts,
 )
+from halo.data.pipeline.map_cache_key import CACHE_KEY_ATTR, stamp_cache_key
 from halo.data.turn_markers import ends_with_terminator
 
 # The per-image patch grid a processor emits beside ``pixel_values``: Qwen's (temporal, height, width), Nemotron's
@@ -545,6 +546,52 @@ def _decode_chat_format_source(key: str, source: str) -> ConversationImage:
             f"images and point 'path' at them, or embed them in '{IMAGE_PART_PAYLOAD_KEY}' or 'base64'."
         )
     return decode_image(source.removeprefix("file://"))
+
+
+def _without_image_decode(feature: Any) -> Any | None:
+    """Return a ``decode=False`` equivalent for a default-mode ``Image`` or list of ``Image`` features, else ``None``."""
+    if isinstance(feature, ImageFeature):
+        return ImageFeature(decode=False) if feature.decode and feature.mode is None else None
+    if isinstance(feature, list) and len(feature) == 1:
+        inner = _without_image_decode(feature[0])
+        return [inner] if inner is not None else None
+    inner_feat = getattr(feature, "feature", None)
+    if inner_feat is not None:
+        inner = _without_image_decode(inner_feat)
+        if inner is not None:
+            length = getattr(feature, "length", -1)
+            return type(feature)(inner, length=length) if length != -1 else type(feature)(inner)
+    return None
+
+
+def batch_encode_no_specials(tokenizer: Any, texts: list[str]) -> list[list[int]]:
+    """Batch-tokenize ``texts`` with ``add_special_tokens=False``, falling back per-item for stub/slow tokenizers."""
+    if not texts:
+        return []
+    if isinstance(tokenizer, PreTrainedTokenizerBase) and len(texts) > 1:
+        try:
+            encoded = tokenizer(texts, add_special_tokens=False)["input_ids"]
+            if isinstance(encoded, list) and len(encoded) == len(texts) and isinstance(encoded[0], list):
+                return encoded
+        except Exception:
+            pass
+    return [tokenizer(text, add_special_tokens=False)["input_ids"] for text in texts]
+
+
+def disable_image_decoding(dataset: Any) -> Any:
+    """Return a zero-copy view with default-mode ``Image`` columns set to ``decode=False`` to skip JPEG→PNG round-trips."""
+    if not isinstance(dataset, Dataset) or dataset.features is None:
+        return dataset
+    view = dataset
+    for col, feat in dataset.features.items():
+        new_feat = _without_image_decode(feat)
+        if new_feat is not None:
+            view = view.cast_column(col, new_feat)
+    if view is not dataset:
+        stamp = getattr(dataset, CACHE_KEY_ATTR, None)
+        if stamp:
+            stamp_cache_key(view, stamp)
+    return view
 
 
 def decode_image_part(part: dict[str, Any]) -> ConversationImage:

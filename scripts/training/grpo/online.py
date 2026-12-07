@@ -10,7 +10,7 @@ from halo.configs.grpo import RLRRArguments
 from halo.configs.grpo_online import OnlineGRPOScriptArguments
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
-from halo.data.chat_render import render_generation_prompt
+from halo.data.chat_render import render_generation_prompt, render_generation_prompts_batch
 from halo.data.conversation import (
     as_conversation,
     chat_template_kwargs,
@@ -106,6 +106,65 @@ def build_rlvr_row_fn(args: OnlineGRPOScriptArguments, tokenizer):
     return process_for_rlvr
 
 
+def build_rlvr_batch_fn(args: OnlineGRPOScriptArguments, tokenizer):
+    """Batched version of :func:`build_rlvr_row_fn`, matching per-row outputs bit-for-bit."""
+    col_kwargs = template_column_kwargs(args)
+    tools_field = col_kwargs.get("tools_field")
+    reasoning_effort_field = col_kwargs.get("reasoning_effort_field")
+
+    def process_batch_for_rlvr(batch):
+        prompt_col = batch[args.prompt_field]
+        n = len(prompt_col)
+        if n == 0:
+            return {"prompt": [], "conversation": [], "answer": []}
+
+        answer_col = batch.get(args.answer_field)
+        tools_col = batch.get(tools_field) if tools_field else None
+        effort_col = batch.get(reasoning_effort_field) if reasoning_effort_field else None
+
+        messages_list = []
+        kwargs_list = []
+        for i in range(n):
+            prompt_data = as_conversation(prompt_col[i])
+            if not isinstance(prompt_data, list):
+                raise ValueError(f"Invalid prompt format: {type(prompt_data)}")
+            messages = fold_system_into_conversation(
+                list(prompt_data), args.system_prompt, model_supports_system_role=True
+            )
+            row_for_kwargs = {}
+            if tools_col is not None:
+                row_for_kwargs[tools_field] = tools_col[i]
+            if effort_col is not None:
+                row_for_kwargs[reasoning_effort_field] = effort_col[i]
+            template_kwargs = chat_template_kwargs(row_for_kwargs, interleaved_thinking=False, **col_kwargs)
+            effort = resolve_reasoning_effort(args.reasoning_effort)
+            if effort is not None:
+                template_kwargs["reasoning_effort"] = effort
+            messages_list.append(messages)
+            kwargs_list.append(template_kwargs)
+
+        rendered = render_generation_prompts_batch(
+            tokenizer, messages_list, max_prompt_length=args.max_prompt_length, template_kwargs_list=kwargs_list
+        )
+        prompts = []
+        conversations = []
+        answers = []
+        for i, formatted_prompt in enumerate(rendered):
+            messages = messages_list[i]
+            if formatted_prompt is None:
+                prompts.append("")
+                conversations.append(blank_conversation(messages))
+                answers.append("")
+            else:
+                answer_data = answer_col[i] if answer_col is not None else None
+                prompts.append(formatted_prompt)
+                conversations.append(messages)
+                answers.append(str(answer_data) if answer_data is not None else "")
+        return {"prompt": prompts, "conversation": conversations, "answer": answers}
+
+    return process_batch_for_rlvr
+
+
 def rlvr_map_features(args: OnlineGRPOScriptArguments, features: Features) -> Features:
     """The RLVR map's columns over a split typed ``features``, pinned: ``datasets`` would type ``conversation``, a
     column the map adds, from each worker's first rows, so messages that differ in keys, or a key null in all of a
@@ -115,10 +174,10 @@ def rlvr_map_features(args: OnlineGRPOScriptArguments, features: Features) -> Fe
 
 
 def process_dataset(args: OnlineGRPOScriptArguments, tokenizer, ds):
-    """COLLECTIVE: the train and test splits' rows as :func:`build_rlvr_row_fn` renders them, in the columns of
+    """COLLECTIVE: the train and test splits' rows as :func:`build_rlvr_batch_fn` renders them, in the columns of
     :func:`rlvr_map_features` alone, the rows over ``max_prompt_length`` dropped. A split the run does not read is
     left out: it may lack the prompt column."""
-    process_for_rlvr = build_rlvr_row_fn(args, tokenizer)
+    process_for_rlvr = build_rlvr_batch_fn(args, tokenizer)
     processed = {}
     for name in TRAIN_TEST_SPLITS:
         if name not in ds:
@@ -132,6 +191,7 @@ def process_dataset(args: OnlineGRPOScriptArguments, tokenizer, ds):
             filter_field="prompt",
             remove_columns=[column for column in split.column_names if column not in features],
             desc="Processing dataset for RLVR Online GRPO",
+            batched=True,
             cache_key_extras={
                 "system_prompt": args.system_prompt,
                 **template_column_kwargs(args),

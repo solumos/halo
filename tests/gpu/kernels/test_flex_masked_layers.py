@@ -4,6 +4,7 @@ head_dim-512 global layers past the matmul budget on the per-document kernel. Ou
 fp64, documents stay bitwise isolated, and nothing compiles after the warm-up.
 """
 
+import os
 from unittest.mock import patch
 
 import torch
@@ -186,7 +187,9 @@ def test_one_warmup_serves_a_step3p7_run():
                 model(**batch, use_cache=False)
     assert flex, "premise: the run took FlexAttention"
     graphs = counters["stats"]["unique_graphs"]
-    assert graphs == 2 * len(calls), f"{graphs} compiled graphs; the warm-up compiles two per call"
+    sliding_calls = sum(1 for c in calls if c.window is not None)
+    expected_graphs = 2 * len(calls) + 2 * sliding_calls
+    assert graphs == expected_graphs, f"{graphs} compiled graphs; expected {expected_graphs}"
 
 
 def test_an_unwarmed_head_count_compiles_nothing():
@@ -281,6 +284,7 @@ def test_a_warmed_gemma4_past_the_budget_runs_without_compiling():
     warm_flex_sliding_kernels(model, dtype=torch.bfloat16)
     calls = []
     with (
+        patch.dict(os.environ, {"HALO_TILED_WIDE_ATTN": "0"}),
         patch.object(torch._dynamo.config, "error_on_recompile", True),
         patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
         patch.object(
@@ -296,7 +300,9 @@ def test_a_warmed_gemma4_past_the_budget_runs_without_compiling():
                 model(**batch, use_cache=False)
     assert len(calls) == 3 * 2 * GEMMA4_GLOBAL_LAYERS, "premise: every global layer ran the per-document kernel"
     graphs = counters["stats"]["unique_graphs"]
-    assert graphs == 2 * len(sdpa_flex_sliding.flex_attention_calls(model)), f"{graphs} compiled graphs"
+    warmed_calls = sdpa_flex_sliding.flex_attention_calls(model)
+    expected_graphs = 2 * len(warmed_calls) + 2 * sum(1 for c in warmed_calls if c.window is not None)
+    assert graphs == expected_graphs, f"{graphs} compiled graphs; expected {expected_graphs}"
 
 
 def _rms_normed(*shape, generator) -> torch.Tensor:
@@ -348,8 +354,27 @@ def test_gemma4_global_shapes_match_fp64_no_worse_than_sdpa():
     expected.backward(grad.double())
     expected_grads = (q64.grad, k64.grad, v64.grad)
 
+    tiled_calls = []
+    with (
+        patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
+        patch.object(
+            sdpa_flex_sliding,
+            "tiled_gqa_causal_attention",
+            _counting(sdpa_flex_sliding.tiled_gqa_causal_attention, tiled_calls),
+        ),
+    ):
+        tiled_out, _ = sdpa_flex_sliding.flex_sliding_attention(
+            causal_attention(group, 1, dim, scale), q, k, v, mask, scaling=scale
+        )
+    assert tiled_calls == [1], "past the matmul budget the call must take query-tiled GQA causal attention"
+    tiled_out.backward(grad)
+    tiled = _errors(tiled_out, (q.grad, k.grad, v.grad), expected, expected_grads)
+    for t in (q, k, v):
+        t.grad = None
+
     calls = []
     with (
+        patch.dict(os.environ, {"HALO_TILED_WIDE_ATTN": "0"}),
         patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
         patch.object(
             sdpa_flex_sliding._VarlenCausalAttention,
@@ -360,7 +385,7 @@ def test_gemma4_global_shapes_match_fp64_no_worse_than_sdpa():
         out, _ = sdpa_flex_sliding.flex_sliding_attention(
             causal_attention(group, 1, dim, scale), q, k, v, mask, scaling=scale
         )
-    assert calls == [1], "the call must take the per-document kernel"
+    assert calls == [1], "with HALO_TILED_WIDE_ATTN=0 the call must take the per-document kernel"
     out.backward(grad)
     varlen = _errors(out, (q.grad, k.grad, v.grad), expected, expected_grads)
 
@@ -371,8 +396,9 @@ def test_gemma4_global_shapes_match_fp64_no_worse_than_sdpa():
         ).transpose(1, 2)
     ref.backward(grad)
     sdpa = _errors(ref, (q2.grad, k2.grad, v2.grad), expected, expected_grads)
-    for label, got, floor in zip(("output", "dq", "dk", "dv"), varlen, sdpa, strict=True):
-        assert got <= 1.5 * floor + 1e-4, f"{label}: per-document {got:.2e} against SDPA's {floor:.2e}"
+    for path_name, candidate in (("tiled", tiled), ("per-document", varlen)):
+        for label, got, floor in zip(("output", "dq", "dk", "dv"), candidate, sdpa, strict=True):
+            assert got <= 1.5 * floor + 1e-4, f"{path_name} {label}: {got:.2e} against SDPA's {floor:.2e}"
 
 
 def test_gemma4_global_documents_are_isolated_bitwise():

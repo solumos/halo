@@ -429,8 +429,12 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
         if model_cls_name in spec.causal_lm:
             model.forward = MethodType(_lce_forward_for_class(type(model), spec), model)
         elif model_cls_name in _WRAPPER_HEAD_CLASS_NAMES and not getattr(model.forward, _WRAPPER_LCE_MARKER, False):
-            wrapper_forward = build_wrapper_lce_forward(
-                type(model).forward, spec.router_aux_loss_in_head, spec.fp32_logits
-            )
-            setattr(wrapper_forward, _WRAPPER_LCE_MARKER, True)
-            model.forward = MethodType(wrapper_forward, model)
+            cls_forward = type(model).forward
+            if getattr(cls_forward, _WRAPPER_LCE_MARKER, False):
+                model.forward = MethodType(cls_forward, model)
+            else:
+                wrapper_forward = build_wrapper_lce_forward(
+                    cls_forward, spec.router_aux_loss_in_head, spec.fp32_logits
+                )
+                setattr(wrapper_forward, _WRAPPER_LCE_MARKER, True)
+                model.forward = MethodType(wrapper_forward, model)

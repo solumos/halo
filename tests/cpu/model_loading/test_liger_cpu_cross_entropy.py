@@ -457,10 +457,11 @@ def test_upstream_lce_pre_forward_hoist_orders_sync_and_clears_stash(monkeypatch
     monkeypatch.setattr(cross_entropy, "resolve_flash_mask_check", fake_resolve_mask)
     monkeypatch.setattr(cross_entropy, "ensure_flash_mask_memo", fake_ensure_memo)
 
-    # Real upstream gpt_oss lce_forward (uses **kwargs for shift_labels) must be wrappable.
+    # Real upstream gpt_oss lce_forward (uses **kwargs for shift_labels) must be wrappable and upgrade its loss helper.
     wrapped_real = cross_entropy._wrap_upstream_lce_forward(liger_gpt_oss_modeling.lce_forward)
     assert wrapped_real is not liger_gpt_oss_modeling.lce_forward
     assert getattr(wrapped_real, cross_entropy._UPSTREAM_LCE_HOIST_ATTR, False) is True
+    assert liger_gpt_oss_modeling.LigerForCausalLMLoss is cross_entropy.LigerForCausalLMLoss
 
     fake_mod = types.SimpleNamespace(_FakeUpstreamModel=_FakeUpstreamModel)
     cross_entropy.install_upstream_lce_pre_forward_hoist(fake_mod)

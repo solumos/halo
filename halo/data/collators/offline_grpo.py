@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-from trl.trainer.utils import pad
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.log import info_logger
@@ -48,44 +47,68 @@ class OfflineGRPODataCollatorWithPadding:
     pad_token_id: int = 0
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
-        prompt_input_ids = []
-        completion_input_ids = []
-        substituted_completion: list[bool] = []
-        ref_logps: list[torch.Tensor] = []
         has_ref_logps = _has_reference_rows(features)
+        batch_size = len(features)
+
+        prompts: list[Any] = []
+        completions: list[Any] = []
+        substituted: list[bool] = []
+        max_prompt_len = 0
+        max_comp_len = 0
 
         for example in features:
             # Never empty: the trainer's tokenize map refuses a prompt with no tokens.
-            prompt_input_ids.append(torch.tensor(example["prompt_input_ids"], dtype=torch.long))
+            prompt = example["prompt_input_ids"]
+            prompts.append(prompt)
+            if len(prompt) > max_prompt_len:
+                max_prompt_len = len(prompt)
 
             comp_ids = example["completion_input_ids"]
-            substituted_completion.append(not comp_ids)
-            if has_ref_logps:
-                values = example[REF_PER_TOKEN_LOGPS_COLUMN]
-                ref_logps.append(torch.tensor(values or [0.0], dtype=torch.float32))
-            if not comp_ids:
+            is_empty = len(comp_ids) == 0
+            substituted.append(is_empty)
+            if is_empty:
                 if is_global_main_process():
                     logger.warning("Empty completion_input_ids found, using pad token")
                 comp_ids = [self.pad_token_id]
-            completion_input_ids.append(torch.tensor(comp_ids, dtype=torch.long))
+            completions.append(comp_ids)
+            if len(comp_ids) > max_comp_len:
+                max_comp_len = len(comp_ids)
 
-        prompt_attention_mask = [torch.ones_like(input_ids) for input_ids in prompt_input_ids]
-        # A substituted row is masked out: the pad token stands in for a completion the policy never
-        # produced, so training it would reinforce that token at this row's advantage.
-        completion_attention_mask = [
-            torch.zeros_like(input_ids) if substituted else torch.ones_like(input_ids)
-            for input_ids, substituted in zip(completion_input_ids, substituted_completion, strict=True)
-        ]
+        prompt_input_ids = torch.full((batch_size, max_prompt_len), self.pad_token_id, dtype=torch.long)
+        prompt_attention_mask = torch.zeros((batch_size, max_prompt_len), dtype=torch.long)
+        completion_input_ids = torch.full((batch_size, max_comp_len), self.pad_token_id, dtype=torch.long)
+        completion_attention_mask = torch.zeros((batch_size, max_comp_len), dtype=torch.long)
+        ref_logps = torch.zeros((batch_size, max_comp_len), dtype=torch.float32) if has_ref_logps else None
+
+        for i in range(batch_size):
+            prompt = prompts[i]
+            p_len = len(prompt)
+            if p_len:
+                p_start = max_prompt_len - p_len
+                prompt_input_ids[i, p_start:] = torch.as_tensor(prompt, dtype=torch.long)
+                prompt_attention_mask[i, p_start:] = 1
+
+            comp = completions[i]
+            c_len = len(comp)
+            completion_input_ids[i, :c_len] = torch.as_tensor(comp, dtype=torch.long)
+            # A substituted row is masked out: the pad token stands in for a completion the policy never
+            # produced, so training it would reinforce that token at this row's advantage.
+            if not substituted[i]:
+                completion_attention_mask[i, :c_len] = 1
+            if ref_logps is not None:
+                values = features[i][REF_PER_TOKEN_LOGPS_COLUMN]
+                if len(values):
+                    ref_logps[i, : len(values)] = torch.as_tensor(values, dtype=torch.float32)
 
         output = {
-            "prompt_input_ids": pad(prompt_input_ids, padding_value=self.pad_token_id, padding_side="left"),
-            "prompt_attention_mask": pad(prompt_attention_mask, padding_value=0, padding_side="left"),
-            "completion_input_ids": pad(completion_input_ids, padding_value=self.pad_token_id),
-            "completion_attention_mask": pad(completion_attention_mask, padding_value=0),
+            "prompt_input_ids": prompt_input_ids,
+            "prompt_attention_mask": prompt_attention_mask,
+            "completion_input_ids": completion_input_ids,
+            "completion_attention_mask": completion_attention_mask,
             **_group_tensors(features),
         }
-        if has_ref_logps:
-            output[REF_PER_TOKEN_LOGPS_COLUMN] = pad(ref_logps, padding_value=0)
+        if ref_logps is not None:
+            output[REF_PER_TOKEN_LOGPS_COLUMN] = ref_logps
 
         return output
 
@@ -104,35 +127,32 @@ class OfflineGRPOCPDataCollatorWithPadding:
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
         has_reference = _has_reference_rows(features)
+        batch_size = len(features)
 
-        rows: list[list[int]] = []
-        labels: list[list[int]] = []
-        references: list[list[float]] = []
-        for row in features:
-            prompt = row["prompt_input_ids"]
-            completion = row["completion_input_ids"]
-            rows.append([*prompt, *(completion or [self.pad_token_id])])
-            labels.append(
-                [LABEL_IGNORE_INDEX] * len(prompt) + (list(completion) if completion else [LABEL_IGNORE_INDEX])
-            )
-            if has_reference:
-                values = row[REF_PER_TOKEN_LOGPS_COLUMN]
-                references.append([0.0] * len(prompt) + list(values or [0.0]))
-
-        width = max(len(row) for row in rows)
+        width = max(len(row["prompt_input_ids"]) + max(1, len(row["completion_input_ids"])) for row in features)
         width = max(self.cp_size, ((width + self.cp_size - 1) // self.cp_size) * self.cp_size)
-        token_rows = torch.full((len(rows), width), self.pad_token_id, dtype=torch.long)
+        token_rows = torch.full((batch_size, width), self.pad_token_id, dtype=torch.long)
         attention = torch.zeros_like(token_rows)
         target_rows = torch.full_like(token_rows, LABEL_IGNORE_INDEX)
-        reference_rows = torch.zeros((len(rows), width), dtype=torch.float32) if has_reference else None
-        for index, (tokens, targets) in enumerate(zip(rows, labels, strict=True)):
-            token_rows[index, : len(tokens)] = torch.tensor(tokens, dtype=torch.long)
-            target_rows[index, : len(targets)] = torch.tensor(targets, dtype=torch.long)
-            attention[index, : len(tokens)] = 1
-            if not features[index]["completion_input_ids"]:
-                attention[index, len(features[index]["prompt_input_ids"])] = 0
+        reference_rows = torch.zeros((batch_size, width), dtype=torch.float32) if has_reference else None
+
+        for index, row in enumerate(features):
+            prompt = row["prompt_input_ids"]
+            completion = row["completion_input_ids"]
+            p_len = len(prompt)
+            c_len = len(completion)
+            if p_len:
+                token_rows[index, :p_len] = torch.as_tensor(prompt, dtype=torch.long)
+                attention[index, :p_len] = 1
+            if c_len:
+                comp_t = torch.as_tensor(completion, dtype=torch.long)
+                token_rows[index, p_len : p_len + c_len] = comp_t
+                target_rows[index, p_len : p_len + c_len] = comp_t
+                attention[index, p_len : p_len + c_len] = 1
             if reference_rows is not None:
-                reference_rows[index, : len(references[index])] = torch.tensor(references[index], dtype=torch.float32)
+                values = row[REF_PER_TOKEN_LOGPS_COLUMN]
+                if len(values):
+                    reference_rows[index, p_len : p_len + len(values)] = torch.as_tensor(values, dtype=torch.float32)
 
         output = {
             "input_ids": token_rows,

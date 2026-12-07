@@ -1,7 +1,6 @@
 """AdamW with bf16 master weights and moments (6 B/param), stochastically rounded so a sub-ULP ``lr*step`` update
-and the non-negative second moment stay unbiased. The fused step advances ``_version`` itself, as its Triton stores
-are invisible to ATen and every reader of the counter, autograd's check on saved tensors among them, must see each
-write."""
+and the non-negative second moment stay unbiased. The fused step bumps ``_version`` itself, as its Triton stores are
+invisible to ATen and the low-precision weight cache keys on the counter."""
 
 import functools
 import logging
@@ -77,9 +76,8 @@ _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3), (12, 0)
 _BLOCKS_PER_PROGRAM = 16
 # FP32 params use 4 blocks/program (4096 elems = 112 KiB/CTA) for 4x more CTAs on small norms/routers and 4x less tail.
 _ADAM_FP32_BLOCKS_PER_PROGRAM = 4
-# 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
-# across its blocks take 48, and an SM fits 5 programs instead of 8.
-_ADAM_MAX_REGISTERS = 32
+# 48 regs/thread fits 5 programs/SM (40 warps/SM on SM90/SM100) without spilling per-tensor scalars to local memory.
+_ADAM_MAX_REGISTERS = 48
 # fp32 AdamW holds wider 32-bit vectors plus 4 base pointers; 4 warps (8 elems/thread = 2x v4.b32) at 64 regs fits
 # 8 programs/SM without local-memory spills and hides HBM latency across 4 independent loads.
 _ADAM_FP32_NUM_WARPS = 4
@@ -144,6 +142,7 @@ def _adam_bf16_sr_kernel(
     TABLE_SIZE: tl.constexpr,
     BLOCKS_PER_PROGRAM: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    HAS_WEIGHT_DECAY: tl.constexpr = True,
 ):
     """Fused Adam step for a group of bf16 params: reads bf16, computes fp32, stochastically rounds the writes.
     A block's index within its tensor keys the noise exactly as a launch over that tensor alone would. The clip scale
@@ -169,7 +168,8 @@ def _adam_bf16_sr_kernel(
     step_size = tl.load(hparam_table + _ROW_STEP_SIZE * num_tensors + tensor)
     bc2_sqrt = tl.load(hparam_table + _ROW_BC2_SQRT * num_tensors + tensor)
     eps = tl.load(hparam_table + _ROW_EPS * num_tensors + tensor)
-    wd_factor = tl.load(hparam_table + _ROW_WD_FACTOR * num_tensors + tensor)
+    if HAS_WEIGHT_DECAY:
+        wd_factor = tl.load(hparam_table + _ROW_WD_FACTOR * num_tensors + tensor)
     if P_ALIGNED:
         p_off = tl.multiple_of(p_off, _DIVISIBILITY // p_base.dtype.element_ty.itemsize)
     if GRAD_ALIGNED:
@@ -211,7 +211,8 @@ def _adam_bf16_sr_kernel(
         tl.store(easq_base + easq_off + offsets, sr_round_to_bf16(easq, easq_noise), mask=mask)
 
         # The weight update reads the un-rounded second moment.
-        p = p * wd_factor
+        if HAS_WEIGHT_DECAY:
+            p = p * wd_factor
         denom = tl.math.sqrt(easq) / bc2_sqrt + eps
         p = p - step_size * ea / denom
         tl.store(p_base + p_off + offsets, sr_round_to_bf16(p, rand_noise), mask=mask)
@@ -467,8 +468,8 @@ class _SteadyLaunch(NamedTuple):
     total_elems: int
     num_programs: int
     entries: tuple[tuple[Tensor, Tensor, int, int, int, int, int, int, bool, int], ...]
-    all_plain: bool
-    all_dtensor: bool
+    plain_tail: tuple[tuple[int, Tensor, Tensor, int, int, int, int, int, int, int], ...]
+    dtensor_tail: tuple[tuple[int, Tensor, Tensor, int, int, int, int, int, int, int], ...]
     g_dtype: torch.dtype
     g_elem_mask: int
     g_elem_shift: int
@@ -716,9 +717,7 @@ def _launch_fused(
         )
     p, grad, exp_avg, exp_avg_sq = updates[0].tensors
     is_fp32 = p.dtype == torch.float32
-    extra_constexpr = (
-        {"HAS_WEIGHT_DECAY": any(update.hparams[_ROW_WD_FACTOR.value] != 1.0 for update in updates)} if is_fp32 else {}
-    )
+    has_wd = any(update.hparams[_ROW_WD_FACTOR.value] != 1.0 for update in updates)
     kernel = _adam_fp32_kernel if is_fp32 else _adam_bf16_sr_kernel
     kernel[(num_programs,)](
         p,
@@ -732,12 +731,12 @@ def _launch_fused(
         skip if skip is not None else grad,
         HAS_GRAD_SCALE=grad_scale is not None,
         HAS_SKIP=skip is not None,
+        HAS_WEIGHT_DECAY=has_wd,
         TABLE_SIZE=table_size,
         BLOCKS_PER_PROGRAM=_blocks_per_program(is_fp32),
         BLOCK_SIZE=SR_BLOCK_SIZE,
         num_warps=_ADAM_FP32_NUM_WARPS if is_fp32 else _ADAM_NUM_WARPS,
         maxnreg=_ADAM_FP32_MAX_REGISTERS if is_fp32 else _ADAM_MAX_REGISTERS,
-        **extra_constexpr,
         **_specialization(update.divisible for update in updates),
     )
 
@@ -833,8 +832,8 @@ def _build_step_plan(
         r6 = 6 * n_upd
 
         entries: list[tuple[Tensor, Tensor, int, int, int, int, int, int, bool, int]] = []
-        any_plain = False
-        any_dtensor = False
+        plain_tail: list[tuple[int, Tensor, Tensor, int, int, int, int, int, int, int]] = []
+        dtensor_tail: list[tuple[int, Tensor, Tensor, int, int, int, int, int, int, int]] = []
         num_programs = 0
         for col, update in enumerate(updates):
             p = update.param
@@ -855,24 +854,16 @@ def _build_step_plan(
             idx_mv[r6 + col] = (easq_ptr - b_easq) // s_easq
             num_programs += (n + per_program - 1) // per_program
             is_dt = p_t is not p
-            if is_dt:
-                any_dtensor = True
-            else:
-                any_plain = True
-            entries.append(
-                (
-                    p,
-                    p_t,
-                    p_ptr,
-                    id(ea_obj),
-                    ea_ptr,
-                    id(easq_obj),
-                    easq_ptr,
-                    n,
-                    is_dt,
-                    flat_index[id(p)],
-                )
-            )
+            f_idx = flat_index[id(p)]
+            ea_id = id(ea_obj)
+            easq_id = id(easq_obj)
+            entries.append((p, p_t, p_ptr, ea_id, ea_ptr, easq_id, easq_ptr, n, is_dt, f_idx))
+            if col > 0:
+                tail_entry = (col, p, p_t, p_ptr, ea_id, ea_ptr, easq_id, easq_ptr, n, f_idx)
+                if is_dt:
+                    dtensor_tail.append(tail_entry)
+                else:
+                    plain_tail.append(tail_entry)
 
         runs: list[tuple[int, int, int]] = []
         start = 0
@@ -920,8 +911,8 @@ def _build_step_plan(
                 total_elems=total_elems,
                 num_programs=num_programs,
                 entries=tuple(entries),
-                all_plain=not any_dtensor,
-                all_dtensor=not any_plain,
+                plain_tail=tuple(plain_tail),
+                dtensor_tail=tuple(dtensor_tail),
                 g_dtype=g0.dtype,
                 g_elem_mask=s_g - 1,
                 g_elem_shift=s_g.bit_length() - 1,
@@ -1115,7 +1106,13 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     def zero_grad(self, set_to_none: bool = True) -> None:
         # A scale deferred for gradients that are being discarded must not reach the next step's.
         self.clear_deferred_grad_scale()
-        super().zero_grad(set_to_none=set_to_none)
+        if not set_to_none:
+            super().zero_grad(set_to_none=False)
+            return
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.grad is not None:
+                    p.grad = None
 
     def _resolve_slot_scale(
         self,
@@ -1559,10 +1556,20 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     return False
 
                 if launch.n_upd > 1:
-                    if launch.all_plain and g_aligned and is_cuda_dev:
+                    if g_aligned and is_cuda_dev:
                         g_or = b_g
-                        for i in range(1, launch.n_upd):
-                            p, p_local, p_ptr, ea_id, ea_ptr, easq_id, easq_ptr, numel, _, flat_idx = entries[i]
+                        for (
+                            i,
+                            p,
+                            p_local,
+                            p_ptr,
+                            ea_id,
+                            ea_ptr,
+                            easq_id,
+                            easq_ptr,
+                            numel,
+                            flat_idx,
+                        ) in launch.plain_tail:
                             g = p.grad
                             if g is None:
                                 self._step_plan = None
@@ -1588,13 +1595,18 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                             g_ptr = gl.data_ptr()
                             g_or |= g_ptr
                             grad_offs_mv[i] = (g_ptr - b_g) >> g_shift
-                        if g_or & 15:
-                            self._step_plan = None
-                            return False
-                    elif launch.all_dtensor and g_aligned and is_cuda_dev:
-                        g_or = b_g
-                        for i in range(1, launch.n_upd):
-                            p, p_local, p_ptr, ea_id, ea_ptr, easq_id, easq_ptr, numel, _, flat_idx = entries[i]
+                        for (
+                            i,
+                            p,
+                            p_local,
+                            p_ptr,
+                            ea_id,
+                            ea_ptr,
+                            easq_id,
+                            easq_ptr,
+                            numel,
+                            flat_idx,
+                        ) in launch.dtensor_tail:
                             g = p.grad
                             if g is None or p._local_tensor is not p_local:
                                 self._step_plan = None
@@ -1798,16 +1810,15 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 scale_arg.dtype,
                 has_skip,
                 skip_arg.dtype,
-                has_wd if launch.is_fp32 else False,
+                has_wd,
             )
             if not try_direct_launch(kernel, launch.num_programs, 1, 1, cache_key, dev_idx, align_or, runtime_args):
                 constexpr_kwargs = {
                     "HAS_GRAD_SCALE": has_grad_scale,
                     "HAS_SKIP": has_skip,
+                    "HAS_WEIGHT_DECAY": has_wd,
                     **launch.spec_kwargs,
                 }
-                if launch.is_fp32:
-                    constexpr_kwargs["HAS_WEIGHT_DECAY"] = has_wd
                 launch_triton_kernel(
                     kernel,
                     (launch.num_programs,),
