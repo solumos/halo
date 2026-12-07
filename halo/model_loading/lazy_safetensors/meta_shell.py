@@ -128,10 +128,14 @@ def config_only_parameter_bytes(
 
 
 def _try_graft_from_leaf_module(model: nn.Module, module_name: str, attrs: list[str]) -> list[str]:
-    """Rebuild a single config-backed leaf module (e.g. a rotary embedding) on CPU to materialize its non-persistent
-    buffers without constructing a second full model shell; returns any ``attrs`` still stranded."""
+    """Rebuild a parameterless config-backed leaf module (e.g. a rotary embedding) on CPU to materialize its
+    non-persistent buffers without constructing a second full model shell; returns any ``attrs`` still stranded."""
     module = model.get_submodule(module_name)
-    if isinstance(module, PreTrainedModel):
+    if (
+        isinstance(module, PreTrainedModel)
+        or next(module.parameters(), None) is not None
+        or getattr(module, "layer_idx", None) is not None
+    ):
         return attrs
     sub_config = getattr(module, "config", None)
     if sub_config is None:
@@ -144,7 +148,11 @@ def _try_graft_from_leaf_module(model: nn.Module, module_name: str, attrs: list[
     for attr in attrs:
         expected = module._buffers.get(attr)
         source = rebuilt._buffers.get(attr)
-        if source is None or source.is_meta or (expected is not None and source.shape != expected.shape):
+        if (
+            source is None
+            or source.is_meta
+            or (expected is not None and (source.shape != expected.shape or source.dtype != expected.dtype))
+        ):
             remaining.append(attr)
         else:
             module._buffers[attr] = source.detach().clone()
@@ -197,11 +205,22 @@ def _materialize_nonpersistent_buffers_from_config_twin(
                     sub_twins[tower_name] = None
             sub_twin = sub_twins[tower_name]
             rel_name = module_name[len(tower_name) + 1 :]
-            source = sub_twin.get_submodule(rel_name)._buffers.get(attr) if sub_twin is not None else None
-            if source is None or source.is_meta:
+            source = None
+            if sub_twin is not None:
+                try:
+                    source = sub_twin.get_submodule(rel_name)._buffers.get(attr)
+                except AttributeError:
+                    source = None
+            target_mod = model.get_submodule(module_name)
+            expected = target_mod._buffers.get(attr)
+            if (
+                source is None
+                or source.is_meta
+                or (expected is not None and (source.shape != expected.shape or source.dtype != expected.dtype))
+            ):
                 still_remaining.append((module_name, attr))
             else:
-                model.get_submodule(module_name)._buffers[attr] = source.detach().clone()
+                target_mod._buffers[attr] = source.detach().clone()
                 grafted += 1
         remaining = still_remaining
     if remaining:

@@ -185,7 +185,6 @@ def test_lce_forward_hoists_active_row_compaction_before_model_forward(monkeypat
     assert seen_precomputed[0] is sentinel
 
 
-
 def test_softcap_scale_ce_accuracy_matches_left_tie_break_argmax():
     """The argmax-free accuracy path in ``_softcap_scale_ce_kernel`` matches left tie-breaking argmax on every tile."""
     script = r"""

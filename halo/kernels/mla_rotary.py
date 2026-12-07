@@ -1913,7 +1913,7 @@ def warm_mla_rotary_kernels(
             pos = torch.zeros(bsz, 1, device=device, dtype=torch.long)
             for in_place_q, zero_copy_v in ((True, False), (True, True)):
                 q_base = torch.zeros(bsz, 1, num_heads, d_nope + d_rope, device=device, dtype=dtype, requires_grad=True)
-                q_in = q_base + 0 if in_place_q else q_base
+                q_in = q_base + 0
                 q_out, k_out, v_out = mla_qkv_rope_scale_expand(
                     q_in,
                     kv_b,

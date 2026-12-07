@@ -477,7 +477,7 @@ def patch_mistral4_attention() -> None:
 
 
 def _is_bf16_config(config) -> bool:
-    """True when ``config`` declares bf16 as its model dtype (e.g. ``fp32_non_ep_params`` training under FSDP2 bf16)."""
+    """True when ``config`` declares bf16 as its model dtype (e.g. ``fp32_non_ep_params`` under FSDP2 bf16)."""
     return getattr(config, "dtype", None) in (torch.bfloat16, "bfloat16") or getattr(config, "torch_dtype", None) in (
         torch.bfloat16,
         "bfloat16",
@@ -1001,11 +1001,14 @@ def _rms_norm_layouts(model: nn.Module) -> set[tuple]:
         # fp32_non_ep_params holds fp32 masters while FSDP2 mixed precision casts forward weights to bf16; warm
         # (bf16, bf16) + (bf16, fp32), and pure (fp32, fp32) only when the config is not bf16.
         if weight.dtype == torch.float32:
-            pairs = (
-                ((torch.bfloat16, torch.bfloat16), (torch.bfloat16, torch.float32))
-                if bf16_cfg
-                else ((torch.bfloat16, torch.bfloat16), (torch.bfloat16, torch.float32), (torch.float32, torch.float32))
-            )
+            if bf16_cfg:
+                pairs = ((torch.bfloat16, torch.bfloat16), (torch.bfloat16, torch.float32))
+            else:
+                pairs = (
+                    (torch.bfloat16, torch.bfloat16),
+                    (torch.bfloat16, torch.float32),
+                    (torch.float32, torch.float32),
+                )
         else:
             pairs = ((weight.dtype, weight.dtype),)
         for act_dtype, weight_dtype in pairs:

@@ -140,7 +140,7 @@ def test_slice_exact_readahead_advises_only_local_expert_bytes(tmp_path, monkeyp
     assert seen_advises == [(str(shard_path), ranges)]
 
 
-def test_pread_header_meta_and_direct_slice_reading(tmp_path):
+def test_pread_header_meta_and_direct_slice_reading(tmp_path, monkeypatch):
     """``_shard_header_meta`` + ``_pread_into_buffer`` read exact bytes (single- and multi-threaded) and match
     safetensors slice values bit-for-bit."""
     torch.manual_seed(7)
@@ -156,12 +156,17 @@ def test_pread_header_meta_and_direct_slice_reading(tmp_path):
         assert shape == (8, 32, 64)
         total_bytes = end_byte - start_byte
         per_expert = total_bytes // 8
-        # Slice experts [2, 5) directly via _pread_into_buffer.
-        buf = torch.empty(3 * per_expert, dtype=torch.uint8)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            _pread_into_buffer(fd, buf, data_start + start_byte + 2 * per_expert, pool, 2)
-        recovered = buf.view(torch.bfloat16).reshape(3, 32, 64)
-        assert torch.equal(recovered, bank[2:5])
+        file_off = data_start + start_byte + 2 * per_expert
+        # Single-threaded path (below threshold).
+        buf_st = torch.empty(3 * per_expert, dtype=torch.uint8)
+        _pread_into_buffer(fd, buf_st, file_off, None, 1)
+        assert torch.equal(buf_st.view(torch.bfloat16).reshape(3, 32, 64), bank[2:5])
+        # Multi-threaded striped path (above threshold).
+        monkeypatch.setattr(materialization, "_PARALLEL_STAGE_MIN_BYTES", 1024)
+        buf_mt = torch.empty(3 * per_expert, dtype=torch.uint8)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            _pread_into_buffer(fd, buf_mt, file_off, pool, 3)
+        assert torch.equal(buf_mt.view(torch.bfloat16).reshape(3, 32, 64), bank[2:5])
     finally:
         os.close(fd)
 

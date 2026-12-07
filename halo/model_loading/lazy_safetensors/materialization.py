@@ -41,6 +41,7 @@ _PARALLEL_STAGE_MIN_BYTES = 8 * 2**20
 _SUBSLOT_ALIGN_BYTES = 64
 _READAHEAD_SHARDS = 2
 _READAHEAD_COALESCE_GAP_BYTES = 256 * 2**10
+_MAX_SAFETENSORS_HEADER_BYTES = 100 * 2**20
 # Direct preadv dtype map deliberately excludes FP8 so FP8 weights flow through safe_open -> reject_fp8_tensor.
 _SAFETENSORS_DIRECT_DTYPES: dict[str, torch.dtype] = {
     "BOOL": torch.bool,
@@ -91,8 +92,15 @@ def _pread_into_buffer(
         pool.submit(_pread_exact, fd, mv, file_off, start, min(start + stripe, size))
         for start in range(0, size, stripe)
     ]
+    first_err: BaseException | None = None
     for fut in futures:
-        fut.result()
+        try:
+            fut.result()
+        except BaseException as exc:
+            if first_err is None:
+                first_err = exc
+    if first_err is not None:
+        raise first_err
 
 
 class _PinnedH2DTransfer:
@@ -236,6 +244,8 @@ def _shard_header_meta(
             if len(raw_len) != 8:
                 return 0, {}
             header_len = struct.unpack("<Q", raw_len)[0]
+            if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
+                return 0, {}
             header_bytes = os.pread(fd, header_len, 8)
             if len(header_bytes) != header_len:
                 return 0, {}
@@ -246,6 +256,8 @@ def _shard_header_meta(
                 if len(raw_len) != 8:
                     return 0, {}
                 header_len = struct.unpack("<Q", raw_len)[0]
+                if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
+                    return 0, {}
                 header = json.loads(fh.read(header_len))
     except (OSError, ValueError, struct.error):
         return 0, {}
@@ -441,7 +453,7 @@ def assign_tensor_to_model(model: nn.Module, key: str, tensor: torch.Tensor, *, 
 class SafetensorsWeightLoader:
     """Materializes weight plans from a checkpoint whose index is ``weight_map``. Plan-named shards open before any
     read, so a missing one fails first; a shard reached only through a fan-in sibling opens on first use. Plans stream
-    grouped by shard file in rank-staggered order, using double-buffered pinned DMA on CUDA."""
+    grouped by shard file in rank-staggered order, using quad-buffered pinned DMA on CUDA."""
 
     def __init__(self, model_path: str, weight_map: dict[str, str], device: str = "cpu"):
         self._model_path = model_path
@@ -480,6 +492,7 @@ class SafetensorsWeightLoader:
             and hasattr(os, "preadv")
             and hasattr(os, "pread")
             and type(self)._read is SafetensorsWeightLoader._read
+            and "_read" not in self.__dict__
         )
         shard_fds: dict[str, int] = {}
         try:
@@ -565,10 +578,10 @@ class SafetensorsWeightLoader:
                     expert_sharded += sharded
                 if shard_file not in fanin_shards:
                     self._handles.pop(shard_file, None)
-                    closed_fd = shard_fds.pop(shard_file, None)
-                    if closed_fd is not None:
-                        with suppress(OSError):
-                            os.close(closed_fd)
+                closed_fd = shard_fds.pop(shard_file, None)
+                if closed_fd is not None:
+                    with suppress(OSError):
+                        os.close(closed_fd)
             logger.info(f"Loaded {len(live)} parameters ({expert_sharded} expert-sharded) to device={self._device}")
         finally:
             try:
@@ -592,7 +605,7 @@ class SafetensorsWeightLoader:
         is_param: bool,
         dtype: torch.dtype | None,
         keep_fp32: frozenset[str],
-        pinned: set[str],
+        pinned: frozenset[str],
     ) -> torch.Tensor | None:
         """Direct parallel ``os.preadv`` + streaming GPU cast for contiguous ``REPLICATE`` / dim-0 ``EXPERT_SHARD``
         plans without conversion ops; returns ``None`` to fall back to ``safe_open`` for anything else."""
