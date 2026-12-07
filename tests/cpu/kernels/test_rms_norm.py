@@ -12,6 +12,7 @@ from liger_kernel.transformers import rms_norm as liger_rms_norm_mod
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
+from halo.kernels import rms_norm as rms_norm_mod
 from halo.kernels.rms_norm import (
     _dual_llama_rms_norm_split_bwd_kernel,
     _dual_llama_rms_norm_split_fwd_kernel,
@@ -639,6 +640,30 @@ def test_residual_rms_bwd_16w_native_w_has_zero_spills(capability):
     )
     compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 16})
     assert ".local" not in compiled.asm["ptx"], f"SM{capability} 16w residual_rms bwd spilled to .local"
+
+
+def test_dual_rms_norm_rstd_pair_keeps_16byte_alignment_for_unaligned_rows(monkeypatch):
+    """``rstd_pair`` pads row stride to 4 floats so ``rstd_kv = rstd_pair[1]`` stays 16-byte aligned when
+    ``n_rows % 4 != 0``, preserving direct C-launcher eligibility."""
+    captured = {}
+
+    def fake_launch(kernel, grid, cache_key, dev_idx, align_or, runtime_args, *args, **kwargs):
+        captured["align_or"] = align_or
+        captured["rstd_q"] = runtime_args[6]
+        captured["rstd_kv"] = runtime_args[7]
+
+    monkeypatch.setattr(rms_norm_mod, "launch_triton_kernel", fake_launch)
+    x = torch.randn(5, 16 + 8 + 4, dtype=torch.float32)
+    wq = torch.ones(16, dtype=torch.float32)
+    wkv = torch.ones(8, dtype=torch.float32)
+    _, _, _, rstd_pair = rms_norm_mod._dual_llama_rms_norm_split_fwd(
+        x, 28, (5,), wq, wkv, 16, 8, 4, 1e-6, 1e-6, save_rstd=True
+    )
+    assert rstd_pair is not None
+    assert rstd_pair.shape == (2, 8)
+    assert captured["align_or"] == 0
+    assert (captured["rstd_q"].data_ptr() & 15) == 0
+    assert (captured["rstd_kv"].data_ptr() & 15) == 0
 
 
 if __name__ == "__main__":

@@ -660,9 +660,6 @@ def main():
             model.generation_config,
         )
 
-    log_script_dataset_examples(
-        {"train": train_dataset, "test": eval_dataset, "generate": generate_dataset}, tokenizer, args, sft_config
-    )
     if (
         is_preprocessed
         and metadata is not None
@@ -672,6 +669,9 @@ def main():
         and type(collator) is DataCollatorForLanguageModelingWithVarlen
     ):
         train_dataset = _enable_arrow_torch_format_if_int_columns(train_dataset)
+    log_script_dataset_examples(
+        {"train": train_dataset, "test": eval_dataset, "generate": generate_dataset}, tokenizer, args, sft_config
+    )
 
     generate_callback = GenerateExamplesCallback.from_config(args, sft_config, generate_dataset, tokenizer)
     if generate_callback is None and args.generate_eval_examples and is_global_main_process():

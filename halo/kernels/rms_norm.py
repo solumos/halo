@@ -1228,7 +1228,10 @@ def _dual_llama_rms_norm_split_fwd(
         rstd_pair = x2d.new_empty((2, 0), dtype=torch.float32) if save_rstd else None
         return y_q, y_kv, y_rot, rstd_pair
     if save_rstd:
-        rstd_pair = torch.empty((2, n_rows), device=x2d.device, dtype=torch.float32)
+        # Pad row stride to a multiple of 4 floats (16 bytes) so rstd_kv keeps 16-byte alignment for direct launch
+        # even when n_rows % 4 != 0.
+        rstd_stride = (n_rows + 3) & ~3
+        rstd_pair = torch.empty((2, rstd_stride), device=x2d.device, dtype=torch.float32)
         rstd_q = rstd_pair[0]
         rstd_kv = rstd_pair[1]
     else:
