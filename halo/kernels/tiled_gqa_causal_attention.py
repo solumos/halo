@@ -1232,6 +1232,7 @@ class _TiledGQACausalAttention(torch.autograd.Function):
         q_gh, k_c, v_c, out, lse, docs_c, saved_probs = ctx.saved_tensors
         needs_q, needs_k, needs_v = ctx.needs_input_grad[:3]
         batch, kv_heads, seq, group, dim = q_gh.shape
+        heads = kv_heads * group
         wide = wide_dtype(q_gh.dtype)
         use_tc_out_dtype = gemm_dtype(q_gh) != torch.float32
 
