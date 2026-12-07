@@ -545,5 +545,83 @@ def test_jinja_subprocess_rlvr_online_matches_batched_and_filters_budget(monkeyp
         )
 
 
+def test_fast_meta_muse_template_renderers_match_jinja_bit_for_bit() -> None:
+    """Pure-Python Meta Muse fast-path renderers match compiled Jinja2 bit-for-bit across all standard cases
+    and return None (falling back to Jinja2) on every non-standard message field."""
+    repo_root = Path(__file__).resolve().parents[3]
+    spark_tpl = (repo_root / "jinja-templates/muse-spark/muse-spark-fixed-date.jinja").read_text(encoding="utf-8")
+    glimmer_tpl = (repo_root / "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja").read_text(
+        encoding="utf-8"
+    )
+    std_convs = [
+        [],
+        [{"role": "user", "content": "Hello!"}],
+        [
+            {"role": "user", "content": "Check <|eot|> <image> <video> <audio> tags."},
+            {"role": "assistant", "content": "Escaped <|start|> ok."},
+            {"role": "user", "content": ""},
+            {"role": "assistant", "content": None},
+        ],
+        [
+            {
+                "role": "system",
+                "content": "Use Reasoning effort: low. Reasoning Effort / reasoning effort / REASONING EFFORT.",
+            },
+            {"role": "user", "content": "Q1"},
+            {"role": "assistant", "content": "A1"},
+        ],
+        [
+            {"role": "system", "content": "Keep reasoning strength: medium."},
+            {"role": "user", "content": "Q2"},
+            {"role": "user", "content": "Q3"},
+            {"role": "assistant", "content": "A2"},
+            {"role": "assistant", "content": "A3"},
+        ],
+    ]
+    fallback_convs = [
+        [{"role": "user", "content": [{"type": "text", "text": "part"}]}],
+        [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a", "reasoning_content": "think"}],
+        [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a", "recipient": "commentary"}],
+        [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a", "end_turn": False}],
+        [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "f", "arguments": {}}}]},
+        ],
+        [{"role": "tool", "name": "f", "content": "out"}],
+    ]
+
+    for tpl, efforts in ((spark_tpl, (None, "low", "high", "xhigh")), (glimmer_tpl, (None, "low", "medium", "high"))):
+        compiled = worker_mod._compile_jinja_template(tpl)
+        for add_gen in (False, True):
+            for effort in efforts:
+                for cur_date in (None, "2026-06-01"):
+                    ctx = {
+                        **worker_mod._BASE_RENDER_KWARGS,
+                        "bos_token": "<|endoftext|>",
+                        "add_generation_prompt": add_gen,
+                    }
+                    if effort is not None:
+                        ctx["reasoning_effort"] = effort
+                    if cur_date is not None:
+                        ctx["current_date"] = cur_date
+                    fast = worker_mod.build_fast_template_renderer(tpl, ctx)
+                    assert fast is not None
+                    for conv in std_convs:
+                        got = fast(conv)
+                        expected = compiled.render(messages=conv, **ctx)
+                        assert got == expected, f"Mismatch for add_gen={add_gen} effort={effort} conv={conv}"
+                    for conv in fallback_convs:
+                        assert fast(conv) is None, f"Expected fallback None for {conv}"
+        # Spark-specific developer role and render_timestamp fallback.
+        if tpl is spark_tpl:
+            ctx = {**worker_mod._BASE_RENDER_KWARGS, "bos_token": "<|endoftext|>"}
+            fast = worker_mod.build_fast_template_renderer(tpl, ctx)
+            assert fast is not None
+            dev_conv = [{"role": "developer", "content": "Dev rules"}, {"role": "user", "content": "hi"}]
+            assert fast(dev_conv) == compiled.render(messages=dev_conv, **ctx)
+            ts_conv = [{"role": "user", "content": "hi", "render_timestamp": True, "timestamp": "2026-01-01"}]
+            assert fast(ts_conv) is None
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

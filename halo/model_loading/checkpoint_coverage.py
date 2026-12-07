@@ -152,7 +152,8 @@ _FAST_CPU_LOAD_ALLOWED_KWARGS = frozenset(
         "low_cpu_mem_usage",
     }
 )
-_MAX_CPU_PREAD_WORKERS = 8
+_MAX_CPU_PREAD_WORKERS = 16
+_CPU_STRIPE_MIN_BYTES = 64 * 2**20
 # Captured at import time so monkeypatches on PreTrainedModel / AutoModel.from_pretrained always bypass the fast path;
 # compare ``__code__`` because transformers' ``auto_class_update`` clones ``_BaseAutoModelClass.from_pretrained`` via
 # ``copy_func`` per concrete Auto class while keeping the same code object.
@@ -232,7 +233,7 @@ def _resolve_single_device_map(device_map) -> tuple[torch.device, dict | None] |
 
 def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwargs: dict) -> PreTrainedModel | None:
     """Direct multi-threaded ``libc.pread`` safetensors loader for complete local sharded checkpoints on CPU or a
-    single CUDA device (using quad-buffered 64 MiB pinned DMA + rank-rotated shards + async ``advise_willneed``).
+    single CUDA device (using quad-buffered 32 MiB pinned DMA + rank-rotated shards + async ``advise_willneed``).
     Returns ``None`` on any non-trivial case (missing keys, conversion mappings, FP8, remote code, multi-device
     ``device_map``) so :func:`from_pretrained_verified` falls back seamlessly to ``model_class.from_pretrained``."""
     resolved_dev = _resolve_single_device_map(kwargs.get("device_map"))
@@ -406,7 +407,13 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
             return items[item_shift:] + items[:item_shift]
         return items
 
-    workers = min(_MAX_CPU_PREAD_WORKERS, max(2, available_cpu_count() // local_world))
+    cpu_count = available_cpu_count()
+    if target_device.type == "cuda":
+        workers = min(8, max(2, cpu_count // local_world))
+    elif cpu_count >= 32:
+        workers = min(_MAX_CPU_PREAD_WORKERS, max(4, cpu_count // max(1, min(local_world, 2))))
+    else:
+        workers = min(8, max(2, cpu_count // local_world))
 
     def _install_loaded(keys: list[str], tensor: torch.Tensor, is_param: bool, req_grad: bool) -> None:
         value: nn.Parameter | torch.Tensor
@@ -423,7 +430,9 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
             else:
                 parent._buffers[attr] = value
 
-    advise_pool = ThreadPoolExecutor(max_workers=1) if active_shards else None
+    # On CPU-staged loads behind joined_node_load, only local_rank 0 walks whole-shard page-cache readahead.
+    should_advise = bool(active_shards) and (target_device.type == "cuda" or local_rank == 0)
+    advise_pool = ThreadPoolExecutor(max_workers=1) if should_advise else None
     try:
         if advise_pool is not None:
             advise_pool.submit(advise_willneed, os.path.join(local_dir, active_shards[0]))
@@ -472,21 +481,55 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
                     raw = raw.to(dtype=target_dtype)
                 return keys, raw, is_param, req_grad
 
+            def _read_slice(fd: int, dst_bytes: torch.Tensor, abs_off: int) -> None:
+                pread_into_buffer(fd, dst_bytes, abs_off, None, 1)
+
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 for idx, shard in enumerate(active_shards):
                     shard_path = os.path.join(local_dir, shard)
                     if advise_pool is not None and idx + 1 < len(active_shards):
                         advise_pool.submit(advise_willneed, os.path.join(local_dir, active_shards[idx + 1]))
-                    items = _ordered_shard_items(shard)
+                    # LPT descending order + striping >=64 MiB tensors (e.g. 2.69 GB embed_tokens) eliminates tail lag.
+                    items = sorted(by_shard[shard], key=lambda it: it[5], reverse=True)
                     fd = os.open(shard_path, os.O_RDONLY)
-                    futures = []
+                    all_futures = []
+                    striped_pending: list[tuple[list[str], torch.Tensor, torch.dtype, bool, bool, list]] = []
+                    single_futures = []
                     try:
-                        futures = [pool.submit(_read_one, fd, item) for item in items]
-                        for fut in futures:
+                        for item in items:
+                            keys, src_dtype, target_dtype, shape, abs_off, nbytes, is_param, req_grad = item
+                            if nbytes >= _CPU_STRIPE_MIN_BYTES and workers > 1:
+                                raw = torch.empty(shape, dtype=src_dtype, device="cpu")
+                                advise_hugepage(raw.data_ptr(), nbytes)
+                                flat_bytes = raw.reshape(-1).view(torch.uint8)
+                                raw_stripe = (nbytes + workers - 1) // workers
+                                stripe = (raw_stripe + 65535) & ~65535
+                                stripe_futs = [
+                                    pool.submit(
+                                        _read_slice,
+                                        fd,
+                                        flat_bytes[start : min(start + stripe, nbytes)],
+                                        abs_off + start,
+                                    )
+                                    for start in range(0, nbytes, stripe)
+                                ]
+                                all_futures.extend(stripe_futs)
+                                striped_pending.append((keys, raw, target_dtype, is_param, req_grad, stripe_futs))
+                            else:
+                                fut = pool.submit(_read_one, fd, item)
+                                all_futures.append(fut)
+                                single_futures.append(fut)
+                        for keys, raw, target_dtype, is_param, req_grad, stripe_futs in striped_pending:
+                            for fut in stripe_futs:
+                                fut.result()
+                            if raw.dtype != target_dtype:
+                                raw = raw.to(dtype=target_dtype)
+                            _install_loaded(keys, raw, is_param, req_grad)
+                        for fut in single_futures:
                             _install_loaded(*fut.result())
                     finally:
-                        if futures:
-                            wait(futures)
+                        if all_futures:
+                            wait(all_futures)
                         os.close(fd)
     finally:
         if advise_pool is not None:

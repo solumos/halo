@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import traceback
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,225 @@ _BASE_RENDER_KWARGS: dict[str, Any] = {
     "continue_final_message": False,
     "add_generation_prompt": False,
 }
+_MUSE_SPARK_TEMPLATE_SHA256 = "662581e059c0ef8566f6d3e880462de5b6482932a5b56e5c9bca2da190880891"
+_MUSE_GLIMMER_TEMPLATE_SHA256 = "d3b1ddb2ded615b720b6d853099747af76e6a141a5f5797856b905bb0e51bc56"
+_MUSE_SPARK_EFFORT_MAP: dict[str, int] = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}
+_MUSE_SPARK_VALID_RECIPIENTS = (
+    "Use the appropriate recipient for each message:\n\n"
+    '- "self": private reasoning and tool planning.\n'
+    '- "commentary": user-visible intermediate updates while the assistant will continue working, including '
+    "messages sent to the user before or between tool calls.\n"
+    '- "user": messages that end the assistant turn, such as a completed response or clarification question '
+    "that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+    '# Valid recipients: "self", "commentary", "user".'
+)
+_MUSE_GLIMMER_SYS_META = '# Valid recipients: "self", "user".'
+
+
+def _muse_spark_esc(text: str) -> str:
+    if "<" not in text:
+        return text
+    return (
+        text.replace("<|", "< |")
+        .replace("<image>", "< image>")
+        .replace("<video>", "< video>")
+        .replace("<audio>", "< audio>")
+    )
+
+
+def _normalize_reasoning_effort_words(text: str) -> str:
+    if "effort" not in text and "Effort" not in text and "EFFORT" not in text:
+        return text
+    return (
+        text.replace("Reasoning effort", "Reasoning strength")
+        .replace("Reasoning Effort", "Reasoning Strength")
+        .replace("reasoning effort", "reasoning strength")
+        .replace("REASONING EFFORT", "REASONING STRENGTH")
+    )
+
+
+def has_fast_template_renderer(template_str: str | None) -> bool:
+    """Cheap SHA-256 check for whether ``template_str`` has a verified pure-Python fast-path renderer."""
+    if not isinstance(template_str, str) or not template_str:
+        return False
+    digest = hashlib.sha256(template_str.encode("utf-8")).hexdigest()
+    return digest in (_MUSE_SPARK_TEMPLATE_SHA256, _MUSE_GLIMMER_TEMPLATE_SHA256)
+
+
+def build_fast_template_renderer(
+    template_str: str, render_ctx: dict[str, Any]
+) -> Callable[[list[dict[str, Any]]], str | None] | None:
+    """Return a pure-Python fast renderer for verified Meta Muse templates (returning ``None`` per row to fall back
+    to compiled Jinja2 on non-standard messages), or ``None`` when the template/kwargs are not fast-pathed."""
+    if render_ctx.get("tools"):
+        return None
+    bos = render_ctx.get("bos_token")
+    if not isinstance(bos, str):
+        return None
+    add_gen = bool(render_ctx.get("add_generation_prompt", False))
+    digest = hashlib.sha256(template_str.encode("utf-8")).hexdigest()
+
+    if digest == _MUSE_SPARK_TEMPLATE_SHA256:
+        raw_effort = render_ctx.get("reasoning_effort")
+        effort = raw_effort or "xhigh"
+        if not isinstance(effort, str) or effort not in _MUSE_SPARK_EFFORT_MAP:
+            return None
+        cutoff_date = render_ctx.get("cutoff_date", "2026-01-04")
+        current_date = render_ctx.get("current_date")
+        if not isinstance(cutoff_date, str) or (current_date is not None and not isinstance(current_date, str)):
+            return None
+        prefix_parts = ["You are a helpful AI assistant.", f"Knowledge cutoff: {cutoff_date}."]
+        if current_date:
+            prefix_parts.append(f"Current date: {current_date}.")
+        rs_line = f"Reasoning strength: {_MUSE_SPARK_EFFORT_MAP[effort]}."
+        default_sys_block = (
+            f"{bos}<|start|>system<|message|>"
+            + "\n\n".join([*prefix_parts, rs_line, _MUSE_SPARK_VALID_RECIPIENTS])
+            + "<|eot|>"
+        )
+        prefix_joined = "\n\n".join(prefix_parts)
+
+        def _render_muse_spark(messages: list[dict[str, Any]]) -> str | None:
+            if not isinstance(messages, list):
+                return None
+            if messages and isinstance(messages[0], dict) and messages[0].get("role") in ("system", "developer"):
+                c0 = messages[0].get("content")
+                if c0 is None:
+                    inst = ""
+                elif isinstance(c0, str):
+                    inst = _normalize_reasoning_effort_words(_muse_spark_esc(c0))
+                else:
+                    return None
+                sys_parts = [prefix_joined]
+                if inst:
+                    sys_parts.append(inst)
+                if "reasoning strength:" not in inst.lower():
+                    sys_parts.append(rs_line)
+                sys_parts.append(_MUSE_SPARK_VALID_RECIPIENTS)
+                out = [f"{bos}<|start|>system<|message|>{'\n\n'.join(sys_parts)}<|eot|>"]
+                rest = messages[1:]
+            else:
+                out = [default_sys_block]
+                rest = messages
+
+            for msg in rest:
+                if not isinstance(msg, dict):
+                    return None
+                role = msg.get("role")
+                content = msg.get("content")
+                if role == "user":
+                    if msg.get("render_timestamp") and msg.get("timestamp"):
+                        return None
+                    if content is None:
+                        body = ""
+                    elif isinstance(content, str):
+                        body = _muse_spark_esc(content)
+                    else:
+                        return None
+                    out.append(f"<|start|>user<|message|>{body}<|eot|>")
+                elif role == "assistant":
+                    if (
+                        msg.get("reasoning_content")
+                        or msg.get("reasoning")
+                        or msg.get("tool_calls")
+                        or msg.get("recipient")
+                        or msg.get("end_turn") is not None
+                    ):
+                        return None
+                    if content is None:
+                        body = ""
+                    elif isinstance(content, str):
+                        body = _muse_spark_esc(content)
+                    else:
+                        return None
+                    out.append(f"<|start|>assistant to=user<|message|>{body}<|eot|>")
+                elif role in ("system", "developer"):
+                    if content is None:
+                        body = ""
+                    elif isinstance(content, str):
+                        body = _muse_spark_esc(content)
+                    else:
+                        return None
+                    out.append(f"<|start|>{role}<|message|>{body}<|eot|>")
+                else:
+                    return None
+            if add_gen:
+                out.append("<|start|>assistant")
+            return "".join(out)
+
+        return _render_muse_spark
+
+    if digest == _MUSE_GLIMMER_TEMPLATE_SHA256:
+        if render_ctx.get("response_format"):
+            return None
+        rs = render_ctx.get("reasoning_effort") or render_ctx.get("reasoning_strength") or "high"
+        kc = render_ctx.get("knowledge_cutoff") or "2026-01-04"
+        cd = render_ctx.get("current_date")
+        if not isinstance(rs, str) or not isinstance(kc, str) or (cd is not None and not isinstance(cd, str)):
+            return None
+        rs_line = f"Reasoning strength: {rs}."
+        date_line = f"\nCurrent date: {cd}." if cd else ""
+        default_sys_block = (
+            f"{bos}<|start|>system<|message|>You are a helpful AI assistant.\nKnowledge cutoff: {kc}.{date_line}"
+            f"\n\n{rs_line}\n\n{_MUSE_GLIMMER_SYS_META}<|eot|>"
+        )
+
+        def _render_muse_glimmer(messages: list[dict[str, Any]]) -> str | None:
+            if not isinstance(messages, list):
+                return None
+            has_system = False
+            for msg in messages:
+                if not isinstance(msg, dict):
+                    return None
+                if msg.get("role") == "system":
+                    has_system = True
+            out = [bos] if has_system else [default_sys_block]
+            for msg in messages:
+                role = msg.get("role")
+                content = msg.get("content")
+                if role == "user":
+                    if content is None:
+                        body = ""
+                    elif isinstance(content, str):
+                        body = content
+                    else:
+                        return None
+                    out.append(f"<|start|>user<|message|>{body}<|eot|>")
+                elif role == "assistant":
+                    if (
+                        msg.get("reasoning_content")
+                        or msg.get("tool_calls")
+                        or msg.get("recipient")
+                        or msg.get("end_turn") is not None
+                    ):
+                        return None
+                    if content is None:
+                        body = ""
+                    elif isinstance(content, str):
+                        body = content
+                    else:
+                        return None
+                    out.append(f"<|start|>assistant to=user<|message|>{body}<|eot|>")
+                elif role == "system":
+                    if content is None:
+                        body = ""
+                    elif isinstance(content, str):
+                        body = _normalize_reasoning_effort_words(content)
+                    else:
+                        return None
+                    if "reasoning strength" not in body.lower():
+                        out.append(f"<|start|>system<|message|>{body}\n\n{rs_line}\n\n{_MUSE_GLIMMER_SYS_META}<|eot|>")
+                    else:
+                        out.append(f"<|start|>system<|message|>{body}\n\n{_MUSE_GLIMMER_SYS_META}<|eot|>")
+                else:
+                    return None
+            if add_gen:
+                out.append("<|start|>assistant")
+            return "".join(out)
+
+        return _render_muse_glimmer
+
+    return None
 
 
 def _tojson(
@@ -229,6 +449,7 @@ def _resolve_worker_conversation(conv: Any, *, wire_form_ok: bool) -> Any:
 def _render_chat_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int, end: int) -> pa.Table:
     compiled = _compile_jinja_template(cfg["template_str"])
     render_ctx = {**_BASE_RENDER_KWARGS, **cfg["special_tokens"], **cfg["static_kwargs"]}
+    fast_render = build_fast_template_renderer(cfg["template_str"], render_ctx)
     conv_field = cfg["conv_field"]
     system_prompt = cfg["system_prompt"]
     supports_system = cfg["supports_system"]
@@ -248,7 +469,9 @@ def _render_chat_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int, 
         _conv.reject_image_content(conv, conv_err_label)
         folded = _conv.fold_system_into_conversation(conv, system_prompt, supports_system)
         prepped = _resolve_worker_conversation(folded, wire_form_ok=wire_form_ok)
-        text = compiled.render(messages=prepped, **render_ctx)
+        text = fast_render(prepped) if fast_render is not None else None
+        if text is None:
+            text = compiled.render(messages=prepped, **render_ctx)
         if strip_bos and text.startswith(strip_bos):
             text = text[strip_bos_len:]
         rendered.append(text)
@@ -293,6 +516,7 @@ def _normalize_preference_row(row: dict[str, Any]) -> dict[str, Any]:
 def _render_pref_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int, end: int) -> pa.Table:
     compiled = _compile_jinja_template(cfg["template_str"])
     render_ctx = {**_BASE_RENDER_KWARGS, **cfg["special_tokens"]}
+    fast_render = build_fast_template_renderer(cfg["template_str"], render_ctx)
     needed = cfg["needed_columns"]
     wire_form_ok = cfg["wire_form_ok"]
 
@@ -309,9 +533,15 @@ def _render_pref_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int, 
         p_conv = _resolve_worker_conversation(p_msgs, wire_form_ok=wire_form_ok)
         fc_conv = _resolve_worker_conversation(p_msgs + row["chosen"], wire_form_ok=wire_form_ok)
         fr_conv = _resolve_worker_conversation(p_msgs + row["rejected"], wire_form_ok=wire_form_ok)
-        p_text = compiled.render(messages=p_conv, **render_ctx)
-        fc_text = compiled.render(messages=fc_conv, **render_ctx)
-        fr_text = compiled.render(messages=fr_conv, **render_ctx)
+        p_text = fast_render(p_conv) if fast_render is not None else None
+        if p_text is None:
+            p_text = compiled.render(messages=p_conv, **render_ctx)
+        fc_text = fast_render(fc_conv) if fast_render is not None else None
+        if fc_text is None:
+            fc_text = compiled.render(messages=fc_conv, **render_ctx)
+        fr_text = fast_render(fr_conv) if fast_render is not None else None
+        if fr_text is None:
+            fr_text = compiled.render(messages=fr_conv, **render_ctx)
         if not fc_text.startswith(p_text):
             raise ValueError(
                 "Chat template broke the prefix invariant: template(prompt + chosen) does not start "
@@ -364,6 +594,7 @@ def _render_reward_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int
 def _render_offline_grpo_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int, end: int) -> pa.Table:
     compiled = _compile_jinja_template(cfg["template_str"])
     render_ctx = {**_BASE_RENDER_KWARGS, **cfg["special_tokens"]}
+    fast_render = build_fast_template_renderer(cfg["template_str"], render_ctx)
     wire_form_ok = cfg["wire_form_ok"]
 
     n_rows = end - start
@@ -377,12 +608,16 @@ def _render_offline_grpo_worker_slice(cfg: dict[str, Any], table: pa.Table, star
         comp_list = completions_col[idx]
         _conv.reject_image_content(p_msgs, "offline GRPO field 'prompt'")
         p_conv = _resolve_worker_conversation(p_msgs, wire_form_ok=wire_form_ok)
-        p_text = compiled.render(messages=p_conv, **render_ctx)
+        p_text = fast_render(p_conv) if fast_render is not None else None
+        if p_text is None:
+            p_text = compiled.render(messages=p_conv, **render_ctx)
         row_comps: list[str] = []
         for comp in comp_list:
             _conv.reject_image_content(comp, "offline GRPO field 'completions'")
             full_conv = _resolve_worker_conversation(p_msgs + comp, wire_form_ok=wire_form_ok)
-            full_text = compiled.render(messages=full_conv, **render_ctx)
+            full_text = fast_render(full_conv) if fast_render is not None else None
+            if full_text is None:
+                full_text = compiled.render(messages=full_conv, **render_ctx)
             if not full_text.startswith(p_text):
                 raise ValueError(
                     "Chat template broke the prefix invariant: template(prompt + completions) does not start "
@@ -408,6 +643,7 @@ def _render_rlvr_online_worker_slice(cfg: dict[str, Any], table: pa.Table, start
         **cfg["static_kwargs"],
         "add_generation_prompt": True,
     }
+    fast_render = build_fast_template_renderer(cfg["template_str"], render_ctx)
     prompt_field = cfg["prompt_field"]
     system_prompt = cfg["system_prompt"]
     strip_bos = cfg["strip_bos_token"]
@@ -426,11 +662,63 @@ def _render_rlvr_online_worker_slice(cfg: dict[str, Any], table: pa.Table, start
         )
         _conv.reject_image_content(messages, "generation prompt")
         prepped = _resolve_worker_conversation(messages, wire_form_ok=wire_form_ok)
-        text = compiled.render(messages=prepped, **render_ctx)
+        text = fast_render(prepped) if fast_render is not None else None
+        if text is None:
+            text = compiled.render(messages=prepped, **render_ctx)
         if strip_bos and text.startswith(strip_bos):
             text = text[strip_bos_len:]
         rendered.append(text)
     return pa.table({"prompt": pa.array(rendered, type=pa.large_string())})
+
+
+def render_chat_table_in_process_fast(
+    table: pa.Table,
+    *,
+    template_str: str,
+    special_tokens: dict[str, Any],
+    static_kwargs: dict[str, Any],
+    conv_field: str,
+    system_prompt: str | None,
+    supports_system: bool,
+    strip_bos_token: str | None,
+    wire_form_ok: bool,
+) -> tuple[pa.ChunkedArray, np.ndarray] | None:
+    """Render an entire chat Arrow table in-process when ``build_fast_template_renderer`` handles the dataset's rows,
+    avoiding Arrow IPC disk writes and subprocess spawns (~100x faster than Jinja2 sandbox). Falls back to ``None``
+    (multi-worker rendering) if sampled rows require Jinja2 (e.g. ``reasoning_content`` or ``tool_calls``)."""
+    render_ctx = {**_BASE_RENDER_KWARGS, **special_tokens, **static_kwargs}
+    fast_render = build_fast_template_renderer(template_str, render_ctx)
+    if fast_render is None:
+        return None
+    n_rows = table.num_rows
+    if n_rows > 0:
+        col = table.column(conv_field)
+        probe_indices = sorted({0, n_rows // 3, (2 * n_rows) // 3, n_rows - 1})
+        for probe_idx in probe_indices:
+            raw_conv = col[probe_idx].as_py()
+            conv = _conv.resolve_json_value(raw_conv)
+            folded = _conv.fold_system_into_conversation(conv, system_prompt, supports_system)
+            prepped = _resolve_worker_conversation(folded, wire_form_ok=wire_form_ok)
+            if fast_render(prepped) is None:
+                return None
+    out = _render_chat_worker_slice(
+        {
+            "template_str": template_str,
+            "special_tokens": special_tokens,
+            "static_kwargs": static_kwargs,
+            "conv_field": conv_field,
+            "system_prompt": system_prompt,
+            "supports_system": supports_system,
+            "strip_bos_token": strip_bos_token,
+            "wire_form_ok": wire_form_ok,
+        },
+        table,
+        0,
+        table.num_rows,
+    )
+    return pa.chunked_array(out.column("text").chunks, type=pa.large_string()), out.column("flags").to_numpy(
+        zero_copy_only=False
+    )
 
 
 def _reraise_worker_error(worker_id: int, err_path: str, stderr_text: str) -> None:

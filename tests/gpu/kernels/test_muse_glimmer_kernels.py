@@ -875,6 +875,7 @@ def _check_scatter_active_rows_and_tp_softcap_ce():
                     class _SimDist:
                         class ReduceOp:
                             SUM = "sum"
+                            MIN = "min"
 
                         @staticmethod
                         def all_gather_into_tensor(out, inp, group=None):
@@ -893,7 +894,10 @@ def _check_scatter_active_rows_and_tp_softcap_ce():
                             shared_ar[r] = tensor.clone()
                             torch.cuda.current_stream().synchronize()
                             barrier.wait()
-                            tensor.copy_(shared_ar[0] + shared_ar[1])
+                            if op == _SimDist.ReduceOp.MIN:
+                                tensor.copy_(torch.minimum(shared_ar[0], shared_ar[1]))
+                            else:
+                                tensor.copy_(shared_ar[0] + shared_ar[1])
                             torch.cuda.current_stream().synchronize()
                             barrier.wait()
 

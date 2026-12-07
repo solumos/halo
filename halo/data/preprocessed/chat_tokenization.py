@@ -42,6 +42,8 @@ from halo.data.conversation import (
 from halo.data.jinja_render_worker import (
     extract_jinja_render_spec,
     extract_slim_arrow_table,
+    has_fast_template_renderer,
+    render_chat_table_in_process_fast,
     run_jinja_render_subprocesses,
 )
 from halo.data.pipeline.coordinated_map import get_scratch_cache_dir, resolve_map_num_proc, run_load_rank_first
@@ -69,6 +71,7 @@ _MIN_FORK_ROWS = 512
 # Subprocess workers import Python+PyArrow+Jinja2 (~120 ms each), so only fan out on larger corpora.
 _MIN_SUBPROCESS_ROWS = 8192
 _SUBPROCESS_ROWS_PER_WORKER = 2048
+_DEFAULT_RUN_JINJA_RENDER_SUBPROCESSES = run_jinja_render_subprocesses
 _WORKER_POLL_SECONDS = 0.5
 _FLAG_LAST_ASSISTANT = 1
 _FLAG_LAST_TOOL_CALL = 2
@@ -257,6 +260,38 @@ def _render_all_rows(
         total_rows=total_rows,
         num_workers=num_workers,
     )
+
+    # Fast pure-Python renderer for verified Meta Muse templates (~70-100x faster than Jinja2 sandbox, zero IPC/fork).
+    if (
+        run_jinja_render_subprocesses is _DEFAULT_RUN_JINJA_RENDER_SUBPROCESSES
+        and use_batched
+        and first_prepped is not None
+        and first_batched_render is not None
+        and has_fast_template_renderer(getattr(tokenizer, "chat_template", None))
+    ):
+        fast_spec = extract_jinja_render_spec(
+            tokenizer,
+            sample_conversations=[first_prepped],
+            expected_renders=[first_batched_render],
+            static_kwargs=static_kwargs,
+        )
+        if fast_spec is not None:
+            slim_table = extract_slim_arrow_table(slim_ds)
+            if slim_table is not None:
+                template_str, special_tokens = fast_spec
+                fast_out = render_chat_table_in_process_fast(
+                    slim_table,
+                    template_str=template_str,
+                    special_tokens=special_tokens,
+                    static_kwargs=static_kwargs,
+                    conv_field=conv_field,
+                    system_prompt=render_kwargs.get("system_prompt"),
+                    supports_system=render_kwargs.get("model_supports_system_role", True),
+                    strip_bos_token=strip_bos_token,
+                    wire_form_ok=supports_wire_form_arguments(tokenizer, with_tools=False),
+                )
+                if fast_out is not None:
+                    return fast_out
 
     if not _can_fork_render(num_workers, total_rows, tokenizer):
         sub_workers = min(num_proc, max(1, total_rows // _SUBPROCESS_ROWS_PER_WORKER))

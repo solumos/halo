@@ -385,24 +385,27 @@ def render_rlvr_online_split_from_spec(
 
     all_kept = len(keep_indices) == full_table.num_rows
     take_idx = None if all_kept else pa.array(keep_indices, type=pa.int64())
+    arrow_schema = features.arrow_schema
+    prompt_pa_type = arrow_schema.field("prompt").type
+    answer_pa_type = arrow_schema.field("answer").type
+    conv_pa_type = arrow_schema.field("conversation").type
 
     kept_prompts = all_prompts if all_kept else [all_prompts[i] for i in keep_indices]
-    prompt_arr = _chunked_array_from_list(kept_prompts, features["prompt"].pa_type)
+    prompt_arr = _chunked_array_from_list(kept_prompts, prompt_pa_type)
 
     if answer_field and answer_field in full_table.column_names:
         ans_col = full_table.column(answer_field)
         if take_idx is not None:
             ans_col = ans_col.take(take_idx)
         if pa.types.is_string(ans_col.type) or pa.types.is_large_string(ans_col.type):
-            answer_arr = pc.fill_null(ans_col, "").cast(features["answer"].pa_type)
+            answer_arr = pc.fill_null(ans_col, "").cast(answer_pa_type)
         else:
             answer_arr = _chunked_array_from_list(
-                [str(v) if v is not None else "" for v in ans_col.to_pylist()], features["answer"].pa_type
+                [str(v) if v is not None else "" for v in ans_col.to_pylist()], answer_pa_type
             )
     else:
-        answer_arr = _chunked_array_from_list([""] * len(keep_indices), features["answer"].pa_type)
+        answer_arr = _chunked_array_from_list([""] * len(keep_indices), answer_pa_type)
 
-    conv_pa_type = features["conversation"].pa_type
     kept_src = prompt_col if take_idx is None else prompt_col.take(take_idx)
     if is_str_prompt:
         raw_list = kept_src.to_pylist()
@@ -413,7 +416,9 @@ def render_rlvr_online_split_from_spec(
             conv_list = [[{"role": "user", "content": text}] for text in raw_list]
         conv_arr = _chunked_array_from_list(conv_list, conv_pa_type)
     elif not system_prompt:
-        conv_arr = kept_src.cast(conv_pa_type) if kept_src.type != conv_pa_type else kept_src
+        conv_arr = (
+            kept_src if kept_src.type == conv_pa_type else _chunked_array_from_list(kept_src.to_pylist(), conv_pa_type)
+        )
     else:
         conv_list = [
             fold_system_into_conversation(list(as_conversation(raw)), system_prompt, model_supports_system_role=True)
@@ -423,7 +428,7 @@ def render_rlvr_online_split_from_spec(
 
     out_table = pa.table(
         {"prompt": prompt_arr, "conversation": conv_arr, "answer": answer_arr},
-        schema=features.arrow_schema,
+        schema=arrow_schema,
     )
     return Dataset(InMemoryTable(out_table), info=DatasetInfo(features=features), split=split_ds.split)
 

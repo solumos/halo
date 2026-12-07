@@ -122,6 +122,9 @@ _COMPACT_MAX_KEEP_RATIO = 0.90
 _FULL_LOGITS_COMPACT_MAX_KEEP_RATIO = 0.85
 _TP_DIRECT_LOGITS_BUDGET_BYTES = 1024 * 1024 * 1024
 _TP_CHUNK_LOGITS_BUDGET_BYTES = 256 * 1024 * 1024
+_DEFAULT_TP_CHUNK_LOGITS_BUDGET_BYTES = _TP_CHUNK_LOGITS_BUDGET_BYTES
+# Cap VP logits storage strictly below 2^31 elements so 32-bit cuBLAS/Triton element counts never overflow.
+_VP_MAX_LOGITS_ELEMS = (1 << 31) - 1024
 _FLCE_WORK_ROWS_ALIGN = 64
 _COMPACT_SCATTER_BLOCK = 1024
 _COMPACT_RING_SIZE = 4
@@ -1423,6 +1426,7 @@ def _softcap_scale_ce_kernel(
         "Y_stride",
         "loss_stride",
         "token_accuracy_stride",
+        "predicted_tokens_stride",
         "n_cols",
         "valid_cols",
         "ignore_index",
@@ -1439,6 +1443,8 @@ def _single_pass_softcap_ce_kernel(
     loss_stride,
     token_accuracy_ptr,
     token_accuracy_stride,
+    predicted_tokens_ptr,
+    predicted_tokens_stride,
     inv_d_ptr,
     dy_coeff_ptr,
     dlogits_scale_ptr,
@@ -1448,6 +1454,7 @@ def _single_pass_softcap_ce_kernel(
     softcap,
     inv_softcap,
     RETURN_TOKEN_ACCURACY: tl.constexpr,
+    RETURN_PREDICTED_TOKENS: tl.constexpr,
     HAS_DLOGITS_SCALE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -1463,6 +1470,8 @@ def _single_pass_softcap_ce_kernel(
         tl.store(loss_ptr + row * loss_stride, 0.0)
         if RETURN_TOKEN_ACCURACY:
             tl.store(token_accuracy_ptr + row * token_accuracy_stride, 0.0)
+        if RETURN_PREDICTED_TOKENS:
+            tl.store(predicted_tokens_ptr + row * predicted_tokens_stride, -1)
         tl.store(inv_d_ptr + row, 1.0)
         tl.store(dy_coeff_ptr + row, 0.0)
         zeros = tl.zeros((BLOCK_SIZE,), dtype=x_dtype)
@@ -1480,6 +1489,9 @@ def _single_pass_softcap_ce_kernel(
     d_vec = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
     if RETURN_TOKEN_ACCURACY:
         beaten_vec = tl.zeros((BLOCK_SIZE,), dtype=tl.int1)
+    if RETURN_PREDICTED_TOKENS:
+        best_val_vec = tl.full((BLOCK_SIZE,), -float("inf"), dtype=tl.float32)
+        best_idx_vec = tl.full((BLOCK_SIZE,), n_cols, dtype=tl.int32)
     for start in range(0, full_end, BLOCK_SIZE):
         tile_ptr = row_ptr + start
         x = tl.load(tile_ptr + offs, eviction_policy="evict_first").to(tl.float32)
@@ -1496,6 +1508,11 @@ def _single_pass_softcap_ce_kernel(
             else:
                 tile_beaten = x_eff > x_y_eff_log2
             beaten_vec = beaten_vec | tile_beaten
+        if RETURN_PREDICTED_TOKENS:
+            col_idx = start + offs
+            better = x_eff > best_val_vec
+            best_val_vec = tl.where(better, x_eff, best_val_vec)
+            best_idx_vec = tl.where(better, col_idx, best_idx_vec)
     for start in range(full_end, n_cols, BLOCK_SIZE):
         tile_ptr = row_ptr + start
         store_mask = offs < (n_cols - start)
@@ -1514,12 +1531,24 @@ def _single_pass_softcap_ce_kernel(
             else:
                 tile_beaten = valid_mask & (x_eff > x_y_eff_log2)
             beaten_vec = beaten_vec | tile_beaten
+        if RETURN_PREDICTED_TOKENS:
+            col_idx = start + offs
+            better = valid_mask & (x_eff > best_val_vec)
+            best_val_vec = tl.where(better, x_eff, best_val_vec)
+            best_idx_vec = tl.where(better, col_idx, best_idx_vec)
     d = tl.sum(d_vec, axis=0)
     lse_log2 = tl.math.log2(d)
     tl.store(loss_ptr + row * loss_stride, (lse_log2 - x_y_eff_log2) * _LN2)
     if RETURN_TOKEN_ACCURACY:
         y_beaten = (x_y_eff_log2 != x_y_eff_log2) | (tl.max(beaten_vec.to(tl.int32), axis=0) != 0)
         tl.store(token_accuracy_ptr + row * token_accuracy_stride, tl.where(y_beaten, 0.0, 1.0))
+    if RETURN_PREDICTED_TOKENS:
+        row_max = tl.max(best_val_vec, axis=0)
+        pred_idx = tl.min(tl.where(best_val_vec == row_max, best_idx_vec, n_cols), axis=0)
+        tl.store(
+            predicted_tokens_ptr + row * predicted_tokens_stride,
+            tl.where(row_max > -float("inf"), pred_idx, 0).to(tl.int64),
+        )
     if HAS_DLOGITS_SCALE:
         d_scale = tl.load(dlogits_scale_ptr).to(tl.float32)
         tl.store(inv_d_ptr + row, d_scale / d)
@@ -1909,7 +1938,6 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             )
             single_pass_unnorm = (
                 bounded_softcap
-                and not return_predicted_tokens
                 and softcap_val <= (35.0 if weight_needs_grad else 45.0)
                 and valid_cols <= (1 << 20)
                 and needs_any_grad
@@ -1998,11 +2026,13 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
 
             if use_custom_ce and single_pass_unnorm:
                 acc_arg = acc_slice if return_token_accuracy else loss_slice
+                pred_arg = pred_slice if return_predicted_tokens else target_chunk
                 dscale_arg = dlogits_scale if single_pass_pre_scale else loss_slice
                 x_s = logits_chunk.stride(-2)
                 y_s = target_chunk.stride(-1)
                 l_s = loss_slice.stride(-1)
                 a_s = acc_slice.stride(-1) if return_token_accuracy else 0
+                p_s = pred_slice.stride(-1) if return_predicted_tokens else 0
                 ce_gx = end_idx - start_idx
                 ce_dev_idx = logits_chunk.device.index if logits_chunk.is_cuda else -1
                 ce_align = (
@@ -2011,13 +2041,14 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                         | target_chunk.data_ptr()
                         | loss_slice.data_ptr()
                         | acc_arg.data_ptr()
+                        | pred_arg.data_ptr()
                         | inv_d_slice.data_ptr()
                         | dy_coeff_slice.data_ptr()
                         | dscale_arg.data_ptr()
                         | x_s
                     )
                     & 15
-                ) | ((x_s | y_s | l_s | a_s | vocab_size | valid_cols) >> 31)
+                ) | ((x_s | y_s | l_s | a_s | p_s | vocab_size | valid_cols) >> 31)
                 if ignore_index < -(1 << 31) or ignore_index >= (1 << 31):
                     ce_align |= 1
                 ce_key = (
@@ -2027,10 +2058,12 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     target_chunk.dtype,
                     loss_slice.dtype,
                     acc_arg.dtype,
+                    pred_arg.dtype,
                     inv_d_slice.dtype,
                     dy_coeff_slice.dtype,
                     dscale_arg.dtype,
                     return_token_accuracy,
+                    return_predicted_tokens,
                     single_pass_pre_scale,
                     block_size,
                     custom_num_warps,
@@ -2044,6 +2077,8 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     l_s,
                     acc_arg,
                     a_s,
+                    pred_arg,
+                    p_s,
                     inv_d_slice,
                     dy_coeff_slice,
                     dscale_arg,
@@ -2065,6 +2100,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                         ce_args,
                         {
                             "RETURN_TOKEN_ACCURACY": return_token_accuracy,
+                            "RETURN_PREDICTED_TOKENS": return_predicted_tokens,
                             "HAS_DLOGITS_SCALE": single_pass_pre_scale,
                             "BLOCK_SIZE": block_size,
                             "num_warps": custom_num_warps,
@@ -3412,9 +3448,52 @@ class _FusedVocabParallelSoftcapCE(torch.autograd.Function):
             w_mm = w_mm.contiguous()
         y_contig = y_act if y_act.is_contiguous() else y_act.contiguous()
 
-        chunk_rows = _flce_chunk_size(
-            n_active, hidden_size, v_local, h_mm.element_size(), budget_bytes=_TP_CHUNK_LOGITS_BUDGET_BYTES
-        )
+        vp_budget = _TP_CHUNK_LOGITS_BUDGET_BYTES
+        full_vp_bytes = n_active * v_local * h_mm.element_size()
+        if (
+            device.type == "cuda"
+            and full_vp_bytes > _TP_CHUNK_LOGITS_BUDGET_BYTES
+            and _TP_CHUNK_LOGITS_BUDGET_BYTES >= _DEFAULT_TP_CHUNK_LOGITS_BUDGET_BYTES
+            and hasattr(dist_mod.ReduceOp, "MIN")
+            and not torch.cuda.is_current_stream_capturing()
+            and not torch.compiler.is_compiling()
+            and torch.cuda.get_sync_debug_mode() == 0
+        ):
+            cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+            cuda_free, _ = torch.cuda.mem_get_info(device)
+            live_free = cached_free + cuda_free
+            dev_idx_mem = device.index if device.index is not None else torch.cuda.current_device()
+            total_mem = _device_total_memory(dev_idx_mem)
+            max_safe_bytes = _VP_MAX_LOGITS_ELEMS * h_mm.element_size()
+            if (
+                total_mem >= _FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES
+                and full_vp_bytes > _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES
+                and live_free >= _FLCE_TRAINED_XXL_MIN_FREE_BYTES
+            ):
+                local_budget = min(_FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES, max_safe_bytes)
+            elif (
+                total_mem >= _FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES
+                and full_vp_bytes > _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES
+                and live_free >= _FLCE_TRAINED_XL_MIN_FREE_BYTES
+            ):
+                local_budget = min(_FLCE_XL_VRAM_LOGITS_BUDGET_BYTES, max_safe_bytes)
+            elif (
+                total_mem >= _FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES
+                and live_free >= _FLCE_TRAINED_LARGE_MIN_FREE_BYTES
+            ):
+                local_budget = min(_FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES, max_safe_bytes)
+            elif live_free >= _FLCE_LOW_VRAM_MIN_FREE_BYTES:
+                local_budget = min(_FLCE_LOGITS_BUDGET_BYTES, max_safe_bytes)
+            elif live_free < _FLCE_TIGHT_VRAM_MIN_FREE_BYTES:
+                local_budget = _FLCE_TIGHT_VRAM_BUDGET_BYTES
+            else:
+                local_budget = _TP_CHUNK_LOGITS_BUDGET_BYTES
+            # All TP ranks must run the exact same number of chunk collectives: take the TP-group minimum budget.
+            budget_t = torch.tensor([local_budget], dtype=torch.int64, device=device)
+            dist_mod.all_reduce(budget_t, op=dist_mod.ReduceOp.MIN, group=group)
+            vp_budget = int(budget_t.item())
+
+        chunk_rows = _flce_chunk_size(n_active, hidden_size, v_local, h_mm.element_size(), budget_bytes=vp_budget)
         z_storage = torch.empty((chunk_rows, v_local), dtype=h_mm.dtype, device=device)
         stat_cols = 4 if return_token_accuracy else 2
         stats_storage = torch.empty((chunk_rows, stat_cols), dtype=torch.float32, device=device)
@@ -4769,7 +4848,7 @@ def warm_softcap_ce_kernels(model: nn.Module) -> None:
                     red=reduction,
                     ra=ret_acc,
                     rp=ret_pred,
-                    warm_compact=(combo_idx == 0 and not ret_pred),
+                    warm_compact=(combo_idx == 0),
                 ):
                     x = torch.zeros((4, h), device=dev, dtype=dt, requires_grad=True)
                     wt = torch.zeros((v, h), device=dev, dtype=dt, requires_grad=True)

@@ -358,6 +358,7 @@ class SafetensorsWeightLoader:
         use_direct_pread = self._use_pinned_h2d and hasattr(os, "preadv") and hasattr(os, "pread") and read_is_default
         shard_fds: dict[str, int] = {}
         advise_pool: ThreadPoolExecutor | None = None
+        load_succeeded = False
         try:
             # Open every plan-named shard before any read so a missing shard fails immediately; parallelize across
             # shards so cold filesystem metadata opens overlap while errors still raise in sorted shard order.
@@ -393,33 +394,34 @@ class SafetensorsWeightLoader:
             if self._use_pinned_h2d and live:
                 self._h2d = PinnedH2DTransfer(self._device, stage_threads=_stage_worker_count())
             shard_headers: dict[str, tuple[int, dict[str, tuple[str, tuple[int, ...], int, int]]]] = {}
+            shard_headers_lock = threading.Lock()
             advise_pool = ThreadPoolExecutor(max_workers=1) if (hasattr(os, "posix_fadvise") and shard_order) else None
-            advise_futures: dict[str, Future[None]] = {}
 
-            def _run_advise(path: str, ranges: list[tuple[int, int]], fd: int | None) -> None:
-                if fd is not None:
-                    advise_willneed(path, ranges=ranges, fd=fd)
-                else:
-                    advise_willneed(path, ranges=ranges)
+            def _get_or_parse_header(
+                name: str, *, fd: int | None = None
+            ) -> tuple[int, dict[str, tuple[str, tuple[int, ...], int, int]]]:
+                with shard_headers_lock:
+                    existing = shard_headers.get(name)
+                if existing is not None:
+                    return existing
+                parsed = _shard_header_meta(os.path.join(self._model_path, name), fd=fd)
+                with shard_headers_lock:
+                    shard_headers.setdefault(name, parsed)
+                return parsed
 
-            def _advise_ranges(name: str) -> tuple[str, int | None, list[tuple[int, int]]]:
+            def _run_advise_async(name: str) -> None:
                 path = os.path.join(self._model_path, name)
-                fd_local = shard_fds.get(name)
-                header_entry = shard_headers.get(name)
-                if header_entry is None:
-                    header_entry = _shard_header_meta(path, fd=fd_local)
-                    shard_headers[name] = header_entry
-                data_start, meta_map = header_entry
+                data_start, meta_map = _get_or_parse_header(name)
                 spans = {k: (v[2], v[3]) for k, v in meta_map.items()}
                 ranges = _shard_readahead_ranges(data_start, spans, by_shard[name])
-                return path, fd_local, ranges
+                # Open/close its own fd inside the background thread so the main shard loop never blocks on fadvise.
+                advise_willneed(path, ranges=ranges)
 
             def _advise_shard(name: str) -> None:
-                path, fd_local, ranges = _advise_ranges(name)
                 if advise_pool is not None:
-                    advise_futures[name] = advise_pool.submit(_run_advise, path, ranges, fd_local)
+                    advise_pool.submit(_run_advise_async, name)
                 else:
-                    _run_advise(path, ranges, fd_local)
+                    _run_advise_async(name)
 
             expert_sharded = 0
             cpu_workers = min(_MAX_LOAD_WORKERS, _stage_worker_count(), len(live))
@@ -431,10 +433,7 @@ class SafetensorsWeightLoader:
                 advised_up_to = min(len(shard_order), _READAHEAD_SHARDS)
                 for shard_file in shard_order:
                     shard_plans = by_shard[shard_file]
-                    header_entry = shard_headers.get(shard_file)
-                    if header_entry is None and len(shard_plans) > 1:
-                        header_entry = _shard_header_meta(os.path.join(self._model_path, shard_file))
-                        shard_headers[shard_file] = header_entry
+                    header_entry = _get_or_parse_header(shard_file) if len(shard_plans) > 1 else None
                     meta_map = header_entry[1] if header_entry is not None else {}
                     if len(shard_plans) > 1 and meta_map:
                         shard_plans = sorted(shard_plans, key=lambda p: meta_map.get(p.disk_key, ("", (), 0, 0))[2])
@@ -509,8 +508,9 @@ class SafetensorsWeightLoader:
                     if shard_idx + _READAHEAD_SHARDS < len(shard_order):
                         _advise_shard(shard_order[shard_idx + _READAHEAD_SHARDS])
                     shard_plans = by_shard[shard_file]
-                    header_entry = shard_headers.pop(shard_file, None)
                     fd = shard_fds.get(shard_file)
+                    with shard_headers_lock:
+                        header_entry = shard_headers.pop(shard_file, None)
                     if header_entry is None and (len(shard_plans) > 1 or fd is not None):
                         header_entry = _shard_header_meta(os.path.join(self._model_path, shard_file), fd=fd)
                     data_start, meta_map = header_entry if header_entry is not None else (0, {})
@@ -544,30 +544,27 @@ class SafetensorsWeightLoader:
                     _flush_direct_run(direct_run, fd)
                     if shard_file not in fanin_shards:
                         self._handles.pop(shard_file, None)
-                    adv_fut = advise_futures.pop(shard_file, None)
-                    if adv_fut is not None:
-                        with suppress(Exception):
-                            adv_fut.result()
                     closed_fd = shard_fds.pop(shard_file, None)
                     if closed_fd is not None:
                         with suppress(OSError):
                             os.close(closed_fd)
             logger.info(f"Loaded {len(live)} parameters ({expert_sharded} expert-sharded) to device={self._device}")
+            load_succeeded = True
         finally:
             try:
                 if advise_pool is not None:
-                    advise_pool.shutdown(wait=True, cancel_futures=True)
+                    advise_pool.shutdown(wait=True, cancel_futures=not load_succeeded)
             finally:
                 try:
                     if self._h2d is not None:
                         self._h2d.close()
                 finally:
                     self._h2d = None
-                    self._handles.clear()
-                    for raw_fd in shard_fds.values():
-                        with suppress(OSError):
-                            os.close(raw_fd)
-                    shard_fds.clear()
+                self._handles.clear()
+                for raw_fd in shard_fds.values():
+                    with suppress(OSError):
+                        os.close(raw_fd)
+                shard_fds.clear()
 
     def _resolve_direct_pread_spec(
         self,

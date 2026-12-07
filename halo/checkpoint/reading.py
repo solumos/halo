@@ -68,14 +68,15 @@ PER_NODE_PLACEMENT_REMEDY = (
 # The cache layout a hub repo's snapshot takes: models--<org>--<name>/snapshots/<commit>.
 _HF_SNAPSHOT_PATH = re.compile(r"(?:^|/)models--(?P<repo>[^/]+)/snapshots/(?P<commit>[^/]+)(?:/|$)")
 _COMMIT_SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
-# Quad-buffered pinned host staging for CUDA safetensors loads: 4 x 64 MiB overlaps multi-threaded pread/memcpy
-# with PCIe DMA while packing small tensors into shared slots (256 MiB pinned host RAM/rank).
-_PINNED_CHUNK_BYTES = 64 * 2**20
+# Quad-buffered pinned host staging for CUDA safetensors loads: one contiguous 128 MiB allocation (4 x 32 MiB views)
+# cuts cudaHostAlloc/unpin TLB shootdowns 4x while overlapping multi-threaded os.preadv with PCIe DMA.
+_PINNED_CHUNK_BYTES = 32 * 2**20
 _PINNED_SLOTS = 4
 _PINNED_SLOT_ALIGN = 64
 _DEFAULT_STAGE_THREADS = 4
 _PARALLEL_STAGE_MIN_BYTES = 8 * 2**20
-_COALESCE_MAX_SPAN_BYTES = 16 * 2**20
+_COALESCE_ITEM_MAX_BYTES = 16 * 2**20
+_COALESCE_MAX_SPAN_BYTES = _PINNED_CHUNK_BYTES
 _COALESCE_MAX_GAP_BYTES = 64 * 1024
 
 
@@ -140,14 +141,17 @@ def pread_into_buffer(
 
 class PinnedH2DTransfer:
     """Multi-buffered pinned-memory streamer for CUDA safetensors loads: reads directly via parallel ``os.preadv``
-    into quad-buffered pinned slots (zero mmap page-fault storm) and stream-casts dtype changes through one 64 MiB
-    GPU scratch buffer without allocating transient full-tensor source copies."""
+    into quad-buffered 32 MiB pinned slots (128 MiB single backing, zero mmap page-fault storm) and stream-casts dtype
+    changes through one 32 MiB GPU scratch buffer without allocating transient full-tensor source copies."""
 
     def __init__(self, device: str | torch.device, *, stage_threads: int = _DEFAULT_STAGE_THREADS):
         self._device = torch.device(device)
         self._stage_threads = max(1, int(stage_threads))
+        self._pinned_backing: torch.Tensor | None = torch.empty(
+            _PINNED_CHUNK_BYTES * _PINNED_SLOTS, dtype=torch.uint8, pin_memory=True
+        )
         self._slots = [
-            torch.empty(_PINNED_CHUNK_BYTES, dtype=torch.uint8, pin_memory=True) for _ in range(_PINNED_SLOTS)
+            self._pinned_backing[i * _PINNED_CHUNK_BYTES : (i + 1) * _PINNED_CHUNK_BYTES] for i in range(_PINNED_SLOTS)
         ]
         self._events = [torch.cuda.Event() for _ in range(_PINNED_SLOTS)]
         self._used = [False] * _PINNED_SLOTS
@@ -198,7 +202,7 @@ class PinnedH2DTransfer:
         src_dtype: torch.dtype,
         dst_dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Stream a tensor straight from ``fd`` at ``file_off`` into CUDA, stream-casting through 64 MiB scratch
+        """Stream a tensor straight from ``fd`` at ``file_off`` into CUDA, stream-casting through 32 MiB scratch
         when ``dst_dtype != src_dtype``."""
         numel = math.prod(shape)
         if numel == 0:
@@ -239,13 +243,13 @@ class PinnedH2DTransfer:
         items: list[tuple[int, int, tuple[int, ...], torch.dtype, torch.dtype]],
     ) -> Iterator[torch.Tensor]:
         """Stream ``(file_off, nbytes, shape, src_dtype, dst_dtype)`` items from ``fd`` into CUDA, coalescing adjacent
-        small ascending spans (``< 8 MiB``, gap ``<= 64 KiB``, span ``<= 16 MiB``) into one ``os.preadv``."""
+        small/medium ascending spans (``< 16 MiB``, gap ``<= 64 KiB``, span ``<= 32 MiB``) into one ``os.preadv``."""
         idx = 0
         total = len(items)
         stream = torch.cuda.current_stream(self._device)
         while idx < total:
             file_off, nbytes, shape, src_dtype, dst_dtype = items[idx]
-            if nbytes <= 0 or nbytes >= _PARALLEL_STAGE_MIN_BYTES:
+            if nbytes <= 0 or nbytes >= _COALESCE_ITEM_MAX_BYTES:
                 yield self.pread_to_cuda(fd, file_off, shape, src_dtype, dst_dtype)
                 idx += 1
                 continue
@@ -256,7 +260,7 @@ class PinnedH2DTransfer:
                 nxt_off, nxt_bytes, _, _, _ = items[run_end_idx]
                 if (
                     nxt_bytes <= 0
-                    or nxt_bytes >= _PARALLEL_STAGE_MIN_BYTES
+                    or nxt_bytes >= _COALESCE_ITEM_MAX_BYTES
                     or nxt_off < span_end
                     or nxt_off - span_end > _COALESCE_MAX_GAP_BYTES
                     or (nxt_off + nxt_bytes) - span_start > _COALESCE_MAX_SPAN_BYTES
@@ -330,6 +334,7 @@ class PinnedH2DTransfer:
             self._pool.shutdown(wait=True)
             self._cast_scratch = None
             self._slots.clear()
+            self._pinned_backing = None
             self._events.clear()
             self._used.clear()
 
