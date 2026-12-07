@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 import torch
 import torch.nn as nn
@@ -13,7 +16,9 @@ from halo.model_loading.lazy_safetensors.materialization import (
     SafetensorsWeightLoader,
     WeightAction,
     WeightPlan,
+    _pread_into_buffer,
     _rotated_shard_order,
+    _shard_header_meta,
     _shard_key_spans,
     _shard_readahead_ranges,
 )
@@ -133,6 +138,32 @@ def test_slice_exact_readahead_advises_only_local_expert_bytes(tmp_path, monkeyp
     loader = SafetensorsWeightLoader(str(tmp_path), {"experts.gate_up_proj": "experts.safetensors"}, device="cpu")
     loader.load_into_model(model, [plan], dtype=torch.bfloat16)
     assert seen_advises == [(str(shard_path), ranges)]
+
+
+def test_pread_header_meta_and_direct_slice_reading(tmp_path):
+    """``_shard_header_meta`` + ``_pread_into_buffer`` read exact bytes (single- and multi-threaded) and match
+    safetensors slice values bit-for-bit."""
+    torch.manual_seed(7)
+    bank = torch.randn(8, 32, 64, dtype=torch.bfloat16)
+    shard_path = tmp_path / "bank.safetensors"
+    save_file({"experts.w": bank}, str(shard_path))
+
+    fd = os.open(str(shard_path), os.O_RDONLY)
+    try:
+        data_start, meta_map = _shard_header_meta(str(shard_path), fd=fd)
+        dtype_str, shape, start_byte, end_byte = meta_map["experts.w"]
+        assert dtype_str == "BF16"
+        assert shape == (8, 32, 64)
+        total_bytes = end_byte - start_byte
+        per_expert = total_bytes // 8
+        # Slice experts [2, 5) directly via _pread_into_buffer.
+        buf = torch.empty(3 * per_expert, dtype=torch.uint8)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            _pread_into_buffer(fd, buf, data_start + start_byte + 2 * per_expert, pool, 2)
+        recovered = buf.view(torch.bfloat16).reshape(3, 32, 64)
+        assert torch.equal(recovered, bank[2:5])
+    finally:
+        os.close(fd)
 
 
 if __name__ == "__main__":

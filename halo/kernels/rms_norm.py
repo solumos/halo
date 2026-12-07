@@ -153,12 +153,13 @@ def _residual_add_llama_rms_norm_fwd_kernel(
         r = tl.load(res_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         d = tl.load(delta_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     res_val = (r + d).to(x_dtype)
-    # Store res_out and load w before tl.sum so the write and weight fetch overlap with the reduction barrier.
+    # Store cold res_out with evict_first so hot norm_out stays L2-resident for the immediate downstream GEMM,
+    # and issue both before tl.sum so the write and weight fetch overlap with the reduction barrier.
     if EVEN_H:
-        tl.store(res_out_ptr + off, res_val)
+        tl.store(res_out_ptr + off, res_val, eviction_policy="evict_first")
         w = tl.load(w_ptr + cols).to(tl.float32)
     else:
-        tl.store(res_out_ptr + off, res_val, mask=mask)
+        tl.store(res_out_ptr + off, res_val, mask=mask, eviction_policy="evict_first")
         w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     x = res_val.to(tl.float32)
     inv_hidden = 1.0 / BLOCK_H if EVEN_H else (1.0 / hidden)
@@ -340,8 +341,13 @@ def _dual_llama_rms_norm_split_fwd_kernel(
     """Single-row fused split + dual Llama-mode RMSNorm over packed ``[q_a | kv_pass | k_rot]``."""
     row = tl.program_id(0).to(tl.int64)
     row_off = row * x_row_stride
+    kv_off = row_off + d_q
+    rot_off = kv_off + d_kv
 
     cols_q = tl.arange(0, BLOCK_Q)
+    cols_kv = tl.arange(0, BLOCK_KV)
+    cols_rot = tl.arange(0, BLOCK_ROT)
+    # Issue Q, KV, and ROT global loads upfront before the Q reduction so HBM latency overlaps across all three slices.
     if EVEN_Q:
         xq_raw = tl.load(x_ptr + row_off + cols_q, eviction_policy="evict_first")
         wq = tl.load(wq_ptr + cols_q).to(tl.float32)
@@ -349,6 +355,19 @@ def _dual_llama_rms_norm_split_fwd_kernel(
         mask_q = cols_q < d_q
         xq_raw = tl.load(x_ptr + row_off + cols_q, mask=mask_q, other=0.0, eviction_policy="evict_first")
         wq = tl.load(wq_ptr + cols_q, mask=mask_q, other=0.0).to(tl.float32)
+    if EVEN_KV:
+        xkv_raw = tl.load(x_ptr + kv_off + cols_kv, eviction_policy="evict_first")
+        wkv = tl.load(wkv_ptr + cols_kv).to(tl.float32)
+    else:
+        mask_kv = cols_kv < d_kv
+        xkv_raw = tl.load(x_ptr + kv_off + cols_kv, mask=mask_kv, other=0.0, eviction_policy="evict_first")
+        wkv = tl.load(wkv_ptr + cols_kv, mask=mask_kv, other=0.0).to(tl.float32)
+    if EVEN_ROT:
+        rot = tl.load(x_ptr + rot_off + cols_rot, eviction_policy="evict_first")
+    else:
+        mask_rot = cols_rot < d_rot
+        rot = tl.load(x_ptr + rot_off + cols_rot, mask=mask_rot, other=0.0, eviction_policy="evict_first")
+
     xq = xq_raw.to(tl.float32)
     inv_dq = 1.0 / BLOCK_Q if EVEN_Q else (1.0 / d_q)
     rstd_q = tl.math.rsqrt(tl.sum(xq * xq, axis=0) * inv_dq + eps_q)
@@ -360,15 +379,6 @@ def _dual_llama_rms_norm_split_fwd_kernel(
     else:
         tl.store(yq_ptr + row * d_q + cols_q, yq, mask=mask_q)
 
-    cols_kv = tl.arange(0, BLOCK_KV)
-    kv_off = row_off + d_q
-    if EVEN_KV:
-        xkv_raw = tl.load(x_ptr + kv_off + cols_kv, eviction_policy="evict_first")
-        wkv = tl.load(wkv_ptr + cols_kv).to(tl.float32)
-    else:
-        mask_kv = cols_kv < d_kv
-        xkv_raw = tl.load(x_ptr + kv_off + cols_kv, mask=mask_kv, other=0.0, eviction_policy="evict_first")
-        wkv = tl.load(wkv_ptr + cols_kv, mask=mask_kv, other=0.0).to(tl.float32)
     xkv = xkv_raw.to(tl.float32)
     inv_dkv = 1.0 / BLOCK_KV if EVEN_KV else (1.0 / d_kv)
     rstd_kv = tl.math.rsqrt(tl.sum(xkv * xkv, axis=0) * inv_dkv + eps_kv)
@@ -380,14 +390,9 @@ def _dual_llama_rms_norm_split_fwd_kernel(
     else:
         tl.store(ykv_ptr + row * d_kv + cols_kv, ykv, mask=mask_kv)
 
-    cols_rot = tl.arange(0, BLOCK_ROT)
-    rot_off = kv_off + d_kv
     if EVEN_ROT:
-        rot = tl.load(x_ptr + rot_off + cols_rot, eviction_policy="evict_first")
         tl.store(yrot_ptr + row * d_rot + cols_rot, rot)
     else:
-        mask_rot = cols_rot < d_rot
-        rot = tl.load(x_ptr + rot_off + cols_rot, mask=mask_rot, other=0.0, eviction_policy="evict_first")
         tl.store(yrot_ptr + row * d_rot + cols_rot, rot, mask=mask_rot)
 
 
@@ -678,8 +683,8 @@ def _bwd_grid_cached(
         return block_m, triton.cdiv(n_rows, block_m)
     sm_count = _sm_count(dev_index) if dev_index >= 0 else 1
     # Cap CTA count and keep min_rows >= 4 so 148-160 SM Blackwell GPUs stay busy at 1k-4k while dw_part stays
-    # <= ~4.8 MiB at H=4096.
-    ctas_per_sm = min(max_ctas_per_sm, 4 if num_warps <= 4 else 2)
+    # <= ~6 MiB. Narrow 4-warp kernels can scale up to 8 CTAs/SM (32 warps/SM) when requested by the caller.
+    ctas_per_sm = min(max_ctas_per_sm, 8 if num_warps <= 4 else 2)
     min_rows = max(block_m, 4)
     raw_rows = max(min_rows, triton.cdiv(n_rows, sm_count * ctas_per_sm))
     rows_per_cta = triton.cdiv(raw_rows, block_m) * block_m
@@ -1270,9 +1275,9 @@ class _DualLlamaRmsNormSplit(torch.autograd.Function):
         dy_rot2d, dy_rot_stride = _as_strided_2d(grad_rot) if has_drot else (x2d, x_row_stride)
         block_q, block_kv, block_rot, num_warps = _dual_split_launch_shape(d_q, d_kv, d_rot)
         compute_any_dw = compute_dw_q or compute_dw_kv
-        # Use up to 4 CTAs/SM at >= 4k rows so narrow dual_rms (1280 cols) reaches 16 warps/SM on B300 while
-        # keeping dw_part <= 3 MiB.
-        max_ctas = 4 if n_rows >= 4096 else 2
+        # Use up to 8 CTAs/SM at >= 16k rows (4 at >= 4k) so narrow dual_rms (1280 cols) reaches 32 warps/SM on B300
+        # while keeping dw_part <= ~6 MiB.
+        max_ctas = 8 if n_rows >= 16384 else (4 if n_rows >= 4096 else 2)
         rows_per_cta, n_ctas = _bwd_grid(x2d.device, n_rows, 1, num_warps, compute_any_dw, max_ctas_per_sm=max_ctas)
         dx = torch.empty(ctx.in_shape, device=x2d.device, dtype=x2d.dtype) if compute_dx else x2d
         dw_part = torch.empty((n_ctas, d_q + d_kv), device=x2d.device, dtype=torch.float32) if compute_any_dw else x2d

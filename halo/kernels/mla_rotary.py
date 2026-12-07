@@ -1687,23 +1687,25 @@ class _MlaKvProjQkvRopeScaleExpand(torch.autograd.Function):
                     if grad_v is not None
                     else None
                 )
+                # Consume freshly written dk_nope first while hot in L2, then pair both dv GEMMs together.
+                w_3d = w_kv_b.view(num_heads, d_nope + d_v, kv_rank) if need_kv_in else None
+                kv_2d = kv_normed.view(n_tokens, kv_rank) if need_w else None
+                d_kv_2d = (
+                    torch.mm(dk_nope_2d, w_3d[:, :d_nope, :].reshape(num_heads * d_nope, kv_rank))
+                    if need_kv_in
+                    else None
+                )
+                dw_k = torch.mm(dk_nope_2d.t(), kv_2d).view(num_heads, d_nope, kv_rank) if need_w else None
+                if dv_2d is not None:
+                    if need_kv_in:
+                        torch.addmm(d_kv_2d, dv_2d, w_3d[:, d_nope:, :].reshape(num_heads * d_v, kv_rank), out=d_kv_2d)
+                    if need_w:
+                        dw_v = torch.mm(dv_2d.t(), kv_2d).view(num_heads, d_v, kv_rank)
+                elif need_w:
+                    dw_v = w_kv_b.new_zeros(num_heads, d_v, kv_rank)
                 if need_kv_in:
-                    w_3d = w_kv_b.view(num_heads, d_nope + d_v, kv_rank)
-                    w_k = w_3d[:, :d_nope, :].reshape(num_heads * d_nope, kv_rank)
-                    if dv_2d is not None:
-                        w_v = w_3d[:, d_nope:, :].reshape(num_heads * d_v, kv_rank)
-                        d_kv_2d = torch.mm(dv_2d, w_v)
-                        torch.addmm(d_kv_2d, dk_nope_2d, w_k, out=d_kv_2d)
-                    else:
-                        d_kv_2d = torch.mm(dk_nope_2d, w_k)
                     d_kv_normed = d_kv_2d.view(batch_size, seq_len, kv_rank)
                 if need_w:
-                    kv_2d = kv_normed.view(n_tokens, kv_rank)
-                    dw_k = torch.mm(dk_nope_2d.t(), kv_2d).view(num_heads, d_nope, kv_rank)
-                    if dv_2d is not None:
-                        dw_v = torch.mm(dv_2d.t(), kv_2d).view(num_heads, d_v, kv_rank)
-                    else:
-                        dw_v = w_kv_b.new_zeros(num_heads, d_v, kv_rank)
                     d_w_kv_b = torch.cat((dw_k, dw_v), dim=1).view_as(w_kv_b)
             return (
                 dq.view(ctx.q_shape),

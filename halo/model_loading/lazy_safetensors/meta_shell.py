@@ -127,30 +127,94 @@ def config_only_parameter_bytes(
     return sum(p.numel() * p.element_size() for p in shell.parameters())
 
 
+def _try_graft_from_leaf_module(model: nn.Module, module_name: str, attrs: list[str]) -> list[str]:
+    """Rebuild a single config-backed leaf module (e.g. a rotary embedding) on CPU to materialize its non-persistent
+    buffers without constructing a second full model shell; returns any ``attrs`` still stranded."""
+    module = model.get_submodule(module_name)
+    if isinstance(module, PreTrainedModel):
+        return attrs
+    sub_config = getattr(module, "config", None)
+    if sub_config is None:
+        return attrs
+    try:
+        rebuilt = type(module)(sub_config)
+    except Exception:
+        return attrs
+    remaining: list[str] = []
+    for attr in attrs:
+        expected = module._buffers.get(attr)
+        source = rebuilt._buffers.get(attr)
+        if source is None or source.is_meta or (expected is not None and source.shape != expected.shape):
+            remaining.append(attr)
+        else:
+            module._buffers[attr] = source.detach().clone()
+    return remaining
+
+
 def _materialize_nonpersistent_buffers_from_config_twin(
     model: nn.Module, model_class, config, dtype, trust_remote_code: bool, **model_kwargs
 ) -> None:
-    """Graft the non-persistent buffers ``device_map="meta"`` strands from a config-only twin, whose buffers are real;
-    one the twin cannot supply is named by the trainer's meta-buffer gate."""
-    stranded = [
-        (module_name, attr)
-        for module_name, module in model.named_modules()
-        for attr, buf in module._buffers.items()
-        if buf is not None and buf.is_meta and attr in module._non_persistent_buffers_set
-    ]
-    if not stranded:
+    """Graft the non-persistent buffers ``device_map="meta"`` strands. Config-backed leaf modules (rotary embeddings)
+    are rebuilt directly on CPU; only if any buffers still remain stranded (e.g. ctor-arg vision rotaries) do we build
+    a sub-tower or full config-only twin."""
+    stranded_by_module: dict[str, list[str]] = {}
+    for module_name, module in model.named_modules():
+        for attr, buf in module._buffers.items():
+            if buf is not None and buf.is_meta and attr in module._non_persistent_buffers_set:
+                stranded_by_module.setdefault(module_name, []).append(attr)
+    if not stranded_by_module:
         return
-    twin = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **model_kwargs)
+    total_stranded = sum(len(attrs) for attrs in stranded_by_module.values())
     grafted = 0
-    for module_name, attr in stranded:
-        source = twin.get_submodule(module_name)._buffers.get(attr)
-        if source is None or source.is_meta:
-            continue
-        model.get_submodule(module_name)._buffers[attr] = source.detach().clone()
-        grafted += 1
+    remaining: list[tuple[str, str]] = []
+    for module_name, attrs in stranded_by_module.items():
+        still = _try_graft_from_leaf_module(model, module_name, attrs)
+        grafted += len(attrs) - len(still)
+        remaining.extend((module_name, attr) for attr in still)
+    # Try rebuilding a small sub-PreTrainedModel (e.g. vision_tower) before constructing a full 100B+ root twin.
+    if remaining:
+        still_remaining: list[tuple[str, str]] = []
+        sub_twins: dict[str, nn.Module | None] = {}
+        for module_name, attr in remaining:
+            parts = module_name.split(".") if module_name else []
+            tower_name: str | None = None
+            for depth in range(len(parts) - 1, 0, -1):
+                cand_name = ".".join(parts[:depth])
+                cand = model.get_submodule(cand_name)
+                if isinstance(cand, PreTrainedModel) and getattr(cand, "config", None) is not None:
+                    tower_name = cand_name
+                    break
+            if tower_name is None:
+                still_remaining.append((module_name, attr))
+                continue
+            if tower_name not in sub_twins:
+                tower = model.get_submodule(tower_name)
+                try:
+                    sub_twins[tower_name] = _instantiate_from_config_on_meta(
+                        type(tower), tower.config, dtype, trust_remote_code
+                    )
+                except Exception:
+                    sub_twins[tower_name] = None
+            sub_twin = sub_twins[tower_name]
+            rel_name = module_name[len(tower_name) + 1 :]
+            source = sub_twin.get_submodule(rel_name)._buffers.get(attr) if sub_twin is not None else None
+            if source is None or source.is_meta:
+                still_remaining.append((module_name, attr))
+            else:
+                model.get_submodule(module_name)._buffers[attr] = source.detach().clone()
+                grafted += 1
+        remaining = still_remaining
+    if remaining:
+        twin = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **model_kwargs)
+        for module_name, attr in remaining:
+            source = twin.get_submodule(module_name)._buffers.get(attr)
+            if source is None or source.is_meta:
+                continue
+            model.get_submodule(module_name)._buffers[attr] = source.detach().clone()
+            grafted += 1
     logger.info(
-        f"Materialized {grafted}/{len(stranded)} non-persistent buffer(s) the meta dispatch stranded, "
-        f"from a config-only twin of {type(model).__name__}"
+        f"Materialized {grafted}/{total_stranded} non-persistent buffer(s) the meta dispatch stranded "
+        f"for {type(model).__name__}"
     )
 
 

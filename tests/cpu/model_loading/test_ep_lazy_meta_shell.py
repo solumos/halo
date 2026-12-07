@@ -275,5 +275,18 @@ def test_the_remote_modeling_class_comes_from_the_runs_revision(monkeypatch, con
     assert fetched.get("revision") == PINNED_COMMIT, f"modeling file fetched off the run's revision: {fetched}"
 
 
+def test_config_backed_rotary_materializes_without_full_twin_build(monkeypatch, checkpoint, config):
+    """A standard model whose stranded non-persistent buffers belong to config-backed leaf modules (like rotary
+    embeddings) materializes them directly without constructing a second full config-only twin."""
+
+    def forbid_twin(*args, **kwargs):
+        raise AssertionError("_instantiate_from_config_on_meta should not run when leaf rebuild suffices")
+
+    monkeypatch.setattr(meta_shell, "_instantiate_from_config_on_meta", forbid_twin)
+    model = instantiate_on_meta(checkpoint, GptOssForCausalLM, config, dtype=torch.bfloat16, trust_remote_code=False)
+    assert all(p.is_meta for p in model.parameters())
+    assert all(not b.is_meta for b in model.buffers())
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
