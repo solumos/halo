@@ -1670,5 +1670,41 @@ def test_chunked_oom_rescue_grouped_mm_fwd_and_bwd(monkeypatch):
         clear_persistent_bank_cache()
 
 
+def test_chunked_rescue_accounts_for_chunk_temp_and_retries_8_chunks(monkeypatch):
+    """_choose_rescue_chunks accounts for F.grouped_mm's per-chunk output slice, and _run_chunked_rescue_grouped_mm
+    retries at 8 chunks when 4-chunk rescue hits OutOfMemoryError."""
+    dev = torch.device("cpu")
+    bank_bytes = 4 << 30
+    out_bytes = 2 << 30
+    # 4-chunk needs 1 GiB (bank/4) + 2 GiB (out) + 0.5 GiB (out/4) + 0.25 GiB (floor) = 3.75 GiB.
+    # At 3.5 GiB free it must step down to 8 chunks; at 4.0 GiB free it keeps 4 chunks.
+    monkeypatch.setattr(frozen_bank, "_has_cuda_headroom", lambda _d, need: need <= int(3.5 * (1 << 30)))
+    assert frozen_bank._choose_rescue_chunks(dev, bank_bytes, out_bytes) == 8
+    monkeypatch.setattr(frozen_bank, "_has_cuda_headroom", lambda _d, need: need <= (4 << 30))
+    assert frozen_bank._choose_rescue_chunks(dev, bank_bytes, out_bytes) == 4
+
+    seen_chunks: list[int] = []
+    released: list[object] = []
+    monkeypatch.setattr(frozen_bank, "_release_caches_for_oom", lambda d: released.append(d))
+
+    def _fail_4_pass_8(_a, _offs, _bank, *, transpose_weight, num_chunks):
+        seen_chunks.append(num_chunks)
+        if num_chunks == 4:
+            raise torch.cuda.OutOfMemoryError("skewed 4-chunk OOM")
+        return torch.ones((2, 4), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(frozen_bank, "_chunked_frozen_bank_grouped_mm", _fail_4_pass_8)
+    dummy_bank = SimpleNamespace(data=torch.empty(0))
+    res = frozen_bank._run_chunked_rescue_grouped_mm(
+        torch.zeros((2, 4), dtype=torch.bfloat16),
+        torch.tensor([2], dtype=torch.int32),
+        dummy_bank,
+        transpose_weight=True,
+        bank_bytes=bank_bytes,
+        out_bytes=out_bytes,
+    )
+    assert seen_chunks == [4, 8] and len(released) == 1 and res.shape == (2, 4)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

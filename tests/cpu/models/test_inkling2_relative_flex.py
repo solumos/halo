@@ -957,6 +957,7 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
                 "USE_TMA": use_tma,
                 "WARP_SPECIALIZE": warp_spec,
                 "TRANSPOSE_DKV": warp_spec or cc >= 100,
+                "INT32_OFFS": True,
             },
             divisible=(
                 "q_ptr",
@@ -1004,6 +1005,23 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
             assert dkv_spills <= 48, f"SM90 bwd_dkv has_far={has_far} regressed CUBIN spills ({dkv_spills} > 48)!"
         if use_tma:
             assert "cp.async.bulk.tensor" in dkv_ptx, f"SM{cc} bwd_dkv has_far={has_far} missing TMA instruction"
+
+
+def test_factorized_bias_large_grad_split_and_low_vram_tier(monkeypatch):
+    """Large dense-bias headroom (800 MiB) splits 4 GiB (no_grad) vs 8 GiB (grad), and <2 GiB free steps factorized
+    chunks down to 256 MiB."""
+    cuda_dev = torch.device("cuda", 0)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    # 768 MiB dense bias (1 * 48 * 8192 * 1024 * 2 B): allowed at 6 GiB free under no_grad, factorized under grad.
+    monkeypatch.setattr(attention_kernel, "_has_bias_headroom", lambda _d, min_free: min_free <= (6 << 30))
+    with torch.no_grad():
+        assert not attention_kernel.should_factorize_relative_bias(1, 48, 8192, 1024, 2, device=cuda_dev)
+    with torch.enable_grad():
+        assert attention_kernel.should_factorize_relative_bias(1, 48, 8192, 1024, 2, device=cuda_dev)
+
+    # Under 2 GiB free VRAM, factorized budget steps down to 256 MiB to halve peak bias transient.
+    monkeypatch.setattr(attention_kernel, "_estimate_free_vram_bytes", lambda _d, _m: 1 << 30)
+    assert attention_kernel._resolve_active_factorized_budget_bytes(cuda_dev, grad_enabled=True) == 256 * 1024 * 1024
 
 
 def test_static_triton_attention_schedule_cache():

@@ -234,6 +234,7 @@ def test_tiled_residual_ptx_barriers_and_no_spills():
                             "TILE_H": tile_b,
                             "MAX_BLOCKS": max_blocks,
                             "HOIST_ACC": num_q == 1 and (warps_bwd > 1 or max_blocks == 1),
+                            "LANE_REDUCE": (warps_bwd == 1 and not (num_q == 1 and max_blocks == 1) and tile_b >= 64),
                         },
                     )
                     compiled_bwd = triton.compile(bwd_src, target=target, options={"num_warps": warps_bwd})
@@ -328,6 +329,7 @@ def test_tiled_residual_ptx_barriers_and_no_spills():
                         "TILE_H": tile_b8,
                         "MAX_BLOCKS": 8,
                         "HOIST_ACC": num_q == 1 and warps_bwd8 > 1,
+                        "LANE_REDUCE": warps_bwd8 == 1 and tile_b8 >= 64,
                     },
                 )
                 c_be = triton.compile(bwd_extra, target=target, options={"num_warps": warps_bwd8})
