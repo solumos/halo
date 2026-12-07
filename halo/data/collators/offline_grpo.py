@@ -149,9 +149,10 @@ class OfflineGRPOCPDataCollatorWithPadding:
                 token_rows[index, p_len : p_len + c_len] = comp_t
                 target_rows[index, p_len : p_len + c_len] = comp_t
                 attention[index, p_len : p_len + c_len] = 1
-                if reference_rows is not None:
-                    values = row[REF_PER_TOKEN_LOGPS_COLUMN]
-                    reference_rows[index, p_len : p_len + c_len] = torch.as_tensor(values, dtype=torch.float32)
+            if reference_rows is not None:
+                values = row[REF_PER_TOKEN_LOGPS_COLUMN]
+                if len(values):
+                    reference_rows[index, p_len : p_len + len(values)] = torch.as_tensor(values, dtype=torch.float32)
 
         output = {
             "input_ids": token_rows,

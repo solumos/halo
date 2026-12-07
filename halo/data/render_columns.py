@@ -6,13 +6,15 @@ from contextlib import AbstractContextManager, nullcontext
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-from datasets import Dataset, DatasetDict
+from datasets import Dataset, DatasetDict, Value
 
 from halo.data.pipeline.coordinated_map import coordinated_filter
 from halo.data.pipeline.map_cache_key import carry_cache_key, stamp_cache_key
 from halo.data.sources.paths import TRAIN_TEST_SPLITS, eval_split_name
 from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
 from halo.runtime.consensus import barrier_on_exit, rank_consensus
+
+_DEFAULT_COORDINATED_FILTER = coordinated_filter
 
 
 def _rendered_splits(dataset: DatasetDict) -> list[str]:
@@ -60,6 +62,8 @@ def render_column_checks_across_ranks(path: str, *, sharded: bool) -> AbstractCo
 
 def _resolve_non_empty_mask(dataset: Dataset, conversation_field: str) -> pa.Array | None:
     """Boolean mask of non-null, non-empty ``conversation_field`` rows via PyArrow C++ SIMD, else ``None``."""
+    if dataset._format_type is not None:
+        return None
     col = dataset.data.column(conversation_field)
     col_type = col.type
     if pa.types.is_list(col_type) or pa.types.is_large_list(col_type):
@@ -67,6 +71,10 @@ def _resolve_non_empty_mask(dataset: Dataset, conversation_field: str) -> pa.Arr
     elif pa.types.is_fixed_size_list(col_type):
         valid = pc.is_valid(col) if col_type.list_size > 0 else pa.array(np.zeros(len(col), dtype=np.bool_))
     elif pa.types.is_string(col_type) or pa.types.is_large_string(col_type):
+        # ``Json()`` columns are Arrow strings (e.g. ``"[]"`` / ``"null"``) whose decoded truthiness differs from bytes.
+        feat = (dataset.features or {}).get(conversation_field)
+        if feat is not None and type(feat) is not Value:
+            return None
         valid = pc.fill_null(pc.greater(pc.binary_length(col), 0), False)
     else:
         return None
@@ -85,8 +93,9 @@ def filter_empty_conversations(dataset: Dataset, conversation_field: str, split_
     # Unstamped, the cache name reads the file paths and row count, which an in-place re-save keeps.
     stamp_cache_key(dataset, dataset._fingerprint)
     n_rows = len(dataset)
-    valid_mask = _resolve_non_empty_mask(dataset, conversation_field) if n_rows > 0 else None
-    local_fast = (n_rows == 0) or (valid_mask is not None and len(valid_mask) == n_rows)
+    use_fast = coordinated_filter is _DEFAULT_COORDINATED_FILTER
+    valid_mask = _resolve_non_empty_mask(dataset, conversation_field) if (use_fast and n_rows > 0) else None
+    local_fast = use_fast and ((n_rows == 0) or (valid_mask is not None and len(valid_mask) == n_rows))
     if rank_consensus(local_fast).all_ok:
         if n_rows == 0:
             return dataset
