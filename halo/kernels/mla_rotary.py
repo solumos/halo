@@ -2003,7 +2003,9 @@ def warm_mla_rotary_kernels(
             else:
                 seq_lens = (1, 3)
             for seq_len in seq_lens:
-                kv_b = torch.zeros(bsz, seq_len, num_heads, d_nope + d_v, device=device, dtype=dtype, requires_grad=True)
+                kv_b = torch.zeros(
+                    bsz, seq_len, num_heads, d_nope + d_v, device=device, dtype=dtype, requires_grad=True
+                )
                 k_rot = torch.zeros(bsz, seq_len, d_rope, device=device, dtype=dtype, requires_grad=True)
                 cos = torch.ones(bsz, seq_len, d_rope, device=device, dtype=dtype)
                 sin = torch.zeros(bsz, seq_len, d_rope, device=device, dtype=dtype)
@@ -2055,4 +2057,6 @@ def warm_mla_rotary_kernels(
                             in_place_q=True,
                             zero_copy_v=zero_copy_v,
                         )
-                        torch.autograd.grad(q_out.sum() + k_out.sum() + v_out.sum(), (q_base, kv_normed, w_kv_b, k_rot))
+                        torch.autograd.grad(
+                            q_out.sum() + k_out.sum() + v_out.sum(), (q_base, kv_normed, w_kv_b, k_rot)
+                        )
