@@ -430,7 +430,19 @@ def extract_slim_arrow_table(dataset: Any) -> pa.Table | None:
     try:
         indices = getattr(dataset, "_indices", None)
         if indices is not None:
-            table = table.take(indices.column(0).combine_chunks())
+            idx_arr = indices.column(0).combine_chunks()
+            idx_np = idx_arr.to_numpy(zero_copy_only=False) if idx_arr.null_count == 0 else None
+            if (
+                idx_np is not None
+                and len(idx_np) > 0
+                and int(idx_np[0]) >= 0
+                and int(idx_np[-1]) < table.num_rows
+                and int(idx_np[-1]) - int(idx_np[0]) == len(idx_np) - 1
+                and (len(idx_np) == 1 or bool(np.all(np.diff(idx_np) == 1)))
+            ):
+                table = table.slice(int(idx_np[0]), len(idx_np))
+            else:
+                table = table.take(idx_arr)
         if table.num_rows != n_rows:
             return None
         if table.slice(0, 1).to_pydict() != dataset[0:1]:

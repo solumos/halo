@@ -166,6 +166,7 @@ static inline int emit_pretoken_fast_cached(
         memcpy(&w1, s + p + 8, 8);
         w1 &= FAST_LEN_MASK[wlen - 8u];
         uint64_t h = hash_u64(w0 ^ (w1 * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)wlen << 56));
+        /* Ways 0 and 1 are 32B each at a 128B-aligned set base, sharing a single 64B cache line (0 extra misses). */
         const WordCacheSlot *sl = &cache->slots[(uint32_t)h & WORD_CACHE_SET_MASK];
         if (__builtin_expect(
                 sl->k0 == w0 && sl->k1 == w1 && sl->key_len == (uint16_t)wlen &&
@@ -176,6 +177,17 @@ static inline int emit_pretoken_fast_cached(
             wp[1] = sl->val1;
             wp[2] = sl->val2;
             *wp_ptr = wp + sl->val_len;
+            return 0;
+        }
+        const WordCacheSlot *sl1 = sl + 1;
+        if (__builtin_expect(
+                sl1->k0 == w0 && sl1->k1 == w1 && sl1->key_len == (uint16_t)wlen &&
+                (unsigned)(sl1->val_len - 1u) <= 2u, 1
+            )) {
+            wp[0] = sl1->val0;
+            wp[1] = sl1->val1;
+            wp[2] = sl1->val2;
+            *wp_ptr = wp + sl1->val_len;
             return 0;
         }
     }

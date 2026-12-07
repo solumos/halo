@@ -218,6 +218,7 @@ def _render_all_rows(
     *,
     strip_bos_token: str | None,
     num_proc: int,
+    cached_probe: dict[str, Any] | None = None,
 ) -> tuple[pa.ChunkedArray, np.ndarray]:
     """Render every conversation in ``dataset`` into a ``large_string`` Arrow column and ``uint8`` turn flags."""
     global _fork_render_state
@@ -238,7 +239,11 @@ def _render_all_rows(
     use_batched = False
     first_prepped: Any = None
     first_batched_render: str | None = None
-    if can_batch:
+    if cached_probe is not None and "use_batched" in cached_probe:
+        use_batched = bool(cached_probe["use_batched"])
+        first_prepped = cached_probe["first_prepped"]
+        first_batched_render = cached_probe["first_batched_render"]
+    elif can_batch:
         first_conv = resolve_json_value(slim_ds[0][conv_field])
         reject_image_content(first_conv, f"conversation_field '{conv_field}'")
         first_folded = fold_system_into_conversation(
@@ -247,6 +252,10 @@ def _render_all_rows(
         first_prepped = resolve_template_conversation(tokenizer, first_folded, with_tools=False)
         first_batched_render = _probe_batched_apply_chat_template(tokenizer, first_prepped, static_kwargs)
         use_batched = first_batched_render is not None
+        if cached_probe is not None:
+            cached_probe["use_batched"] = use_batched
+            cached_probe["first_prepped"] = first_prepped
+            cached_probe["first_batched_render"] = first_batched_render
 
     # Warm wire-form template probe once in parent so children never repeat it.
     if tools_field is not None:
@@ -272,12 +281,17 @@ def _render_all_rows(
         and first_batched_render is not None
         and has_fast_template_renderer(getattr(tokenizer, "chat_template", None))
     ):
-        fast_spec = extract_jinja_render_spec(
-            tokenizer,
-            sample_conversations=[first_prepped],
-            expected_renders=[first_batched_render],
-            static_kwargs=static_kwargs,
-        )
+        if cached_probe is not None and "jinja_spec" in cached_probe:
+            fast_spec = cached_probe["jinja_spec"]
+        else:
+            fast_spec = extract_jinja_render_spec(
+                tokenizer,
+                sample_conversations=[first_prepped],
+                expected_renders=[first_batched_render],
+                static_kwargs=static_kwargs,
+            )
+            if cached_probe is not None:
+                cached_probe["jinja_spec"] = fast_spec
         if fast_spec is not None:
             slim_table = extract_slim_arrow_table(slim_ds)
             if slim_table is not None:
@@ -305,12 +319,17 @@ def _render_all_rows(
             and first_prepped is not None
             and first_batched_render is not None
         ):
-            spec = extract_jinja_render_spec(
-                tokenizer,
-                sample_conversations=[first_prepped],
-                expected_renders=[first_batched_render],
-                static_kwargs=static_kwargs,
-            )
+            if cached_probe is not None and "jinja_spec" in cached_probe:
+                spec = cached_probe["jinja_spec"]
+            else:
+                spec = extract_jinja_render_spec(
+                    tokenizer,
+                    sample_conversations=[first_prepped],
+                    expected_renders=[first_batched_render],
+                    static_kwargs=static_kwargs,
+                )
+                if cached_probe is not None:
+                    cached_probe["jinja_spec"] = spec
             slim_table = extract_slim_arrow_table(slim_ds) if spec is not None else None
             if spec is not None and slim_table is not None:
                 template_str, special_tokens = spec
@@ -729,6 +748,7 @@ def tokenize_chat_split_to_table(
         sub_ds: Dataset,
         encoder_box: list[NativeBpeEncoder | None],
         encoder_built: list[bool],
+        render_probe: dict[str, Any],
     ) -> pa.Table | None:
         can_overlap_encoder = (
             not encoder_built[0]
@@ -757,6 +777,7 @@ def tokenize_chat_split_to_table(
                         render_kwargs,
                         strip_bos_token=strip_bos,
                         num_proc=num_proc,
+                        cached_probe=render_probe,
                     )
                     render_ok = True
                 finally:
@@ -774,6 +795,7 @@ def tokenize_chat_split_to_table(
                 render_kwargs,
                 strip_bos_token=strip_bos,
                 num_proc=num_proc,
+                cached_probe=render_probe,
             )
             # Build the native encoder lazily after the first fork-render pool joins so the parent stays
             # single-threaded during fork.
@@ -932,16 +954,17 @@ def tokenize_chat_split_to_table(
     tables: list[pa.Table] = []
     encoder_box: list[NativeBpeEncoder | None] = [None]
     encoder_built = [False]
+    render_probe: dict[str, Any] = {}
     try:
         if total <= chunk_rows:
-            tbl = _tokenize_slice(dataset, encoder_box, encoder_built)
+            tbl = _tokenize_slice(dataset, encoder_box, encoder_built, render_probe)
             if tbl is not None:
                 tables.append(tbl)
         else:
             for start in range(0, total, chunk_rows):
                 end = min(total, start + chunk_rows)
                 tbl = _tokenize_slice(
-                    dataset.select(range(start, end), keep_in_memory=True), encoder_box, encoder_built
+                    dataset.select(range(start, end), keep_in_memory=True), encoder_box, encoder_built, render_probe
                 )
                 if tbl is not None:
                     tables.append(tbl)

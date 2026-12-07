@@ -33,17 +33,17 @@ logger = logging.getLogger(__name__)
 
 _C_DIR = Path(__file__).parent
 _C_COMMON_UNITS: tuple[tuple[str, str], ...] = (
+    ("bpe_word.c", "-O2"),
+    ("bpe_scan.c", "-O2"),
+    ("bpe_stack_merge.c", "-O2"),
+    ("bpe_merges.c", "-O2"),
+    ("bpe_tables.c", "-O2"),
+    ("bpe_pack.c", "-O2"),
+    ("bpe_json.c", "-O1"),
+    ("bpe_doc.c", "-O1"),
+    ("bpe_direct.c", "-O1"),
     ("bpe_batches.c", "-O0"),
     ("bpe_model.c", "-O0"),
-    ("bpe_merges.c", "-O1"),
-    ("bpe_pack.c", "-O1"),
-    ("bpe_stack_merge.c", "-O2"),
-    ("bpe_scan.c", "-O2"),
-    ("bpe_doc.c", "-O1"),
-    ("bpe_tables.c", "-O1"),
-    ("bpe_word.c", "-O2"),
-    ("bpe_json.c", "-O1"),
-    ("bpe_direct.c", "-O1"),
 )
 _C_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_encode.c", "-O2"),

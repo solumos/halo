@@ -79,10 +79,10 @@ static inline unsigned bpe_v32_movemask(bpe_v32c v) {
 
 #define MERGE_EMPTY_KEY UINT64_MAX
 
-/* Per-worker L2-hot direct-mapped short-word cache (512 KiB) + 4-way set-associative word cache (256 KiB). */
+/* Per-worker L2-hot direct-mapped short-word cache (512 KiB) + 4-way set-associative word cache (512 KiB). */
 #define FAST_CACHE_BITS     15u
 #define FAST_CACHE_SLOTS    (1u << FAST_CACHE_BITS)
-#define WORD_CACHE_SLOTS    8192u
+#define WORD_CACHE_SLOTS    16384u
 #define WORD_CACHE_MASK     (WORD_CACHE_SLOTS - 1u)
 #define WORD_CACHE_SET_MASK (WORD_CACHE_MASK & ~3u)
 #define WORD_CACHE_KEY_CAP  (1024u * 1024u)

@@ -68,9 +68,9 @@ PER_NODE_PLACEMENT_REMEDY = (
 # The cache layout a hub repo's snapshot takes: models--<org>--<name>/snapshots/<commit>.
 _HF_SNAPSHOT_PATH = re.compile(r"(?:^|/)models--(?P<repo>[^/]+)/snapshots/(?P<commit>[^/]+)(?:/|$)")
 _COMMIT_SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
-# Quad-buffered pinned host staging for CUDA safetensors loads: one contiguous 128 MiB allocation (4 x 32 MiB views)
+# Quad-buffered pinned host staging for CUDA safetensors loads: one contiguous 256 MiB allocation (4 x 64 MiB views)
 # cuts cudaHostAlloc/unpin TLB shootdowns 4x while overlapping multi-threaded os.preadv with PCIe DMA.
-_PINNED_CHUNK_BYTES = 32 * 2**20
+_PINNED_CHUNK_BYTES = 64 * 2**20
 _PINNED_SLOTS = 4
 _PINNED_SLOT_ALIGN = 64
 _DEFAULT_STAGE_THREADS = 4
@@ -174,8 +174,8 @@ def pread_into_buffer(
 
 class PinnedH2DTransfer:
     """Multi-buffered pinned-memory streamer for CUDA safetensors loads: reads directly via parallel ``os.preadv``
-    into quad-buffered 32 MiB pinned slots (128 MiB single backing, zero mmap page-fault storm) and stream-casts dtype
-    changes through one 32 MiB GPU scratch buffer without allocating transient full-tensor source copies."""
+    into quad-buffered 64 MiB pinned slots (256 MiB single backing, zero mmap page-fault storm) and stream-casts dtype
+    changes through one 64 MiB GPU scratch buffer without allocating transient full-tensor source copies."""
 
     def __init__(self, device: str | torch.device, *, stage_threads: int = _DEFAULT_STAGE_THREADS):
         self._device = torch.device(device)
@@ -192,8 +192,8 @@ class PinnedH2DTransfer:
         self._cursor = 0
         self._slot_pos = 0
         self._cast_scratch: torch.Tensor | None = None
-        self._col_cpu_buf: torch.Tensor | None = None
-        self._col_cpu_mv: memoryview | None = None
+        self._col_cpu_bufs: list[torch.Tensor] | None = None
+        self._col_cpu_mvs: list[memoryview] | None = None
         self._pool = ThreadPoolExecutor(max_workers=self._stage_threads)
 
     def _reserve_full_slot(self, stream: torch.cuda.Stream) -> int:
@@ -251,7 +251,7 @@ class PinnedH2DTransfer:
         src_dtype: torch.dtype,
         dst_dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Stream a tensor straight from ``fd`` at ``file_off`` into CUDA, stream-casting through 32 MiB scratch
+        """Stream a tensor straight from ``fd`` at ``file_off`` into CUDA, stream-casting through 64 MiB scratch
         when ``dst_dtype != src_dtype``."""
         numel = math.prod(shape)
         if numel == 0:
@@ -378,51 +378,88 @@ class PinnedH2DTransfer:
         dst = torch.empty((rows, local_cols), dtype=dst_dtype, device=self._device)
         if dst_dtype != src_dtype and self._cast_scratch is None:
             self._cast_scratch = torch.empty(_PINNED_CHUNK_BYTES, dtype=torch.uint8, device=self._device)
-        if self._col_cpu_buf is None:
-            self._col_cpu_buf = torch.empty(_PINNED_CHUNK_BYTES, dtype=torch.uint8)
-            self._col_cpu_mv = memoryview(self._col_cpu_buf.numpy())
+        if self._col_cpu_bufs is None:
+            self._col_cpu_bufs = [torch.empty(_PINNED_CHUNK_BYTES, dtype=torch.uint8) for _ in range(2)]
+            self._col_cpu_mvs = [memoryview(buf.numpy()) for buf in self._col_cpu_bufs]
         rows_per_chunk = _PINNED_CHUNK_BYTES // row_bytes
         col_end = col_start + local_cols
         local_row_bytes = local_cols * elem_bytes
-        for row0 in range(0, rows, rows_per_chunk):
-            n_rows = min(rows_per_chunk, rows - row0)
-            chunk_bytes = n_rows * row_bytes
-            local_bytes = n_rows * local_row_bytes
-            pread_into_buffer(
+        chunks = [(r0, min(rows_per_chunk, rows - r0)) for r0 in range(0, rows, rows_per_chunk)]
+        cur_futs: list | None = None
+        next_futs: list | None = None
+        try:
+            r0_init, n_init = chunks[0]
+            init_bytes = n_init * row_bytes
+            cur_futs = _submit_pread_into_buffer(
                 fd,
-                self._col_cpu_buf[:chunk_bytes],
-                file_off + row0 * row_bytes,
+                self._col_cpu_bufs[0][:init_bytes],
+                file_off + r0_init * row_bytes,
                 self._pool,
                 self._stage_threads,
-                dst_mv=self._col_cpu_mv[:chunk_bytes] if self._col_cpu_mv is not None else None,
+                dst_mv=self._col_cpu_mvs[0][:init_bytes],
             )
-            slot_idx, start = self._reserve_slot_slice(local_bytes, stream)
-            staged = self._slots[slot_idx][start : start + local_bytes]
-            src_2d = self._col_cpu_buf[:chunk_bytes].view(src_dtype).view(n_rows, cols)[:, col_start:col_end]
-            dst_pin_2d = staged.view(src_dtype).view(n_rows, local_cols)
-            if local_bytes >= _PARALLEL_STAGE_MIN_BYTES and self._stage_threads > 1 and n_rows >= self._stage_threads:
-                stripe_rows = (n_rows + self._stage_threads - 1) // self._stage_threads
-                futs = [
-                    self._pool.submit(_copy_col_slice_rows, dst_pin_2d, src_2d, r, min(r + stripe_rows, n_rows))
-                    for r in range(0, n_rows, stripe_rows)
-                ]
-                _wait_pread_futures(futs)
-            else:
-                dst_pin_2d.copy_(src_2d)
-            issued = False
-            try:
-                if dst_dtype == src_dtype:
-                    dst[row0 : row0 + n_rows].copy_(dst_pin_2d, non_blocking=True)
-                    issued = True
+            for ci, (row0, n_rows) in enumerate(chunks):
+                _wait_pread_futures(cur_futs)
+                cur_futs = None
+                cur_buf_idx = ci & 1
+                chunk_bytes = n_rows * row_bytes
+                local_bytes = n_rows * local_row_bytes
+                # Pipeline chunk ci+1's preadv into the alternate CPU buffer while slicing & transferring chunk ci.
+                if ci + 1 < len(chunks):
+                    nxt_row0, nxt_rows = chunks[ci + 1]
+                    nxt_bytes = nxt_rows * row_bytes
+                    nxt_buf_idx = cur_buf_idx ^ 1
+                    next_futs = _submit_pread_into_buffer(
+                        fd,
+                        self._col_cpu_bufs[nxt_buf_idx][:nxt_bytes],
+                        file_off + nxt_row0 * row_bytes,
+                        self._pool,
+                        self._stage_threads,
+                        dst_mv=self._col_cpu_mvs[nxt_buf_idx][:nxt_bytes],
+                    )
+                slot_idx, start = self._reserve_slot_slice(local_bytes, stream)
+                staged = self._slots[slot_idx][start : start + local_bytes]
+                src_2d = (
+                    self._col_cpu_bufs[cur_buf_idx][:chunk_bytes]
+                    .view(src_dtype)
+                    .view(n_rows, cols)[:, col_start:col_end]
+                )
+                dst_pin_2d = staged.view(src_dtype).view(n_rows, local_cols)
+                if (
+                    local_bytes >= _PARALLEL_STAGE_MIN_BYTES
+                    and self._stage_threads > 1
+                    and n_rows >= self._stage_threads
+                ):
+                    stripe_rows = (n_rows + self._stage_threads - 1) // self._stage_threads
+                    futs = [
+                        self._pool.submit(_copy_col_slice_rows, dst_pin_2d, src_2d, r, min(r + stripe_rows, n_rows))
+                        for r in range(0, n_rows, stripe_rows)
+                    ]
+                    _wait_pread_futures(futs)
                 else:
-                    assert self._cast_scratch is not None
-                    scratch_bytes = self._cast_scratch[:local_bytes]
-                    scratch_bytes.copy_(staged, non_blocking=True)
-                    issued = True
-                    dst[row0 : row0 + n_rows].copy_(scratch_bytes.view(src_dtype).view(n_rows, local_cols))
-            finally:
-                if issued:
-                    self._commit_slot_slice(slot_idx, local_bytes, stream)
+                    dst_pin_2d.copy_(src_2d)
+                issued = False
+                try:
+                    if dst_dtype == src_dtype:
+                        dst[row0 : row0 + n_rows].copy_(dst_pin_2d, non_blocking=True)
+                        issued = True
+                    else:
+                        assert self._cast_scratch is not None
+                        scratch_bytes = self._cast_scratch[:local_bytes]
+                        scratch_bytes.copy_(staged, non_blocking=True)
+                        issued = True
+                        dst[row0 : row0 + n_rows].copy_(scratch_bytes.view(src_dtype).view(n_rows, local_cols))
+                finally:
+                    if issued:
+                        self._commit_slot_slice(slot_idx, local_bytes, stream)
+                cur_futs = next_futs
+                next_futs = None
+        finally:
+            for pending in (cur_futs, next_futs):
+                if pending:
+                    for fut in pending:
+                        with suppress(BaseException):
+                            fut.result()
         return dst
 
     def iter_pread_to_cuda(
@@ -431,14 +468,15 @@ class PinnedH2DTransfer:
         items: list[tuple[int, int, tuple[int, ...], torch.dtype, torch.dtype]],
     ) -> Iterator[torch.Tensor]:
         """Stream ``(file_off, nbytes, shape, src_dtype, dst_dtype)`` items from ``fd`` into CUDA, coalescing adjacent
-        small/medium ascending spans (``< 16 MiB``, gap ``<= 64 KiB``, span ``<= 32 MiB``) into one ``os.preadv``."""
+        small/medium ascending spans (``< 16 MiB``, gap ``<= 64 KiB``, span ``<= 64 MiB``) into one ``os.preadv`` and
+        overlapping the next span/tensor's ``os.preadv`` with the current span's PCIe H2D DMA."""
+        runs: list[tuple[int, int, list[tuple[int, int, tuple[int, ...], torch.dtype, torch.dtype]]]] = []
         idx = 0
         total = len(items)
-        stream = torch.cuda.current_stream(self._device)
         while idx < total:
             file_off, nbytes, shape, src_dtype, dst_dtype = items[idx]
             if nbytes <= 0 or nbytes >= _COALESCE_ITEM_MAX_BYTES:
-                yield self.pread_to_cuda(fd, file_off, shape, src_dtype, dst_dtype)
+                runs.append((file_off, nbytes, [items[idx]]))
                 idx += 1
                 continue
             run_end_idx = idx + 1
@@ -456,45 +494,91 @@ class PinnedH2DTransfer:
                     break
                 span_end = nxt_off + nxt_bytes
                 run_end_idx += 1
-            if run_end_idx - idx == 1:
-                yield self.pread_to_cuda(fd, file_off, shape, src_dtype, dst_dtype)
-                idx += 1
-                continue
-            span_bytes = span_end - span_start
-            run_items = items[idx:run_end_idx]
-            if any(item_dst != item_src for _, _, _, item_src, item_dst in run_items) and self._cast_scratch is None:
-                self._cast_scratch = torch.empty(_PINNED_CHUNK_BYTES, dtype=torch.uint8, device=self._device)
-            slot_idx, start = self._reserve_slot_slice(span_bytes, stream)
-            staged = self._slots[slot_idx][start : start + span_bytes]
-            pread_into_buffer(
+            runs.append((span_start, span_end - span_start, items[idx:run_end_idx]))
+            idx = run_end_idx
+
+        stream = torch.cuda.current_stream(self._device)
+        if (
+            any(item_dst != item_src for _, _, run_items in runs for _, _, _, item_src, item_dst in run_items)
+            and self._cast_scratch is None
+        ):
+            self._cast_scratch = torch.empty(_PINNED_CHUNK_BYTES, dtype=torch.uint8, device=self._device)
+
+        # Prefetch run r+1 into the next full pinned slot whenever both fit in one pinned chunk (<= 64 MiB).
+        prefetched: tuple[int, int, list | None] | None = None
+
+        def _can_prefetch(run_idx: int) -> bool:
+            if run_idx >= len(runs):
+                return False
+            _, span_bytes, _ = runs[run_idx]
+            return 0 < span_bytes <= _PINNED_CHUNK_BYTES
+
+        def _start_prefetch(run_idx: int) -> tuple[int, int, list | None]:
+            span_start, span_bytes, _ = runs[run_idx]
+            slot_idx = self._reserve_full_slot(stream)
+            futs = _submit_pread_into_buffer(
                 fd,
-                staged,
+                self._slots[slot_idx][:span_bytes],
                 span_start,
                 self._pool,
                 self._stage_threads,
-                dst_mv=self._slot_mvs[slot_idx][start : start + span_bytes],
+                dst_mv=self._slot_mvs[slot_idx][:span_bytes],
             )
-            run_tensors: list[torch.Tensor] = []
-            issued = False
-            try:
-                for item_off, item_bytes, item_shape, item_src, item_dst in run_items:
-                    rel = item_off - span_start
-                    src_slice = staged[rel : rel + item_bytes]
-                    dst = torch.empty(item_shape, dtype=item_dst, device=self._device)
-                    issued = True
-                    if item_dst == item_src:
-                        dst.reshape(-1).view(torch.uint8).copy_(src_slice, non_blocking=True)
-                    else:
-                        assert self._cast_scratch is not None
-                        scratch_bytes = self._cast_scratch[:item_bytes]
-                        scratch_bytes.copy_(src_slice, non_blocking=True)
-                        dst.reshape(-1).copy_(scratch_bytes.view(item_src))
-                    run_tensors.append(dst)
-            finally:
-                if issued:
-                    self._commit_slot_slice(slot_idx, span_bytes, stream)
-            yield from run_tensors
-            idx = run_end_idx
+            return slot_idx, span_bytes, futs
+
+        try:
+            for r_idx, (span_start, span_bytes, run_items) in enumerate(runs):
+                if span_bytes <= 0 or span_bytes > _PINNED_CHUNK_BYTES:
+                    if prefetched is not None:
+                        _wait_pread_futures(prefetched[2])
+                        prefetched = None
+                    file_off, _nbytes, shape, src_dtype, dst_dtype = run_items[0]
+                    yield self.pread_to_cuda(fd, file_off, shape, src_dtype, dst_dtype)
+                    continue
+
+                if prefetched is not None:
+                    slot_idx, _, cur_futs = prefetched
+                    prefetched = None
+                    _wait_pread_futures(cur_futs)
+                else:
+                    slot_idx = self._reserve_full_slot(stream)
+                    pread_into_buffer(
+                        fd,
+                        self._slots[slot_idx][:span_bytes],
+                        span_start,
+                        self._pool,
+                        self._stage_threads,
+                        dst_mv=self._slot_mvs[slot_idx][:span_bytes],
+                    )
+                staged = self._slots[slot_idx][:span_bytes]
+                run_tensors: list[torch.Tensor] = []
+                issued = False
+                try:
+                    for item_off, item_bytes, item_shape, item_src, item_dst in run_items:
+                        rel = item_off - span_start
+                        src_slice = staged[rel : rel + item_bytes]
+                        dst = torch.empty(item_shape, dtype=item_dst, device=self._device)
+                        issued = True
+                        if item_dst == item_src:
+                            dst.reshape(-1).view(torch.uint8).copy_(src_slice, non_blocking=True)
+                        else:
+                            assert self._cast_scratch is not None
+                            scratch_bytes = self._cast_scratch[:item_bytes]
+                            scratch_bytes.copy_(src_slice, non_blocking=True)
+                            dst.reshape(-1).copy_(scratch_bytes.view(item_src))
+                        run_tensors.append(dst)
+                finally:
+                    if issued:
+                        self._events[slot_idx].record(stream)
+                        self._used[slot_idx] = True
+                if _can_prefetch(r_idx + 1):
+                    prefetched = _start_prefetch(r_idx + 1)
+                yield from run_tensors
+        finally:
+            if prefetched is not None and prefetched[2]:
+                for fut in prefetched[2]:
+                    with suppress(BaseException):
+                        fut.result()
 
     def copy(self, tensor: torch.Tensor) -> torch.Tensor:
         if tensor.device.type != "cpu":
@@ -528,8 +612,8 @@ class PinnedH2DTransfer:
         finally:
             self._pool.shutdown(wait=True)
             self._cast_scratch = None
-            self._col_cpu_mv = None
-            self._col_cpu_buf = None
+            self._col_cpu_mvs = None
+            self._col_cpu_bufs = None
             self._slot_mvs.clear()
             self._slots.clear()
             self._pinned_backing = None

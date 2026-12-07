@@ -333,7 +333,7 @@ def _resolve_tp_style_spec(
 
 def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwargs: dict) -> PreTrainedModel | None:
     """Direct multi-threaded ``libc.pread`` safetensors loader for complete local sharded checkpoints on CPU, a
-    single CUDA device, or HF-native TP (``distributed_config`` with ``tp_plan='auto'``). Uses quad-buffered 32 MiB
+    single CUDA device, or HF-native TP (``distributed_config`` with ``tp_plan='auto'``). Uses quad-buffered 64 MiB
     pinned DMA + rank-rotated shards + async ``advise_willneed`` and reads only each rank's ``Shard(0)``/``Shard(1)``
     slices under TP. Returns ``None`` on any non-trivial case so :func:`from_pretrained_verified` falls back seamlessly
     to ``model_class.from_pretrained``."""
@@ -702,28 +702,28 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
                     try:
                         contig_items = []
                         contig_specs = []
-                        shard1_items = []
                         for item in items:
                             if item[8][0] == "shard1":
-                                shard1_items.append(item)
+                                _flush_pending(fd, contig_items, contig_specs)
+                                keys, src_dtype, target_dtype, shape, abs_off, _nbytes, is_param, req_grad, tp_spec = (
+                                    item
+                                )
+                                local_cols = shape[1] // tp_size
+                                col_tensor = h2d.pread_col_slice_to_cuda(
+                                    fd,
+                                    abs_off,
+                                    (shape[0], shape[1]),
+                                    tp_rank * local_cols,
+                                    local_cols,
+                                    src_dtype,
+                                    target_dtype,
+                                )
+                                _install_loaded(keys, col_tensor, is_param, req_grad, shape, tp_spec)
                             else:
                                 read_off, read_bytes, read_shape = _resolve_contiguous_read(item)
                                 contig_items.append(item)
                                 contig_specs.append((read_off, read_bytes, read_shape, item[1], item[2]))
                         _flush_pending(fd, contig_items, contig_specs)
-                        for item in shard1_items:
-                            keys, src_dtype, target_dtype, shape, abs_off, _nbytes, is_param, req_grad, tp_spec = item
-                            local_cols = shape[1] // tp_size
-                            col_tensor = h2d.pread_col_slice_to_cuda(
-                                fd,
-                                abs_off,
-                                (shape[0], shape[1]),
-                                tp_rank * local_cols,
-                                local_cols,
-                                src_dtype,
-                                target_dtype,
-                            )
-                            _install_loaded(keys, col_tensor, is_param, req_grad, shape, tp_spec)
                     finally:
                         os.close(fd)
             finally:

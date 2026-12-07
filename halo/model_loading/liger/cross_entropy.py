@@ -4949,14 +4949,12 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
 
             def _warm_sp_scatter_rows(h=h_warm, dev=device, dt=dtype):
                 gi = torch.zeros((2, h), device=dev, dtype=dt)
-                inv_d = torch.ones((2,), device=dev, dtype=torch.float32)
                 full_gi = torch.empty((4, h), device=dev, dtype=dt)
                 _scatter_or_zero_rows(
                     gi,
                     full_gi,
                     torch.tensor([-1, 0, 1, -1], device=dev, dtype=torch.int32),
                     torch.ones((), device=dev, dtype=torch.float32),
-                    row_scale=inv_d,
                 )
 
             units.extend((_warm_sp_finish_gi, _warm_sp_scatter_rows))
@@ -5024,6 +5022,16 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
                 )
 
             units.extend((_warm_bd_finish_gi, _warm_bd_scale_dw, _warm_bd_scatter_rows))
+
+    if warm_ce:
+
+        def _warm_async_label_compact(dev=device):
+            pre = _launch_async_label_compaction(
+                torch.tensor([-100, 0, 1, -100], device=dev, dtype=torch.long), LABEL_IGNORE_INDEX
+            )
+            pre.done_event.synchronize()
+
+        units.append(_warm_async_label_compact)
 
     if transform.logit_scale is not None and hints.needs_full_logits is not False:
         compact_deferred = hints.compact_full_logits is True and uses_fused_selective_log_softmax()

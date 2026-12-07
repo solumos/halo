@@ -34,7 +34,7 @@ from halo.models.introspection.param_roles import fp32_pinned_names
 logger = logging.getLogger(__name__)
 _MAX_LOAD_WORKERS = 8
 
-_STAGE_THREADS = 8
+_STAGE_THREADS = 12
 _PARALLEL_STAGE_MIN_BYTES = 8 * 2**20
 _READAHEAD_SHARDS = 2
 _READAHEAD_COALESCE_GAP_BYTES = 256 * 2**10

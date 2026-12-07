@@ -140,10 +140,11 @@ def resolve_offline_grpo_subprocess_spec(
     num_workers: int,
     tools_field: str | None = None,
     reasoning_effort_field: str | None = None,
-) -> tuple[pa.Table, str, dict[str, Any], int] | None:
+) -> tuple[pa.Table | None, str, dict[str, Any], int] | None:
     """Validate that an offline GRPO split has plain Arrow features (no ``Json`` columns) and matches
     ``tokenizer.apply_chat_template`` bit-for-bit on a prompt + completion probe; returns
-    ``(full_table, template_str, special_tokens, sub_workers)`` or ``None`` to fall back to ``coordinated_map``."""
+    ``(None, template_str, special_tokens, sub_workers)`` (deferring Arrow table extraction to the load rank) or
+    ``None`` to fall back to ``coordinated_map``."""
     if tools_field or reasoning_effort_field:
         return None
     n_rows = len(split_ds)
@@ -155,8 +156,7 @@ def resolve_offline_grpo_subprocess_spec(
     )
     if not in_proc_fast and (num_workers <= 1 or n_rows < _MIN_OFFLINE_GRPO_SUBPROCESS_ROWS):
         return None
-    full_table = extract_slim_arrow_table(split_ds)
-    if full_table is None:
+    if not has_plain_arrow_backing(split_ds):
         return None
     sub_workers = min(max(1, num_workers), _MAX_OFFLINE_GRPO_SUBPROCESS_WORKERS, max(1, n_rows // 128))
     if not in_proc_fast and sub_workers <= 1:
@@ -196,19 +196,23 @@ def resolve_offline_grpo_subprocess_spec(
     if spec is None:
         return None
     template_str, special_tokens = spec
-    return full_table, template_str, special_tokens, sub_workers
+    return None, template_str, special_tokens, sub_workers
 
 
 def render_offline_grpo_split_from_spec(
     split_ds: Dataset,
     tokenizer: PreTrainedTokenizerBase,
-    spec: tuple[pa.Table, str, dict[str, Any], int],
+    spec: tuple[pa.Table | None, str, dict[str, Any], int],
     *,
     scratch_dir: str | None = None,
 ) -> Dataset:
     """Execute zero-torch Jinja subprocess rendering for an offline GRPO split validated by
     :func:`resolve_offline_grpo_subprocess_spec`."""
     full_table, template_str, special_tokens, sub_workers = spec
+    if full_table is None:
+        full_table = extract_slim_arrow_table(split_ds)
+        if full_table is None:
+            raise RuntimeError("Offline GRPO split lost plain Arrow backing before load-rank rendering.")
     slim_table = full_table.select(["prompt", "completions"])
     wire_form_ok = supports_wire_form_arguments(tokenizer, with_tools=False)
     fast_table = (

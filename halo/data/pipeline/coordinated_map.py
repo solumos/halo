@@ -10,6 +10,7 @@ import inspect
 import logging
 import os
 import shutil
+import sys
 import types
 import uuid
 from collections.abc import Callable
@@ -429,6 +430,7 @@ def coordinated_dataset_operation(
 
     # Cap large worker counts proportionally on small datasets (e.g. 2k-row Offline GRPO splits) BEFORE follower
     # division so load rank and followers agree on unsharded vs sharded cache paths and avoid spawning 64 workers.
+    # Also run medium (<= 4096-row) post-CUDA splits in-process to avoid forking multi-hundred-GiB CUDA/EP page tables.
     if _maps_in_workers(num_proc) and num_proc > 8:
         total_rows = (
             sum(len(split_ds) for split_ds in dataset.values())
@@ -437,7 +439,11 @@ def coordinated_dataset_operation(
         )
         if 0 < total_rows <= 256:
             num_proc = 1
-        elif total_rows > 256:
+        elif 256 < total_rows <= 4096:
+            torch_mod = sys.modules.get("torch")
+            cuda_live = bool(torch_mod is not None and torch_mod.cuda.is_initialized())
+            num_proc = 1 if rank_consensus(cuda_live).any_ok else min(num_proc, max(8, total_rows // 256))
+        elif total_rows > 4096:
             num_proc = min(num_proc, max(8, total_rows // 256))
     # A follower computes only on a per-rank key, when all the node's followers map at once, so each takes its share.
     if _maps_in_workers(num_proc) and not is_fs_load_rank():

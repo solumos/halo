@@ -87,7 +87,11 @@ int bpe_scan_document(
 ) {
     size_t unhandled = len;
     const uint8_t *flags = m->scan_flags;
+#if defined(BPE_ACTIVE_FAMILY) && BPE_ACTIVE_FAMILY != 5
+    const int is_sp = 0;
+#else
     int is_sp = (m->regex_mode == BPE_REGEX_SP_REPLACE_SPACE);
+#endif
     int check_added = (!skip_added && m->num_added > 0);
     if (is_sp && !check_added) {
         *first_unhandled = len;

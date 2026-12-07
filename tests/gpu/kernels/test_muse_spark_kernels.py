@@ -61,6 +61,7 @@ from halo.kernels.muse_spark import (
 from halo.model_loading import checkpoint_coverage
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.lazy_safetensors.materialization import SafetensorsWeightLoader, WeightAction, WeightPlan
+from halo.model_loading.liger import cross_entropy as liger_ce
 from halo.model_loading.liger.cross_entropy import _SyncFreeFusedLinearCrossEntropy, apply_muse_spark_cuda_head_patch
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
@@ -1337,19 +1338,30 @@ def _check_whole_backbone_unpad():
             checked += 1
     assert checked > 0
 
-    # Left-padded Offline GRPO (logits_to_keep=49) must unpad, while unsafe left-padded SFT and routing-replay
-    # armed layers must decline unpadding cleanly.
+    # Left-padded Offline GRPO (logits_to_keep=49) must unpad via direct packed-tail selection (skipping
+    # _UnpadScatter), while unsafe left-padded SFT and routing-replay armed layers must decline unpadding cleanly.
     lp_mask = torch.zeros(bsz, seq, device="cuda", dtype=torch.long)
     for row_i, (lo, hi) in enumerate(((16, 72), (8, 84), (24, 68), (12, 92))):
         lp_mask[row_i, lo:hi] = 1
     unpad_hits = 0
+    packed_tail_hits = 0
+    orig_packed_select = liger_ce._PackedKeptSelect.apply
+
+    def _counting_packed_select(*args, **kwargs):
+        nonlocal packed_tail_hits
+        packed_tail_hits += 1
+        return orig_packed_select(*args, **kwargs)
+
+    assert liger_ce._uses_unpad_stats(m_fus.model), "VLM wrapper model must report USES_UNPAD_STATS_ATTR"
     backend_setup._UnpadScatter.apply = staticmethod(_counting_scatter)
+    liger_ce._PackedKeptSelect.apply = staticmethod(_counting_packed_select)
     try:
         with _knob("1"):
             m_fus.zero_grad(set_to_none=True)
             lg_lp = m_fus(input_ids=ids, attention_mask=lp_mask, logits_to_keep=49, use_cache=False).logits
             lg_lp[:, :-1, :].float().sum().backward()
-            assert unpad_hits == 1, f"expected left-padded GRPO unpad to fire once, got {unpad_hits}"
+            assert unpad_hits == 0, f"packed tail path should skip _UnpadScatter, got {unpad_hits}"
+            assert packed_tail_hits == 1, f"expected left-padded GRPO packed-tail select once, got {packed_tail_hits}"
 
             # Unsafe left-padded SFT (logits_to_keep=0) must decline unpadding.
             m_fus.zero_grad(set_to_none=True)
@@ -1359,7 +1371,9 @@ def _check_whole_backbone_unpad():
                 labels=ids.masked_fill(lp_mask == 0, -100),
                 use_cache=False,
             ).loss.backward()
-            assert unpad_hits == 1, f"unsafe left-padded SFT must not unpad, got {unpad_hits}"
+            assert unpad_hits == 0 and packed_tail_hits == 1, (
+                f"unsafe left-padded SFT must not unpad, got scatter={unpad_hits}, packed={packed_tail_hits}"
+            )
 
             # Routing-replay armed layer must decline unpadding.
             l0_mlp = m_fus.model.language_model.layers[0].mlp
@@ -1367,11 +1381,14 @@ def _check_whole_backbone_unpad():
             try:
                 m_fus.zero_grad(set_to_none=True)
                 m_fus(input_ids=ids, attention_mask=mask, labels=labels, use_cache=False).loss.backward()
-                assert unpad_hits == 1, f"routing-replay capture must decline unpad, got {unpad_hits}"
+                assert unpad_hits == 0 and packed_tail_hits == 1, (
+                    f"routing-replay capture must decline unpad, got scatter={unpad_hits}, packed={packed_tail_hits}"
+                )
             finally:
                 delattr(l0_mlp, "_capture_routing")
     finally:
         delattr(backend_setup._UnpadScatter, "apply")
+        delattr(liger_ce._PackedKeptSelect, "apply")
 
 
 @gpu_test_main(exact_world_size=1, prefix="muse_spark_kernels", partial_state=False)

@@ -577,10 +577,16 @@ ParquetReadResult *pq_read_string_columns(
         sorted_page_ids[col_page_cur[c]++] = p;
     }
 
-    /* Partition each column's pages into balanced contiguous ChunkJobs (<= workers chunks per column). */
+    /* Partition each column's pages into balanced contiguous ChunkJobs (2*workers on >=32 MiB cols for LPT). */
     int32_t max_jobs = 0;
     for (int32_t c = 0; c < num_cols; c++) {
-        int32_t k = col_page_counts[c] < workers ? col_page_counts[c] : workers;
+        int32_t p_start = col_page_starts[c];
+        int32_t p_end = col_page_starts[c + 1];
+        size_t col_bytes = 0;
+        for (int32_t i = p_start; i < p_end; i++) col_bytes += pages[sorted_page_ids[i]].uncompressed_size;
+        int32_t target_k = (col_bytes >= 32u * 1024u * 1024u && workers > 1) ? (workers * 2) : workers;
+        if (target_k > 128) target_k = 128;
+        int32_t k = col_page_counts[c] < target_k ? col_page_counts[c] : target_k;
         if (k > 0) max_jobs += k;
     }
     jobs = (ChunkJob *)calloc((size_t)(max_jobs ? max_jobs : 1), sizeof(ChunkJob));
@@ -591,9 +597,11 @@ ParquetReadResult *pq_read_string_columns(
         int32_t p_end = col_page_starts[c + 1];
         int32_t p_cnt = p_end - p_start;
         if (p_cnt == 0) continue;
-        int32_t k = p_cnt < workers ? p_cnt : workers;
         size_t col_bytes = 0;
         for (int32_t i = p_start; i < p_end; i++) col_bytes += pages[sorted_page_ids[i]].uncompressed_size;
+        int32_t target_k = (col_bytes >= 32u * 1024u * 1024u && workers > 1) ? (workers * 2) : workers;
+        if (target_k > 128) target_k = 128;
+        int32_t k = p_cnt < target_k ? p_cnt : target_k;
         size_t rem_bytes = col_bytes;
         int32_t cur = p_start;
         for (int32_t s = 0; s < k && cur < p_end; s++) {

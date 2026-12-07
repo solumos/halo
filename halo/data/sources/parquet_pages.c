@@ -216,6 +216,19 @@ static int decode_chunk_job(const WorkerCtx *ctx, int32_t jid, uint8_t *scratch)
                             pos += slen;
                         }
                     }
+                } else if (write_off <= (size_t)INT32_MAX && vlen <= (size_t)INT32_MAX - write_off) {
+                    for (int32_t i = 0; i < nv; i++) {
+                        if (vlen - pos < 4u) { rc = PQ_ERR_CORRUPT; goto fail; }
+                        uint32_t slen = pq_read_le32(vsrc + pos);
+                        pos += 4u;
+                        if (slen > vlen - pos) { rc = PQ_ERR_CORRUPT; goto fail; }
+                        offs32[row_cur + i] = (int32_t)write_off;
+                        if (slen > 0) {
+                            memcpy(data + write_off, vsrc + pos, slen);
+                            write_off += slen;
+                            pos += slen;
+                        }
+                    }
                 } else {
                     for (int32_t i = 0; i < nv; i++) {
                         if (vlen - pos < 4u) { rc = PQ_ERR_CORRUPT; goto fail; }
