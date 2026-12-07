@@ -6,7 +6,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn as nn
-from transformers import AutoModelForCausalLM, GptOssConfig, GptOssForCausalLM, LlamaConfig, LlamaForCausalLM
+from transformers import (
+    AutoModelForCausalLM,
+    GptOssConfig,
+    GptOssForCausalLM,
+    LlamaConfig,
+    LlamaForCausalLM,
+    PreTrainedModel,
+)
 
 from halo.model_loading.lazy_safetensors import meta_shell
 from halo.model_loading.lazy_safetensors.meta_shell import (
@@ -361,6 +368,41 @@ def test_meta_shell_tier2_leaf_and_tier3_subtower_graft_without_root_twin(monkey
     assert built_classes == [_SubTower]
     assert not composite.vision_tower.pos.grid.is_meta
     assert torch.equal(composite.vision_tower.pos.grid, torch.ones(4, dtype=torch.float32) * 3.0)
+
+
+def test_ancestor_config_leaf_graft_skips_sub_twin_build(monkeypatch):
+    """A parameterless leaf rotary module that omits ``self.config`` (like ``PixtralRotaryEmbedding``) grafts its
+    non-persistent buffers via the owning ancestor ``PreTrainedModel.config`` without constructing a sub-twin."""
+
+    class _NoSelfConfigRotary(torch.nn.Module):
+        def __init__(self, config):
+            super().__init__()
+            self.register_buffer("inv_freq", torch.arange(config.hidden_size, dtype=torch.float32), persistent=False)
+
+    class _SubTower(PreTrainedModel):
+        config_class = GptOssConfig
+
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            self.rotary = _NoSelfConfigRotary(cfg)
+
+    class _Root(torch.nn.Module):
+        def __init__(self, cfg):
+            super().__init__()
+            self.vision_tower = _SubTower(cfg)
+
+    cfg = GptOssConfig(hidden_size=16)
+    with torch.device("meta"):
+        root = _Root(cfg)
+    assert root.vision_tower.rotary.inv_freq.is_meta
+
+    def forbid_twin(*args, **kwargs):
+        raise AssertionError("_instantiate_from_config_on_meta should not run when leaf graft suffices")
+
+    monkeypatch.setattr(meta_shell, "_instantiate_from_config_on_meta", forbid_twin)
+    meta_shell._materialize_nonpersistent_buffers_from_config_twin(root, _Root, cfg, torch.bfloat16, False)
+    assert not root.vision_tower.rotary.inv_freq.is_meta
+    assert torch.equal(root.vision_tower.rotary.inv_freq, torch.arange(16, dtype=torch.float32))
 
 
 if __name__ == "__main__":

@@ -38,6 +38,7 @@ _STAGE_THREADS = 8
 _PARALLEL_STAGE_MIN_BYTES = 8 * 2**20
 _READAHEAD_SHARDS = 2
 _READAHEAD_COALESCE_GAP_BYTES = 256 * 2**10
+_EMPTY_CACHE_MIN_UNUSED_BYTES = 512 * 2**20
 _MAX_SAFETENSORS_HEADER_BYTES = 100 * 2**20
 # Direct preadv dtype map deliberately excludes FP8 so FP8 weights flow through safe_open -> reject_fp8_tensor.
 _SAFETENSORS_DIRECT_DTYPES: dict[str, torch.dtype] = {
@@ -302,6 +303,7 @@ class SafetensorsWeightLoader:
         self._h2d: PinnedH2DTransfer | None = None
         self._handles: dict = {}
         self._handle_lock = threading.Lock()
+        self._used_safe_open = False
 
     def load_into_model(
         self,
@@ -391,6 +393,14 @@ class SafetensorsWeightLoader:
             if self._use_pinned_h2d and live:
                 self._h2d = PinnedH2DTransfer(self._device, stage_threads=_stage_worker_count())
             shard_headers: dict[str, tuple[int, dict[str, tuple[str, tuple[int, ...], int, int]]]] = {}
+            advise_pool = ThreadPoolExecutor(max_workers=1) if (hasattr(os, "posix_fadvise") and shard_order) else None
+            advise_futures: dict[str, Future[None]] = {}
+
+            def _run_advise(path: str, ranges: list[tuple[int, int]], fd: int | None) -> None:
+                if fd is not None:
+                    advise_willneed(path, ranges=ranges, fd=fd)
+                else:
+                    advise_willneed(path, ranges=ranges)
 
             def _advise_ranges(name: str) -> tuple[str, int | None, list[tuple[int, int]]]:
                 path = os.path.join(self._model_path, name)
@@ -401,14 +411,15 @@ class SafetensorsWeightLoader:
                     shard_headers[name] = header_entry
                 data_start, meta_map = header_entry
                 spans = {k: (v[2], v[3]) for k, v in meta_map.items()}
-                return path, fd_local, _shard_readahead_ranges(data_start, spans, by_shard[name])
+                ranges = _shard_readahead_ranges(data_start, spans, by_shard[name])
+                return path, fd_local, ranges
 
             def _advise_shard(name: str) -> None:
                 path, fd_local, ranges = _advise_ranges(name)
-                if fd_local is not None:
-                    advise_willneed(path, ranges=ranges, fd=fd_local)
+                if advise_pool is not None:
+                    advise_futures[name] = advise_pool.submit(_run_advise, path, ranges, fd_local)
                 else:
-                    advise_willneed(path, ranges=ranges)
+                    _run_advise(path, ranges, fd_local)
 
             expert_sharded = 0
             cpu_workers = min(_MAX_LOAD_WORKERS, _stage_worker_count(), len(live))
@@ -479,22 +490,6 @@ class SafetensorsWeightLoader:
                 else:
                     pool.shutdown(wait=True)
             else:
-                pending_advise: dict[str, Future[None]] = {}
-                if use_direct_pread and len(shard_order) > 1:
-                    advise_pool = ThreadPoolExecutor(max_workers=1)
-
-                def _submit_advise(name: str) -> None:
-                    if advise_pool is not None:
-                        # Parse header on main thread (tiny metadata) and offload blocking posix_fadvise to background.
-                        path, fd_local, ranges = _advise_ranges(name)
-                        if fd_local is not None:
-                            pending_advise[name] = advise_pool.submit(
-                                advise_willneed, path, ranges=ranges, fd=fd_local
-                            )
-                        else:
-                            pending_advise[name] = advise_pool.submit(advise_willneed, path, ranges=ranges)
-                    else:
-                        _advise_shard(name)
 
                 def _flush_direct_run(
                     run: list[tuple[WeightPlan, tuple[int, int, tuple[int, ...], torch.dtype, torch.dtype]]],
@@ -509,10 +504,10 @@ class SafetensorsWeightLoader:
                     run.clear()
 
                 for ahead in shard_order[:_READAHEAD_SHARDS]:
-                    _submit_advise(ahead)
+                    _advise_shard(ahead)
                 for shard_idx, shard_file in enumerate(shard_order):
                     if shard_idx + _READAHEAD_SHARDS < len(shard_order):
-                        _submit_advise(shard_order[shard_idx + _READAHEAD_SHARDS])
+                        _advise_shard(shard_order[shard_idx + _READAHEAD_SHARDS])
                     shard_plans = by_shard[shard_file]
                     header_entry = shard_headers.pop(shard_file, None)
                     fd = shard_fds.get(shard_file)
@@ -549,9 +544,10 @@ class SafetensorsWeightLoader:
                     _flush_direct_run(direct_run, fd)
                     if shard_file not in fanin_shards:
                         self._handles.pop(shard_file, None)
-                    adv_fut = pending_advise.pop(shard_file, None)
+                    adv_fut = advise_futures.pop(shard_file, None)
                     if adv_fut is not None:
-                        adv_fut.result()
+                        with suppress(Exception):
+                            adv_fut.result()
                     closed_fd = shard_fds.pop(shard_file, None)
                     if closed_fd is not None:
                         with suppress(OSError):
@@ -635,10 +631,11 @@ class SafetensorsWeightLoader:
     def _handle(self, shard_file: str):
         with self._handle_lock:
             handle = self._handles.get(shard_file)
-        if handle is not None:
-            return handle
+            if handle is not None:
+                return handle
         opened = safe_open(os.path.join(self._model_path, shard_file), framework="pt", device=self._open_device)
         with self._handle_lock:
+            self._used_safe_open = True
             return self._handles.setdefault(shard_file, opened)
 
     def _read(self, disk_key: str, plan: WeightPlan) -> torch.Tensor:
@@ -845,6 +842,10 @@ def stream_planned_weights(
     run(partial(init_checkpoint_absent_modules, model, planned, device, label, dtype=dtype))
     loader = SafetensorsWeightLoader(model_path, weight_map, device=device)
     run(partial(loader.load_into_model, model, plans, dtype=dtype, keep_fp32=keep_fp32))
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    if loader._used_safe_open:
+        gc.collect()
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        cuda_dev = torch.device(device) if device.startswith("cuda") else torch.device("cuda")
+        unused = max(0, torch.cuda.memory_reserved(cuda_dev) - torch.cuda.memory_allocated(cuda_dev))
+        if unused >= _EMPTY_CACHE_MIN_UNUSED_BYTES:
+            torch.cuda.empty_cache()

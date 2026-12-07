@@ -32,7 +32,7 @@ from halo.models.attention.selection import (
     flash_attention_deterministic,
     flash_kernel,
 )
-from halo.models.kernel_warmups import current_warmup_hints
+from halo.models.kernel_warmups import active_kernel_warmup_scope, current_warmup_hints
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import find_moe_family_spec_for_config
 from halo.runtime.ranks import is_global_main_process
@@ -893,10 +893,12 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
         sinks = uses_gpt_oss_sinks(config)
         deterministic = flash_attention_deterministic()
         pack_choices = _fa4_bwd_pack_gqa_choices()
-        dense_fn, varlen_fn = flash_kernel("flash_attention_4", varlen=False), flash_kernel("flash_attention_4")
+        scope = active_kernel_warmup_scope()
+        dense_fn = flash_kernel("flash_attention_4", varlen=False)
+        varlen_fn = flash_kernel("flash_attention_4") if scope.warm_varlen else None
 
         def _run_unit(flash_fn, q_shape, kv_shape, *, causal, varlen_len, choice, warm_no_grad, kw) -> None:
-            q, k, v = (torch.randn(*shape, device=device, dtype=dtype) for shape in (q_shape, kv_shape, kv_shape))
+            q, k, v = (torch.zeros(*shape, device=device, dtype=dtype) for shape in (q_shape, kv_shape, kv_shape))
             extra = dict(kw)
             if varlen_len is not None:
                 cu_seqlens = torch.arange(0, 3 * varlen_len, varlen_len, device=device, dtype=torch.int32)
@@ -934,9 +936,10 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
             # and dispatches the windowless single-block kernel instead; warming length=128 with that window is dead.
             lengths = (
                 (seq_len,)
-                if window is not None and window >= _FA4_QUERY_TILE_ROWS
+                if (not scope.warm_short_rows or (window is not None and window >= _FA4_QUERY_TILE_ROWS))
                 else (seq_len, _FA4_QUERY_TILE_ROWS)
             )
+            use_varlen = varlen and scope.warm_varlen and varlen_fn is not None
             calls = 0
             for length in lengths:
                 for idx, choice in enumerate(choices):
@@ -954,7 +957,7 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
                         )
                     )
                 calls += 1
-                if varlen:
+                if use_varlen:
                     for idx, choice in enumerate(choices):
                         units.append(
                             functools.partial(
@@ -984,7 +987,7 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
             for sink_grad in sink_grads:
                 layer_kwargs = {"softcap": softcap} if softcap else {}
                 if sink_grad is not None:
-                    layer_kwargs["learnable_sink"] = torch.randn(
+                    layer_kwargs["learnable_sink"] = torch.zeros(
                         heads, device=device, dtype=dtype, requires_grad=sink_grad
                     )
                 for window in sorted(layer_windows, key=lambda w: w or 0):
@@ -1002,7 +1005,11 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
         # One image reaches the dense call and several the varlen one, each image alone; skip families whose image
         # rows are refused and runs scoped to text-only inputs, as their non-causal vision/audio towers never run.
         family_spec = find_moe_family_spec_for_config(config)
-        if hints.has_images is not False and (family_spec is None or family_spec.image_rows_refusal is None):
+        if (
+            scope.warm_non_causal
+            and hints.has_images is not False
+            and (family_spec is None or family_spec.image_rows_refusal is None)
+        ):
             for heads, head_dim in sorted(non_causal_attention_calls(model, "flash_attention_4")):
                 variants += _enqueue_rows(heads, heads, head_dim, causal=False)
         for unit in _rotated_for_local_rank(units):

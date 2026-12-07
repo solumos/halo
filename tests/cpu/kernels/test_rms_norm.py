@@ -14,6 +14,7 @@ from triton.compiler import ASTSource
 
 from halo.kernels.rms_norm import (
     _dual_llama_rms_norm_split_bwd_kernel,
+    _dual_llama_rms_norm_split_fwd_kernel,
     _residual_add_rms_norm_fwd_kernel,
     _rms_norm_bwd_1d_kernel,
     _rms_norm_bwd_2d_kernel,
@@ -374,6 +375,7 @@ def test_uses_fused_rms_norm_gates_on_l2_size_and_mixed_dtype():
         (_residual_add_rms_norm_fwd_kernel, ("n_rows", "rows_per_cta")),
         (_rms_norm_bwd_1d_kernel, ("n_rows", "rows_per_cta")),
         (_rms_norm_bwd_2d_kernel, ("n_rows", "rows_per_cta")),
+        (_dual_llama_rms_norm_split_fwd_kernel, ("n_rows", "rows_per_cta")),
         (_dual_llama_rms_norm_split_bwd_kernel, ("n_rows", "rows_per_cta")),
     ):
         params = {param.name: param for param in kernel.params}
@@ -563,6 +565,80 @@ def test_residual_add_rms_norm_fwd_sm90_sm100_sm103_zero_spills(
     )
     compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": num_warps})
     assert ".local" not in compiled.asm["ptx"], f"SM{capability} multi-row residual_add_rms_norm spilled to .local"
+
+
+@pytest.mark.parametrize("capability", [90, 100, 103])
+def test_dual_rms_fwd_one_warp_has_zero_spills_and_zero_barriers(capability):
+    """Mistral 4 ``dual_rms`` forward (1024/256/64) compiles at 1 warp with 0 ``.local`` spills and 0 ``bar.sync``."""
+    src = ASTSource(
+        fn=_dual_llama_rms_norm_split_fwd_kernel,
+        signature={
+            "x_ptr": "*bf16",
+            "wq_ptr": "*bf16",
+            "wkv_ptr": "*bf16",
+            "yq_ptr": "*bf16",
+            "ykv_ptr": "*bf16",
+            "yrot_ptr": "*bf16",
+            "rstd_q_ptr": "*fp32",
+            "rstd_kv_ptr": "*fp32",
+            "n_rows": "i32",
+            "x_row_stride": "i32",
+            "d_q": "i32",
+            "d_kv": "i32",
+            "d_rot": "i32",
+            "rows_per_cta": "i32",
+            "eps_q": "fp32",
+            "eps_kv": "fp32",
+        },
+        constexprs={
+            "BLOCK_Q": 1024,
+            "BLOCK_KV": 256,
+            "BLOCK_ROT": 64,
+            "EVEN_Q": True,
+            "EVEN_KV": True,
+            "EVEN_ROT": True,
+            "SAVE_RSTD": True,
+        },
+    )
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 1})
+    ptx = compiled.asm["ptx"]
+    assert ".local" not in ptx, f"SM{capability} 1-warp dual_rms fwd spilled to .local"
+    assert "bar.sync" not in ptx, f"SM{capability} 1-warp dual_rms fwd emitted bar.sync"
+
+
+@pytest.mark.parametrize("capability", [90, 100, 103])
+def test_residual_rms_bwd_16w_native_w_has_zero_spills(capability):
+    """Mistral 4 residual-add RMSNorm backward (``H=4096, HAS_D_RES=True, 16w``) with native-dtype ``w_raw`` compiles
+    with 0 ``.local`` spills on SM90/100/103."""
+    src = ASTSource(
+        fn=_rms_norm_bwd_1d_kernel,
+        signature={
+            "dy_ptr": "*bf16",
+            "dres_ptr": "*bf16",
+            "x_ptr": "*bf16",
+            "w_ptr": "*bf16",
+            "rstd_ptr": "*fp32",
+            "dx_ptr": "*bf16",
+            "dw_part_ptr": "*fp32",
+            "n_rows": "i32",
+            "dy_row_stride": "i32",
+            "dres_row_stride": "i32",
+            "x_row_stride": "i32",
+            "hidden": "i32",
+            "rows_per_cta": "i32",
+        },
+        constexprs={
+            "BLOCK_H": 4096,
+            "EVEN_H": True,
+            "LLAMA_CAST": True,
+            "OFFSET_ONE": False,
+            "HAS_D_RES": True,
+            "COMPUTE_DX": True,
+            "COMPUTE_DW": True,
+        },
+    )
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 16})
+    assert ".local" not in compiled.asm["ptx"], f"SM{capability} 16w residual_rms bwd spilled to .local"
 
 
 if __name__ == "__main__":

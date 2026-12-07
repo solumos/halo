@@ -403,8 +403,7 @@ import halo.kernels.mla_rotary as mla
 torch.manual_seed(17)
 H, d_nope, d_rope, d_v, d_kv = 16, 16, 32, 32, 24
 assert mla._mla_qkv_launch_shape(H, d_nope, d_rope, d_v)[3] is True, "even_dims must be True to engage unified path"
-for bsz in (1, 2):
-    S = 6
+for bsz, S in ((1, 6), (2, 6), (2, 8)):
     for interleave in (True, False):
         q = torch.randn(bsz, S, H, d_nope + d_rope, dtype=torch.bfloat16)
         kv_b = torch.randn(bsz, S, H, d_nope + d_v, dtype=torch.bfloat16)
@@ -481,6 +480,7 @@ def test_mla_unified_bwd_sm90_sm100_sm103_zero_spills(capability, skip_dv_copy):
             "dkv_b_ptr": "*bf16",
             "dk_rot_ptr": "*bf16",
             "seq_len": "i32",
+            "seq_shift": "i32",
             "cos_b_stride": "i32",
             "cos_s_stride": "i32",
             "sin_b_stride": "i32",
@@ -507,6 +507,7 @@ def test_mla_unified_bwd_sm90_sm100_sm103_zero_spills(capability, skip_dv_copy):
             "BLOCK_ROPE_HALF": 32,
             "BLOCK_V": 128,
             "UNIFIED": True,
+            "POW2_SEQ": False,
         },
     )
     compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 8})
@@ -531,6 +532,7 @@ def test_mla_unified_fwd_sm90_sm100_sm103_zero_spills(capability, zero_copy_v):
             "k_out_ptr": "*bf16",
             "v_out_ptr": "*bf16",
             "seq_len": "i32",
+            "seq_shift": "i32",
             "kr_b_stride": "i32",
             "kr_s_stride": "i32",
             "cos_b_stride": "i32",
@@ -557,6 +559,7 @@ def test_mla_unified_fwd_sm90_sm100_sm103_zero_spills(capability, zero_copy_v):
             "BLOCK_NOPE": 64,
             "BLOCK_ROPE_HALF": 32,
             "BLOCK_V": 128,
+            "POW2_SEQ": False,
         },
     )
     compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 8})

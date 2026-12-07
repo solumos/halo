@@ -127,6 +127,10 @@ print("INTERP_MOE_ROUTING_PASS")
         self.assertEqual(_routing_num_warps(512, use_softmax=False, backward=False), 1)
         self.assertEqual(_routing_num_warps(512, use_softmax=False, backward=True), 2)
         self.assertEqual(_routing_num_warps(512, use_softmax=True, backward=False), 2)
+        for kernel in (_moe_routing_fwd_kernel, _moe_routing_bwd_kernel):
+            params = {p.name: p for p in kernel.params}
+            self.assertTrue(params["n_tokens"].do_not_specialize)
+            self.assertTrue(params["rows_per_cta"].do_not_specialize)
         cases = (
             (128, 128, 4, 4, False, True),
             (128, 128, 4, 4, True, True),
@@ -147,6 +151,8 @@ print("INTERP_MOE_ROUTING_PASS")
                             "topk_idx_ptr": "*i64",
                             "raw_scores_ptr": "*fp32",
                             "topk_weights_ptr": "*fp32",
+                            "n_tokens": "i32",
+                            "rows_per_cta": "i32",
                             "norm_eps": "fp32",
                             "routed_scaling_factor": "fp32",
                         },
@@ -181,6 +187,8 @@ print("INTERP_MOE_ROUTING_PASS")
                         "raw_scores_ptr": "*fp32",
                         "logits_ptr": "*fp32",
                         "grad_logits_ptr": "*fp32",
+                        "n_tokens": "i32",
+                        "rows_per_cta": "i32",
                         "norm_eps": "fp32",
                         "routed_scaling_factor": "fp32",
                     },
