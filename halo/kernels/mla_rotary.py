@@ -778,9 +778,9 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
 
     j_mask_2d = h_mask[:, None] & j_mask[None, :]
     if is_unit_scale:
-        dy1_f = _load_opt_mask(
-            dq_out_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :], j_mask_2d, EVEN_DIMS, True
-        ).to(tl.float32)
+        dy1_f = _load_opt_mask(dq_out_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :], j_mask_2d, EVEN_DIMS, True).to(
+            tl.float32
+        )
         dy2_f = _load_opt_mask(
             dq_out_tok_ptr + q_rows[:, None] + D_NOPE + HALF_ROPE + j[None, :], j_mask_2d, EVEN_DIMS, True
         ).to(tl.float32)
@@ -1026,10 +1026,7 @@ def _mla_qkv_launch_shape(
     block_rope_half = max(16, triton.next_power_of_2(d_rope // 2))
     block_v = max(16, triton.next_power_of_2(d_v))
     even_dims = (
-        d_nope == block_nope
-        and d_rope == 2 * block_rope_half
-        and d_v == block_v
-        and num_heads % _KV_HEAD_TILE == 0
+        d_nope == block_nope and d_rope == 2 * block_rope_half and d_v == block_v and num_heads % _KV_HEAD_TILE == 0
     )
     n_head_tiles = triton.cdiv(num_heads, _KV_HEAD_TILE)
     reduce_tile = min(32, max(_KV_HEAD_TILE, triton.next_power_of_2(num_heads)))
