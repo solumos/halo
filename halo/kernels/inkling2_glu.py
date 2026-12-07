@@ -17,7 +17,7 @@ from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-_SIGMOID_BLOCK = 4096
+_SIGMOID_BLOCK = 2048
 
 
 @triton.jit

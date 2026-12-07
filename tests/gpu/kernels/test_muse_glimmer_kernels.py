@@ -182,7 +182,7 @@ def _check_fused_scale_softcap_parity():
         # In-place fused_scale_softcap on a freshly projected 3D F.linear output (a contiguous non-leaf view of
         # mm_out, matching real causal LM heads) saves a full logits plane.
         h_r = torch.randn(2, 16, 64, device="cuda", dtype=dtype, requires_grad=True)
-        w_r = torch.randn(V_RELEASE, 64, device="cuda", dtype=dtype, requires_grad=True) * 0.02
+        w_r = (torch.randn(V_RELEASE, 64, device="cuda", dtype=dtype) * 0.02).requires_grad_(True)
         dy_3d = dy.view(2, 16, V_RELEASE)
         raw_lin_r = F.linear(h_r, w_r)
         y_lin_r = (torch.tanh((raw_lin_r.float() * LOGIT_SCALE) / SOFTCAP) * SOFTCAP).to(dtype)
@@ -268,6 +268,30 @@ def _check_end_to_end_tiny_glimmer_full_and_lora():
 
     prev_env = os.environ.get("HALO_MUSE_GLIMMER_KERNELS")
     try:
+        # Strict FP32 end-to-end check FIRST: proves zero math error on all params including tied embed_tokens/lm_head.
+        m32_ref = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).to(device="cuda", dtype=torch.float32).train()
+        m32_ref.config._attn_implementation = "sdpa"
+        m32_ref.config.text_config._attn_implementation = "sdpa"
+        m32_fus = copy.deepcopy(m32_ref)
+        os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "0"
+        out32_r = m32_ref(input_ids=ids, labels=labels, use_cache=False)
+        out32_r.loss.backward()
+        os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "1"
+        out32_f = m32_fus(input_ids=ids, labels=labels, use_cache=False)
+        out32_f.loss.backward()
+        loss32_diff = abs(out32_f.loss.item() - out32_r.loss.item())
+        ref32_params = dict(m32_ref.named_parameters())
+        worst32 = (1.0, "")
+        for name, p_f in m32_fus.named_parameters():
+            p_r = ref32_params[name]
+            if p_r.grad is not None and p_r.grad.norm() > 1e-4:
+                c = cos_sim(p_f.grad, p_r.grad, label=f"fp32 {name}")
+                if c < worst32[0]:
+                    worst32 = (c, name)
+        log(f"  tiny glimmer FP32: loss_diff={loss32_diff:.2e} worst_cos={worst32[0]:.6f} ({worst32[1]})")
+        assert loss32_diff < 2e-4, f"fp32 loss_diff={loss32_diff}"
+        assert worst32[0] > 0.9999, f"fp32 {worst32[1]}: cos={worst32[0]:.6f}"
+
         for use_lora in (False, True):
             for gc_reentrant in (None, True, False):
                 m_ref = copy.deepcopy(base_model)
@@ -339,6 +363,7 @@ def _check_end_to_end_tiny_glimmer_full_and_lora():
 
                 ref_params = dict(m_ref.named_parameters())
                 checked = 0
+                worst_bf16 = (1.0, "")
                 for name, p_f in m_fus.named_parameters():
                     p_r = ref_params[name]
                     if p_r.grad is None:
@@ -347,11 +372,11 @@ def _check_end_to_end_tiny_glimmer_full_and_lora():
                     assert p_f.grad is not None, name
                     if p_r.grad.float().norm() > 1e-4:
                         c = cos_sim(p_f.grad, p_r.grad, label=name)
-                        # Tied embed_tokens/lm_head accumulates 8 layers of bf16 rounding plus 1024-way 0.196-scaled
-                        # head dW (FP32 precision is checked separately below at >0.9999).
-                        min_cos = 0.97 if name.endswith("embed_tokens.weight") else 0.995
-                        assert c > min_cos, f"{name}: cos={c:.6f} < {min_cos}"
+                        if c < worst_bf16[0]:
+                            worst_bf16 = (c, name)
                         checked += 1
+                log(f"    worst bf16 grad cos={worst_bf16[0]:.6f} ({worst_bf16[1]}), checked={checked}")
+                assert worst_bf16[0] > 0.995, f"{worst_bf16[1]}: cos={worst_bf16[0]:.6f} < 0.995"
                 assert checked > 0
 
                 if gc_reentrant is None:
@@ -364,25 +389,6 @@ def _check_end_to_end_tiny_glimmer_full_and_lora():
                     lg_f = m_fus(input_ids=ids, logits_to_keep=16, use_cache=False).logits
                     assert lg_f is not None and lg_f.shape == lg_r.shape
                     assert cos_sim(lg_f, lg_r, label=f"grpo_logits(lora={use_lora})") > 0.9999
-
-        # Strict FP32 end-to-end check proves zero math error on tied embed_tokens/lm_head (all params > 0.9999).
-        m32_ref = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).to(device="cuda", dtype=torch.float32).train()
-        m32_ref.config._attn_implementation = "sdpa"
-        m32_ref.config.text_config._attn_implementation = "sdpa"
-        m32_fus = copy.deepcopy(m32_ref)
-        os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "0"
-        out32_r = m32_ref(input_ids=ids, labels=labels, use_cache=False)
-        out32_r.loss.backward()
-        os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "1"
-        out32_f = m32_fus(input_ids=ids, labels=labels, use_cache=False)
-        out32_f.loss.backward()
-        assert abs(out32_f.loss.item() - out32_r.loss.item()) < 2e-4
-        ref32_params = dict(m32_ref.named_parameters())
-        for name, p_f in m32_fus.named_parameters():
-            p_r = ref32_params[name]
-            if p_r.grad is not None and p_r.grad.norm() > 1e-4:
-                c = cos_sim(p_f.grad, p_r.grad, label=f"fp32 {name}")
-                assert c > 0.9999, f"fp32 {name}: cos={c:.6f}"
     finally:
         if prev_env is None:
             os.environ.pop("HALO_MUSE_GLIMMER_KERNELS", None)
@@ -551,7 +557,32 @@ def _check_whole_backbone_unpad_and_bounded_pred_tokens():
 
     # Compare logits on all real completion predicting positions and all parameter gradients.
     active_lg = comp_mask.bool()
-    assert cos_sim(lg_f[active_lg], lg_r[active_lg], label="unpad grpo logits") > 0.999
+    c_lg = cos_sim(lg_f[active_lg], lg_r[active_lg], label="unpad grpo logits")
+    max_lg = (lg_f[active_lg] - lg_r[active_lg]).abs().max().item()
+    # Also isolate unpadding alone (kernels=1 with unpad disabled via min_tokens bump) vs unpad enabled.
+    prev_min = glimmer_family._WHOLE_BACKBONE_UNPAD_MIN_TOKENS
+    prev_env_iso = os.environ.get("HALO_MUSE_GLIMMER_KERNELS")
+    try:
+        glimmer_family._WHOLE_BACKBONE_UNPAD_MIN_TOKENS = 10**9
+        os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "1"
+        with torch.no_grad():
+            lg_nounpad = m_ref(input_ids=ids, attention_mask=mask, logits_to_keep=65, use_cache=False).logits[
+                :, :-1, :
+            ]
+    finally:
+        glimmer_family._WHOLE_BACKBONE_UNPAD_MIN_TOKENS = prev_min
+        if prev_env_iso is None:
+            os.environ.pop("HALO_MUSE_GLIMMER_KERNELS", None)
+        else:
+            os.environ["HALO_MUSE_GLIMMER_KERNELS"] = prev_env_iso
+    c_iso = cos_sim(lg_f[active_lg], lg_nounpad[active_lg], label="unpad vs nounpad")
+    max_iso = (lg_f[active_lg] - lg_nounpad[active_lg]).abs().max().item()
+    c_kern = cos_sim(lg_nounpad[active_lg], lg_r[active_lg], label="nounpad vs ref")
+    log(
+        f"  whole_backbone_unpad diag: unpad_vs_ref cos={c_lg:.6f} max={max_lg:.4e} | "
+        f"unpad_vs_nounpad cos={c_iso:.6f} max={max_iso:.4e} | nounpad_vs_ref cos={c_kern:.6f}"
+    )
+    assert c_lg > 0.999, f"unpad grpo logits cos={c_lg:.6f} max={max_lg:.4e} (unpad_vs_nounpad={c_iso:.6f})"
     loss_rel = abs(loss_f2.item() - loss_r.item()) / max(abs(loss_r.item()), 1e-6)
     log(
         f"  whole_backbone_unpad [4x128, {int(mask.sum())}/512 real]: "
