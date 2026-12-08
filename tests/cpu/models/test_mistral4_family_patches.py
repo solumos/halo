@@ -14,6 +14,7 @@ import torch.nn as nn
 import transformers.models.mistral4.modeling_mistral4 as m4
 from transformers import Mistral4Config
 
+from halo.kernels import tiled_gqa_causal_attention as tiled_gqa
 from halo.models.attention import backend_setup
 from halo.models.families import mistral4 as mistral4_family
 from halo.models.gradient_checkpointing import RecomputeScope
@@ -350,8 +351,8 @@ def test_warmup_layouts_skip_pure_fp32_and_dual_norms_on_bf16_config(monkeypatch
 
 @pytest.mark.parametrize("impl", ["flash_attention_3", "flash_attention_4"])
 def test_direct_flash_replay_skips_pass2_fwd_and_preserves_gradients(monkeypatch, impl):
-    """Verify Pass-2 FlashAttention replay calls ``flash_fn`` once per reentrant checkpoint step, runs the backend
-    backward kernel directly with Pass-1 ``(out, lse)``, frees its slot, and falls back on OOM or env off."""
+    """Verify ``run_replayed_direct_flash`` calls ``flash_fn`` once per reentrant checkpoint step (including sliding
+    windows), gates short sequences below ``min_seq_len``, frees its slot, and falls back on OOM or env off."""
     fwd_calls: list[dict] = []
     bwd_calls: list[tuple] = []
 
@@ -365,42 +366,61 @@ def test_direct_flash_replay_skips_pass2_fwd_and_preserves_gradients(monkeypatch
 
     def _fake_fa3_bwd(dout, q, k, v, out, lse, *args):
         dq, dk, dv = args[6], args[7], args[8]
-        bwd_calls.append((out.data_ptr(), lse.data_ptr(), args[9], args[10], args[14]))
+        bwd_calls.append((out.data_ptr(), lse.data_ptr(), args[9], args[10], args[11], args[12], args[14]))
         dq.copy_(dout * 2.0)
         dk.copy_(dout * 0.5)
         dv.copy_(dout * 0.25)
 
     def _fake_fa4_bwd(q, k, v, out, dout, lse, softmax_scale, causal, softcap, **kwargs):
-        bwd_calls.append((out.data_ptr(), lse.data_ptr(), softmax_scale, causal, kwargs.get("deterministic")))
+        bwd_calls.append(
+            (
+                out.data_ptr(),
+                lse.data_ptr(),
+                softmax_scale,
+                causal,
+                kwargs.get("window_size_left"),
+                kwargs.get("window_size_right"),
+                kwargs.get("deterministic"),
+            )
+        )
         return dout * 2.0, dout * 0.5, dout * 0.25
 
     monkeypatch.setattr(
-        mistral4_family,
+        backend_setup,
         "_replay_flash_backward_fn",
         lambda name: (_fake_fa3_bwd if name == "flash_attention_3" else _fake_fa4_bwd) if name == impl else None,
     )
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
     headroom = {"ok": True}
-    monkeypatch.setattr(mistral4_family, "_has_fa_replay_headroom", lambda dev, nbytes: headroom["ok"])
-    monkeypatch.setenv("HALO_MISTRAL4_FA_REPLAY", "1")
+    monkeypatch.setattr(backend_setup, "has_attention_replay_headroom", lambda dev, nbytes: headroom["ok"])
+    monkeypatch.setenv("HALO_DIRECT_FLASH_REPLAY", "1")
 
     mod = SimpleNamespace()
-    call_kwargs = {"causal": True, "softmax_scale": 0.125, "deterministic": False}
+    call_kwargs = {"causal": True, "softmax_scale": 0.125, "deterministic": False, "window_size": (511, 0)}
     q = torch.randn((1, 8, 2, 16), requires_grad=True)
     k = torch.randn((1, 8, 2, 16), requires_grad=True)
     v = torch.randn((1, 8, 2, 16), requires_grad=True)
 
+    # Short sequence below min_seq_len skips replay cleanly (2 forward calls).
+    scope_short = RecomputeScope(is_reentrant=True)
+    with scope_short, torch.no_grad():
+        backend_setup.run_replayed_direct_flash(mod, impl, _fake_flash_fn, q, k, v, call_kwargs, min_seq_len=16)
+    with scope_short:
+        backend_setup.run_replayed_direct_flash(mod, impl, _fake_flash_fn, q, k, v, call_kwargs, min_seq_len=16)
+    assert len(fwd_calls) == 2
+
+    fwd_calls.clear()
     scope = RecomputeScope(is_reentrant=True)
     # Pass 1 (no_grad) stashes (out, lse).
     with scope, torch.no_grad():
-        out1 = mistral4_family._run_direct_flash(mod, impl, _fake_flash_fn, q, k, v, call_kwargs)
+        out1 = backend_setup.run_replayed_direct_flash(mod, impl, _fake_flash_fn, q, k, v, call_kwargs, min_seq_len=8)
     assert len(fwd_calls) == 1
     expected_flag = "return_attn_probs" if impl == "flash_attention_3" else "return_lse"
     assert fwd_calls[0][expected_flag] is True
 
-    # Pass 2 (enable_grad) skips flash_fn and runs backend backward with exact gradients.
+    # Pass 2 (enable_grad) skips flash_fn and runs backend backward with exact gradients and window_size.
     with scope:
-        out2 = mistral4_family._run_direct_flash(mod, impl, _fake_flash_fn, q, k, v, call_kwargs)
+        out2 = backend_setup.run_replayed_direct_flash(mod, impl, _fake_flash_fn, q, k, v, call_kwargs, min_seq_len=8)
     assert len(fwd_calls) == 1
     assert torch.equal(out2, out1)
     assert scope._slots == {}
@@ -409,6 +429,7 @@ def test_direct_flash_replay_skips_pass2_fwd_and_preserves_gradients(monkeypatch
     out2.backward(dout)
     assert len(bwd_calls) == 1
     assert bwd_calls[0][0] == out1.data_ptr()
+    assert bwd_calls[0][4] == 511 and bwd_calls[0][5] == 0
     assert torch.allclose(q.grad, dout * 2.0)
     assert torch.allclose(k.grad, dout * 0.5)
     assert torch.allclose(v.grad, dout * 0.25)
@@ -419,23 +440,69 @@ def test_direct_flash_replay_skips_pass2_fwd_and_preserves_gradients(monkeypatch
     headroom["ok"] = False
     scope_oom = RecomputeScope(is_reentrant=True)
     with scope_oom, torch.no_grad():
-        mistral4_family._run_direct_flash(mod, impl, _fake_flash_fn, q, k, v, call_kwargs)
+        backend_setup.run_replayed_direct_flash(mod, impl, _fake_flash_fn, q, k, v, call_kwargs, min_seq_len=8)
     with scope_oom:
-        mistral4_family._run_direct_flash(mod, impl, _fake_flash_fn, q, k, v, call_kwargs)
+        backend_setup.run_replayed_direct_flash(mod, impl, _fake_flash_fn, q, k, v, call_kwargs, min_seq_len=8)
     assert len(fwd_calls) == 2
     assert expected_flag not in fwd_calls[0]
     assert bwd_calls == []
 
-    # HALO_MISTRAL4_FA_REPLAY=0 disables replay.
+    # HALO_DIRECT_FLASH_REPLAY=0 disables replay.
     fwd_calls.clear()
     headroom["ok"] = True
-    monkeypatch.setenv("HALO_MISTRAL4_FA_REPLAY", "0")
+    monkeypatch.setenv("HALO_DIRECT_FLASH_REPLAY", "0")
     scope_off = RecomputeScope(is_reentrant=True)
     with scope_off, torch.no_grad():
-        mistral4_family._run_direct_flash(mod, impl, _fake_flash_fn, q, k, v, call_kwargs)
+        backend_setup.run_replayed_direct_flash(mod, impl, _fake_flash_fn, q, k, v, call_kwargs, min_seq_len=8)
     with scope_off:
-        mistral4_family._run_direct_flash(mod, impl, _fake_flash_fn, q, k, v, call_kwargs)
+        backend_setup.run_replayed_direct_flash(mod, impl, _fake_flash_fn, q, k, v, call_kwargs, min_seq_len=8)
     assert len(fwd_calls) == 2
+
+
+def test_tiled_gqa_causal_attention_pass2_replay_matches_unreplayed_grads(monkeypatch):
+    """Verify ``tiled_gqa_causal_attention`` Pass-2 ``(out, lse)`` replay skips the Pass-2 forward tile loop and
+    reproduces exact outputs and input gradients."""
+    torch.manual_seed(0)
+    q_ref = torch.randn((1, 4, 16, 32), dtype=torch.float32, requires_grad=True)
+    k_ref = torch.randn((1, 2, 16, 32), dtype=torch.float32, requires_grad=True)
+    v_ref = torch.randn((1, 2, 16, 32), dtype=torch.float32, requires_grad=True)
+    out_ref = tiled_gqa.tiled_gqa_causal_attention(q_ref, k_ref, v_ref, 32**-0.5)
+    dout = torch.randn_like(out_ref)
+    out_ref.backward(dout)
+
+    fwd_tile_calls = 0
+    orig_sm_fwd = tiled_gqa._softmax_fwd_tile
+
+    def _spy_sm_fwd(*args, **kwargs):
+        nonlocal fwd_tile_calls
+        fwd_tile_calls += 1
+        return orig_sm_fwd(*args, **kwargs)
+
+    monkeypatch.setattr(tiled_gqa, "_softmax_fwd_tile", _spy_sm_fwd)
+
+    q = q_ref.detach().clone().requires_grad_(True)
+    k = k_ref.detach().clone().requires_grad_(True)
+    v = v_ref.detach().clone().requires_grad_(True)
+    slot: dict = {}
+    with torch.no_grad():
+        out1 = tiled_gqa.tiled_gqa_causal_attention(
+            q, k, v, 32**-0.5, replay_slot=slot, is_recompute=False, replay_headroom=True
+        )
+    assert fwd_tile_calls >= 1 and "tiled_gqa" in slot
+    pass1_calls = fwd_tile_calls
+
+    out2 = tiled_gqa.tiled_gqa_causal_attention(
+        q, k, v, 32**-0.5, replay_slot=slot, is_recompute=True, replay_headroom=False
+    )
+    assert fwd_tile_calls == pass1_calls
+    assert slot == {}
+    out2.backward(dout)
+
+    assert torch.equal(out2, out1)
+    assert torch.allclose(out2, out_ref, atol=1e-6, rtol=1e-5)
+    assert torch.allclose(q.grad, q_ref.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(k.grad, k_ref.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(v.grad, v_ref.grad, atol=1e-5, rtol=1e-5)
 
 
 if __name__ == "__main__":

@@ -54,6 +54,7 @@ from halo.models.attention.backend_setup import (
     record_unpad_result,
     resolve_direct_flash_call,
     resolve_unpad_stats,
+    run_replayed_direct_flash,
     scatter_unpad_hidden,
 )
 from halo.models.attention.layout import TP_OUTPUT_SHARD_SIZE_ATTR
@@ -1218,10 +1219,18 @@ def _attention_forward(
                     value_states.view(total_tokens, -1, self.head_dim),
                     **call_kwargs,
                 )
+                if isinstance(attn_output, tuple):
+                    attn_output = attn_output[0]
             else:
-                attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
-            if isinstance(attn_output, tuple):
-                attn_output = attn_output[0]
+                attn_output = run_replayed_direct_flash(
+                    self,
+                    self.config._attn_implementation,
+                    flash_fn,
+                    query_states,
+                    key_states,
+                    value_states,
+                    call_kwargs,
+                )
         else:
             is_causal = kwargs.get("is_causal")
             is_causal = is_causal if is_causal is not None else self.is_causal

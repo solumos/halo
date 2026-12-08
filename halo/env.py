@@ -232,10 +232,10 @@ def uses_fsdp_shard_frozen() -> bool:
     return env_flag("HALO_FSDP_SHARD_FROZEN", True)
 
 
-def uses_mistral4_fa_replay() -> bool:
-    """Whether Mistral4 reentrant checkpointing caches Pass-1 FlashAttention outputs and LSE to skip Pass-2
-    attention forward recompute."""
-    return env_flag("HALO_MISTRAL4_FA_REPLAY", True)
+def uses_direct_flash_replay() -> bool:
+    """Whether reentrant gradient checkpointing caches Pass-1 direct FlashAttention / wide-head tiled attention
+    outputs and LSE to skip Pass-2 forward recompute on long sequences."""
+    return env_flag("HALO_DIRECT_FLASH_REPLAY", True)
 
 
 def uses_numa_affinity() -> bool:

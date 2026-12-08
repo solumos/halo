@@ -16,7 +16,7 @@ from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations.flash_attention import flash_attention_forward
 from transformers.modeling_outputs import MoeModelOutputWithPast
 
-from halo.env import env_flag, uses_mistral4_fa_replay
+from halo.env import env_flag
 from halo.kernels.mla_rotary import (
     mla_kv_proj_qkv_rope_scale_expand,
     mla_qkv_rope_scale_expand,
@@ -32,9 +32,13 @@ from halo.kernels.rms_norm import (
     warm_llama_rms_norm_kernels,
 )
 from halo.log import warn_once
-from halo.models.attention.backend_setup import is_memoized_all_ones_mask, mark_unpacked_position_ids
+from halo.models.attention.backend_setup import (
+    is_memoized_all_ones_mask,
+    mark_unpacked_position_ids,
+    run_replayed_direct_flash,
+)
 from halo.models.attention.selection import flash_attention_deterministic
-from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
+from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import active_kernel_warmup_scope, register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
@@ -67,8 +71,6 @@ _ROTARY_CACHE_ATTR = "_halo_mistral4_rotary_cache"
 # inter-layer residual tensors; Boundary 36 (last layer -> model.norm) adds 0 VRAM and always fuses.
 _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES = 8 * 1024**3
 _INTER_LAYER_CHAIN_MIN_FREE_BYTES = 16 * 1024**3
-_FA_REPLAY_MIN_FREE_BYTES = 16 * 1024**3
-_FA_REPLAY_ALLOWED_KWARGS = frozenset({"causal", "softmax_scale", "deterministic", "dropout_p"})
 _EXPECTED_FALLBACK = "off CUDA, empty input, or active KV cache"
 _warned_fallbacks: set[str] = set()
 
@@ -260,229 +262,8 @@ def _is_single_dense_varlen(kwargs: dict, batch_size: int, seq_length: int) -> b
 
 
 @functools.cache
-def _replay_flash_backward_fn(impl: str):
-    """Return the backend backward kernel for Pass-2 FlashAttention replay, or ``None`` if unavailable."""
-    if impl == "flash_attention_3":
-        try:
-            import flash_attn_interface  # noqa: PLC0415 — optional Hopper-only dependency
-        except ImportError:
-            return None
-        fn = getattr(flash_attn_interface, "_flash_attn_backward", None)
-        return fn if callable(fn) else None
-    if impl == "flash_attention_4":
-        try:
-            from flash_attn.cute import interface as fa4_interface  # noqa: PLC0415
-        except ImportError:
-            return None
-        fn = getattr(fa4_interface, "_flash_attn_bwd", None)
-        return fn if callable(fn) else None
-    return None
-
-
-class _ReplayFA3Func(torch.autograd.Function):
-    """Replay Pass-1 FA3 ``(out, softmax_lse)`` during Pass-2 recompute, running only ``_flash_attn_backward``."""
-
-    @staticmethod
-    def forward(
-        ctx,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        saved_out: torch.Tensor,
-        saved_lse: torch.Tensor,
-        softmax_scale: float,
-        causal: bool,
-        deterministic: bool,
-    ) -> torch.Tensor:
-        ctx.save_for_backward(q, k, v, saved_out, saved_lse)
-        ctx.softmax_scale = softmax_scale
-        ctx.causal = causal
-        ctx.deterministic = deterministic
-        return saved_out.view_as(saved_out)
-
-    @staticmethod
-    def backward(ctx, dout: torch.Tensor):
-        q, k, v, out, softmax_lse = ctx.saved_tensors
-        if dout.stride(-1) != 1:
-            dout = dout.contiguous()
-        dq = torch.empty_like(q)
-        dk = torch.empty_like(k)
-        dv = torch.empty_like(v)
-        bwd_fn = _replay_flash_backward_fn("flash_attention_3")
-        bwd_fn(
-            dout,
-            q,
-            k,
-            v,
-            out,
-            softmax_lse,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            dq,
-            dk,
-            dv,
-            ctx.softmax_scale,
-            ctx.causal,
-            -1,
-            -1,
-            0.0,
-            ctx.deterministic,
-            0,
-        )
-        return dq, dk, dv, None, None, None, None, None
-
-
-class _ReplayFA4Func(torch.autograd.Function):
-    """Replay Pass-1 FA4 ``(out, lse)`` during Pass-2 recompute, running only ``_flash_attn_bwd``."""
-
-    @staticmethod
-    def forward(
-        ctx,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        saved_out: torch.Tensor,
-        saved_lse: torch.Tensor,
-        softmax_scale: float,
-        causal: bool,
-        deterministic: bool,
-    ) -> torch.Tensor:
-        ctx.save_for_backward(q, k, v, saved_out, saved_lse)
-        ctx.softmax_scale = softmax_scale
-        ctx.causal = causal
-        ctx.deterministic = deterministic
-        return saved_out.view_as(saved_out)
-
-    @staticmethod
-    def backward(ctx, dout: torch.Tensor):
-        q, k, v, out, lse = ctx.saved_tensors
-        if dout.stride(-1) != 1:
-            dout = dout.contiguous()
-        bwd_fn = _replay_flash_backward_fn("flash_attention_4")
-        dq, dk, dv = bwd_fn(
-            q,
-            k,
-            v,
-            out,
-            dout,
-            lse,
-            ctx.softmax_scale,
-            ctx.causal,
-            0.0,
-            window_size_left=None,
-            window_size_right=None,
-            deterministic=ctx.deterministic,
-        )
-        return dq, dk, dv, None, None, None, None, None
-
-
-@functools.cache
 def _device_total_memory(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).total_memory
-
-
-def _has_fa_replay_headroom(device: torch.device, extra_bytes: int) -> bool:
-    """True when stashing one layer's Pass-1 ``(out, lse)`` keeps at least 16 GiB above allocated CUDA memory."""
-    if extra_bytes <= 0 or device.type != "cuda":
-        return False
-    dev_idx = device.index or 0
-    try:
-        total_mem = _device_total_memory(dev_idx)
-        allocated = torch.cuda.memory_allocated(dev_idx)
-    except RuntimeError:
-        return False
-    return (total_mem - allocated - _FA_REPLAY_MIN_FREE_BYTES) >= extra_bytes
-
-
-def _can_replay_direct_flash(
-    impl: str,
-    query_states: torch.Tensor,
-    value_states: torch.Tensor,
-    call_kwargs: dict,
-) -> bool:
-    """True when direct FlashAttention can safely stash Pass-1 ``(out, lse)`` and replay on Pass 2."""
-    return (
-        uses_mistral4_fa_replay()
-        and impl in ("flash_attention_3", "flash_attention_4")
-        and _replay_flash_backward_fn(impl) is not None
-        and not torch.compiler.is_compiling()
-        and not torch.is_inference_mode_enabled()
-        and query_states.is_cuda
-        and query_states.shape[-1] % 8 == 0
-        and value_states.shape[-1] % 8 == 0
-        and set(call_kwargs).issubset(_FA_REPLAY_ALLOWED_KWARGS)
-        and call_kwargs.get("dropout_p", 0.0) == 0.0
-    )
-
-
-def _run_direct_flash(
-    module: nn.Module,
-    impl: str,
-    flash_fn,
-    query_states: torch.Tensor,
-    key_states: torch.Tensor,
-    value_states: torch.Tensor,
-    call_kwargs: dict,
-) -> torch.Tensor:
-    """Run direct dense FlashAttention, replaying Pass-1 ``(out, lse)`` inside reentrant checkpoint scopes."""
-    scope = active_recompute_scope()
-    if (
-        scope is not None
-        and scope.is_reentrant
-        and scope.grad_enabled
-        and _can_replay_direct_flash(impl, query_states, value_states, call_kwargs)
-    ):
-        slot = scope.slot(module, "fa_replay")
-        if not scope.is_recompute:
-            extra_bytes = (
-                query_states.numel() * query_states.element_size()
-                + query_states.shape[0] * query_states.shape[1] * query_states.shape[2] * 4
-            )
-            if _has_fa_replay_headroom(query_states.device, extra_bytes):
-                lse_kwargs = dict(call_kwargs)
-                lse_kwargs["return_attn_probs" if impl == "flash_attention_3" else "return_lse"] = True
-                res = flash_fn(query_states, key_states, value_states, **lse_kwargs)
-                if (
-                    isinstance(res, tuple)
-                    and len(res) >= 2
-                    and isinstance(res[0], torch.Tensor)
-                    and isinstance(res[1], torch.Tensor)
-                ):
-                    attn_output, softmax_lse = res[0], res[1]
-                    slot["replay"] = (impl, attn_output, softmax_lse)
-                    return attn_output
-                return res[0] if isinstance(res, tuple) else res
-        else:
-            entry = slot.pop("replay", None)
-            if (
-                entry is not None
-                and torch.is_grad_enabled()
-                and (query_states.requires_grad or key_states.requires_grad or value_states.requires_grad)
-            ):
-                saved_impl, saved_out, saved_lse = entry
-                if (
-                    saved_impl == impl
-                    and saved_out.shape == query_states.shape
-                    and saved_out.dtype == query_states.dtype
-                    and saved_out.device == query_states.device
-                ):
-                    replay_cls = _ReplayFA3Func if impl == "flash_attention_3" else _ReplayFA4Func
-                    return replay_cls.apply(
-                        query_states,
-                        key_states,
-                        value_states,
-                        saved_out,
-                        saved_lse,
-                        float(call_kwargs["softmax_scale"]),
-                        bool(call_kwargs["causal"]),
-                        bool(call_kwargs.get("deterministic", False)),
-                    )
-    attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
-    return attn_output[0] if isinstance(attn_output, tuple) else attn_output
 
 
 def _resolve_direct_flash(
@@ -657,7 +438,7 @@ def _build_forward(original):
         query_states = query_states.view(batch_size, seq_length, -1, self.qk_head_dim)
         if direct_flash is not None:
             flash_fn, call_kwargs = direct_flash
-            attn_output = _run_direct_flash(
+            attn_output = run_replayed_direct_flash(
                 self,
                 self.config._attn_implementation,
                 flash_fn,

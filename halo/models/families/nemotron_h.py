@@ -57,6 +57,7 @@ from halo.models.attention.backend_setup import (
     is_memoized_all_ones_mask,
     mark_all_ones_mask,
     mark_unpacked_position_ids,
+    run_replayed_direct_flash,
 )
 from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.attention.tensor_memo import TensorMemo
@@ -1141,14 +1142,23 @@ def _patch_attention_direct_flash() -> None:
                     query_states = q_raw.reshape(total_tokens, -1, self.head_dim)
                     key_states = k_raw.reshape(total_tokens, -1, self.head_dim)
                     value_states = v_raw.reshape(total_tokens, -1, self.head_dim)
+                    attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
+                    if isinstance(attn_output, tuple):
+                        attn_output = attn_output[0]
                 else:
                     hidden_shape = (*input_shape, -1, self.head_dim)
                     query_states = q_raw.reshape(hidden_shape)
                     key_states = k_raw.reshape(hidden_shape)
                     value_states = v_raw.reshape(hidden_shape)
-                attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
-                if isinstance(attn_output, tuple):
-                    attn_output = attn_output[0]
+                    attn_output = run_replayed_direct_flash(
+                        self,
+                        self.config._attn_implementation,
+                        flash_fn,
+                        query_states,
+                        key_states,
+                        value_states,
+                        call_kwargs,
+                    )
                 attn_output = attn_output.reshape(*input_shape, -1)
                 if not attn_output.is_contiguous():
                     attn_output = attn_output.contiguous()

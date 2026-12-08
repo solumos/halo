@@ -1145,6 +1145,9 @@ class _TiledGQACausalAttention(torch.autograd.Function):
         value: torch.Tensor,
         doc_ids: torch.Tensor | None,
         scale: float,
+        replay_slot: dict | None = None,
+        is_recompute: bool = False,
+        replay_headroom: bool = False,
     ) -> torch.Tensor:
         query_is_gh = query.ndim == 5
         if query_is_gh:
@@ -1163,6 +1166,26 @@ class _TiledGQACausalAttention(torch.autograd.Function):
         k_c = key.contiguous()
         v_c = value.contiguous()
         docs_c = None if doc_ids is None else doc_ids.contiguous()
+        if is_recompute and replay_slot is not None:
+            entry = replay_slot.pop("tiled_gqa", None)
+            if entry is not None and records_grad:
+                saved_out, saved_lse, saved_tiles, saved_tile_sizes, saved_tile_slots = entry
+                if (
+                    saved_out.shape == (batch, seq, heads, dim)
+                    and saved_out.dtype == q_gh.dtype
+                    and saved_out.device == q_gh.device
+                    and saved_lse.shape == (batch, heads, seq)
+                    and saved_lse.dtype == wide
+                    and saved_lse.device == q_gh.device
+                ):
+                    ctx.save_for_backward(q_gh, k_c, v_c, saved_out, saved_lse, docs_c, None)
+                    ctx.tiles = saved_tiles
+                    ctx.tile_sizes = saved_tile_sizes
+                    ctx.tile_slots = saved_tile_slots
+                    ctx.scale = scale
+                    ctx.query_is_gh = query_is_gh
+                    return saved_out.view_as(saved_out)
+
         tiles = _plan_query_tiles(batch, heads, seq, budget=_resolve_tile_budget(q_gh.device, seq))
 
         out_gh = torch.empty((batch, kv_heads, seq, group, dim), dtype=q_gh.dtype, device=q_gh.device)
@@ -1224,6 +1247,8 @@ class _TiledGQACausalAttention(torch.autograd.Function):
             ctx.tile_slots = tile_slots
             ctx.scale = scale
             ctx.query_is_gh = query_is_gh
+        elif not is_recompute and replay_slot is not None and replay_headroom:
+            replay_slot["tiled_gqa"] = (out, lse, tiles, tile_sizes, tile_slots)
         return out
 
     @staticmethod
@@ -1374,6 +1399,9 @@ class _TiledGQACausalAttention(torch.autograd.Function):
             None if d_v is None else d_v.to(v_c.dtype),
             None,
             None,
+            None,
+            None,
+            None,
         )
 
 
@@ -1384,12 +1412,17 @@ def tiled_gqa_causal_attention(
     scaling: float,
     *,
     doc_ids: torch.Tensor | None = None,
+    replay_slot: dict | None = None,
+    is_recompute: bool = False,
+    replay_headroom: bool = False,
 ) -> torch.Tensor:
     """Causal or packed-document GQA attention for ``[B, H, S, D]`` (or pre-transposed ``[B, H_kv, S, group, D]``)
     queries and ``[B, H_kv, S, D]`` keys/values. Returns ``[B, S, H, D]``."""
     query, key, value = to_autocast_dtype(query, key, value)
     with torch.autocast(query.device.type, enabled=False):
-        return _TiledGQACausalAttention.apply(query, key, value, doc_ids, scaling)
+        return _TiledGQACausalAttention.apply(
+            query, key, value, doc_ids, scaling, replay_slot, is_recompute, replay_headroom
+        )
 
 
 def warm_tiled_gqa_causal_kernels(*, dtype: torch.dtype, device: torch.device | None = None) -> None:
