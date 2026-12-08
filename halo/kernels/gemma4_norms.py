@@ -298,9 +298,7 @@ def _reduce_partials_kernel(
         tl.store(dr_out_ptr + cols, ar.to(dr_out_ptr.dtype.element_ty), mask=mask)
 
 
-def _reduce_single_partial(
-    part: torch.Tensor, dst: torch.Tensor, n_ctas: int, hidden: int, dev_idx: int
-) -> None:
+def _reduce_single_partial(part: torch.Tensor, dst: torch.Tensor, n_ctas: int, hidden: int, dev_idx: int) -> None:
     """Reduce one per-CTA fp32 partial buffer into ``dst`` via ``_reduce_partials_kernel`` in a single launch."""
     red_gx = triton.cdiv(hidden, _REDUCE_BLOCK_H)
     red_key = (
@@ -1580,9 +1578,7 @@ def _router_norm_scale_bwd_kernel(
 
 class _FusedRouterNormScale(torch.autograd.Function):
     @staticmethod
-    def forward(
-        ctx, x: torch.Tensor, scale: torch.Tensor, root_size: torch.Tensor, eps: float
-    ) -> torch.Tensor:
+    def forward(ctx, x: torch.Tensor, scale: torch.Tensor, root_size: torch.Tensor, eps: float) -> torch.Tensor:
         x_c = x.contiguous()
         s_c = scale.contiguous()
         r_c = root_size.contiguous()
@@ -1690,9 +1686,7 @@ class _FusedRouterNormScale(torch.autograd.Function):
         return (dx_2d.view(ctx.orig_shape) if needs_dx else None), ds_out, None, None
 
 
-def fused_router_norm_scale(
-    x: torch.Tensor, scale: torch.Tensor, root_size: torch.Tensor, eps: float
-) -> torch.Tensor:
+def fused_router_norm_scale(x: torch.Tensor, scale: torch.Tensor, root_size: torch.Tensor, eps: float) -> torch.Tensor:
     """0-ULP ``F.rms_norm(x, (H,), None, eps) * scale * root_size`` that avoids saving ``x_hat`` under ``GC=False``."""
     if (
         uses_gemma4_fused_layer()
