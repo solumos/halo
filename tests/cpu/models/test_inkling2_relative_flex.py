@@ -957,7 +957,6 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
                 "USE_TMA": use_tma,
                 "WARP_SPECIALIZE": warp_spec,
                 "TRANSPOSE_DKV": warp_spec or cc >= 100,
-                "INT32_OFFS": True,
             },
             divisible=(
                 "q_ptr",

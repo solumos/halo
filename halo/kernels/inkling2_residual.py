@@ -382,7 +382,6 @@ def _launch_residual_fused_bwd(
     )
     if use_tiled:
         hoist_acc = num_q == 1 and (tiled_warps > 1 or max_blocks == 1)
-        lane_reduce = (not hoist_acc) and tiled_warps == 1 and tile_h >= 64 and (tile_h % 32 == 0)
         cache_key = (
             _residual_tiled_bwd_kernel,
             dev_idx,
@@ -410,7 +409,6 @@ def _launch_residual_fused_bwd(
             tile_h,
             max_blocks,
             hoist_acc,
-            lane_reduce,
             tiled_warps,
         )
         if not try_direct_launch(
@@ -433,7 +431,6 @@ def _launch_residual_fused_bwd(
                     "TILE_H": tile_h,
                     "MAX_BLOCKS": max_blocks,
                     "HOIST_ACC": hoist_acc,
-                    "LANE_REDUCE": lane_reduce,
                     "num_warps": tiled_warps,
                 },
             )
@@ -495,22 +492,39 @@ def _launch_residual_fused_bwd(
 
 
 @triton.jit
-def _reduce_quad(a, b, c, d):
-    """Reduce four same-shape 1D vectors in one fused reduction."""
-    pair0, pair1 = tl.split(tl.sum(tl.join(tl.join(a, b), tl.join(c, d)), axis=0))
-    s0, s1 = tl.split(pair0)
-    s2, s3 = tl.split(pair1)
-    return s0, s1, s2, s3
+def _fwd_block_stats_1q(x_ptr, row_off, q_ptr, hidden, TILE_H: tl.constexpr):
+    """Accumulate ``(sum(x^2), sum(x * q))`` across ``hidden`` with one fused reduction at the end."""
+    acc_sq = tl.zeros((TILE_H,), dtype=tl.float32)
+    acc_dot = tl.zeros((TILE_H,), dtype=tl.float32)
+    offs = tl.arange(0, TILE_H)
+    for start in range(0, hidden, TILE_H):
+        cols = start + offs
+        x = tl.load(x_ptr + row_off + cols).to(tl.float32)
+        q = tl.load(q_ptr + cols).to(tl.float32)
+        acc_sq += x * x
+        acc_dot += x * q
+    return tl.split(tl.sum(tl.join(acc_sq, acc_dot), axis=0))
 
 
 @triton.jit
-def _tile_reduce(v, TILE_H: tl.constexpr, LANE_REDUCE: tl.constexpr):
-    """Per-lane thread-local sum for 1-warp tiles (zero warp shuffles inside the loop), or full reduction."""
-    if LANE_REDUCE:  # noqa: SIM108
-        res = tl.sum(tl.reshape(v, (32, TILE_H // 32)), axis=1)
-    else:
-        res = tl.sum(v, axis=0)
-    return res
+def _fwd_block_stats_3q(x_ptr, row_off, q_ptr, hidden, TILE_H: tl.constexpr):
+    """Accumulate ``(sum(x^2), sum(x * q0), sum(x * q1), sum(x * q2))`` with one fused reduction at the end."""
+    acc_sq = tl.zeros((TILE_H,), dtype=tl.float32)
+    acc_d0 = tl.zeros((TILE_H,), dtype=tl.float32)
+    acc_d1 = tl.zeros((TILE_H,), dtype=tl.float32)
+    acc_d2 = tl.zeros((TILE_H,), dtype=tl.float32)
+    offs = tl.arange(0, TILE_H)
+    for start in range(0, hidden, TILE_H):
+        cols = start + offs
+        x = tl.load(x_ptr + row_off + cols).to(tl.float32)
+        acc_sq += x * x
+        acc_d0 += x * tl.load(q_ptr + cols).to(tl.float32)
+        acc_d1 += x * tl.load(q_ptr + hidden + cols).to(tl.float32)
+        acc_d2 += x * tl.load(q_ptr + 2 * hidden + cols).to(tl.float32)
+    pair0, pair1 = tl.split(tl.sum(tl.join(tl.join(acc_sq, acc_d0), tl.join(acc_d1, acc_d2)), axis=0))
+    sq, d0 = tl.split(pair0)
+    d1, d2 = tl.split(pair1)
+    return sq, d0, d1, d2
 
 
 @triton.jit(do_not_specialize=["num_rows", "num_blocks", "block_row_stride"])
@@ -556,69 +570,9 @@ def _residual_tiled_fwd_kernel(
     z_s = tl.full([], 0.0, tl.float32)
 
     if NUM_Q == 1:
-        offs_p1 = tl.arange(0, TILE_H)
-        a_sq_p = tl.zeros((TILE_H,), dtype=tl.float32)
-        a_dot_p = tl.zeros((TILE_H,), dtype=tl.float32)
-        a_sq0 = tl.zeros((TILE_H,), dtype=tl.float32)
-        a_dot0 = tl.zeros((TILE_H,), dtype=tl.float32)
-        if MAX_BLOCKS > 1:
-            a_sq1 = tl.zeros((TILE_H,), dtype=tl.float32)
-            a_dot1 = tl.zeros((TILE_H,), dtype=tl.float32)
-            a_sq2 = tl.zeros((TILE_H,), dtype=tl.float32)
-            a_dot2 = tl.zeros((TILE_H,), dtype=tl.float32)
-        if MAX_BLOCKS > 3:
-            a_sq3 = tl.zeros((TILE_H,), dtype=tl.float32)
-            a_dot3 = tl.zeros((TILE_H,), dtype=tl.float32)
-            a_sq4 = tl.zeros((TILE_H,), dtype=tl.float32)
-            a_dot4 = tl.zeros((TILE_H,), dtype=tl.float32)
-            a_sq5 = tl.zeros((TILE_H,), dtype=tl.float32)
-            a_dot5 = tl.zeros((TILE_H,), dtype=tl.float32)
-            a_sq6 = tl.zeros((TILE_H,), dtype=tl.float32)
-            a_dot6 = tl.zeros((TILE_H,), dtype=tl.float32)
-            a_sq7 = tl.zeros((TILE_H,), dtype=tl.float32)
-            a_dot7 = tl.zeros((TILE_H,), dtype=tl.float32)
-        for start in range(0, hidden, TILE_H):
-            cols = start + offs_p1
-            q = tl.load(queries_ptr + cols).to(tl.float32)
-            xp = tl.load(partial_ptr + p_off + cols).to(tl.float32)
-            a_sq_p += xp * xp
-            a_dot_p += xp * q
-            if num_blocks > 0:
-                x = tl.load(b0_ptr + b_off + cols).to(tl.float32)
-                a_sq0 += x * x
-                a_dot0 += x * q
-            if MAX_BLOCKS > 1:
-                if num_blocks > 1:
-                    x = tl.load(b1_ptr + b_off + cols).to(tl.float32)
-                    a_sq1 += x * x
-                    a_dot1 += x * q
-                if num_blocks > 2:
-                    x = tl.load(b2_ptr + b_off + cols).to(tl.float32)
-                    a_sq2 += x * x
-                    a_dot2 += x * q
-            if MAX_BLOCKS > 3:
-                if num_blocks > 3:
-                    x = tl.load(b3_ptr + b_off + cols).to(tl.float32)
-                    a_sq3 += x * x
-                    a_dot3 += x * q
-                if num_blocks > 4:
-                    x = tl.load(b4_ptr + b_off + cols).to(tl.float32)
-                    a_sq4 += x * x
-                    a_dot4 += x * q
-                if num_blocks > 5:
-                    x = tl.load(b5_ptr + b_off + cols).to(tl.float32)
-                    a_sq5 += x * x
-                    a_dot5 += x * q
-                if num_blocks > 6:
-                    x = tl.load(b6_ptr + b_off + cols).to(tl.float32)
-                    a_sq6 += x * x
-                    a_dot6 += x * q
-                if num_blocks > 7:
-                    x = tl.load(b7_ptr + b_off + cols).to(tl.float32)
-                    a_sq7 += x * x
-                    a_dot7 += x * q
-
-        sq_p, dot_p, sq0, dot0 = _reduce_quad(a_sq_p, a_dot_p, a_sq0, a_dot0)
+        sq_p, dot_p = _fwd_block_stats_1q(partial_ptr, p_off, queries_ptr, hidden, TILE_H)
+        sq0 = z_s
+        dot0 = z_s
         sq1 = z_s
         dot1 = z_s
         sq2 = z_s
@@ -633,12 +587,24 @@ def _residual_tiled_fwd_kernel(
         dot6 = z_s
         sq7 = z_s
         dot7 = z_s
+        if num_blocks > 0:
+            sq0, dot0 = _fwd_block_stats_1q(b0_ptr, b_off, queries_ptr, hidden, TILE_H)
         if MAX_BLOCKS > 1:
-            sq1, dot1, sq2, dot2 = _reduce_quad(a_sq1, a_dot1, a_sq2, a_dot2)
+            if num_blocks > 1:
+                sq1, dot1 = _fwd_block_stats_1q(b1_ptr, b_off, queries_ptr, hidden, TILE_H)
+            if num_blocks > 2:
+                sq2, dot2 = _fwd_block_stats_1q(b2_ptr, b_off, queries_ptr, hidden, TILE_H)
         if MAX_BLOCKS > 3:
-            sq3, dot3, sq4, dot4 = _reduce_quad(a_sq3, a_dot3, a_sq4, a_dot4)
-            sq5, dot5, sq6, dot6 = _reduce_quad(a_sq5, a_dot5, a_sq6, a_dot6)
-            sq7, dot7 = tl.split(tl.sum(tl.join(a_sq7, a_dot7), axis=0))
+            if num_blocks > 3:
+                sq3, dot3 = _fwd_block_stats_1q(b3_ptr, b_off, queries_ptr, hidden, TILE_H)
+            if num_blocks > 4:
+                sq4, dot4 = _fwd_block_stats_1q(b4_ptr, b_off, queries_ptr, hidden, TILE_H)
+            if num_blocks > 5:
+                sq5, dot5 = _fwd_block_stats_1q(b5_ptr, b_off, queries_ptr, hidden, TILE_H)
+            if num_blocks > 6:
+                sq6, dot6 = _fwd_block_stats_1q(b6_ptr, b_off, queries_ptr, hidden, TILE_H)
+            if num_blocks > 7:
+                sq7, dot7 = _fwd_block_stats_1q(b7_ptr, b_off, queries_ptr, hidden, TILE_H)
 
         rstd_p = tl.rsqrt(sq_p * inv_h + eps)
         lp = dot_p * (rstd_p * scale)
@@ -876,65 +842,7 @@ def _residual_tiled_fwd_kernel(
         return
 
     # NUM_Q == 3: tiled forward (2-pass SPLIT_PASS2 at num_warps=4 when hidden=p0+p1, else 3-pass num_warps=1).
-    offs_p1 = tl.arange(0, TILE_H)
-    ap_sq = tl.zeros((TILE_H,), dtype=tl.float32)
-    ap_d0 = tl.zeros((TILE_H,), dtype=tl.float32)
-    ap_d1 = tl.zeros((TILE_H,), dtype=tl.float32)
-    ap_d2 = tl.zeros((TILE_H,), dtype=tl.float32)
-    a0_sq = tl.zeros((TILE_H,), dtype=tl.float32)
-    a0_d0 = tl.zeros((TILE_H,), dtype=tl.float32)
-    a0_d1 = tl.zeros((TILE_H,), dtype=tl.float32)
-    a0_d2 = tl.zeros((TILE_H,), dtype=tl.float32)
-    a1_sq = tl.zeros((TILE_H,), dtype=tl.float32)
-    a1_d0 = tl.zeros((TILE_H,), dtype=tl.float32)
-    a1_d1 = tl.zeros((TILE_H,), dtype=tl.float32)
-    a1_d2 = tl.zeros((TILE_H,), dtype=tl.float32)
-    if MAX_BLOCKS > 2:
-        a2_sq = tl.zeros((TILE_H,), dtype=tl.float32)
-        a2_d0 = tl.zeros((TILE_H,), dtype=tl.float32)
-        a2_d1 = tl.zeros((TILE_H,), dtype=tl.float32)
-        a2_d2 = tl.zeros((TILE_H,), dtype=tl.float32)
-        a3_sq = tl.zeros((TILE_H,), dtype=tl.float32)
-        a3_d0 = tl.zeros((TILE_H,), dtype=tl.float32)
-        a3_d1 = tl.zeros((TILE_H,), dtype=tl.float32)
-        a3_d2 = tl.zeros((TILE_H,), dtype=tl.float32)
-    for start in range(0, hidden, TILE_H):
-        cols = start + offs_p1
-        q0 = tl.load(queries_ptr + cols).to(tl.float32)
-        q1 = tl.load(queries_ptr + hidden + cols).to(tl.float32)
-        q2 = tl.load(queries_ptr + 2 * hidden + cols).to(tl.float32)
-        xp = tl.load(partial_ptr + p_off + cols).to(tl.float32)
-        ap_sq += xp * xp
-        ap_d0 += xp * q0
-        ap_d1 += xp * q1
-        ap_d2 += xp * q2
-        if num_blocks > 0:
-            x = tl.load(b0_ptr + b_off + cols).to(tl.float32)
-            a0_sq += x * x
-            a0_d0 += x * q0
-            a0_d1 += x * q1
-            a0_d2 += x * q2
-        if num_blocks > 1:
-            x = tl.load(b1_ptr + b_off + cols).to(tl.float32)
-            a1_sq += x * x
-            a1_d0 += x * q0
-            a1_d1 += x * q1
-            a1_d2 += x * q2
-        if MAX_BLOCKS > 2:
-            if num_blocks > 2:
-                x = tl.load(b2_ptr + b_off + cols).to(tl.float32)
-                a2_sq += x * x
-                a2_d0 += x * q0
-                a2_d1 += x * q1
-                a2_d2 += x * q2
-            if num_blocks > 3:
-                x = tl.load(b3_ptr + b_off + cols).to(tl.float32)
-                a3_sq += x * x
-                a3_d0 += x * q0
-                a3_d1 += x * q1
-                a3_d2 += x * q2
-
-    sq_p, dp0, dp1, dp2 = _reduce_quad(ap_sq, ap_d0, ap_d1, ap_d2)
+    sq_p, dp0, dp1, dp2 = _fwd_block_stats_3q(partial_ptr, p_off, queries_ptr, hidden, TILE_H)
     rstd_p = tl.rsqrt(sq_p * inv_h + eps)
     lp0, lp1, lp2 = dp0 * (rstd_p * scale), dp1 * (rstd_p * scale), dp2 * (rstd_p * scale)
     m0, m1, m2 = lp0, lp1, lp2
@@ -973,14 +881,14 @@ def _residual_tiled_fwd_kernel(
     l7_2 = z_s
 
     if num_blocks > 0:
-        sq0, d0_0, d0_1, d0_2 = _reduce_quad(a0_sq, a0_d0, a0_d1, a0_d2)
+        sq0, d0_0, d0_1, d0_2 = _fwd_block_stats_3q(b0_ptr, b_off, queries_ptr, hidden, TILE_H)
         rstd0 = tl.rsqrt(sq0 * inv_h + eps)
         l0_0, l0_1, l0_2 = d0_0 * (rstd0 * scale), d0_1 * (rstd0 * scale), d0_2 * (rstd0 * scale)
         m0 = tl.maximum(m0, l0_0)
         m1 = tl.maximum(m1, l0_1)
         m2 = tl.maximum(m2, l0_2)
     if num_blocks > 1:
-        sq1, d1_0, d1_1, d1_2 = _reduce_quad(a1_sq, a1_d0, a1_d1, a1_d2)
+        sq1, d1_0, d1_1, d1_2 = _fwd_block_stats_3q(b1_ptr, b_off, queries_ptr, hidden, TILE_H)
         rstd1 = tl.rsqrt(sq1 * inv_h + eps)
         l1_0, l1_1, l1_2 = d1_0 * (rstd1 * scale), d1_1 * (rstd1 * scale), d1_2 * (rstd1 * scale)
         m0 = tl.maximum(m0, l1_0)
@@ -988,86 +896,43 @@ def _residual_tiled_fwd_kernel(
         m2 = tl.maximum(m2, l1_2)
     if MAX_BLOCKS > 2:
         if num_blocks > 2:
-            sq2, d2_0, d2_1, d2_2 = _reduce_quad(a2_sq, a2_d0, a2_d1, a2_d2)
+            sq2, d2_0, d2_1, d2_2 = _fwd_block_stats_3q(b2_ptr, b_off, queries_ptr, hidden, TILE_H)
             rstd2 = tl.rsqrt(sq2 * inv_h + eps)
             l2_0, l2_1, l2_2 = d2_0 * (rstd2 * scale), d2_1 * (rstd2 * scale), d2_2 * (rstd2 * scale)
             m0 = tl.maximum(m0, l2_0)
             m1 = tl.maximum(m1, l2_1)
             m2 = tl.maximum(m2, l2_2)
         if num_blocks > 3:
-            sq3, d3_0, d3_1, d3_2 = _reduce_quad(a3_sq, a3_d0, a3_d1, a3_d2)
+            sq3, d3_0, d3_1, d3_2 = _fwd_block_stats_3q(b3_ptr, b_off, queries_ptr, hidden, TILE_H)
             rstd3 = tl.rsqrt(sq3 * inv_h + eps)
             l3_0, l3_1, l3_2 = d3_0 * (rstd3 * scale), d3_1 * (rstd3 * scale), d3_2 * (rstd3 * scale)
             m0 = tl.maximum(m0, l3_0)
             m1 = tl.maximum(m1, l3_1)
             m2 = tl.maximum(m2, l3_2)
-    if MAX_BLOCKS > 4 and num_blocks > 4:
-        a4_sq = tl.zeros((TILE_H,), dtype=tl.float32)
-        a4_d0 = tl.zeros((TILE_H,), dtype=tl.float32)
-        a4_d1 = tl.zeros((TILE_H,), dtype=tl.float32)
-        a4_d2 = tl.zeros((TILE_H,), dtype=tl.float32)
-        a5_sq = tl.zeros((TILE_H,), dtype=tl.float32)
-        a5_d0 = tl.zeros((TILE_H,), dtype=tl.float32)
-        a5_d1 = tl.zeros((TILE_H,), dtype=tl.float32)
-        a5_d2 = tl.zeros((TILE_H,), dtype=tl.float32)
-        a6_sq = tl.zeros((TILE_H,), dtype=tl.float32)
-        a6_d0 = tl.zeros((TILE_H,), dtype=tl.float32)
-        a6_d1 = tl.zeros((TILE_H,), dtype=tl.float32)
-        a6_d2 = tl.zeros((TILE_H,), dtype=tl.float32)
-        a7_sq = tl.zeros((TILE_H,), dtype=tl.float32)
-        a7_d0 = tl.zeros((TILE_H,), dtype=tl.float32)
-        a7_d1 = tl.zeros((TILE_H,), dtype=tl.float32)
-        a7_d2 = tl.zeros((TILE_H,), dtype=tl.float32)
-        for start in range(0, hidden, TILE_H):
-            cols = start + offs_p1
-            q0 = tl.load(queries_ptr + cols).to(tl.float32)
-            q1 = tl.load(queries_ptr + hidden + cols).to(tl.float32)
-            q2 = tl.load(queries_ptr + 2 * hidden + cols).to(tl.float32)
-            x = tl.load(b4_ptr + b_off + cols).to(tl.float32)
-            a4_sq += x * x
-            a4_d0 += x * q0
-            a4_d1 += x * q1
-            a4_d2 += x * q2
-            if num_blocks > 5:
-                x = tl.load(b5_ptr + b_off + cols).to(tl.float32)
-                a5_sq += x * x
-                a5_d0 += x * q0
-                a5_d1 += x * q1
-                a5_d2 += x * q2
-            if num_blocks > 6:
-                x = tl.load(b6_ptr + b_off + cols).to(tl.float32)
-                a6_sq += x * x
-                a6_d0 += x * q0
-                a6_d1 += x * q1
-                a6_d2 += x * q2
-            if num_blocks > 7:
-                x = tl.load(b7_ptr + b_off + cols).to(tl.float32)
-                a7_sq += x * x
-                a7_d0 += x * q0
-                a7_d1 += x * q1
-                a7_d2 += x * q2
-        sq4, d4_0, d4_1, d4_2 = _reduce_quad(a4_sq, a4_d0, a4_d1, a4_d2)
-        rstd4 = tl.rsqrt(sq4 * inv_h + eps)
-        l4_0, l4_1, l4_2 = d4_0 * (rstd4 * scale), d4_1 * (rstd4 * scale), d4_2 * (rstd4 * scale)
-        m0 = tl.maximum(m0, l4_0)
-        m1 = tl.maximum(m1, l4_1)
-        m2 = tl.maximum(m2, l4_2)
+    if MAX_BLOCKS > 4:
+        if num_blocks > 4:
+            sq4, d4_0, d4_1, d4_2 = _fwd_block_stats_3q(b4_ptr, b_off, queries_ptr, hidden, TILE_H)
+            rstd4 = tl.rsqrt(sq4 * inv_h + eps)
+            l4_0, l4_1, l4_2 = d4_0 * (rstd4 * scale), d4_1 * (rstd4 * scale), d4_2 * (rstd4 * scale)
+            m0 = tl.maximum(m0, l4_0)
+            m1 = tl.maximum(m1, l4_1)
+            m2 = tl.maximum(m2, l4_2)
         if num_blocks > 5:
-            sq5, d5_0, d5_1, d5_2 = _reduce_quad(a5_sq, a5_d0, a5_d1, a5_d2)
+            sq5, d5_0, d5_1, d5_2 = _fwd_block_stats_3q(b5_ptr, b_off, queries_ptr, hidden, TILE_H)
             rstd5 = tl.rsqrt(sq5 * inv_h + eps)
             l5_0, l5_1, l5_2 = d5_0 * (rstd5 * scale), d5_1 * (rstd5 * scale), d5_2 * (rstd5 * scale)
             m0 = tl.maximum(m0, l5_0)
             m1 = tl.maximum(m1, l5_1)
             m2 = tl.maximum(m2, l5_2)
         if num_blocks > 6:
-            sq6, d6_0, d6_1, d6_2 = _reduce_quad(a6_sq, a6_d0, a6_d1, a6_d2)
+            sq6, d6_0, d6_1, d6_2 = _fwd_block_stats_3q(b6_ptr, b_off, queries_ptr, hidden, TILE_H)
             rstd6 = tl.rsqrt(sq6 * inv_h + eps)
             l6_0, l6_1, l6_2 = d6_0 * (rstd6 * scale), d6_1 * (rstd6 * scale), d6_2 * (rstd6 * scale)
             m0 = tl.maximum(m0, l6_0)
             m1 = tl.maximum(m1, l6_1)
             m2 = tl.maximum(m2, l6_2)
         if num_blocks > 7:
-            sq7, d7_0, d7_1, d7_2 = _reduce_quad(a7_sq, a7_d0, a7_d1, a7_d2)
+            sq7, d7_0, d7_1, d7_2 = _fwd_block_stats_3q(b7_ptr, b_off, queries_ptr, hidden, TILE_H)
             rstd7 = tl.rsqrt(sq7 * inv_h + eps)
             l7_0, l7_1, l7_2 = d7_0 * (rstd7 * scale), d7_1 * (rstd7 * scale), d7_2 * (rstd7 * scale)
             m0 = tl.maximum(m0, l7_0)
@@ -1311,10 +1176,10 @@ def _residual_tiled_fwd_kernel(
                 y1_1 += c7_1 * x1
                 y2_1 += c7_2 * x1
         if FUSE_RMS_NORM:
-            y2_0_sq = y2_0 * y2_0
-            sq0_0, sq1_0, sq2_0, _ = _reduce_quad(y0_0 * y0_0, y1_0 * y1_0, y2_0_sq, y2_0_sq)
-            y2_1_sq = y2_1 * y2_1
-            sq0_1, sq1_1, sq2_1, _ = _reduce_quad(y0_1 * y0_1, y1_1 * y1_1, y2_1_sq, y2_1_sq)
+            sq0_0, sq1_0 = tl.split(tl.sum(tl.join(y0_0 * y0_0, y1_0 * y1_0), axis=0))
+            sq2_0 = tl.sum(y2_0 * y2_0, axis=0)
+            sq0_1, sq1_1 = tl.split(tl.sum(tl.join(y0_1 * y0_1, y1_1 * y1_1), axis=0))
+            sq2_1 = tl.sum(y2_1 * y2_1, axis=0)
             or0 = tl.rsqrt((sq0_0 + sq0_1) * inv_h + norm_eps)
             or1 = tl.rsqrt((sq1_0 + sq1_1) * inv_h + norm_eps)
             or2 = tl.rsqrt((sq2_0 + sq2_1) * inv_h + norm_eps)
@@ -1585,7 +1450,6 @@ def _residual_tiled_bwd_kernel(
     TILE_H: tl.constexpr,
     MAX_BLOCKS: tl.constexpr,
     HOIST_ACC: tl.constexpr = False,
-    LANE_REDUCE: tl.constexpr = False,
 ):
     """Roofline 2-pass tiled backward for ``NUM_Q in (1, 3)`` with ``hidden % TILE_H == 0`` (zero ``stats_ptr``)."""
     row = tl.program_id(0).to(tl.int64)
@@ -1628,16 +1492,15 @@ def _residual_tiled_bwd_kernel(
         c6 = w6 * rstd6 if MAX_BLOCKS > 6 else z_s
         c7 = w7 * rstd7 if MAX_BLOCKS > 7 else z_s
 
-        z_acc = tl.zeros((32,), dtype=tl.float32) if (LANE_REDUCE and not HOIST_ACC and MAX_BLOCKS > 1) else z_s
         gxp = z_s
-        gx0 = z_acc
-        gx1 = z_acc
-        gx2 = z_acc
-        gx3 = z_acc
-        gx4 = z_acc
-        gx5 = z_acc
-        gx6 = z_acc
-        gx7 = z_acc
+        gx0 = z_s
+        gx1 = z_s
+        gx2 = z_s
+        gx3 = z_s
+        gx4 = z_s
+        gx5 = z_s
+        gx6 = z_s
+        gx7 = z_s
 
         if FUSE_RMS_NORM:
             out_rstd = tl.load(out_rstd_ptr + row)
@@ -1663,14 +1526,14 @@ def _residual_tiled_bwd_kernel(
                     acc_yx6 = tl.zeros((TILE_H,), dtype=tl.float32)
                     acc_gx7 = tl.zeros((TILE_H,), dtype=tl.float32)
                     acc_yx7 = tl.zeros((TILE_H,), dtype=tl.float32)
-            yx0 = z_acc
-            yx1 = z_acc
-            yx2 = z_acc
-            yx3 = z_acc
-            yx4 = z_acc
-            yx5 = z_acc
-            yx6 = z_acc
-            yx7 = z_acc
+            yx0 = z_s
+            yx1 = z_s
+            yx2 = z_s
+            yx3 = z_s
+            yx4 = z_s
+            yx5 = z_s
+            yx6 = z_s
+            yx7 = z_s
             slot = row & _DNW_STRIPE_MASK
             for start in range(0, hidden, TILE_H):
                 cols = start + offs
@@ -1745,40 +1608,6 @@ def _residual_tiled_bwd_kernel(
                             x = tl.load(b7_ptr + b_off + cols).to(tl.float32)
                             acc_gx7 += g * x
                             acc_yx7 += y * x
-                elif LANE_REDUCE:
-                    if num_blocks > 0:
-                        x = tl.load(b0_ptr + b_off + cols).to(tl.float32)
-                        gx0 += _tile_reduce(g * x, TILE_H, True)
-                        yx0 += _tile_reduce(y * x, TILE_H, True)
-                    if num_blocks > 1:
-                        x = tl.load(b1_ptr + b_off + cols).to(tl.float32)
-                        gx1 += _tile_reduce(g * x, TILE_H, True)
-                        yx1 += _tile_reduce(y * x, TILE_H, True)
-                    if num_blocks > 2:
-                        x = tl.load(b2_ptr + b_off + cols).to(tl.float32)
-                        gx2 += _tile_reduce(g * x, TILE_H, True)
-                        yx2 += _tile_reduce(y * x, TILE_H, True)
-                    if MAX_BLOCKS > 3:
-                        if num_blocks > 3:
-                            x = tl.load(b3_ptr + b_off + cols).to(tl.float32)
-                            gx3 += _tile_reduce(g * x, TILE_H, True)
-                            yx3 += _tile_reduce(y * x, TILE_H, True)
-                        if num_blocks > 4:
-                            x = tl.load(b4_ptr + b_off + cols).to(tl.float32)
-                            gx4 += _tile_reduce(g * x, TILE_H, True)
-                            yx4 += _tile_reduce(y * x, TILE_H, True)
-                        if num_blocks > 5:
-                            x = tl.load(b5_ptr + b_off + cols).to(tl.float32)
-                            gx5 += _tile_reduce(g * x, TILE_H, True)
-                            yx5 += _tile_reduce(y * x, TILE_H, True)
-                        if num_blocks > 6:
-                            x = tl.load(b6_ptr + b_off + cols).to(tl.float32)
-                            gx6 += _tile_reduce(g * x, TILE_H, True)
-                            yx6 += _tile_reduce(y * x, TILE_H, True)
-                        if num_blocks > 7:
-                            x = tl.load(b7_ptr + b_off + cols).to(tl.float32)
-                            gx7 += _tile_reduce(g * x, TILE_H, True)
-                            yx7 += _tile_reduce(y * x, TILE_H, True)
                 else:
                     if num_blocks > 0:
                         x = tl.load(b0_ptr + b_off + cols).to(tl.float32)
@@ -1852,13 +1681,6 @@ def _residual_tiled_bwd_kernel(
             else:
                 gy_dot = tl.sum(acc_gy, axis=0)
                 gxp, yxp = tl.split(tl.sum(tl.join(acc_gxp, acc_yxp), axis=0))
-                if LANE_REDUCE:
-                    gx0, yx0, gx1, yx1 = _reduce_quad(gx0, yx0, gx1, yx1)
-                    gx2, yx2 = tl.split(tl.sum(tl.join(gx2, yx2), axis=0))
-                    if MAX_BLOCKS > 3:
-                        gx3, yx3, gx4, yx4 = _reduce_quad(gx3, yx3, gx4, yx4)
-                        gx5, yx5, gx6, yx6 = _reduce_quad(gx5, yx5, gx6, yx6)
-                        gx7, yx7 = tl.split(tl.sum(tl.join(gx7, yx7), axis=0))
             c_norm = gy_dot * inv_h * out_rstd * out_rstd
             s_norm = out_rstd * c_norm
             dwp = (out_rstd * gxp - s_norm * yxp) * rstd_p
@@ -1908,39 +1730,23 @@ def _residual_tiled_bwd_kernel(
                             acc_gx7 += dy * tl.load(b7_ptr + b_off + cols).to(tl.float32)
                 else:
                     if num_blocks > 0:
-                        gx0 += _tile_reduce(
-                            dy * tl.load(b0_ptr + b_off + cols).to(tl.float32), TILE_H, LANE_REDUCE and MAX_BLOCKS > 1
-                        )
+                        gx0 += tl.sum(dy * tl.load(b0_ptr + b_off + cols).to(tl.float32), axis=0)
                     if MAX_BLOCKS > 1:
                         if num_blocks > 1:
-                            gx1 += _tile_reduce(
-                                dy * tl.load(b1_ptr + b_off + cols).to(tl.float32), TILE_H, LANE_REDUCE
-                            )
+                            gx1 += tl.sum(dy * tl.load(b1_ptr + b_off + cols).to(tl.float32), axis=0)
                         if num_blocks > 2:
-                            gx2 += _tile_reduce(
-                                dy * tl.load(b2_ptr + b_off + cols).to(tl.float32), TILE_H, LANE_REDUCE
-                            )
+                            gx2 += tl.sum(dy * tl.load(b2_ptr + b_off + cols).to(tl.float32), axis=0)
                     if MAX_BLOCKS > 3:
                         if num_blocks > 3:
-                            gx3 += _tile_reduce(
-                                dy * tl.load(b3_ptr + b_off + cols).to(tl.float32), TILE_H, LANE_REDUCE
-                            )
+                            gx3 += tl.sum(dy * tl.load(b3_ptr + b_off + cols).to(tl.float32), axis=0)
                         if num_blocks > 4:
-                            gx4 += _tile_reduce(
-                                dy * tl.load(b4_ptr + b_off + cols).to(tl.float32), TILE_H, LANE_REDUCE
-                            )
+                            gx4 += tl.sum(dy * tl.load(b4_ptr + b_off + cols).to(tl.float32), axis=0)
                         if num_blocks > 5:
-                            gx5 += _tile_reduce(
-                                dy * tl.load(b5_ptr + b_off + cols).to(tl.float32), TILE_H, LANE_REDUCE
-                            )
+                            gx5 += tl.sum(dy * tl.load(b5_ptr + b_off + cols).to(tl.float32), axis=0)
                         if num_blocks > 6:
-                            gx6 += _tile_reduce(
-                                dy * tl.load(b6_ptr + b_off + cols).to(tl.float32), TILE_H, LANE_REDUCE
-                            )
+                            gx6 += tl.sum(dy * tl.load(b6_ptr + b_off + cols).to(tl.float32), axis=0)
                         if num_blocks > 7:
-                            gx7 += _tile_reduce(
-                                dy * tl.load(b7_ptr + b_off + cols).to(tl.float32), TILE_H, LANE_REDUCE
-                            )
+                            gx7 += tl.sum(dy * tl.load(b7_ptr + b_off + cols).to(tl.float32), axis=0)
             if HOIST_ACC:
                 if MAX_BLOCKS == 1:
                     gxp, gx0 = tl.split(tl.sum(tl.join(acc_gxp, acc_gx0), axis=0))
@@ -1958,11 +1764,6 @@ def _residual_tiled_bwd_kernel(
                 dwp = gxp * rstd_p
             else:
                 dwp = tl.sum(acc_gxp, axis=0) * rstd_p
-                if LANE_REDUCE and MAX_BLOCKS > 1:
-                    gx0, gx1, gx2, _ = _reduce_quad(gx0, gx1, gx2, gx2)
-                    if MAX_BLOCKS > 3:
-                        gx3, gx4, gx5, gx6 = _reduce_quad(gx3, gx4, gx5, gx6)
-                        gx7 = tl.sum(gx7, axis=0)
             dw0 = gx0 * rstd0
             dw1 = gx1 * rstd1 if MAX_BLOCKS > 1 else z_s
             dw2 = gx2 * rstd2 if MAX_BLOCKS > 2 else z_s
@@ -2059,29 +1860,24 @@ def _residual_tiled_bwd_kernel(
                 if FUSE_RMS_NORM:
                     xp = tl.load(partial_ptr + p_off + cols, eviction_policy="evict_first").to(tl.float32)
                     y = cp * xp
-                    if MAX_BLOCKS == 1:
-                        x0_t = tl.zeros((TILE_H,), dtype=tl.float32)
-                        if num_blocks > 0:
-                            x0_t = tl.load(b0_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
-                            y += c0 * x0_t
-                    else:
-                        if num_blocks > 0:
-                            y += c0 * tl.load(b0_ptr + b_off + cols).to(tl.float32)
+                    if num_blocks > 0:
+                        y += c0 * tl.load(b0_ptr + b_off + cols).to(tl.float32)
+                    if MAX_BLOCKS > 1:
                         if num_blocks > 1:
                             y += c1 * tl.load(b1_ptr + b_off + cols).to(tl.float32)
                         if num_blocks > 2:
                             y += c2 * tl.load(b2_ptr + b_off + cols).to(tl.float32)
-                        if MAX_BLOCKS > 3:
-                            if num_blocks > 3:
-                                y += c3 * tl.load(b3_ptr + b_off + cols).to(tl.float32)
-                            if num_blocks > 4:
-                                y += c4 * tl.load(b4_ptr + b_off + cols).to(tl.float32)
-                            if num_blocks > 5:
-                                y += c5 * tl.load(b5_ptr + b_off + cols).to(tl.float32)
-                            if num_blocks > 6:
-                                y += c6 * tl.load(b6_ptr + b_off + cols).to(tl.float32)
-                            if num_blocks > 7:
-                                y += c7 * tl.load(b7_ptr + b_off + cols).to(tl.float32)
+                    if MAX_BLOCKS > 3:
+                        if num_blocks > 3:
+                            y += c3 * tl.load(b3_ptr + b_off + cols).to(tl.float32)
+                        if num_blocks > 4:
+                            y += c4 * tl.load(b4_ptr + b_off + cols).to(tl.float32)
+                        if num_blocks > 5:
+                            y += c5 * tl.load(b5_ptr + b_off + cols).to(tl.float32)
+                        if num_blocks > 6:
+                            y += c6 * tl.load(b6_ptr + b_off + cols).to(tl.float32)
+                        if num_blocks > 7:
+                            y += c7 * tl.load(b7_ptr + b_off + cols).to(tl.float32)
                     dz = tl.load(grad_out_ptr + p_off + cols, eviction_policy="evict_first").to(tl.float32)
                     nw = tl.load(norm_w_ptr + cols).to(tl.float32)
                     dy = out_rstd * (dz * nw - c_norm * y)
@@ -2100,11 +1896,7 @@ def _residual_tiled_bwd_kernel(
                         eviction_policy="evict_first",
                     )
                 if (write_mask & 1) != 0:
-                    x = (
-                        x0_t
-                        if (MAX_BLOCKS == 1 and FUSE_RMS_NORM)
-                        else tl.load(b0_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
-                    )
+                    x = tl.load(b0_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
                     dx = c0 * dy + cda0 * qv - p0 * x
                     if ACCUM_DX_BLOCKS:
                         dx += tl.load(dx0_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
@@ -2224,69 +2016,68 @@ def _residual_tiled_bwd_kernel(
         g1_off = g0_off + hidden
         g2_off = g0_off + 2 * hidden
 
-    z_acc3 = tl.zeros((32,), dtype=tl.float32) if LANE_REDUCE else z_s
-    gxp0 = z_acc3
-    gxp1 = z_acc3
-    gxp2 = z_acc3
-    gx0_0 = z_acc3
-    gx0_1 = z_acc3
-    gx0_2 = z_acc3
-    gx1_0 = z_acc3
-    gx1_1 = z_acc3
-    gx1_2 = z_acc3
-    gx2_0 = z_acc3
-    gx2_1 = z_acc3
-    gx2_2 = z_acc3
-    gx3_0 = z_acc3
-    gx3_1 = z_acc3
-    gx3_2 = z_acc3
-    gx4_0 = z_acc3
-    gx4_1 = z_acc3
-    gx4_2 = z_acc3
-    gx5_0 = z_acc3
-    gx5_1 = z_acc3
-    gx5_2 = z_acc3
-    gx6_0 = z_acc3
-    gx6_1 = z_acc3
-    gx6_2 = z_acc3
-    gx7_0 = z_acc3
-    gx7_1 = z_acc3
-    gx7_2 = z_acc3
+    gxp0 = z_s
+    gxp1 = z_s
+    gxp2 = z_s
+    gx0_0 = z_s
+    gx0_1 = z_s
+    gx0_2 = z_s
+    gx1_0 = z_s
+    gx1_1 = z_s
+    gx1_2 = z_s
+    gx2_0 = z_s
+    gx2_1 = z_s
+    gx2_2 = z_s
+    gx3_0 = z_s
+    gx3_1 = z_s
+    gx3_2 = z_s
+    gx4_0 = z_s
+    gx4_1 = z_s
+    gx4_2 = z_s
+    gx5_0 = z_s
+    gx5_1 = z_s
+    gx5_2 = z_s
+    gx6_0 = z_s
+    gx6_1 = z_s
+    gx6_2 = z_s
+    gx7_0 = z_s
+    gx7_1 = z_s
+    gx7_2 = z_s
 
     if FUSE_RMS_NORM:
         or0 = tl.load(out_rstd_ptr + row * 3 + 0)
         or1 = tl.load(out_rstd_ptr + row * 3 + 1)
         or2 = tl.load(out_rstd_ptr + row * 3 + 2)
-        gy0 = z_acc3
-        gy1 = z_acc3
-        gy2 = z_acc3
-        yxp0 = z_acc3
-        yxp1 = z_acc3
-        yxp2 = z_acc3
-        yx0_0 = z_acc3
-        yx0_1 = z_acc3
-        yx0_2 = z_acc3
-        yx1_0 = z_acc3
-        yx1_1 = z_acc3
-        yx1_2 = z_acc3
-        yx2_0 = z_acc3
-        yx2_1 = z_acc3
-        yx2_2 = z_acc3
-        yx3_0 = z_acc3
-        yx3_1 = z_acc3
-        yx3_2 = z_acc3
-        yx4_0 = z_acc3
-        yx4_1 = z_acc3
-        yx4_2 = z_acc3
-        yx5_0 = z_acc3
-        yx5_1 = z_acc3
-        yx5_2 = z_acc3
-        yx6_0 = z_acc3
-        yx6_1 = z_acc3
-        yx6_2 = z_acc3
-        yx7_0 = z_acc3
-        yx7_1 = z_acc3
-        yx7_2 = z_acc3
+        gy0 = z_s
+        gy1 = z_s
+        gy2 = z_s
+        yxp0 = z_s
+        yxp1 = z_s
+        yxp2 = z_s
+        yx0_0 = z_s
+        yx0_1 = z_s
+        yx0_2 = z_s
+        yx1_0 = z_s
+        yx1_1 = z_s
+        yx1_2 = z_s
+        yx2_0 = z_s
+        yx2_1 = z_s
+        yx2_2 = z_s
+        yx3_0 = z_s
+        yx3_1 = z_s
+        yx3_2 = z_s
+        yx4_0 = z_s
+        yx4_1 = z_s
+        yx4_2 = z_s
+        yx5_0 = z_s
+        yx5_1 = z_s
+        yx5_2 = z_s
+        yx6_0 = z_s
+        yx6_1 = z_s
+        yx6_2 = z_s
+        yx7_0 = z_s
+        yx7_1 = z_s
+        yx7_2 = z_s
         dnw_base = (row & _DNW_STRIPE_MASK) * (3 * hidden)
 
         for start in range(0, hidden, TILE_H):
@@ -2374,100 +2165,81 @@ def _residual_tiled_bwd_kernel(
             g0 = dz0 * tl.load(norm_w_ptr + cols).to(tl.float32)
             g1 = dz1 * tl.load(norm_w_ptr + hidden + cols).to(tl.float32)
             g2 = dz2 * tl.load(norm_w_ptr + 2 * hidden + cols).to(tl.float32)
-            gy0 += _tile_reduce(g0 * y0, TILE_H, LANE_REDUCE)
-            gy1 += _tile_reduce(g1 * y1, TILE_H, LANE_REDUCE)
-            gy2 += _tile_reduce(g2 * y2, TILE_H, LANE_REDUCE)
-            gxp0 += _tile_reduce(g0 * xp, TILE_H, LANE_REDUCE)
-            gxp1 += _tile_reduce(g1 * xp, TILE_H, LANE_REDUCE)
-            gxp2 += _tile_reduce(g2 * xp, TILE_H, LANE_REDUCE)
-            yxp0 += _tile_reduce(y0 * xp, TILE_H, LANE_REDUCE)
-            yxp1 += _tile_reduce(y1 * xp, TILE_H, LANE_REDUCE)
-            yxp2 += _tile_reduce(y2 * xp, TILE_H, LANE_REDUCE)
+            gy0 += tl.sum(g0 * y0, axis=0)
+            gy1 += tl.sum(g1 * y1, axis=0)
+            gy2 += tl.sum(g2 * y2, axis=0)
+            gxp0 += tl.sum(g0 * xp, axis=0)
+            gxp1 += tl.sum(g1 * xp, axis=0)
+            gxp2 += tl.sum(g2 * xp, axis=0)
+            yxp0 += tl.sum(y0 * xp, axis=0)
+            yxp1 += tl.sum(y1 * xp, axis=0)
+            yxp2 += tl.sum(y2 * xp, axis=0)
             if num_blocks > 0:
                 x = tl.load(b0_ptr + b_off + cols).to(tl.float32)
-                gx0_0 += _tile_reduce(g0 * x, TILE_H, LANE_REDUCE)
-                gx0_1 += _tile_reduce(g1 * x, TILE_H, LANE_REDUCE)
-                gx0_2 += _tile_reduce(g2 * x, TILE_H, LANE_REDUCE)
-                yx0_0 += _tile_reduce(y0 * x, TILE_H, LANE_REDUCE)
-                yx0_1 += _tile_reduce(y1 * x, TILE_H, LANE_REDUCE)
-                yx0_2 += _tile_reduce(y2 * x, TILE_H, LANE_REDUCE)
+                gx0_0 += tl.sum(g0 * x, axis=0)
+                gx0_1 += tl.sum(g1 * x, axis=0)
+                gx0_2 += tl.sum(g2 * x, axis=0)
+                yx0_0 += tl.sum(y0 * x, axis=0)
+                yx0_1 += tl.sum(y1 * x, axis=0)
+                yx0_2 += tl.sum(y2 * x, axis=0)
             if num_blocks > 1:
                 x = tl.load(b1_ptr + b_off + cols).to(tl.float32)
-                gx1_0 += _tile_reduce(g0 * x, TILE_H, LANE_REDUCE)
-                gx1_1 += _tile_reduce(g1 * x, TILE_H, LANE_REDUCE)
-                gx1_2 += _tile_reduce(g2 * x, TILE_H, LANE_REDUCE)
-                yx1_0 += _tile_reduce(y0 * x, TILE_H, LANE_REDUCE)
-                yx1_1 += _tile_reduce(y1 * x, TILE_H, LANE_REDUCE)
-                yx1_2 += _tile_reduce(y2 * x, TILE_H, LANE_REDUCE)
+                gx1_0 += tl.sum(g0 * x, axis=0)
+                gx1_1 += tl.sum(g1 * x, axis=0)
+                gx1_2 += tl.sum(g2 * x, axis=0)
+                yx1_0 += tl.sum(y0 * x, axis=0)
+                yx1_1 += tl.sum(y1 * x, axis=0)
+                yx1_2 += tl.sum(y2 * x, axis=0)
             if MAX_BLOCKS > 2:
                 if num_blocks > 2:
                     x = tl.load(b2_ptr + b_off + cols).to(tl.float32)
-                    gx2_0 += _tile_reduce(g0 * x, TILE_H, LANE_REDUCE)
-                    gx2_1 += _tile_reduce(g1 * x, TILE_H, LANE_REDUCE)
-                    gx2_2 += _tile_reduce(g2 * x, TILE_H, LANE_REDUCE)
-                    yx2_0 += _tile_reduce(y0 * x, TILE_H, LANE_REDUCE)
-                    yx2_1 += _tile_reduce(y1 * x, TILE_H, LANE_REDUCE)
-                    yx2_2 += _tile_reduce(y2 * x, TILE_H, LANE_REDUCE)
+                    gx2_0 += tl.sum(g0 * x, axis=0)
+                    gx2_1 += tl.sum(g1 * x, axis=0)
+                    gx2_2 += tl.sum(g2 * x, axis=0)
+                    yx2_0 += tl.sum(y0 * x, axis=0)
+                    yx2_1 += tl.sum(y1 * x, axis=0)
+                    yx2_2 += tl.sum(y2 * x, axis=0)
                 if num_blocks > 3:
                     x = tl.load(b3_ptr + b_off + cols).to(tl.float32)
-                    gx3_0 += _tile_reduce(g0 * x, TILE_H, LANE_REDUCE)
-                    gx3_1 += _tile_reduce(g1 * x, TILE_H, LANE_REDUCE)
-                    gx3_2 += _tile_reduce(g2 * x, TILE_H, LANE_REDUCE)
-                    yx3_0 += _tile_reduce(y0 * x, TILE_H, LANE_REDUCE)
-                    yx3_1 += _tile_reduce(y1 * x, TILE_H, LANE_REDUCE)
-                    yx3_2 += _tile_reduce(y2 * x, TILE_H, LANE_REDUCE)
+                    gx3_0 += tl.sum(g0 * x, axis=0)
+                    gx3_1 += tl.sum(g1 * x, axis=0)
+                    gx3_2 += tl.sum(g2 * x, axis=0)
+                    yx3_0 += tl.sum(y0 * x, axis=0)
+                    yx3_1 += tl.sum(y1 * x, axis=0)
+                    yx3_2 += tl.sum(y2 * x, axis=0)
             if MAX_BLOCKS > 4:
                 if num_blocks > 4:
                     x = tl.load(b4_ptr + b_off + cols).to(tl.float32)
-                    gx4_0 += _tile_reduce(g0 * x, TILE_H, LANE_REDUCE)
-                    gx4_1 += _tile_reduce(g1 * x, TILE_H, LANE_REDUCE)
-                    gx4_2 += _tile_reduce(g2 * x, TILE_H, LANE_REDUCE)
-                    yx4_0 += _tile_reduce(y0 * x, TILE_H, LANE_REDUCE)
-                    yx4_1 += _tile_reduce(y1 * x, TILE_H, LANE_REDUCE)
-                    yx4_2 += _tile_reduce(y2 * x, TILE_H, LANE_REDUCE)
+                    gx4_0 += tl.sum(g0 * x, axis=0)
+                    gx4_1 += tl.sum(g1 * x, axis=0)
+                    gx4_2 += tl.sum(g2 * x, axis=0)
+                    yx4_0 += tl.sum(y0 * x, axis=0)
+                    yx4_1 += tl.sum(y1 * x, axis=0)
+                    yx4_2 += tl.sum(y2 * x, axis=0)
                 if num_blocks > 5:
                     x = tl.load(b5_ptr + b_off + cols).to(tl.float32)
-                    gx5_0 += _tile_reduce(g0 * x, TILE_H, LANE_REDUCE)
-                    gx5_1 += _tile_reduce(g1 * x, TILE_H, LANE_REDUCE)
-                    gx5_2 += _tile_reduce(g2 * x, TILE_H, LANE_REDUCE)
-                    yx5_0 += _tile_reduce(y0 * x, TILE_H, LANE_REDUCE)
-                    yx5_1 += _tile_reduce(y1 * x, TILE_H, LANE_REDUCE)
-                    yx5_2 += _tile_reduce(y2 * x, TILE_H, LANE_REDUCE)
+                    gx5_0 += tl.sum(g0 * x, axis=0)
+                    gx5_1 += tl.sum(g1 * x, axis=0)
+                    gx5_2 += tl.sum(g2 * x, axis=0)
+                    yx5_0 += tl.sum(y0 * x, axis=0)
+                    yx5_1 += tl.sum(y1 * x, axis=0)
+                    yx5_2 += tl.sum(y2 * x, axis=0)
                 if num_blocks > 6:
                     x = tl.load(b6_ptr + b_off + cols).to(tl.float32)
-                    gx6_0 += _tile_reduce(g0 * x, TILE_H, LANE_REDUCE)
-                    gx6_1 += _tile_reduce(g1 * x, TILE_H, LANE_REDUCE)
-                    gx6_2 += _tile_reduce(g2 * x, TILE_H, LANE_REDUCE)
-                    yx6_0 += _tile_reduce(y0 * x, TILE_H, LANE_REDUCE)
-                    yx6_1 += _tile_reduce(y1 * x, TILE_H, LANE_REDUCE)
-                    yx6_2 += _tile_reduce(y2 * x, TILE_H, LANE_REDUCE)
+                    gx6_0 += tl.sum(g0 * x, axis=0)
+                    gx6_1 += tl.sum(g1 * x, axis=0)
+                    gx6_2 += tl.sum(g2 * x, axis=0)
+                    yx6_0 += tl.sum(y0 * x, axis=0)
+                    yx6_1 += tl.sum(y1 * x, axis=0)
+                    yx6_2 += tl.sum(y2 * x, axis=0)
                 if num_blocks > 7:
                     x = tl.load(b7_ptr + b_off + cols).to(tl.float32)
-                    gx7_0 += _tile_reduce(g0 * x, TILE_H, LANE_REDUCE)
-                    gx7_1 += _tile_reduce(g1 * x, TILE_H, LANE_REDUCE)
-                    gx7_2 += _tile_reduce(g2 * x, TILE_H, LANE_REDUCE)
-                    yx7_0 += _tile_reduce(y0 * x, TILE_H, LANE_REDUCE)
-                    yx7_1 += _tile_reduce(y1 * x, TILE_H, LANE_REDUCE)
-                    yx7_2 += _tile_reduce(y2 * x, TILE_H, LANE_REDUCE)
-
-        if LANE_REDUCE:
-            gy0, gy1, gy2, gxp0 = _reduce_quad(gy0, gy1, gy2, gxp0)
-            gxp1, gxp2, yxp0, yxp1 = _reduce_quad(gxp1, gxp2, yxp0, yxp1)
-            yxp2, gx0_0, gx0_1, gx0_2 = _reduce_quad(yxp2, gx0_0, gx0_1, gx0_2)
-            yx0_0, yx0_1, yx0_2, gx1_0 = _reduce_quad(yx0_0, yx0_1, yx0_2, gx1_0)
-            gx1_1, gx1_2, yx1_0, yx1_1 = _reduce_quad(gx1_1, gx1_2, yx1_0, yx1_1)
-            yx1_2 = tl.sum(yx1_2, axis=0)
-            if MAX_BLOCKS > 2:
-                gx2_0, gx2_1, gx2_2, yx2_0 = _reduce_quad(gx2_0, gx2_1, gx2_2, yx2_0)
-                yx2_1, yx2_2, gx3_0, gx3_1 = _reduce_quad(yx2_1, yx2_2, gx3_0, gx3_1)
-                gx3_2, yx3_0, yx3_1, yx3_2 = _reduce_quad(gx3_2, yx3_0, yx3_1, yx3_2)
-            if MAX_BLOCKS > 4:
-                gx4_0, gx4_1, gx4_2, yx4_0 = _reduce_quad(gx4_0, gx4_1, gx4_2, yx4_0)
-                yx4_1, yx4_2, gx5_0, gx5_1 = _reduce_quad(yx4_1, yx4_2, gx5_0, gx5_1)
-                gx5_2, yx5_0, yx5_1, yx5_2 = _reduce_quad(gx5_2, yx5_0, yx5_1, yx5_2)
-                gx6_0, gx6_1, gx6_2, yx6_0 = _reduce_quad(gx6_0, gx6_1, gx6_2, yx6_0)
-                yx6_1, yx6_2, gx7_0, gx7_1 = _reduce_quad(yx6_1, yx6_2, gx7_0, gx7_1)
-                gx7_2, yx7_0, yx7_1, yx7_2 = _reduce_quad(gx7_2, yx7_0, yx7_1, yx7_2)
+                    gx7_0 += tl.sum(g0 * x, axis=0)
+                    gx7_1 += tl.sum(g1 * x, axis=0)
+                    gx7_2 += tl.sum(g2 * x, axis=0)
+                    yx7_0 += tl.sum(y0 * x, axis=0)
+                    yx7_1 += tl.sum(y1 * x, axis=0)
+                    yx7_2 += tl.sum(y2 * x, axis=0)
 
         cn0 = gy0 * inv_h * or0 * or0
         cn1 = gy1 * inv_h * or1 * or1
@@ -2549,62 +2321,51 @@ def _residual_tiled_bwd_kernel(
             g1 = tl.load(grad_out_ptr + g1_off + cols).to(tl.float32)
             g2 = tl.load(grad_out_ptr + g2_off + cols).to(tl.float32)
             xp = tl.load(partial_ptr + p_off + cols).to(tl.float32)
-            gxp0 += _tile_reduce(g0 * xp, TILE_H, LANE_REDUCE)
-            gxp1 += _tile_reduce(g1 * xp, TILE_H, LANE_REDUCE)
-            gxp2 += _tile_reduce(g2 * xp, TILE_H, LANE_REDUCE)
+            gxp0 += tl.sum(g0 * xp, axis=0)
+            gxp1 += tl.sum(g1 * xp, axis=0)
+            gxp2 += tl.sum(g2 * xp, axis=0)
             if num_blocks > 0:
                 x = tl.load(b0_ptr + b_off + cols).to(tl.float32)
-                gx0_0 += _tile_reduce(g0 * x, TILE_H, LANE_REDUCE)
-                gx0_1 += _tile_reduce(g1 * x, TILE_H, LANE_REDUCE)
-                gx0_2 += _tile_reduce(g2 * x, TILE_H, LANE_REDUCE)
+                gx0_0 += tl.sum(g0 * x, axis=0)
+                gx0_1 += tl.sum(g1 * x, axis=0)
+                gx0_2 += tl.sum(g2 * x, axis=0)
             if num_blocks > 1:
                 x = tl.load(b1_ptr + b_off + cols).to(tl.float32)
-                gx1_0 += _tile_reduce(g0 * x, TILE_H, LANE_REDUCE)
-                gx1_1 += _tile_reduce(g1 * x, TILE_H, LANE_REDUCE)
-                gx1_2 += _tile_reduce(g2 * x, TILE_H, LANE_REDUCE)
+                gx1_0 += tl.sum(g0 * x, axis=0)
+                gx1_1 += tl.sum(g1 * x, axis=0)
+                gx1_2 += tl.sum(g2 * x, axis=0)
             if MAX_BLOCKS > 2:
                 if num_blocks > 2:
                     x = tl.load(b2_ptr + b_off + cols).to(tl.float32)
-                    gx2_0 += _tile_reduce(g0 * x, TILE_H, LANE_REDUCE)
-                    gx2_1 += _tile_reduce(g1 * x, TILE_H, LANE_REDUCE)
-                    gx2_2 += _tile_reduce(g2 * x, TILE_H, LANE_REDUCE)
+                    gx2_0 += tl.sum(g0 * x, axis=0)
+                    gx2_1 += tl.sum(g1 * x, axis=0)
+                    gx2_2 += tl.sum(g2 * x, axis=0)
                 if num_blocks > 3:
                     x = tl.load(b3_ptr + b_off + cols).to(tl.float32)
-                    gx3_0 += _tile_reduce(g0 * x, TILE_H, LANE_REDUCE)
-                    gx3_1 += _tile_reduce(g1 * x, TILE_H, LANE_REDUCE)
-                    gx3_2 += _tile_reduce(g2 * x, TILE_H, LANE_REDUCE)
+                    gx3_0 += tl.sum(g0 * x, axis=0)
+                    gx3_1 += tl.sum(g1 * x, axis=0)
+                    gx3_2 += tl.sum(g2 * x, axis=0)
             if MAX_BLOCKS > 4:
                 if num_blocks > 4:
                     x = tl.load(b4_ptr + b_off + cols).to(tl.float32)
-                    gx4_0 += _tile_reduce(g0 * x, TILE_H, LANE_REDUCE)
-                    gx4_1 += _tile_reduce(g1 * x, TILE_H, LANE_REDUCE)
-                    gx4_2 += _tile_reduce(g2 * x, TILE_H, LANE_REDUCE)
+                    gx4_0 += tl.sum(g0 * x, axis=0)
+                    gx4_1 += tl.sum(g1 * x, axis=0)
+                    gx4_2 += tl.sum(g2 * x, axis=0)
                 if num_blocks > 5:
                     x = tl.load(b5_ptr + b_off + cols).to(tl.float32)
-                    gx5_0 += _tile_reduce(g0 * x, TILE_H, LANE_REDUCE)
-                    gx5_1 += _tile_reduce(g1 * x, TILE_H, LANE_REDUCE)
-                    gx5_2 += _tile_reduce(g2 * x, TILE_H, LANE_REDUCE)
+                    gx5_0 += tl.sum(g0 * x, axis=0)
+                    gx5_1 += tl.sum(g1 * x, axis=0)
+                    gx5_2 += tl.sum(g2 * x, axis=0)
                 if num_blocks > 6:
                     x = tl.load(b6_ptr + b_off + cols).to(tl.float32)
-                    gx6_0 += _tile_reduce(g0 * x, TILE_H, LANE_REDUCE)
-                    gx6_1 += _tile_reduce(g1 * x, TILE_H, LANE_REDUCE)
-                    gx6_2 += _tile_reduce(g2 * x, TILE_H, LANE_REDUCE)
+                    gx6_0 += tl.sum(g0 * x, axis=0)
+                    gx6_1 += tl.sum(g1 * x, axis=0)
+                    gx6_2 += tl.sum(g2 * x, axis=0)
                 if num_blocks > 7:
                     x = tl.load(b7_ptr + b_off + cols).to(tl.float32)
-                    gx7_0 += _tile_reduce(g0 * x, TILE_H, LANE_REDUCE)
-                    gx7_1 += _tile_reduce(g1 * x, TILE_H, LANE_REDUCE)
-                    gx7_2 += _tile_reduce(g2 * x, TILE_H, LANE_REDUCE)
-        if LANE_REDUCE:
-            gxp0, gxp1, gxp2, gx0_0 = _reduce_quad(gxp0, gxp1, gxp2, gx0_0)
-            gx0_1, gx0_2, gx1_0, gx1_1 = _reduce_quad(gx0_1, gx0_2, gx1_0, gx1_1)
-            gx1_2 = tl.sum(gx1_2, axis=0)
-            if MAX_BLOCKS > 2:
-                gx2_0, gx2_1, gx2_2, gx3_0 = _reduce_quad(gx2_0, gx2_1, gx2_2, gx3_0)
-                gx3_1, gx3_2 = tl.split(tl.sum(tl.join(gx3_1, gx3_2), axis=0))
-            if MAX_BLOCKS > 4:
-                gx4_0, gx4_1, gx4_2, gx5_0 = _reduce_quad(gx4_0, gx4_1, gx4_2, gx5_0)
-                gx5_1, gx5_2, gx6_0, gx6_1 = _reduce_quad(gx5_1, gx5_2, gx6_0, gx6_1)
-                gx6_2, gx7_0, gx7_1, gx7_2 = _reduce_quad(gx6_2, gx7_0, gx7_1, gx7_2)
+                    gx7_0 += tl.sum(g0 * x, axis=0)
+                    gx7_1 += tl.sum(g1 * x, axis=0)
+                    gx7_2 += tl.sum(g2 * x, axis=0)
         dwp0, dwp1, dwp2 = gxp0 * rstd_p, gxp1 * rstd_p, gxp2 * rstd_p
         dw0_0, dw0_1, dw0_2 = gx0_0 * rstd0, gx0_1 * rstd0, gx0_2 * rstd0
         dw1_0, dw1_1, dw1_2 = gx1_0 * rstd1, gx1_1 * rstd1, gx1_2 * rstd1
