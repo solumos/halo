@@ -19,6 +19,7 @@ from torch.autograd.function import once_differentiable
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations.flash_attention import flash_attention_forward
 
+from halo.env import uses_mamba2_replay
 from halo.kernels.causal_conv1d import (
     causal_conv1d,
     causal_conv1d_bwd,
@@ -53,6 +54,7 @@ from halo.kernels.rms_norm import (
     supports_residual_add_rms_norm,
 )
 from halo.models.attention.backend_setup import (
+    has_attention_replay_headroom,
     is_memoized_all_ones_mask,
     mark_all_ones_mask,
     mark_unpacked_position_ids,
@@ -479,6 +481,120 @@ class _CausalConv1dMamba2Core(torch.autograd.Function):
         )
 
 
+class _CausalConv1dMamba2CoreReplay(_CausalConv1dMamba2Core):
+    """Pass-2 recompute replay reusing Pass-1 Mamba-2 core intermediates while binding live Pass-2 weights."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        projected_states: torch.Tensor,
+        conv_weight: torch.Tensor,
+        conv_bias: torch.Tensor | None,
+        A_log: torch.Tensor,
+        D: torch.Tensor | None,
+        dt_bias: torch.Tensor | None,
+        norm_weight: torch.Tensor,
+        seq_idx: torch.Tensor | None,
+        gate_dim: int,
+        conv_dim: int,
+        nheads: int,
+        headdim: int,
+        ngroups: int,
+        dstate: int,
+        chunk_size: int,
+        dt_limit: tuple[float, float],
+        group_size: int,
+        norm_eps: float,
+        activation: str | None,
+        saved_xbc_post: torch.Tensor,
+        saved_dt_out: torch.Tensor,
+        saved_dA_cs: torch.Tensor,
+        saved_prev_states: torch.Tensor,
+        saved_CB: torch.Tensor,
+        saved_scan_out_2d: torch.Tensor,
+        saved_rstd: torch.Tensor,
+        saved_norm_out: torch.Tensor,
+    ) -> torch.Tensor:
+        if projected_states.stride(-1) != 1:
+            projected_states = projected_states.contiguous()
+        batch, seqlen, proj_dim = projected_states.shape
+        gate = projected_states[:, :, :gate_dim]
+        xbc_in = projected_states[:, :, gate_dim : gate_dim + conv_dim]
+        dt_in = projected_states[:, :, gate_dim + conv_dim :]
+        hp = nheads * headdim
+        gn = ngroups * dstate
+        x = saved_xbc_post[:, :, :hp].view(batch, seqlen, nheads, headdim)
+        B = saved_xbc_post[:, :, hp : hp + gn].view(batch, seqlen, ngroups, dstate)
+        C = saved_xbc_post[:, :, hp + gn :].view(batch, seqlen, ngroups, dstate)
+        A_c = A_log.contiguous()
+        D_c = D.contiguous() if D is not None else None
+        dt_bias_c = dt_bias.contiguous() if dt_bias is not None else None
+        seq_c = seq_idx.to(device=x.device, dtype=torch.int32).contiguous() if seq_idx is not None else None
+        ssd_saved = (
+            x,
+            dt_in,
+            A_c,
+            B,
+            C,
+            D_c,
+            dt_bias_c,
+            seq_c,
+            saved_dt_out,
+            saved_dA_cs,
+            saved_prev_states,
+            saved_CB,
+        )
+        norm_w_c = norm_weight.contiguous()
+        ctx.save_for_backward(
+            gate, xbc_in, saved_scan_out_2d, saved_rstd, conv_weight, conv_bias, norm_w_c, *ssd_saved
+        )
+        ctx.gate_dim = gate_dim
+        ctx.conv_dim = conv_dim
+        ctx.proj_dim = proj_dim
+        ctx.proj_dtype = projected_states.dtype
+        ctx.chunk_size = chunk_size
+        ctx.dt_limit = dt_limit
+        ctx.group_size = group_size
+        ctx.activation = activation
+        ctx.nheads = nheads
+        ctx.headdim = headdim
+        ctx.A_log_dtype = A_log.dtype
+        ctx.D_dtype = D.dtype if D is not None else None
+        ctx.dt_bias_dtype = dt_bias.dtype if dt_bias is not None else None
+        out = saved_norm_out.detach()
+        return out.view_as(out)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        grads = _CausalConv1dMamba2Core.backward(ctx, grad_output)
+        return (*grads, None, None, None, None, None, None, None, None)
+
+
+def _mamba2_core_replay_bytes(
+    batch: int,
+    seqlen: int,
+    conv_dim: int,
+    nheads: int,
+    headdim: int,
+    ngroups: int,
+    dstate: int,
+    chunk_size: int,
+    group_size: int,
+    dtype: torch.dtype,
+) -> int:
+    elem = dtype.itemsize
+    nchunks = (seqlen + chunk_size - 1) // chunk_size
+    n_groups_norm = (nheads * headdim) // group_size
+    xbc_b = batch * seqlen * conv_dim * elem
+    dt_da_b = 2 * batch * nheads * nchunks * chunk_size * (8 if dtype == torch.float32 else 4)
+    prev_b = batch * nchunks * nheads * headdim * dstate * elem
+    cb_b = batch * nchunks * ngroups * chunk_size * chunk_size * 4
+    scan_norm_b = 2 * batch * seqlen * (nheads * headdim) * elem
+    rstd_b = batch * seqlen * n_groups_norm * 4
+    return xbc_b + dt_da_b + prev_b + cb_b + scan_norm_b + rstd_b
+
+
 def _has_module_hooks(module: nn.Module) -> bool:
     return bool(
         getattr(module, "_hf_hook", None) is not None
@@ -550,6 +666,17 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
     if _can_use_fused_mamba_core(self, projected_states, attention_mask, seq_idx):
         gate_dim = self.intermediate_size
         conv_dim = self.conv_dim
+        scope = active_recompute_scope()
+        can_replay = (
+            scope is not None
+            and scope.is_reentrant
+            and scope.grad_enabled
+            and uses_mamba2_replay()
+            and projected_states.is_cuda
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+        )
+        replay_slot = scope.slot(self, "mamba2_core_replay") if can_replay else None
         with torch.autocast(projected_states.device.type, enabled=False):
             if not torch.is_grad_enabled():
                 if projected_states.stride(-1) != 1:
@@ -565,7 +692,7 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
                 x = xbc_post[:, :, :hp].view(batch_size, seq_len, self.num_heads, self.head_dim)
                 B = xbc_post[:, :, hp : hp + gn].view(batch_size, seq_len, self.n_groups, self.ssm_state_size)
                 C = xbc_post[:, :, hp + gn :].view(batch_size, seq_len, self.n_groups, self.ssm_state_size)
-                scan_out, _, _ = mamba2_ssd_forward(
+                scan_out, _, ssd_saved = mamba2_ssd_forward(
                     x,
                     dt_in,
                     self.A_log,
@@ -581,36 +708,121 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
                     False,
                     a_is_log=True,
                 )
-                norm_out, _, _, _, _ = grouped_gated_rmsnorm_fwd(
+                stash_replay = False
+                if replay_slot is not None and not scope.is_recompute:
+                    extra_b = _mamba2_core_replay_bytes(
+                        batch_size,
+                        seq_len,
+                        conv_dim,
+                        self.num_heads,
+                        self.head_dim,
+                        self.n_groups,
+                        self.ssm_state_size,
+                        self.chunk_size,
+                        self.norm.group_size,
+                        projected_states.dtype,
+                    )
+                    stash_replay = has_attention_replay_headroom(projected_states.device, extra_b)
+                norm_out, scan_out_2d, _, _, rstd = grouped_gated_rmsnorm_fwd(
                     scan_out.view(batch_size, seq_len, gate_dim),
                     gate,
                     self.norm.weight,
                     self.norm.group_size,
                     self.norm.variance_epsilon,
-                    save_rstd=False,
+                    save_rstd=stash_replay,
                 )
+                if stash_replay and replay_slot is not None and rstd is not None:
+                    # Stash only detached pure activations (never FSDP2 weights A_log/D/dt_bias).
+                    dt_out_s, dA_cs_s, prev_states_s, CB_s = ssd_saved[8], ssd_saved[9], ssd_saved[10], ssd_saved[11]
+                    replay_slot["core"] = (
+                        xbc_post.detach(),
+                        dt_out_s.detach(),
+                        dA_cs_s.detach(),
+                        prev_states_s.detach(),
+                        CB_s.detach(),
+                        scan_out_2d.detach(),
+                        rstd.detach(),
+                        norm_out.detach(),
+                        seq_idx is not None,
+                    )
             else:
-                norm_out = _CausalConv1dMamba2Core.apply(
-                    projected_states,
-                    self.conv1d.weight,
-                    self.conv1d.bias,
-                    self.A_log,
-                    self.D,
-                    self.dt_bias,
-                    self.norm.weight,
-                    seq_idx,
-                    gate_dim,
-                    conv_dim,
-                    self.num_heads,
-                    self.head_dim,
-                    self.n_groups,
-                    self.ssm_state_size,
-                    self.chunk_size,
-                    self.time_step_limit,
-                    self.norm.group_size,
-                    self.norm.variance_epsilon,
-                    self.activation,
-                )
+                replayed_out: torch.Tensor | None = None
+                if replay_slot is not None and scope is not None and scope.is_recompute:
+                    entry = replay_slot.pop("core", None)
+                    if entry is not None:
+                        (
+                            s_xbc,
+                            s_dt_out,
+                            s_dA_cs,
+                            s_prev,
+                            s_CB,
+                            s_scan_2d,
+                            s_rstd,
+                            s_norm_out,
+                            s_has_seq,
+                        ) = entry
+                        if (
+                            s_has_seq == (seq_idx is not None)
+                            and s_xbc.shape == (batch_size, seq_len, conv_dim)
+                            and s_xbc.dtype == projected_states.dtype
+                            and s_xbc.device == projected_states.device
+                            and s_norm_out.shape == (batch_size, seq_len, gate_dim)
+                            and s_norm_out.dtype == torch.promote_types(projected_states.dtype, self.norm.weight.dtype)
+                            and s_norm_out.device == projected_states.device
+                        ):
+                            replayed_out = _CausalConv1dMamba2CoreReplay.apply(
+                                projected_states,
+                                self.conv1d.weight,
+                                self.conv1d.bias,
+                                self.A_log,
+                                self.D,
+                                self.dt_bias,
+                                self.norm.weight,
+                                seq_idx,
+                                gate_dim,
+                                conv_dim,
+                                self.num_heads,
+                                self.head_dim,
+                                self.n_groups,
+                                self.ssm_state_size,
+                                self.chunk_size,
+                                self.time_step_limit,
+                                self.norm.group_size,
+                                self.norm.variance_epsilon,
+                                self.activation,
+                                s_xbc,
+                                s_dt_out,
+                                s_dA_cs,
+                                s_prev,
+                                s_CB,
+                                s_scan_2d,
+                                s_rstd,
+                                s_norm_out,
+                            )
+                if replayed_out is not None:
+                    norm_out = replayed_out
+                else:
+                    norm_out = _CausalConv1dMamba2Core.apply(
+                        projected_states,
+                        self.conv1d.weight,
+                        self.conv1d.bias,
+                        self.A_log,
+                        self.D,
+                        self.dt_bias,
+                        self.norm.weight,
+                        seq_idx,
+                        gate_dim,
+                        conv_dim,
+                        self.num_heads,
+                        self.head_dim,
+                        self.n_groups,
+                        self.ssm_state_size,
+                        self.chunk_size,
+                        self.time_step_limit,
+                        self.norm.group_size,
+                        self.norm.variance_epsilon,
+                        self.activation,
+                    )
         return linear_or_skip_recompute(self.out_proj, norm_out.to(dtype))
 
     A = -torch.exp(self.A_log.float())
@@ -1080,9 +1292,15 @@ def _patch_attention_direct_flash() -> None:
                     query_states = q_raw.reshape(total_tokens, -1, self.head_dim)
                     key_states = k_raw.reshape(total_tokens, -1, self.head_dim)
                     value_states = v_raw.reshape(total_tokens, -1, self.head_dim)
-                    attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
-                    if isinstance(attn_output, tuple):
-                        attn_output = attn_output[0]
+                    attn_output = run_replayed_direct_flash(
+                        self,
+                        self.config._attn_implementation,
+                        flash_fn,
+                        query_states,
+                        key_states,
+                        value_states,
+                        call_kwargs,
+                    )
                 else:
                     hidden_shape = (*input_shape, -1, self.head_dim)
                     query_states = q_raw.reshape(hidden_shape)

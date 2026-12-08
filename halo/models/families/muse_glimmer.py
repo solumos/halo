@@ -1214,14 +1214,15 @@ def _attention_forward(
             flash_fn, call_kwargs, is_varlen = direct
             if is_varlen:
                 total_tokens = batch_size * seq_length
-                attn_output = flash_fn(
+                attn_output = run_replayed_direct_flash(
+                    self,
+                    self.config._attn_implementation,
+                    flash_fn,
                     query_states.view(total_tokens, -1, self.head_dim),
                     key_states.view(total_tokens, -1, self.head_dim),
                     value_states.view(total_tokens, -1, self.head_dim),
-                    **call_kwargs,
+                    call_kwargs,
                 )
-                if isinstance(attn_output, tuple):
-                    attn_output = attn_output[0]
             else:
                 attn_output = run_replayed_direct_flash(
                     self,

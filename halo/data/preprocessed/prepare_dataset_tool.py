@@ -209,9 +209,13 @@ def _load_hf_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     return tokenizer
 
 
+def _warm_parquet_reader_quiet() -> None:
+    with contextlib.suppress(Exception):
+        warm_parallel_parquet_reader()
+
+
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
-    pq_pool: ThreadPoolExecutor | None = None
-    pq_future = None
+    pq_thread: threading.Thread | None = None
     is_default_auto_tok = (
         AutoTokenizer is _DEFAULT_AUTO_TOKENIZER and AutoTokenizer.from_pretrained == _DEFAULT_AUTO_TOKENIZER_LOAD
     )
@@ -223,9 +227,14 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
             and available_cpu_count() >= 4
         ):
             # Standalone callers (e.g. load_tokenizer followed by load_input_dataset) overlap Parquet's 3 C99 TUs with
-            # BPE's 12-13 TUs on the same 16-core compile wave instead of paying ~60 ms serially during dataset load.
-            pq_pool = ThreadPoolExecutor(max_workers=1)
-            pq_future = pq_pool.submit(warm_parallel_parquet_reader)
+            # BPE's 12-13 TUs on the same 16-core compile wave; run on a daemon thread without blocking return when
+            # DirectTextTokenizer builds asynchronously (parquet_reader._native_lib_lock synchronizes on first use).
+            pq_thread = threading.Thread(
+                target=_warm_parquet_reader_quiet,
+                name="halo-parquet-warm",
+                daemon=True,
+            )
+            pq_thread.start()
         if (
             is_default_auto_tok
             and getattr(config, "mode", None) == "text"
@@ -258,12 +267,10 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
         logger.info(f"EOS token: {tokenizer.eos_token}")
 
         return tokenizer
-    finally:
-        if pq_future is not None:
-            with contextlib.suppress(Exception):
-                pq_future.result()
-        if pq_pool is not None:
-            pq_pool.shutdown(wait=True)
+    except BaseException:
+        if pq_thread is not None:
+            pq_thread.join(timeout=5.0)
+        raise
 
 
 def load_vlm_processor(config: PreprocessingConfig):

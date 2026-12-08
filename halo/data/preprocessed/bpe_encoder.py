@@ -33,14 +33,14 @@ logger = logging.getLogger(__name__)
 
 _C_DIR = Path(__file__).parent
 _C_COMMON_UNITS: tuple[tuple[str, str], ...] = (
-    ("bpe_stack_merge.c", "-O2"),
+    ("bpe_stack_merge.c", "-O1"),
     ("bpe_word.c", "-O1"),
     ("bpe_scan.c", "-O1"),
     ("bpe_merges.c", "-O1"),
     ("bpe_tables.c", "-O1"),
     ("bpe_pack.c", "-O1"),
     ("bpe_json.c", "-O1"),
-    ("bpe_doc.c", "-O1"),
+    ("bpe_doc.c", "-O0"),
     ("bpe_direct.c", "-O1"),
     ("bpe_batches.c", "-O0"),
     ("bpe_model.c", "-O0"),
@@ -70,6 +70,7 @@ _LINUX_X86_LD_FLAGS: tuple[str, ...] = ("-shared", "-s", "-Bsymbolic", "--hash-s
 _OPT_EXTRA_FLAGS: tuple[str, ...] = (
     (*_ARCH_FLAGS, "-fno-semantic-interposition") if platform.system() == "Linux" else _ARCH_FLAGS
 )
+_GCC_O2_NO_AUTOVEC_FLAGS: tuple[str, ...] = ("-fno-tree-vectorize", "-fno-tree-slp-vectorize")
 _LINUX_LEAN_FLAGS: tuple[str, ...] = (
     ("-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=0", "-fno-stack-protector") if platform.system() == "Linux" else ()
 )
@@ -714,12 +715,15 @@ def _compile_and_load_so(
     if compiler is None or not all(p.is_file() for p, _ in unit_paths) or not all(p.is_file() for p in header_paths):
         return None
 
-    compiler_lean_flags = _GCC_LINUX_LEAN_FLAGS if os.path.basename(compiler).startswith("gcc") else ()
+    is_gcc = os.path.basename(compiler).startswith("gcc")
+    compiler_lean_flags = _GCC_LINUX_LEAN_FLAGS if is_gcc else ()
+    o2_extra_flags = (*_OPT_EXTRA_FLAGS, *_GCC_O2_NO_AUTOVEC_FLAGS) if is_gcc else _OPT_EXTRA_FLAGS
     hasher = hashlib.sha256()
     for flag in (
         *_BASE_COMPILE_FLAGS,
         *compiler_lean_flags,
         *_OPT_EXTRA_FLAGS,
+        *o2_extra_flags,
         *extra_flags,
         *_LINUX_LINK_FLAGS,
         *_LINUX_X86_LD_FLAGS,
@@ -743,7 +747,7 @@ def _compile_and_load_so(
         procs: list[subprocess.Popen[bytes]] = []
         try:
             for (src, opt), obj in zip(unit_paths, obj_paths, strict=True):
-                extra = _OPT_EXTRA_FLAGS if opt != "-O0" else ()
+                extra = o2_extra_flags if opt == "-O2" else (_OPT_EXTRA_FLAGS if opt != "-O0" else ())
                 cmd = [
                     compiler,
                     *_BASE_COMPILE_FLAGS,
@@ -768,7 +772,7 @@ def _compile_and_load_so(
             # On Linux x86_64, `ld.gold`/`ld -shared -Bsymbolic` avoids gcc driver latency (~25 ms) and binds internal
             # calls directly (zero PLT); verify dlopen before publishing, else fall back to gcc.
             linker = (
-                shutil.which("ld.gold") or shutil.which("ld")
+                shutil.which("ld.lld") or shutil.which("ld.gold") or shutil.which("ld")
                 if platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
                 else None
             )

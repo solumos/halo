@@ -19,6 +19,15 @@ from transformers.models.muse_spark import modeling_muse_spark
 
 from halo.env import env_flag
 from halo.hardware import supports_flash_attention
+from halo.kernels.lowp.frozen_bank import (
+    clear_prefetched_frozen_bank,
+    evict_persistent_for_headroom,
+    frozen_bank_output_replay,
+    has_all_replayed_frozen_banks,
+    register_backward_prefetch_cleanup,
+    try_prefetch_frozen_banks,
+    uses_frozen_bank_output_replay,
+)
 from halo.kernels.muse_spark import (
     MAX_FUSED_POST_EXPERT_HIDDEN,
     MAX_SINGLE_PASS_NORM,
@@ -864,6 +873,48 @@ def _input_scaled_rms_norm_forward(self, x: torch.Tensor) -> torch.Tensor:
     return input_scaled_rms_norm(x.reshape(-1, width), self.weight, self.eps).view(x.shape)
 
 
+def _cached_mlp_frozen_banks(mlp: nn.Module) -> tuple[object, ...]:
+    """Cached ``(gate_up_proj, down_proj)`` frozen bank descriptors for ``mlp``, invalidated if buffers change."""
+    if not (
+        getattr(mlp, "has_frozen_banks", False)
+        and getattr(mlp, "_use_grouped_mm", False)
+        and hasattr(mlp, "build_frozen_bank")
+    ):
+        return ()
+    cached = getattr(mlp, "_muse_spark_prefetch_banks_cache", None)
+    if cached is not None:
+        buf_keys, banks = cached
+        buffers = mlp._buffers
+        if all(
+            buffers.get(dk) is b.data and buffers.get(sk) is b.scales and buffers.get(gk) is b.global_scale
+            for (dk, sk, gk), b in zip(buf_keys, banks, strict=True)
+        ):
+            return banks
+    formats = getattr(mlp, "_frozen_formats", None)
+    names = ("gate_up_proj", "down_proj") if (formats is None or "down_proj" in formats) else ("gate_up_proj",)
+    buf_keys = tuple((f"{name}_frozen_data", f"{name}_frozen_scales", f"{name}_frozen_global") for name in names)
+    banks = tuple(mlp.build_frozen_bank(name) for name in names)
+    mlp._muse_spark_prefetch_banks_cache = (buf_keys, banks)
+    return banks
+
+
+def _can_replay_mlp_frozen_banks(mlp: nn.Module) -> bool:
+    """True when ``mlp`` uses EP>1 grouped frozen banks with zero dropout so Pass-2 inputs match Pass-1 exactly."""
+    if not (
+        uses_frozen_bank_output_replay()
+        and getattr(mlp, "has_frozen_banks", False)
+        and getattr(mlp, "_use_grouped_mm", False)
+        and getattr(mlp, "ep_size", 1) > 1
+    ):
+        return False
+    dropout = getattr(mlp, "expert_lora_dropout", None)
+    return (
+        dropout is None
+        or isinstance(dropout, nn.Identity)
+        or (isinstance(dropout, nn.modules.dropout._DropoutNd) and dropout.p == 0.0)
+    )
+
+
 @takes_legacy_cache_names
 def _decoder_layer_forward(
     self,
@@ -884,49 +935,133 @@ def _decoder_layer_forward(
             cache=cache,
             **kwargs,
         )
-    residual = hidden_states
-    hidden_states = self.input_layernorm(hidden_states)
-    hidden_states, _ = self.self_attn(
-        hidden_states=hidden_states,
-        position_embeddings=position_embeddings,
-        attention_mask=attention_mask,
-        position_ids=position_ids,
-        cache=cache,
-        **kwargs,
-    )
-    if _can_fuse_attn_residual_pre_ffn(self, residual, hidden_states, check_env=False):
-        width = self.post_attention_residual_gate.gate.numel()
-        residual_out, normed_out = rms_norm_residual_gate_centered_norm(
-            residual.reshape(-1, width),
-            hidden_states.reshape(-1, width),
-            self.post_attention_residual_gate.gate,
-            self.pre_feedforward_layernorm.weight,
-            self.post_attention_residual_gate.temperature,
-            self.post_attention_residual_gate.eps,
-            self.post_attention_layernorm.eps,
-            self.pre_feedforward_layernorm.eps,
+    has_frozen = bool(getattr(self.mlp, "has_frozen_banks", False))
+    scope = active_recompute_scope()
+    replay_slot: dict | None = None
+    if (
+        has_frozen
+        and cache is None
+        and scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and _can_replay_mlp_frozen_banks(self.mlp)
+    ):
+        replay_slot = scope.slot(self.mlp, "frozen_bank_output_replay")
+    dtype = hidden_states.dtype
+    prefetch_device = hidden_states.device
+    prefetched = False
+    retry_banks: tuple[object, ...] = ()
+    keep_prefetch_for_bwd = False
+    bwd_replay_active = False
+    n_tokens = 0
+    dispatch_headroom = 0
+    early_attn_headroom = 0
+    mlp_banks: tuple[object, ...] = ()
+    if has_frozen and cache is None:
+        n_tokens = hidden_states.shape[0] * hidden_states.shape[1]
+        hidden_bytes = n_tokens * hidden_states.shape[-1] * dtype.itemsize
+        dispatch_headroom = 12 * hidden_bytes
+        early_attn_headroom = (512 << 20) + 11 * hidden_bytes
+        mlp_banks = (
+            _cached_mlp_frozen_banks(self.mlp)
+            if (replay_slot is not None and scope is not None and scope.is_recompute)
+            else ()
         )
-        residual = residual_out.view(residual.shape)
-        hidden_states = normed_out.view(residual.shape)
-    elif _can_fuse_attn_residual(self, residual, hidden_states, check_env=False):
-        width = self.post_attention_residual_gate.gate.numel()
-        residual = rms_norm_residual_gate(
-            residual.reshape(-1, width),
-            hidden_states.reshape(-1, width),
-            self.post_attention_residual_gate.gate,
-            self.post_attention_residual_gate.temperature,
-            self.post_attention_residual_gate.eps,
-            self.post_attention_layernorm.eps,
-        ).view(residual.shape)
-        hidden_states = self.pre_feedforward_layernorm(residual)
+        bwd_replay_active = bool(mlp_banks) and has_all_replayed_frozen_banks(replay_slot, mlp_banks, dtype)
+    try:
+        if has_frozen and cache is None:
+            evict_persistent_for_headroom(prefetch_device, early_attn_headroom)
+            if bwd_replay_active:
+                launched, retry_banks = try_prefetch_frozen_banks(
+                    tuple(reversed(mlp_banks)),
+                    dtype,
+                    n_tokens=n_tokens,
+                    extra_headroom_bytes=dispatch_headroom + early_attn_headroom,
+                    dual_extra_headroom_bytes=dispatch_headroom,
+                    fallback_smaller=False,
+                )
+                prefetched = launched > 0
+                keep_prefetch_for_bwd = True
+                register_backward_prefetch_cleanup(prefetch_device)
+            else:
+                fwd_banks = _cached_mlp_frozen_banks(self.mlp)
+                if fwd_banks:
+                    launched, retry_banks = try_prefetch_frozen_banks(
+                        fwd_banks,
+                        dtype,
+                        n_tokens=n_tokens,
+                        extra_headroom_bytes=dispatch_headroom + early_attn_headroom,
+                        dual_extra_headroom_bytes=dispatch_headroom,
+                    )
+                    prefetched = launched > 0
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states, _ = self.self_attn(
+            hidden_states=hidden_states,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            **kwargs,
+        )
+        if _can_fuse_attn_residual_pre_ffn(self, residual, hidden_states, check_env=False):
+            width = self.post_attention_residual_gate.gate.numel()
+            residual_out, normed_out = rms_norm_residual_gate_centered_norm(
+                residual.reshape(-1, width),
+                hidden_states.reshape(-1, width),
+                self.post_attention_residual_gate.gate,
+                self.pre_feedforward_layernorm.weight,
+                self.post_attention_residual_gate.temperature,
+                self.post_attention_residual_gate.eps,
+                self.post_attention_layernorm.eps,
+                self.pre_feedforward_layernorm.eps,
+            )
+            residual = residual_out.view(residual.shape)
+            hidden_states = normed_out.view(residual.shape)
+        elif _can_fuse_attn_residual(self, residual, hidden_states, check_env=False):
+            width = self.post_attention_residual_gate.gate.numel()
+            residual = rms_norm_residual_gate(
+                residual.reshape(-1, width),
+                hidden_states.reshape(-1, width),
+                self.post_attention_residual_gate.gate,
+                self.post_attention_residual_gate.temperature,
+                self.post_attention_residual_gate.eps,
+                self.post_attention_layernorm.eps,
+            ).view(residual.shape)
+            hidden_states = self.pre_feedforward_layernorm(residual)
+        else:
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            residual = self.post_attention_residual_gate(residual, hidden_states)
+            hidden_states = self.pre_feedforward_layernorm(residual)
+        if retry_banks:
+            retry_launched, _ = try_prefetch_frozen_banks(
+                retry_banks,
+                dtype,
+                n_tokens=n_tokens,
+                extra_headroom_bytes=dispatch_headroom,
+                dual_extra_headroom_bytes=dispatch_headroom,
+                clear_existing=not prefetched,
+                fallback_smaller=bwd_replay_active,
+            )
+            prefetched = prefetched or (retry_launched > 0)
+        if has_frozen and cache is None:
+            evict_persistent_for_headroom(prefetch_device, dispatch_headroom)
+        if replay_slot is not None and scope is not None:
+            with frozen_bank_output_replay(replay_slot, is_recompute=scope.is_recompute):
+                hidden_states = self.mlp(hidden_states)
+        else:
+            hidden_states = self.mlp(hidden_states)
+    except BaseException:
+        if prefetched or retry_banks or keep_prefetch_for_bwd:
+            clear_prefetched_frozen_bank(prefetch_device)
+        raise
     else:
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        residual = self.post_attention_residual_gate(residual, hidden_states)
-        hidden_states = self.pre_feedforward_layernorm(residual)
-    hidden_states = self.mlp(hidden_states)
+        if (prefetched or retry_banks) and not keep_prefetch_for_bwd:
+            clear_prefetched_frozen_bank(prefetch_device)
     if _can_fuse_ffn_residual(self, residual, hidden_states, check_env=False):
         width = self.post_feedforward_residual_gate.gate.numel()
-        scope = active_recompute_scope()
         can_replay = (
             scope is not None
             and scope.is_reentrant
@@ -1023,14 +1158,15 @@ def _attention_forward(
             flash_fn, call_kwargs, is_varlen = direct
             if is_varlen:
                 total_tokens = batch_size * seq_length
-                attn_output = flash_fn(
+                attn_output = run_replayed_direct_flash(
+                    self,
+                    self.config._attn_implementation,
+                    flash_fn,
                     query_states.view(total_tokens, -1, self.head_dim),
                     key_states.view(total_tokens, -1, self.head_dim),
                     value_states.view(total_tokens, -1, self.head_dim),
-                    **call_kwargs,
+                    call_kwargs,
                 )
-                if isinstance(attn_output, tuple):
-                    attn_output = attn_output[0]
             else:
                 attn_output = run_replayed_direct_flash(
                     self,

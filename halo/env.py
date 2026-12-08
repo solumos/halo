@@ -238,6 +238,12 @@ def uses_direct_flash_replay() -> bool:
     return env_flag("HALO_DIRECT_FLASH_REPLAY", True)
 
 
+def uses_mamba2_replay() -> bool:
+    """Whether reentrant gradient checkpointing caches Pass-1 Mamba-2 core intermediates to skip Pass-2
+    conv1d + 5-stage SSD + grouped gated RMSNorm forward recompute."""
+    return env_flag("HALO_MAMBA2_REPLAY", True)
+
+
 def uses_numa_affinity() -> bool:
     """Whether each rank binds its process CPU affinity to its bound CUDA device's local NUMA node at startup."""
     return env_flag("HALO_NUMA_AFFINITY", True)

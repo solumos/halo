@@ -847,6 +847,7 @@ def _run_tiled_gqa_causal(
     doc_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run ``tiled_gqa_causal_attention`` with Pass-2 ``(out, lse)`` replay under reentrant gradient checkpointing."""
+    batch = query.shape[0]
     seq = query.shape[2] if query.ndim == 5 else query.shape[-2]
     scope = active_recompute_scope()
     if (
@@ -855,14 +856,16 @@ def _run_tiled_gqa_causal(
         and scope.grad_enabled
         and uses_direct_flash_replay()
         and query.is_cuda
-        and seq >= _TILED_PREFER_OVER_MATMUL_SEQ
+        and (
+            seq >= _TILED_PREFER_OVER_MATMUL_SEQ
+            or (seq >= _TILED_PREFER_OVER_MATMUL_BATCHED_SEQ and batch * seq >= _TILED_PREFER_OVER_MATMUL_MIN_TOKENS)
+        )
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
     ):
         slot = scope.slot(module, "tiled_gqa_replay")
         headroom = False
         if not scope.is_recompute:
-            batch = query.shape[0]
             heads = query.shape[1] * query.shape[3] if query.ndim == 5 else query.shape[1]
             out_bytes = query.numel() * query.element_size()
             lse_bytes = batch * heads * seq * 4
@@ -1017,7 +1020,6 @@ def uses_bshd_sliding_flash(
     if (
         device.type != "cuda"
         or sliding_window is None
-        or seq > 4096
         or dropout
         or not causal
         or kwargs.get("output_attentions", False)

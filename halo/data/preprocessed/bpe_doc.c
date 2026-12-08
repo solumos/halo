@@ -73,7 +73,8 @@ static int encode_piece_no_added(
             if (is_safe_boundary(s, bp, plen)) { b_lo = bp; break; }
         }
         if (b_lo > seg_start) {
-            if (encode_segment(m, cache, s, seg_start, b_lo, ids, -1, eff_nfc) != 0) return -1;
+            if (encode_segment(m, cache, s, seg_start, b_lo, ids, stop_at, eff_nfc) != 0) return -1;
+            if (stop_at >= 0 && (int64_t)ids->len >= stop_at) break;
         }
         size_t b_hi = plen;
         size_t scan = k + 1;
@@ -241,7 +242,9 @@ int bpe_encode_one_doc_flags(
             if (is_safe_boundary(s, bp, dlen)) { b_lo = bp; break; }
         }
         if (b_lo > seg_start) {
-            if (encode_segment(m, cache, s, seg_start, b_lo, ids, -1, eff_nfc) != 0) return -1;
+            int64_t pre_stop = (cap >= 0 && fb->len == doc_fb_start) ? (doc_id_start + (int64_t)cap) : -1;
+            if (encode_segment(m, cache, s, seg_start, b_lo, ids, pre_stop, eff_nfc) != 0) return -1;
+            if (pre_stop >= 0 && (int64_t)ids->len >= pre_stop) break;
         }
         size_t b_hi = dlen;
         size_t scan = k + 1;

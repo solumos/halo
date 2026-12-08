@@ -22,7 +22,7 @@ TILE_SCORE_ELEMENTS = _DEFAULT_TILE_SCORE_ELEMENTS
 _LARGE_VRAM_TILE_SCORE_ELEMENTS = 1 << 28
 _LARGE_VRAM_THRESHOLD_BYTES = 200 * 1024**3
 _LARGE_VRAM_MIN_FREE_BYTES = 16 * 1024**3
-_SAVE_PROBS_MIN_ELEMS = 64_000_000
+_SAVE_PROBS_MIN_ELEMS = 16_000_000
 _SAVE_PROBS_MAX_BYTES = 4608 * 1024 * 1024
 _SAVE_PROBS_MIN_HEADROOM_BYTES = 16 * 1024**3
 _MIN_TILE_Q = 128
@@ -1169,29 +1169,48 @@ class _TiledGQACausalAttention(torch.autograd.Function):
         if is_recompute and replay_slot is not None:
             entry = replay_slot.pop("tiled_gqa", None)
             if entry is not None and records_grad:
-                saved_out, saved_lse, saved_tiles, saved_tile_sizes, saved_tile_slots = entry
+                saved_out, saved_lse, saved_p, saved_tiles, saved_tile_sizes, saved_tile_slots = entry
                 if (
                     saved_out.shape == (batch, seq, heads, dim)
                     and saved_out.dtype == q_gh.dtype
                     and saved_out.device == q_gh.device
-                    and saved_lse.shape == (batch, heads, seq)
-                    and saved_lse.dtype == wide
-                    and saved_lse.device == q_gh.device
-                    and not _should_save_probs(
-                        q_gh.device,
-                        q_gh.dtype,
-                        sum(saved_tile_slots),
-                        records_grad=True,
-                        has_docs=(docs_c is not None),
-                    )
                 ):
-                    ctx.save_for_backward(q_gh, k_c, v_c, saved_out, saved_lse, docs_c, None)
-                    ctx.tiles = saved_tiles
-                    ctx.tile_sizes = saved_tile_sizes
-                    ctx.tile_slots = saved_tile_slots
-                    ctx.scale = scale
-                    ctx.query_is_gh = query_is_gh
-                    return saved_out.view_as(saved_out)
+                    if (
+                        saved_p is not None
+                        and saved_p.shape == (sum(saved_tile_slots),)
+                        and saved_p.dtype == q_gh.dtype
+                        and saved_p.device == q_gh.device
+                        and docs_c is None
+                    ):
+                        ctx.save_for_backward(q_gh, k_c, v_c, saved_out, None, docs_c, saved_p)
+                        ctx.tiles = saved_tiles
+                        ctx.tile_sizes = saved_tile_sizes
+                        ctx.tile_slots = saved_tile_slots
+                        ctx.scale = scale
+                        ctx.query_is_gh = query_is_gh
+                        out_d = saved_out.detach()
+                        return out_d.view_as(out_d)
+                    if (
+                        saved_lse is not None
+                        and saved_lse.shape == (batch, heads, seq)
+                        and saved_lse.dtype == wide
+                        and saved_lse.device == q_gh.device
+                        and not _should_save_probs(
+                            q_gh.device,
+                            q_gh.dtype,
+                            sum(saved_tile_slots),
+                            records_grad=True,
+                            has_docs=(docs_c is not None),
+                        )
+                    ):
+                        ctx.save_for_backward(q_gh, k_c, v_c, saved_out, saved_lse, docs_c, None)
+                        ctx.tiles = saved_tiles
+                        ctx.tile_sizes = saved_tile_sizes
+                        ctx.tile_slots = saved_tile_slots
+                        ctx.scale = scale
+                        ctx.query_is_gh = query_is_gh
+                        out_d = saved_out.detach()
+                        return out_d.view_as(out_d)
 
         tiles = _plan_query_tiles(batch, heads, seq, budget=_resolve_tile_budget(q_gh.device, seq))
 
@@ -1202,9 +1221,21 @@ class _TiledGQACausalAttention(torch.autograd.Function):
         tile_slots = tuple((s + 7) & ~7 for s in tile_sizes)
         max_tile_elems = max(tile_sizes) if tile_sizes else 0
         total_tile_slots = sum(tile_slots)
-        save_probs = _should_save_probs(
-            q_gh.device, q_gh.dtype, total_tile_slots, records_grad=records_grad, has_docs=(docs_c is not None)
-        )
+        stash_replay = not records_grad and not is_recompute and replay_slot is not None and replay_headroom
+        if records_grad:
+            save_probs = _should_save_probs(
+                q_gh.device, q_gh.dtype, total_tile_slots, records_grad=True, has_docs=(docs_c is not None)
+            )
+        elif stash_replay:
+            # In Pass 1 of reentrant GC, save both (out, saved_probs) when headroom covers probs+out so Pass 2 skips
+            # forward AND backward skips Q@K^T + tl.exp; otherwise fall back to compact (out, lse) replay.
+            out_bytes = batch * seq * heads * dim * q_gh.element_size()
+            probs_bytes = total_tile_slots * q_gh.element_size()
+            save_probs = _should_save_probs(
+                q_gh.device, q_gh.dtype, total_tile_slots, records_grad=True, has_docs=(docs_c is not None)
+            ) and _has_cuda_headroom(q_gh.device, out_bytes + probs_bytes + _SAVE_PROBS_MIN_HEADROOM_BYTES)
+        else:
+            save_probs = False
         scores_buf = torch.empty((max_tile_elems,), dtype=wide, device=q_gh.device) if max_tile_elems else None
         if save_probs:
             saved_probs: torch.Tensor | None = torch.empty((total_tile_slots,), dtype=q_gh.dtype, device=q_gh.device)
@@ -1254,15 +1285,20 @@ class _TiledGQACausalAttention(torch.autograd.Function):
             ctx.tile_slots = tile_slots
             ctx.scale = scale
             ctx.query_is_gh = query_is_gh
-        elif (
-            not is_recompute
-            and replay_slot is not None
-            and replay_headroom
-            and not _should_save_probs(
+        elif stash_replay and replay_slot is not None:
+            if saved_probs is not None:
+                replay_slot["tiled_gqa"] = (
+                    out.detach(),
+                    None,
+                    saved_probs.detach(),
+                    tiles,
+                    tile_sizes,
+                    tile_slots,
+                )
+            elif not _should_save_probs(
                 q_gh.device, q_gh.dtype, total_tile_slots, records_grad=True, has_docs=(docs_c is not None)
-            )
-        ):
-            replay_slot["tiled_gqa"] = (out, lse, tiles, tile_sizes, tile_slots)
+            ):
+                replay_slot["tiled_gqa"] = (out.detach(), lse.detach(), None, tiles, tile_sizes, tile_slots)
         return out
 
     @staticmethod
