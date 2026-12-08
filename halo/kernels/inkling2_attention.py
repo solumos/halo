@@ -3304,14 +3304,16 @@ class _FusedInkling2AttentionReplay(_FusedInkling2Attention):
         sinks_3d = sinks.squeeze(-1)
         first_c = first.contiguous()
         valid_c = None if valid is None else valid.contiguous()
+        saved_out_d = saved_out.detach()
+        saved_lse_d = saved_lse.detach()
         ctx.save_for_backward(
             q,
             k,
             v,
             pb,
             sinks_3d,
-            saved_out,
-            saved_lse,
+            saved_out_d,
+            saved_lse_d,
             first_c,
             kv_q_end if kv_q_end.is_contiguous() else kv_q_end.contiguous(),
             valid_c,
@@ -3323,7 +3325,7 @@ class _FusedInkling2AttentionReplay(_FusedInkling2Attention):
         ctx.overwrite_gate = (
             bool(overwrite_gate) and output_gate is not None and gate_c is output_gate and gate_c.is_contiguous()
         )
-        return saved_out.view_as(saved_out)
+        return saved_out_d.view_as(saved_out_d)
 
     @staticmethod
     @once_differentiable
@@ -3724,6 +3726,8 @@ class _FusedInkling2AttentionFactorizedReplay(_FusedInkling2AttentionFactorized)
         sinks_3d = sinks.squeeze(-1)
         first_c = first.contiguous()
         valid_c = None if valid is None else valid.contiguous()
+        saved_out_d = saved_out.detach()
+        saved_lse_d = saved_lse.detach()
         ctx.save_for_backward(
             q,
             k,
@@ -3731,8 +3735,8 @@ class _FusedInkling2AttentionFactorizedReplay(_FusedInkling2AttentionFactorized)
             rel_c,
             proj_c,
             sinks_3d,
-            saved_out,
-            saved_lse,
+            saved_out_d,
+            saved_lse_d,
             first_c,
             kv_q_end if kv_q_end.is_contiguous() else kv_q_end.contiguous(),
             valid_c,
@@ -3743,7 +3747,7 @@ class _FusedInkling2AttentionFactorizedReplay(_FusedInkling2AttentionFactorized)
         ctx.overwrite_gate = (
             bool(overwrite_gate) and output_gate is not None and gate_c is output_gate and gate_c.is_contiguous()
         )
-        return saved_out.view_as(saved_out)
+        return saved_out_d.view_as(saved_out_d)
 
     @staticmethod
     @once_differentiable

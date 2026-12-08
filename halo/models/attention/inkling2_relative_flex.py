@@ -318,8 +318,8 @@ def run_triton_inkling2_attention(
                     )
                 slot["replay"] = (
                     is_factorized,
-                    out,
-                    lse_log2,
+                    out.detach(),
+                    lse_log2.detach(),
                     meta,
                     has_far,
                     float(scaling),
