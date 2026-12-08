@@ -46,6 +46,7 @@ from halo.data.sources.parquet_reader import (
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
+from halo.env import has_accelerate_env
 from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 from halo.models.segment_markers import has_dense_packing_leak
@@ -58,6 +59,23 @@ _DEFAULT_AUTO_TOKENIZER = AutoTokenizer
 _DEFAULT_AUTO_TOKENIZER_LOAD = AutoTokenizer.from_pretrained
 _DEFAULT_AUTO_CONFIG = AutoConfig
 _DEFAULT_AUTO_CONFIG_LOAD = AutoConfig.from_pretrained
+_DEFAULT_PARTIAL_STATE = PartialState
+# Env vars set by multi-process launchers; when all are absent and PartialState is unpatched,
+# PartialState().num_processes is 1 without probing accelerator devices.
+_MULTIPROC_ENV_KEYS: tuple[str, ...] = (
+    "WORLD_SIZE",
+    "LOCAL_RANK",
+    "RANK",
+    "GROUP_RANK",
+    "SLURM_NTASKS",
+    "SLURM_PROCID",
+    "PMI_SIZE",
+    "PMIX_SIZE",
+    "OMPI_COMM_WORLD_SIZE",
+    "MV2_COMM_WORLD_SIZE",
+    "PJRT_DEVICE",
+    "SM_HOSTS",
+)
 # Known model_types whose PretrainedConfig.__init__ never synthesizes compressed-KV or unmarked linear-attention
 # layer_types when reading config.json directly; every other family falls back to AutoConfig.from_pretrained.
 _FAST_PACKING_CHECK_MODEL_TYPES = frozenset(
@@ -453,11 +471,18 @@ def bake(
 def run_dataset_preparation(args: PrepareDatasetArguments, config: PreprocessingConfig) -> None:
     """Refused under a multi-process launch and while another run bakes the same output; a dry run stops after the
     summary. The destination is checked before the input loads; a local output is baked beside it and swapped in."""
-    state = PartialState()
-    if state.num_processes > 1:
+    num_processes = (
+        PartialState().num_processes
+        if PartialState is not _DEFAULT_PARTIAL_STATE
+        or bool(getattr(PartialState, "_shared_state", None))
+        or has_accelerate_env()
+        or any(key in os.environ for key in _MULTIPROC_ENV_KEYS)
+        else 1
+    )
+    if num_processes > 1:
         # The publish does not coordinate: every rank would push one artifact to one S3 key, directory or Hub repo.
         sys.exit(
-            f"prepare_dataset.py is a single-process tool but was launched with {state.num_processes} "
+            f"prepare_dataset.py is a single-process tool but was launched with {num_processes} "
             "processes. Launch it with plain python, not torchrun/accelerate."
         )
 

@@ -79,10 +79,11 @@ static inline unsigned bpe_v32_movemask(bpe_v32c v) {
 
 #define MERGE_EMPTY_KEY UINT64_MAX
 
-/* Per-worker L2-hot direct-mapped short-word cache (512 KiB) + 4-way set-associative word cache (256 KiB). */
+/* Per-worker 64B-aligned 4-way set-associative short-word cache (512 KiB) + 4-way word cache (512 KiB). */
 #define FAST_CACHE_BITS     15u
 #define FAST_CACHE_SLOTS    (1u << FAST_CACHE_BITS)
-#define WORD_CACHE_SLOTS    8192u
+#define FAST_CACHE_SET_MASK (FAST_CACHE_SLOTS - 4u)
+#define WORD_CACHE_SLOTS    16384u
 #define WORD_CACHE_MASK     (WORD_CACHE_SLOTS - 1u)
 #define WORD_CACHE_SET_MASK (WORD_CACHE_MASK & ~3u)
 #define WORD_CACHE_KEY_CAP  (1024u * 1024u)
@@ -106,17 +107,20 @@ typedef struct {
     int32_t  merged;
 } MergeSlot;
 
-/* 16-byte vocab slot (4 slots per 64B cache line; hash_tag == 0 marks an empty slot). */
+/* 16-byte vocab slot (4 slots per 64B cache line; meta == 0 marks an empty slot).
+ * For 1..8B keys: meta = len (1..8), data = raw zero-padded key bytes (zero v_arena dereference).
+ * For len == 0 or len > 8: meta = 0x80000000 | tag31, data = (off << 32) | len. */
 typedef struct {
-    uint32_t hash_tag;
-    uint32_t off;
-    uint32_t len;
+    uint64_t data;
+    uint32_t meta;
     int32_t  id;
 } VocabSlot;
 
-/* 16-byte direct-vocab slot (4 slots per 64B cache line; off in high 24 bits, len <= 255 in low 8 bits). */
+/* 16-byte direct-vocab slot (4 slots per 64B cache line; off_len == 0 marks an empty slot).
+ * For 1..8B keys: off_len = len (1..8), data = raw zero-padded key bytes (zero d_arena dereference).
+ * For 9..255B keys: off_len = (off << 8) | len, data = 64-bit hash. */
 typedef struct {
-    uint64_t hash;
+    uint64_t data;
     uint32_t off_len;
     int32_t  id;
 } DirectVocabSlot;
@@ -173,12 +177,17 @@ typedef struct {
     uint8_t    trig2_bits[8192];
     uint8_t    added_starts[8];
     uint8_t    added_ascii_lut[16];
+    uint8_t    added_common_b1;
+    int32_t    has_single_2b_prefix;
     int32_t    added_has_non_ascii;
     int32_t    num_added_starts;
     int32_t    inline_simple_added;
     int32_t    added_1b_id[256];
     int32_t    added_2b_head[1024];
     int32_t    added_3b_head[1024];
+    int32_t    added_8p_head[4096];
+    uint32_t   added_8p_lcp_off[4096];
+    uint32_t   added_8p_lcp_len[4096];
     AddedEntry *added_entries;
     uint8_t   *added_arena;
     int32_t    num_added;
@@ -397,21 +406,69 @@ static inline uint64_t hash_bytes(const uint8_t *p, size_t len) {
     return h | 1ULL; /* reserve 0 for empty slot */
 }
 
-static inline uint32_t vocab_hash_tag(uint64_t h) {
-    return (uint32_t)(h >> 16) | 1u;
+static inline uint64_t bpe_load_u64_zpad(const uint8_t *p, size_t len) {
+    if (len == 8u) {
+        uint64_t v;
+        memcpy(&v, p, 8);
+        return v;
+    }
+    uint64_t v = 0;
+    if (len >= 4u) {
+        uint32_t lo;
+        memcpy(&lo, p, 4);
+        v = (uint64_t)lo;
+        size_t rem = len - 4u;
+        if (rem == 0u) return v;
+        uint32_t hi = 0;
+        if (rem >= 2u) {
+            uint16_t h16;
+            memcpy(&h16, p + 4, 2);
+            hi = (uint32_t)h16;
+            if (rem == 3u) hi |= ((uint32_t)p[6]) << 16;
+        } else {
+            hi = (uint32_t)p[4];
+        }
+        return v | ((uint64_t)hi << 32);
+    }
+    if (len >= 2u) {
+        uint16_t lo16;
+        memcpy(&lo16, p, 2);
+        v = (uint64_t)lo16;
+        if (len == 3u) v |= ((uint64_t)p[2]) << 16;
+        return v;
+    }
+    return (len == 1u) ? (uint64_t)p[0] : 0ULL;
+}
+
+static inline uint32_t vocab_long_tag(uint64_t h) {
+    return 0x80000000u | ((uint32_t)(h >> 16) & 0x7FFFFFFFu);
 }
 
 static inline int vocab_seg_lookup_h(
     const VocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
     const uint8_t *arena, const uint8_t *key, size_t len, uint64_t h, int32_t *out_id
 ) {
-    uint32_t tag = vocab_hash_tag(h);
     uint32_t base = ((uint32_t)(h >> 60) & seg_and) << seg_shift;
     uint32_t pos = (uint32_t)h & seg_mask;
+    if (__builtin_expect(len >= 1u && len <= 8u, 1)) {
+        uint32_t want_meta = (uint32_t)len;
+        uint64_t k64 = bpe_load_u64_zpad(key, len);
+        for (;;) {
+            const VocabSlot *sl = &slots[base + pos];
+            if (sl->meta == 0u) return 0;
+            if (sl->meta == want_meta && sl->data == k64) {
+                *out_id = sl->id;
+                return 1;
+            }
+            pos = (pos + 1u) & seg_mask;
+        }
+    }
+    uint32_t tag = vocab_long_tag(h);
+    uint32_t len32 = (uint32_t)len;
     for (;;) {
         const VocabSlot *sl = &slots[base + pos];
-        if (sl->hash_tag == 0u) return 0;
-        if (sl->hash_tag == tag && sl->len == (uint32_t)len && memcmp(arena + sl->off, key, len) == 0) {
+        if (sl->meta == 0u) return 0;
+        if (sl->meta == tag && (uint32_t)sl->data == len32 && memcmp(arena + (sl->data >> 32), key, len) == 0) {
             *out_id = sl->id;
             return 1;
         }
@@ -479,15 +536,13 @@ static const uint64_t FAST_LEN_MASK[9] = {
 };
 
 static inline uint32_t fast_cache_index(uint64_t w0, size_t wlen) {
-    uint64_t mixed = (w0 + (uint64_t)wlen) * 0x9e3779b97f4a7c15ULL;
-    return (uint32_t)(mixed >> (64u - FAST_CACHE_BITS));
+    uint64_t mixed = (w0 ^ ((uint64_t)wlen << 56)) * 0x9e3779b97f4a7c15ULL;
+    return (uint32_t)(mixed >> (64u - FAST_CACHE_BITS)) & FAST_CACHE_SET_MASK;
 }
 
-static inline int merge_lookup(
-    const BpeModel *m, int32_t left, int32_t right, uint32_t *out_rank, int32_t *out_merged
+static inline int merge_lookup_h(
+    const BpeModel *m, uint64_t k, uint64_t h, uint32_t *out_rank, int32_t *out_merged
 ) {
-    uint64_t k = ((uint64_t)(uint32_t)left << 32) | (uint32_t)right;
-    uint64_t h = hash_u64(k);
     uint32_t base = ((uint32_t)(h >> 60) & m->merge_seg_and) << m->merge_seg_shift;
     uint32_t pos = (uint32_t)h & m->merge_seg_mask;
     for (;;) {
@@ -503,6 +558,13 @@ static inline int merge_lookup(
     }
 }
 
+static inline int merge_lookup(
+    const BpeModel *m, int32_t left, int32_t right, uint32_t *out_rank, int32_t *out_merged
+) {
+    uint64_t k = ((uint64_t)(uint32_t)left << 32) | (uint32_t)right;
+    return merge_lookup_h(m, k, hash_u64(k), out_rank, out_merged);
+}
+
 void bpe_cache_reset(BpeWorkerCache *c);
 
 /* bpe_json.c */
@@ -513,18 +575,125 @@ int bpe_parse_json_string_view(
     const uint8_t *s, size_t len, size_t *pos, const uint8_t **out_ptr, size_t *out_len, ByteBuf *scratch
 );
 int bpe_parse_json_int32(const uint8_t *s, size_t len, size_t *pos, int32_t *out);
+
+static inline int bpe_parse_json_string_fast(const uint8_t *s, size_t len, size_t *pos, ByteBuf *out) {
+    size_t i = *pos;
+    if (__builtin_expect(i < len && s[i] == '"', 1)) {
+        size_t start = ++i;
+        while (i < len) {
+            uint8_t c = s[i];
+            if (c == '"') {
+                size_t slen = i - start;
+                if (slen > 0) {
+                    if (bpe_bytebuf_reserve(out, slen) != 0) return -1;
+                    memcpy(out->buf + out->len, s + start, slen);
+                    out->len += slen;
+                }
+                *pos = i + 1;
+                return 0;
+            }
+            if (__builtin_expect(c == '\\' || c < 0x20u, 0)) break;
+            i++;
+        }
+    }
+    return bpe_parse_json_string(s, len, pos, out);
+}
+
+static inline int bpe_parse_json_string_view_fast(
+    const uint8_t *s, size_t len, size_t *pos, const uint8_t **out_ptr, size_t *out_len, ByteBuf *scratch
+) {
+    size_t i = *pos;
+    if (__builtin_expect(i < len && s[i] == '"', 1)) {
+        size_t start = ++i;
+        while (i < len) {
+            uint8_t c = s[i];
+            if (c == '"') {
+                *out_ptr = s + start;
+                *out_len = i - start;
+                *pos = i + 1;
+                return 0;
+            }
+            if (__builtin_expect(c == '\\' || c < 0x20u, 0)) break;
+            i++;
+        }
+    }
+    return bpe_parse_json_string_view(s, len, pos, out_ptr, out_len, scratch);
+}
+
+static inline int bpe_parse_json_int32_fast(const uint8_t *s, size_t len, size_t *pos, int32_t *out) {
+    size_t i = *pos;
+    while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
+    if (__builtin_expect(i < len && (unsigned)(s[i] - '0') <= 9u, 1)) {
+        uint32_t v = (uint32_t)(s[i++] - '0');
+        int digits = 1;
+        while (i < len && (unsigned)(s[i] - '0') <= 9u && digits < 9) {
+            v = v * 10u + (uint32_t)(s[i++] - '0');
+            digits++;
+        }
+        if (__builtin_expect(i >= len || (unsigned)(s[i] - '0') > 9u, 1)) {
+            *pos = i;
+            *out = (int32_t)v;
+            return 0;
+        }
+    }
+    return bpe_parse_json_int32(s, len, pos, out);
+}
 size_t bpe_count_unescaped_quotes(const uint8_t *s, size_t start, size_t end);
 size_t bpe_find_entry_sync(const uint8_t *s, size_t start, size_t end, uint8_t entry_marker, int ins);
+int bpe_locate_model_fields(
+    const uint8_t *json, size_t json_len,
+    size_t *vocab_start, size_t *vocab_end, size_t *merges_start, size_t *merges_end,
+    int allow_tail_fast
+);
 
 /* bpe_stack_merge.c */
 int bpe_merge_stack_ids(const BpeModel *m, int32_t *syms, int n);
 int bpe_merge_stack_ascii(const BpeModel *m, const uint8_t *word, int n, int32_t *syms);
 
-/* bpe_word.c */
+static inline int bpe_emit_cache_slot(
+    const BpeWorkerCache *cache, const WordCacheSlot *sl, IdVec *out
+) {
+    uint16_t vn = sl->val_len;
+    if (idvec_reserve(out, (int64_t)vn) != 0) return -1;
+    if (__builtin_expect(vn == 1u, 1)) {
+        out->data[out->len++] = sl->val0;
+        return 0;
+    }
+    if (vn == 2u) {
+        out->data[out->len] = sl->val0;
+        out->data[out->len + 1] = sl->val1;
+        out->len += 2;
+        return 0;
+    }
+    if (vn == 3u) {
+        out->data[out->len] = sl->val0;
+        out->data[out->len + 1] = sl->val1;
+        out->data[out->len + 2] = sl->val2;
+        out->len += 3;
+        return 0;
+    }
+    const int32_t *src = cache->val_arena + sl->val0;
+    int32_t *dst = out->data + out->len;
+    if (vn == 4u) {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+        dst[3] = src[3];
+    } else {
+        memcpy(dst, src, (size_t)vn * sizeof(int32_t));
+    }
+    out->len += (int64_t)vn;
+    return 0;
+}
+
+/* bpe_word.c / bpe_direct.c */
 size_t bpe_sp_map_initial_symbols(const BpeModel *m, const uint8_t *word, size_t wlen, int32_t *syms);
 int bpe_direct_vocab_lookup(
     const DirectVocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
     const uint8_t *arena, const uint8_t *key, size_t len, int32_t *out_id
+);
+int bpe_encode_word_long(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, IdVec *out
 );
 int bpe_encode_word_slow(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, size_t avail, IdVec *out
@@ -545,9 +714,6 @@ int32_t *bpe_slab_alloc_ids(BpeWorkerSlab *slab, int64_t count, int *out_from_sl
 void fbvec_free(FbVec *f);
 int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32_t chunk_id);
 int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdVec *out);
-int bpe_encode_word_long(
-    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, IdVec *out
-);
 
 /* bpe_encode_sp.c */
 int bpe_encode_segment_sp(
@@ -611,18 +777,87 @@ BpePackedResult *bpe_pack_bfd(
 void bpe_packed_result_free(BpePackedResult *res);
 
 /* bpe_pack_chat.c */
+typedef struct {
+    const void *list_offsets;
+    int32_t list_is_large;
+    int64_t list_arr_offset;
+    int64_t num_rows;
+    const void *role_offsets;
+    const uint8_t *role_data;
+    const uint8_t *role_validity;
+    int32_t role_is_large;
+    int64_t role_arr_offset;
+    const void *content_offsets;
+    const uint8_t *content_data;
+    const uint8_t *content_validity;
+    int32_t content_is_large;
+    int64_t content_arr_offset;
+} ChatArrowChunkDesc;
+
+typedef struct {
+    int32_t mode;
+    int32_t add_generation_prompt;
+    const uint8_t *bos;
+    size_t bos_len;
+    const uint8_t *strip_bos;
+    size_t strip_bos_len;
+    const uint8_t *default_sys_block;
+    size_t default_sys_block_len;
+    const uint8_t *prefix_joined;
+    size_t prefix_joined_len;
+    const uint8_t *rs_line;
+    size_t rs_line_len;
+    const uint8_t *sys_meta;
+    size_t sys_meta_len;
+    const uint8_t *system_prompt;
+    size_t system_prompt_len;
+} ChatRenderTemplateParams;
+
+typedef struct {
+    uint8_t *data;
+    int64_t *offsets;
+    uint8_t *flags;
+    int64_t num_rows;
+    int64_t total_bytes;
+} ChatRenderOutChunk;
+
+typedef struct {
+    int32_t num_out_chunks;
+    int32_t status;
+    ChatRenderOutChunk *chunks;
+} ChatRenderResult;
+
+ChatRenderResult *bpe_render_muse_chat_arrow(
+    const ChatArrowChunkDesc *in_chunks,
+    int32_t num_in_chunks,
+    const ChatRenderTemplateParams *params,
+    int32_t num_threads
+);
+void bpe_chat_render_result_free(ChatRenderResult *res);
+
 int32_t bpe_finalize_chat_ids(
     const int32_t *in_ids, const int32_t *in_offs, int32_t num_rows,
     int32_t bos_id, const int32_t *row_closer_id, int32_t max_length,
     int32_t *out_ids, int32_t *out_offs
+);
+int32_t bpe_plan_chat_ids_chunks(
+    const int32_t * const *chunk_offs, const int32_t *chunk_rows, int32_t num_chunks,
+    int32_t bos_id, const int32_t *row_closer_id, int32_t max_length,
+    int32_t *out_kept_rows, int64_t *out_kept_toks
+);
+int32_t bpe_fill_chat_ids_chunks_mt(
+    const int32_t * const *chunk_ids, const int32_t * const *chunk_offs,
+    const int32_t *chunk_rows, int32_t num_chunks,
+    int32_t bos_id, const int32_t *row_closer_id, int32_t max_length,
+    int32_t num_threads, int32_t *out_ids, int32_t *out_offs
 );
 int bpe_build_chat_labels(
     const int32_t *ids, const int32_t *offs, int32_t num_rows,
     const int32_t *resp, int32_t resp_len, const int32_t *eos, int32_t n_eos,
     int32_t include_marker, int32_t bound_by_next_start, int32_t eos_fallback_to_end,
     int32_t last_assistant_only, int32_t turn_opener,
-    int32_t inj_opener, int32_t inj_head, int32_t inj_closer, int32_t ignore_index,
-    int32_t num_threads, int32_t *out_labels, uint8_t *out_miss
+    int32_t inj_opener, int32_t inj_head, int32_t inj_closer, int32_t segment_closer,
+    int32_t ignore_index, int32_t num_threads, int32_t *out_labels, uint8_t *out_miss
 );
 
 #endif

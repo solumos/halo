@@ -4,27 +4,41 @@ non-CUDA/hook/DTensor fallbacks, and load-time warmup registration."""
 
 from __future__ import annotations
 
+import copy
 from functools import partial
 
 import pytest
 import torch
 from peft import LoraConfig, inject_adapter_in_model
+from safetensors.torch import save_file
 from torch import nn
 from torch.utils.checkpoint import checkpoint
+from transformers.models.muse_spark import modeling_muse_spark
 from transformers.models.muse_spark.configuration_muse_spark import MuseSparkTextConfig
 from transformers.models.muse_spark.modeling_muse_spark import (
     MuseSparkResidualGate,
+    MuseSparkRMSNorm,
     MuseSparkTextAttention,
     MuseSparkTextCenteredRMSNorm,
     MuseSparkTextDecoderLayer,
     MuseSparkTextInputScaledRMSNorm,
+    MuseSparkTextModel,
 )
 
+from halo.checkpoint.reading import parse_safetensors_header
 from halo.kernels import muse_spark as ms_kernels
+from halo.model_loading.lazy_safetensors.materialization import (
+    WeightAction,
+    WeightPlan,
+    _shard_header_meta,
+    _shard_readahead_ranges,
+)
 from halo.models import kernel_warmups
+from halo.models.attention.backend_setup import mark_all_ones_mask
 from halo.models.families import muse_spark as family
 from halo.models.gradient_checkpointing import active_recompute_scope, scoped_checkpoint_func
 from tests.common.models import TINY_MUSE_SPARK_TEXT_CONFIG
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 KNOB = "HALO_MUSE_SPARK_KERNELS"
 
@@ -32,7 +46,7 @@ KNOB = "HALO_MUSE_SPARK_KERNELS"
 def test_apply_patches_is_idempotent_and_registers_warmup():
     family.apply_muse_spark_patches()
     family.apply_muse_spark_patches()
-    assert family.warm_muse_spark in kernel_warmups._warmups
+    assert family._collect_muse_spark_warmup_units in kernel_warmups._warmup_unit_collectors
 
 
 def test_knob_toggles_dispatch_and_cpu_preserves_fp32_residual_gate(monkeypatch):
@@ -180,11 +194,128 @@ def test_recompute_scope_grad_enabled_distinguishes_reentrant_pass1():
 
 
 def test_apply_muse_spark_patches_is_idempotent_on_decoder_layer():
-    """Calling apply_muse_spark_patches() twice must not re-wrap MuseSparkTextDecoderLayer.forward."""
+    """Calling apply_muse_spark_patches() twice must not re-wrap MuseSparkTextDecoderLayer/Model.forward."""
     family.apply_muse_spark_patches()
     first_forward = MuseSparkTextDecoderLayer.forward
+    first_model_forward = MuseSparkTextModel.forward
     family.apply_muse_spark_patches()
     assert MuseSparkTextDecoderLayer.forward is first_forward
+    assert MuseSparkTextModel.forward is first_model_forward
+
+
+def test_muse_spark_text_model_forward_bypass_rotary_and_rng_free_ckpt(monkeypatch):
+    """Patched MuseSparkTextModel.forward caches synthesized rotary, bypasses causal+sliding mask builders on
+    memoized all-ones Flash masks, and installs RNG-free GC cleanly with _ep_scoped and deterministic FSDP hooks."""
+    family.apply_muse_spark_patches()
+    monkeypatch.setenv(KNOB, "1")
+    torch.manual_seed(19)
+    model = tiny_family_model(TINY_MOE_FAMILIES["muse_spark"]).float().train()
+    backbone = model.model.language_model
+    vocab = model.config.text_config.vocab_size
+    ids = torch.randint(0, vocab, (2, 10))
+    labels = ids.clone()
+
+    rotary_calls = 0
+    orig_rotary = backbone.rotary_emb.forward
+
+    def _count_rotary(*args, **kwargs):
+        nonlocal rotary_calls
+        rotary_calls += 1
+        return orig_rotary(*args, **kwargs)
+
+    monkeypatch.setattr(backbone.rotary_emb, "forward", _count_rotary)
+    with torch.no_grad():
+        out1 = backbone(input_ids=ids, use_cache=False)
+        out2 = backbone(input_ids=ids, use_cache=False)
+        out_short = backbone(input_ids=ids[:, :6], use_cache=False)
+    assert rotary_calls == 1
+    assert torch.equal(out1.last_hidden_state, out2.last_hidden_state)
+    with torch.no_grad():
+        backbone(input_ids=torch.cat([ids, ids], dim=1), use_cache=False)
+    assert rotary_calls == 2
+    assert out_short.last_hidden_state.shape == (2, 6, model.config.text_config.hidden_size)
+
+    orig_impl = backbone.config._attn_implementation
+    backbone.config._attn_implementation = "flash_attention_4"
+    mask_calls = 0
+
+    def _count_mask(**_kw):
+        nonlocal mask_calls
+        mask_calls += 1
+        return None
+
+    monkeypatch.setattr(modeling_muse_spark, "create_causal_mask", _count_mask)
+    monkeypatch.setattr(modeling_muse_spark, "create_sliding_window_causal_mask", _count_mask)
+    seen_masks = []
+    for layer in backbone.layers:
+        monkeypatch.setattr(
+            layer,
+            "forward",
+            lambda hs, *a, attention_mask=None, **kw: (seen_masks.append(attention_mask), hs)[1],
+        )
+    all_ones = torch.ones_like(ids)
+    mark_all_ones_mask(all_ones)
+    with torch.no_grad():
+        backbone(input_ids=ids, attention_mask=all_ones, use_cache=False)
+    assert mask_calls == 0
+    assert seen_masks == [None] * len(backbone.layers)
+
+    padded = torch.ones_like(ids)
+    padded[0, -1] = 0
+    with torch.no_grad():
+        backbone(input_ids=ids, attention_mask=padded, use_cache=False)
+    assert mask_calls == 2
+    backbone.config._attn_implementation = orig_impl
+    monkeypatch.undo()
+    monkeypatch.setenv(KNOB, "1")
+
+    # RNG-free GC preserves _ep_scoped, tolerates deterministic halo.distributed.fsdp hooks, and matches knob=0.
+    m_on = tiny_family_model(TINY_MOE_FAMILIES["muse_spark"]).float().train()
+    m_off = copy.deepcopy(m_on)
+    m_on.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    m_off.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+
+    def _fake_fsdp_hook(_m, _i, o):
+        return o
+
+    _fake_fsdp_hook.__module__ = "halo.distributed.fsdp"
+    fsdp_handles = []
+    for layer in m_on.model.language_model.layers:
+        layer._gradient_checkpointing_func = scoped_checkpoint_func(layer._gradient_checkpointing_func)
+        fsdp_handles.append(layer.register_forward_hook(_fake_fsdp_hook))
+    try:
+        monkeypatch.setenv(KNOB, "0")
+        ref_out = m_off(input_ids=ids, labels=labels, use_cache=False)
+        ref_out.loss.backward()
+
+        monkeypatch.setenv(KNOB, "1")
+        got_out = m_on(input_ids=ids, labels=labels, use_cache=False)
+        got_out.loss.backward()
+    finally:
+        for h in fsdp_handles:
+            h.remove()
+
+    for layer in m_on.model.language_model.layers:
+        assert getattr(layer._gradient_checkpointing_func, family._NO_RNG_CKPT_ATTR, False) is True
+        assert getattr(layer._gradient_checkpointing_func, "_ep_scoped", False) is True
+    assert torch.equal(got_out.loss, ref_out.loss)
+    ref_grads = dict(m_off.named_parameters())
+    for name, param in m_on.named_parameters():
+        if ref_grads[name].grad is None:
+            assert param.grad is None, name
+        else:
+            assert torch.equal(param.grad, ref_grads[name].grad), name
+
+    # Non-deterministic user hook must decline RNG-free GC.
+    m_hook = tiny_family_model(TINY_MOE_FAMILIES["muse_spark"]).float().train()
+    m_hook.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    l0 = m_hook.model.language_model.layers[0]
+    h = l0.register_forward_hook(lambda _m, _i, o: o)
+    try:
+        family._install_rng_free_ckpt(l0)
+        assert getattr(l0._gradient_checkpointing_func, family._NO_RNG_CKPT_ATTR, False) is False
+    finally:
+        h.remove()
 
 
 def test_select_o_lora_split_h_policy():
@@ -214,6 +345,71 @@ def test_fused_attn_proj_lora_cat_cast_out(monkeypatch):
     assert a_cat.dtype == torch.bfloat16
     assert torch.equal(a_cat, torch.cat((qa, ka, va, ga), dim=0).to(torch.bfloat16))
     assert len(outs) == 4 and outs[0].shape == (2, 4, 16)
+
+
+def test_warmup_rotation_by_local_rank(monkeypatch):
+    """Rotating warmup units by ``LOCAL_RANK`` preserves coverage while starting ranks on distinct variants."""
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setenv("LOCAL_RANK", "2")
+    assert kernel_warmups.rotate_units_for_local_rank([0, 1, 2, 3, 4, 5, 6, 7]) == [2, 6, 3, 7, 0, 4, 1, 5]
+    assert ms_kernels._rotated_for_local_rank([0, 1, 2, 3]) == [2, 3, 0, 1]
+
+
+def test_safetensors_header_byte_range_matches_direct_pread_layout(tmp_path):
+    """Safetensors header parsing and slice-exact readahead ranges match on-disk expert slices."""
+    experts = torch.arange(8 * 4 * 6, dtype=torch.bfloat16).reshape(8, 4, 6)
+    bias = torch.randn(12, dtype=torch.float32)
+    shard = tmp_path / "shard.safetensors"
+    save_file({"experts": experts, "bias": bias}, str(shard))
+
+    header = parse_safetensors_header(str(shard))
+    assert header is not None
+    assert "bias" in header.entries and "experts" in header.entries
+    bias_entry = header.entries["bias"]
+    assert bias_entry[3] - bias_entry[2] == bias.numel() * 4
+
+    data_start, meta_map = _shard_header_meta(str(shard))
+    spans = {k: (v[2], v[3]) for k, v in meta_map.items()}
+    dim0_plan = WeightPlan(
+        WeightAction.EXPERT_SHARD,
+        "shard.safetensors",
+        "experts",
+        "experts",
+        shard_dim=0,
+        shard_start=2,
+        shard_end=5,
+        shard_total=8,
+    )
+    ranges = _shard_readahead_ranges(data_start, spans, [dim0_plan])
+    assert ranges is not None and len(ranges) == 1
+    off, nbytes = ranges[0]
+    assert nbytes == 3 * 4 * 6 * 2
+    raw = shard.read_bytes()[off : off + nbytes]
+    got = torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).reshape(3, 4, 6)
+    assert torch.equal(got, experts[2:5])
+
+
+def test_muse_spark_rms_norm_patch(monkeypatch):
+    """``MuseSparkRMSNorm`` patches idempotently with exact CPU fallback."""
+    family.apply_muse_spark_patches()
+    first_rms_fwd = MuseSparkRMSNorm.forward
+    family.apply_muse_spark_patches()
+    assert MuseSparkRMSNorm.forward is first_rms_fwd
+
+    torch.manual_seed(11)
+    x = torch.randn(2, 6, 32, dtype=torch.bfloat16)
+    for with_scale in (False, True):
+        norm = MuseSparkRMSNorm(32 if with_scale else None, eps=1e-6, with_scale=with_scale).to(torch.bfloat16)
+        if with_scale:
+            with torch.no_grad():
+                norm.weight.normal_(std=0.2)
+        monkeypatch.setenv(KNOB, "1")
+        out_on = norm(x)
+        monkeypatch.setenv(KNOB, "0")
+        out_off = norm(x)
+        ref = family.UPSTREAM_RMS_NORM_FORWARD(norm, x)
+        assert torch.equal(out_on, ref)
+        assert torch.equal(out_off, ref)
 
 
 if __name__ == "__main__":
