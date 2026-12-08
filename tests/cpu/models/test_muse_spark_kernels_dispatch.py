@@ -605,6 +605,7 @@ def test_reserve_spark_attn_replay_bytes_protects_nvfp4_persistent_banks(monkeyp
         # NVFP4 Step 6+ (calibrated): spare > 0 -> enforces shared live-byte cap and releases cleanly.
         monkeypatch.setattr(family, "resolve_post_budget_replay_spare_bytes", lambda _d: 10 << 20)
         monkeypatch.setattr(fb, "resolve_post_budget_replay_spare_bytes", lambda _d: 10 << 20)
+        monkeypatch.setattr(fb, "_has_output_replay_headroom", lambda *_a, **_kw: True)
         l1 = family._reserve_spark_attn_replay_bytes(fake_dev, 6 << 20)
         assert l1 is not None
         assert family._reserve_spark_attn_replay_bytes(fake_dev, 5 << 20) is None
