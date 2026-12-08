@@ -34,6 +34,7 @@ from halo.models.attention.backend_setup import (
 from halo.models.attention.gpt_oss_sinks import FLASH_SINK_ATTN_IMPLEMENTATIONS, SKIP_FLASH_SINKS_ATTR
 from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.recompute_terminal import (
     add_or_skip_recompute,
     has_only_chaining_safe_hooks,
@@ -849,9 +850,62 @@ def patch_gpt_oss_topk_router() -> None:
         logger.info("Patched GptOssTopKRouter.forward with 1-warp fused Triton topk + softmax")
 
 
+def _warm_gpt_oss_kernels(model: nn.Module) -> None:
+    """Compile GPT-OSS ``residual_add_rms_norm`` (single-row and multi-row) and half-cos BSHD RoPE kernels before
+    Step 1 so GC inter-layer chaining never triggers a mid-run Triton compile."""
+    if not torch.cuda.is_available():
+        return
+    norm_layouts: set[tuple] = set()
+    rotary_layouts: set[tuple] = set()
+    for module in model.modules():
+        if isinstance(module, gpt_oss_modeling.GptOssDecoderLayer):
+            w = getattr(module.post_attention_layernorm, "weight", None)
+            if w is not None and w.is_cuda and w.dtype in (torch.bfloat16, torch.float16, torch.float32):
+                eps = getattr(
+                    module.post_attention_layernorm,
+                    "variance_epsilon",
+                    getattr(module.post_attention_layernorm, "eps", 1e-5),
+                )
+                norm_layouts.add((w.device, torch.bfloat16 if w.dtype == torch.float32 else w.dtype, w.shape[0], eps))
+        elif isinstance(module, gpt_oss_modeling.GptOssAttention):
+            w = getattr(module.q_proj, "weight", None)
+            if w is not None and w.is_cuda and w.dtype in (torch.bfloat16, torch.float16, torch.float32):
+                act_dt = torch.bfloat16 if w.dtype == torch.float32 else w.dtype
+                n_q = getattr(module.config, "num_attention_heads", 0)
+                n_kv = getattr(module.config, "num_key_value_heads", 0)
+                hd = getattr(module, "head_dim", 0)
+                if n_q > 0 and n_kv > 0 and hd > 0 and hd % 2 == 0:
+                    rotary_layouts.add((w.device, act_dt, n_q, n_kv, hd))
+
+    for device, dtype, hidden, eps in sorted(norm_layouts, key=str):
+        w = torch.ones((hidden,), device=device, dtype=dtype, requires_grad=True)
+        # Warm both single-row (32) and multi-row (4096) CTA shapes so inter-layer chaining never JITs mid-run.
+        for rows in (32, 4096):
+            r = torch.zeros((rows, hidden), device=device, dtype=dtype, requires_grad=True)
+            d = torch.zeros((rows, hidden), device=device, dtype=dtype, requires_grad=True)
+            with torch.no_grad():
+                residual_add_rms_norm(r, d, w, eps, casting_mode="gemma")
+            res_out, norm_out = residual_add_rms_norm(r, d, w, eps, casting_mode="gemma")
+            torch.autograd.grad(res_out.sum() + norm_out.sum(), (r, d, w))
+            _, norm_only = residual_add_rms_norm(r, d, w, eps, casting_mode="gemma")
+            torch.autograd.grad(norm_only.sum(), (r, d, w))
+
+    for device, dtype, n_q, n_kv, hd in sorted(rotary_layouts, key=str):
+        q = torch.zeros((1, 16, n_q, hd), device=device, dtype=dtype, requires_grad=True)
+        k = torch.zeros((1, 16, n_kv, hd), device=device, dtype=dtype, requires_grad=True)
+        cos = torch.ones((1, 16, hd // 2), device=device, dtype=dtype)
+        sin = torch.zeros((1, 16, hd // 2), device=device, dtype=dtype)
+        if supports_fused_rotary_pair(q, k, cos, sin, 2, half_cos=True):
+            with torch.no_grad():
+                fused_rotary_pos_emb_half(q, k, cos, sin, unsqueeze_dim=2)
+            qo, ko = fused_rotary_pos_emb_half(q, k, cos, sin, unsqueeze_dim=2)
+            torch.autograd.grad(qo.sum() + ko.sum(), (q, k))
+
+
 def apply_gpt_oss_patches() -> None:
     patch_gpt_oss_attention_sinks_fast_path()
     patch_gpt_oss_decoder_layer()
     patch_gpt_oss_model()
     patch_gpt_oss_topk_router()
     patch_gpt_oss_load_balancing_loss()
+    register_kernel_warmup(_warm_gpt_oss_kernels)

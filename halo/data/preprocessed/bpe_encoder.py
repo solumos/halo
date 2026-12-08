@@ -63,16 +63,21 @@ _H_FILES: tuple[str, ...] = (
 )
 _CHAT_PACK_UNITS: tuple[tuple[str, str], ...] = (("bpe_pack_chat.c", "-O1"), ("bpe_chat_render.c", "-O1"))
 _CHAT_PACK_H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_bfd.h")
+_IS_LINUX_X86 = platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
 _ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()
 _LINUX_LINK_FLAGS: tuple[str, ...] = ("-Wl,-Bsymbolic",) if platform.system() == "Linux" else ()
-_LINUX_X86_LD_FLAGS: tuple[str, ...] = ("-shared", "-Bsymbolic", "--hash-style=gnu", "--no-eh-frame-hdr")
+_LINUX_X86_LD_FLAGS: tuple[str, ...] = ("-shared", "-s", "-Bsymbolic", "--hash-style=gnu", "--no-eh-frame-hdr")
 _OPT_EXTRA_FLAGS: tuple[str, ...] = (
     (*_ARCH_FLAGS, "-fno-semantic-interposition") if platform.system() == "Linux" else _ARCH_FLAGS
 )
 _LINUX_LEAN_FLAGS: tuple[str, ...] = (
     ("-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=0", "-fno-stack-protector") if platform.system() == "Linux" else ()
 )
-_GCC_LINUX_LEAN_FLAGS: tuple[str, ...] = ("-fno-stack-clash-protection",) if platform.system() == "Linux" else ()
+_GCC_LINUX_LEAN_FLAGS: tuple[str, ...] = (
+    ("-fno-stack-clash-protection", "-fcf-protection=none")
+    if _IS_LINUX_X86
+    else (("-fno-stack-clash-protection",) if platform.system() == "Linux" else ())
+)
 
 _BASE_COMPILE_FLAGS: tuple[str, ...] = (
     "-std=c99",

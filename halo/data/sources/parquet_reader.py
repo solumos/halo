@@ -27,20 +27,24 @@ _C_DIR = Path(__file__).parent
 _C_UNITS: tuple[tuple[str, str], ...] = (
     ("parquet_pages.c", "-O1"),
     ("parquet_decode.c", "-O1"),
-    ("parquet_rle.c", "-O1"),
     ("parquet_reader.c", "-O0"),
 )
 _H_FILES: tuple[str, ...] = ("parquet_thrift.h", "parquet_pages.h")
+_IS_LINUX_X86 = platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
 _ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()
 _LINUX_LINK_FLAGS: tuple[str, ...] = ("-Wl,-Bsymbolic",) if platform.system() == "Linux" else ()
-_LINUX_X86_LD_FLAGS: tuple[str, ...] = ("-shared", "-Bsymbolic", "--hash-style=gnu", "--no-eh-frame-hdr")
+_LINUX_X86_LD_FLAGS: tuple[str, ...] = ("-shared", "-s", "-Bsymbolic", "--hash-style=gnu", "--no-eh-frame-hdr")
 _OPT_EXTRA_FLAGS: tuple[str, ...] = (
     (*_ARCH_FLAGS, "-fno-semantic-interposition") if platform.system() == "Linux" else _ARCH_FLAGS
 )
 _LINUX_LEAN_FLAGS: tuple[str, ...] = (
     ("-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=0", "-fno-stack-protector") if platform.system() == "Linux" else ()
 )
-_GCC_LINUX_LEAN_FLAGS: tuple[str, ...] = ("-fno-stack-clash-protection",) if platform.system() == "Linux" else ()
+_GCC_LINUX_LEAN_FLAGS: tuple[str, ...] = (
+    ("-fno-stack-clash-protection", "-fcf-protection=none")
+    if _IS_LINUX_X86
+    else (("-fno-stack-clash-protection",) if platform.system() == "Linux" else ())
+)
 _BASE_COMPILE_FLAGS: tuple[str, ...] = (
     "-std=c99",
     "-fno-asynchronous-unwind-tables",

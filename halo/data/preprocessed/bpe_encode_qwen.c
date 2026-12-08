@@ -96,20 +96,11 @@ int bpe_encode_segment_qwen3_llama3(
         if (idvec_reserve(out, resv) != 0) return -1;
         int32_t *wp = out->data + out->len;
         int32_t *wp_stop = out->data + stop_at_len;
-        if (max_digits == 1) {
-            while (p < end && wp < wp_stop) {
-                size_t q = next_pretoken_qwen3_llama3(s, p, end, 1, has_nfc);
-                if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
-                wp_stop = out->data + stop_at_len;
-                p = q;
-            }
-        } else {
-            while (p < end && wp < wp_stop) {
-                size_t q = next_pretoken_qwen3_llama3(s, p, end, 3, has_nfc);
-                if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
-                wp_stop = out->data + stop_at_len;
-                p = q;
-            }
+        while (p < end && wp < wp_stop) {
+            size_t q = next_pretoken_qwen3_llama3(s, p, end, max_digits, has_nfc);
+            if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
+            wp_stop = out->data + stop_at_len;
+            p = q;
         }
         out->len = (int64_t)(wp - out->data);
         return 0;
