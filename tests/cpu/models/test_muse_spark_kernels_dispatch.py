@@ -34,9 +34,16 @@ from halo.model_loading.lazy_safetensors.materialization import (
     _shard_readahead_ranges,
 )
 from halo.models import kernel_warmups
-from halo.models.attention.backend_setup import mark_all_ones_mask
+from halo.models.attention.backend_setup import (
+    _fa4_bwd_packable,
+    mark_all_ones_mask,
+    warm_fa4_kernels,
+)
+from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy
 from halo.models.families import muse_spark as family
 from halo.models.gradient_checkpointing import active_recompute_scope, scoped_checkpoint_func
+from halo.models.kernel_warmups import warmup_hints_scope
+from tests.common.attention_stubs import install_compile_counting_cute
 from tests.common.models import TINY_MUSE_SPARK_TEXT_CONFIG
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
@@ -347,12 +354,49 @@ def test_fused_attn_proj_lora_cat_cast_out(monkeypatch):
     assert len(outs) == 4 and outs[0].shape == (2, 4, 16)
 
 
-def test_warmup_rotation_by_local_rank(monkeypatch):
-    """Rotating warmup units by ``LOCAL_RANK`` preserves coverage while starting ranks on distinct variants."""
+def test_fa4_warmup_skips_unreachable_muse_spark_towers_and_rotates_by_local_rank(monkeypatch):
+    """Muse Spark refuses image rows, so FA4 warmup skips its non-causal towers; rotating by LOCAL_RANK covers the
+    exact same kernel set while starting different ranks on distinct variants."""
+    assert _fa4_bwd_packable(128, 8, 128, has_sink=False) is True
+    assert _fa4_bwd_packable(16, 16, 128, has_sink=False) is False
+    assert _fa4_bwd_packable(128, 8, 128, has_sink=True) is False
+    assert _fa4_bwd_packable(128, 8, 256, has_sink=False) is False
+
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
     monkeypatch.setenv("LOCAL_RANK", "2")
     assert kernel_warmups.rotate_units_for_local_rank([0, 1, 2, 3, 4, 5, 6, 7]) == [2, 6, 3, 7, 0, 4, 1, 5]
     assert ms_kernels._rotated_for_local_rank([0, 1, 2, 3]) == [2, 3, 0, 1]
+
+    model = tiny_family_model(TINY_MOE_FAMILIES["muse_spark"]).to(torch.bfloat16).train()
+    model.config._attn_implementation = "flash_attention_4"
+    for module in model.modules():
+        if hasattr(module, "config") and hasattr(module.config, "_attn_implementation"):
+            module.config._attn_implementation = "flash_attention_4"
+
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    cute_r0 = install_compile_counting_cute(monkeypatch)
+    warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert cute_r0.compiled and not any(not key.causal for key in cute_r0.compiled)
+
+    monkeypatch.setenv("LOCAL_RANK", "2")
+    cute_r2 = install_compile_counting_cute(monkeypatch)
+    warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert cute_r2.compiled == cute_r0.compiled
+    assert cute_r2.calls[0] != cute_r0.calls[0]
+
+    # Trainable sinks strip learnable_sink inside _with_sink_grad and still run pack_gqa=0/1.
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+    cute_sinks = install_compile_counting_cute(monkeypatch)
+    gpt_model = tiny_family_model(TINY_MOE_FAMILIES["gpt_oss"]).to(torch.bfloat16).train()
+    apply_sinks_policy(
+        gpt_model, gpt_model.config, policy=SinksPolicy.TRAINABLE, attn_implementation="flash_attention_4"
+    )
+    gpt_model.config._attn_implementation = "flash_attention_4"
+    warm_fa4_kernels(gpt_model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    dlse_packed = {key.packed_kv_heads for key in cute_sinks.compiled if key.backward and key.dlse}
+    assert 0 in dlse_packed and any(h > 0 for h in dlse_packed)
 
 
 def test_safetensors_header_byte_range_matches_direct_pread_layout(tmp_path):
@@ -389,8 +433,9 @@ def test_safetensors_header_byte_range_matches_direct_pread_layout(tmp_path):
     assert torch.equal(got, experts[2:5])
 
 
-def test_muse_spark_rms_norm_patch(monkeypatch):
-    """``MuseSparkRMSNorm`` patches idempotently with exact CPU fallback."""
+def test_muse_spark_rms_norm_patch_and_fa4_window_pruning(monkeypatch):
+    """``MuseSparkRMSNorm`` patches idempotently with exact CPU fallback, and ``warm_fa4_kernels`` prunes
+    unreachable ``window >= 128`` single-block compiles and windows ``>= max_seq_len``."""
     family.apply_muse_spark_patches()
     first_rms_fwd = MuseSparkRMSNorm.forward
     family.apply_muse_spark_patches()
@@ -410,6 +455,24 @@ def test_muse_spark_rms_norm_patch(monkeypatch):
         ref = family.UPSTREAM_RMS_NORM_FORWARD(norm, x)
         assert torch.equal(out_on, ref)
         assert torch.equal(out_off, ref)
+
+    # Muse Spark sliding_window=2048 >= 128: single-block (length=128) with window is unreachable and skipped;
+    # max_seq_len=2048 skips the sliding-window family completely.
+    model = tiny_family_model(TINY_MOE_FAMILIES["muse_spark"], overrides={"sliding_window": 256}).to(torch.bfloat16)
+    model.config._attn_implementation = "flash_attention_4"
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+
+    cute_all = install_compile_counting_cute(monkeypatch)
+    warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert any(key.window and not key.single_block for key in cute_all.compiled)
+    assert not any(key.window and key.single_block for key in cute_all.compiled)
+
+    cute_short = install_compile_counting_cute(monkeypatch)
+    with warmup_hints_scope(max_seq_len=256):
+        warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert cute_short.compiled
+    assert not any(key.window for key in cute_short.compiled)
 
 
 if __name__ == "__main__":

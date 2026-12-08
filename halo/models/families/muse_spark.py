@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 import torch.utils.checkpoint as torch_checkpoint
 from torch import nn
+from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations import flash_attention
 from transformers.modeling_outputs import MoeModelOutputWithPast
 from transformers.models.muse_spark import modeling_muse_spark
@@ -33,10 +34,24 @@ from halo.kernels.muse_spark import (
     rms_norm_sigmoid_gate,
     rms_norm_sigmoid_gate_lora_a,
 )
+from halo.kernels.selective_log_softmax import build_true_indices_sync_free
 from halo.log import warn_once
 from halo.models.attention.backend_setup import (
+    USES_UNPAD_STATS_ATTR,
+    WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO,
+    WHOLE_BACKBONE_UNPAD_MIN_TOKENS,
+    gather_unpad_rotary,
+    get_unpad_logits_to_keep,
+    has_only_unpad_safe_subtree_hooks,
+    has_pending_async_unpad_stats,
     is_memoized_all_ones_mask,
+    is_packed_unpad_tail_allowed,
+    is_unpad_subtree_hooks_verified,
     mark_unpacked_position_ids,
+    record_unpad_result,
+    resolve_direct_flash_call,
+    resolve_unpad_stats,
+    scatter_unpad_hidden,
 )
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import (
@@ -487,10 +502,10 @@ def _has_non_fsdp_hooks(module: nn.Module) -> bool:
     user, profiler or pre-forward/backward hook."""
     if module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks:
         return True
-    return any(
-        not getattr(hook, "__module__", "").startswith("torch.distributed.fsdp")
-        for hook in module._forward_hooks.values()
-    )
+    fwd_hooks = module._forward_hooks
+    if not fwd_hooks:
+        return False
+    return any(not getattr(hook, "__module__", "").startswith("torch.distributed.fsdp") for hook in fwd_hooks.values())
 
 
 def _is_plain_tensor(tensor: torch.Tensor) -> bool:
@@ -992,30 +1007,54 @@ def _attention_forward(
         and not kwargs.get("output_attentions", False)
         and attention_interface is flash_attention.flash_attention_forward
     ):
-        seq_length = input_shape[1]
-        is_causal = kwargs.get("is_causal")
-        is_causal = is_causal if is_causal is not None else self.is_causal
-        flash_kwargs = (
-            {k: v for k, v in kwargs.items() if k not in _FLASH_EXPLICIT_KEYS}
-            if (kwargs and not _FLASH_EXPLICIT_KEYS.isdisjoint(kwargs))
-            else kwargs
-        )
-        attn_output = flash_attention._flash_attention_forward(
-            query_states,
-            key_states,
-            value_states,
+        batch_size, seq_length = input_shape[0], input_shape[1]
+        direct = resolve_direct_flash_call(
+            self,
+            self.config._attn_implementation,
             attention_mask,
-            query_length=seq_length,
-            is_causal=is_causal,
-            dropout=self.attention_dropout if self.training else 0.0,
-            softmax_scale=self.scaling,
-            sliding_window=self.sliding_window,
-            use_top_left_mask=flash_attention._use_top_left_mask,
-            target_dtype=flash_attention.get_target_dtype(query_states, self),
-            attn_implementation=self.config._attn_implementation,
-            layer_idx=self.layer_idx,
-            **flash_kwargs,
+            batch_size,
+            seq_length,
+            query_states,
+            kwargs,
         )
+        if direct is not None:
+            flash_fn, call_kwargs, is_varlen = direct
+            if is_varlen:
+                total_tokens = batch_size * seq_length
+                attn_output = flash_fn(
+                    query_states.view(total_tokens, -1, self.head_dim),
+                    key_states.view(total_tokens, -1, self.head_dim),
+                    value_states.view(total_tokens, -1, self.head_dim),
+                    **call_kwargs,
+                )
+            else:
+                attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
+            if isinstance(attn_output, tuple):
+                attn_output = attn_output[0]
+        else:
+            is_causal = kwargs.get("is_causal")
+            is_causal = is_causal if is_causal is not None else self.is_causal
+            flash_kwargs = (
+                {k: v for k, v in kwargs.items() if k not in _FLASH_EXPLICIT_KEYS}
+                if (kwargs and not _FLASH_EXPLICIT_KEYS.isdisjoint(kwargs))
+                else kwargs
+            )
+            attn_output = flash_attention._flash_attention_forward(
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                query_length=seq_length,
+                is_causal=is_causal,
+                dropout=self.attention_dropout if self.training else 0.0,
+                softmax_scale=self.scaling,
+                sliding_window=self.sliding_window,
+                use_top_left_mask=flash_attention._use_top_left_mask,
+                target_dtype=flash_attention.get_target_dtype(query_states, self),
+                attn_implementation=self.config._attn_implementation,
+                layer_idx=self.layer_idx,
+                **flash_kwargs,
+            )
         attn_weights = None
     else:
         query_states = query_states.transpose(1, 2)
@@ -1124,11 +1163,11 @@ def _install_rng_free_ckpt(layer: nn.Module) -> None:
 
 
 def _resolve_synthesized_rotary(
-    model: nn.Module, inputs_embeds: torch.Tensor
+    model: nn.Module, inputs_embeds: torch.Tensor, *, seq_len: int | None = None
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
     """Return ``(position_ids, (cos, sin))`` for ``position_ids=None``, caching the high-water ``(max_seq_len,
     device, dtype)`` entry and slicing ``[:, :seq_len]`` for shorter variable-length batches."""
-    seq_len = inputs_embeds.shape[1]
+    seq_len = inputs_embeds.shape[1] if seq_len is None else seq_len
     device = inputs_embeds.device
     dtype = inputs_embeds.dtype
     rotary_emb = model.rotary_emb
@@ -1237,43 +1276,250 @@ def _build_model_forward(original):
         for key in ("return_dict", "output_hidden_states", "output_attentions", "output_router_logits"):
             kwargs.pop(key, None)
 
-        if inputs_embeds is None:
-            inputs_embeds = self.embed_tokens(input_ids)
-
-        position_ids_was_none = position_ids is None
-        if position_ids_was_none:
-            position_ids, position_embeddings = _resolve_synthesized_rotary(self, inputs_embeds)
-        else:
-            position_embeddings = None
-
-        hidden_states = inputs_embeds
         layers = self.layers[: self.config.num_hidden_layers]
+        n_layers = len(layers)
         grad_enabled = torch.is_grad_enabled()
+        position_ids_was_none = position_ids is None
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None
 
-        if isinstance(attention_mask, dict):
-            causal_mask_mapping = attention_mask
-        elif self.config._attn_implementation in _DIRECT_FLASH_IMPLS and (
-            attention_mask is None
-            or (
-                torch.is_tensor(attention_mask)
-                and attention_mask.ndim == 2
-                and attention_mask.shape == hidden_states.shape[:2]
-                and is_memoized_all_ones_mask(attention_mask)
+        unpad_indices: torch.Tensor | None = None
+        unpad_mask_bool: torch.Tensor | None = None
+        unpad_keep_tail = 0
+        unpad_kept_active = 0
+        layer_kwargs = kwargs
+        layer_position_ids = position_ids
+        hooks_preverified = is_unpad_subtree_hooks_verified(self)
+
+        pre_embed_done = False
+        if (
+            inputs_embeds is None
+            and input_ids is not None
+            and input_ids.is_cuda
+            and input_ids.ndim == 2
+            and not isinstance(attention_mask, dict)
+            and self.config._attn_implementation in _DIRECT_FLASH_IMPLS
+            and getattr(self.config, "attn_logit_softcapping", None) is None
+            and self.training
+            and grad_enabled
+            and not torch.compiler.is_compiling()
+            and input_ids.numel() >= WHOLE_BACKBONE_UNPAD_MIN_TOKENS
+            and torch.is_tensor(attention_mask)
+            and attention_mask.is_cuda
+            and attention_mask.ndim == 2
+            and not attention_mask.is_floating_point()
+            and attention_mask.shape == input_ids.shape
+            and (has_pending_async_unpad_stats(attention_mask) or not is_memoized_all_ones_mask(attention_mask))
+            and "cu_seq_lens_q" not in kwargs
+            and "cu_seq_lens_k" not in kwargs
+            and not torch.cuda.is_current_stream_capturing()
+            and n_layers > 0
+            and isinstance(self.embed_tokens, nn.Embedding)
+            and getattr(self.embed_tokens, "weight", None) is not None
+            and self.embed_tokens.weight.is_cuda
+            and (hooks_preverified or not _has_non_fsdp_hooks(self.embed_tokens))
+            and isinstance(self.norm, (_UPSTREAM_RMS_NORM_CLS, modeling_muse_spark.MuseSparkRMSNorm, nn.Identity))
+            and (hooks_preverified or not _has_non_fsdp_hooks(self.norm))
+            and all(
+                type(layer.self_attn) is modeling_muse_spark.MuseSparkTextAttention
+                and (hooks_preverified or has_only_unpad_safe_subtree_hooks(layer))
+                and getattr(layer.mlp, "_forced_topk_indices", None) is None
+                and not getattr(layer.mlp, "_capture_routing", False)
+                for layer in layers
+            )
+            and (
+                position_ids_was_none
+                or (position_ids.ndim == 2 and not flash_utils._is_packed_sequence(position_ids, input_ids.shape[0]))
             )
         ):
-            causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
-        else:
-            mask_kwargs = {
-                "config": self.config,
-                "inputs_embeds": inputs_embeds,
-                "attention_mask": attention_mask,
-                "cache": cache,
-                "position_ids": position_ids,
-            }
-            causal_mask_mapping = {
-                "full_attention": modeling_muse_spark.create_causal_mask(**mask_kwargs),
-                "sliding_attention": modeling_muse_spark.create_sliding_window_causal_mask(**mask_kwargs),
-            }
+            orig_bsz, orig_seq = input_ids.shape[0], input_ids.shape[1]
+            keep_tail = get_unpad_logits_to_keep()
+            mask_bool, seqlens, n_real, max_seqlen, min_seqlen, safe_pad, n_kept_active = resolve_unpad_stats(
+                attention_mask, keep_tail
+            )
+            total_tokens = orig_bsz * orig_seq
+            if n_real == total_tokens:
+                inputs_embeds = self.embed_tokens(input_ids)
+                if position_ids_was_none:
+                    position_ids, position_embeddings = _resolve_synthesized_rotary(self, inputs_embeds)
+                    layer_position_ids = position_ids
+                hidden_states = inputs_embeds
+                causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
+                pre_embed_done = True
+            elif safe_pad and min_seqlen > 0 and 0 < n_real <= int(WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO * total_tokens):
+                unpad_indices = build_true_indices_sync_free(mask_bool, n_real)
+                unpad_mask_bool = mask_bool
+                unpad_keep_tail = keep_tail
+                unpad_kept_active = n_kept_active
+                cu_seqlens = F.pad(torch.cumsum(seqlens, dim=0, dtype=torch.int32), (1, 0))
+                packed_ids = input_ids.reshape(total_tokens).index_select(0, unpad_indices).unsqueeze(0)
+                hidden_states = self.embed_tokens(packed_ids)
+                if position_ids_was_none:
+                    _, synth_rotary = _resolve_synthesized_rotary(self, hidden_states, seq_len=orig_seq)
+                    position_embeddings = gather_unpad_rotary(synth_rotary, unpad_indices, orig_bsz, orig_seq)
+                elif getattr(self.rotary_emb, "rope_type", "default") != "dynamic":
+                    unpad_pos_ids = (
+                        position_ids[0].index_select(0, unpad_indices.remainder(orig_seq))
+                        if position_ids.shape[0] == 1
+                        else position_ids.reshape(total_tokens).index_select(0, unpad_indices)
+                    ).unsqueeze(0)
+                    position_embeddings = self.rotary_emb(hidden_states, unpad_pos_ids)
+                else:
+                    position_embeddings = gather_unpad_rotary(
+                        self.rotary_emb(hidden_states, position_ids), unpad_indices, orig_bsz, orig_seq
+                    )
+                layer_position_ids = None
+                layer_kwargs = {
+                    **kwargs,
+                    "cu_seq_lens_q": cu_seqlens,
+                    "cu_seq_lens_k": cu_seqlens,
+                    "max_length_q": max_seqlen,
+                    "max_length_k": max_seqlen,
+                }
+                causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
+                pre_embed_done = True
+            else:
+                inputs_embeds = self.embed_tokens(input_ids)
+                if position_ids_was_none:
+                    position_ids, position_embeddings = _resolve_synthesized_rotary(self, inputs_embeds)
+                    layer_position_ids = position_ids
+                hidden_states = inputs_embeds
+                mask_kwargs = {
+                    "config": self.config,
+                    "inputs_embeds": inputs_embeds,
+                    "attention_mask": attention_mask,
+                    "cache": cache,
+                    "position_ids": position_ids,
+                }
+                causal_mask_mapping = {
+                    "full_attention": modeling_muse_spark.create_causal_mask(**mask_kwargs),
+                    "sliding_attention": modeling_muse_spark.create_sliding_window_causal_mask(**mask_kwargs),
+                }
+                pre_embed_done = True
+
+        if not pre_embed_done:
+            if inputs_embeds is None:
+                inputs_embeds = self.embed_tokens(input_ids)
+            if position_ids_was_none:
+                position_ids, position_embeddings = _resolve_synthesized_rotary(self, inputs_embeds)
+                layer_position_ids = position_ids
+            hidden_states = inputs_embeds
+            orig_bsz, orig_seq = hidden_states.shape[0], hidden_states.shape[1]
+            unpad_candidate = (
+                self.config._attn_implementation in _DIRECT_FLASH_IMPLS
+                and getattr(self.config, "attn_logit_softcapping", None) is None
+                and self.training
+                and grad_enabled
+                and not torch.compiler.is_compiling()
+                and hidden_states.is_cuda
+                and hidden_states.ndim == 3
+                and orig_bsz * orig_seq >= WHOLE_BACKBONE_UNPAD_MIN_TOKENS
+                and torch.is_tensor(attention_mask)
+                and attention_mask.is_cuda
+                and attention_mask.ndim == 2
+                and not attention_mask.is_floating_point()
+                and attention_mask.shape == (orig_bsz, orig_seq)
+                and "cu_seq_lens_q" not in kwargs
+                and "cu_seq_lens_k" not in kwargs
+                and not torch.cuda.is_current_stream_capturing()
+                and n_layers > 0
+                and isinstance(self.norm, (_UPSTREAM_RMS_NORM_CLS, modeling_muse_spark.MuseSparkRMSNorm, nn.Identity))
+                and (hooks_preverified or not _has_non_fsdp_hooks(self.norm))
+                and all(
+                    type(layer.self_attn) is modeling_muse_spark.MuseSparkTextAttention
+                    and (hooks_preverified or has_only_unpad_safe_subtree_hooks(layer))
+                    and getattr(layer.mlp, "_forced_topk_indices", None) is None
+                    and not getattr(layer.mlp, "_capture_routing", False)
+                    for layer in layers
+                )
+                and (
+                    position_ids_was_none
+                    or (position_ids.ndim == 2 and not flash_utils._is_packed_sequence(position_ids, orig_bsz))
+                )
+            )
+            if isinstance(attention_mask, dict):
+                causal_mask_mapping = attention_mask
+            elif self.config._attn_implementation in _DIRECT_FLASH_IMPLS and (
+                attention_mask is None
+                or (
+                    not (unpad_candidate and has_pending_async_unpad_stats(attention_mask))
+                    and torch.is_tensor(attention_mask)
+                    and attention_mask.ndim == 2
+                    and attention_mask.shape == hidden_states.shape[:2]
+                    and is_memoized_all_ones_mask(attention_mask)
+                )
+            ):
+                causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
+            elif unpad_candidate:
+                keep_tail = get_unpad_logits_to_keep()
+                mask_bool, seqlens, n_real, max_seqlen, min_seqlen, safe_pad, n_kept_active = resolve_unpad_stats(
+                    attention_mask, keep_tail
+                )
+                total_tokens = orig_bsz * orig_seq
+                if n_real == total_tokens:
+                    causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
+                elif (
+                    safe_pad
+                    and min_seqlen > 0
+                    and 0 < n_real <= int(WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO * total_tokens)
+                ):
+                    unpad_indices = build_true_indices_sync_free(mask_bool, n_real)
+                    unpad_mask_bool = mask_bool
+                    unpad_keep_tail = keep_tail
+                    unpad_kept_active = n_kept_active
+                    cu_seqlens = F.pad(torch.cumsum(seqlens, dim=0, dtype=torch.int32), (1, 0))
+                    hidden_states = (
+                        hidden_states.reshape(total_tokens, hidden_states.shape[-1])
+                        .index_select(0, unpad_indices)
+                        .unsqueeze(0)
+                    )
+                    if position_embeddings is not None:
+                        position_embeddings = gather_unpad_rotary(
+                            position_embeddings, unpad_indices, orig_bsz, orig_seq
+                        )
+                    elif getattr(self.rotary_emb, "rope_type", "default") != "dynamic":
+                        unpad_pos_ids = (
+                            position_ids[0].index_select(0, unpad_indices.remainder(orig_seq))
+                            if position_ids.shape[0] == 1
+                            else position_ids.reshape(total_tokens).index_select(0, unpad_indices)
+                        ).unsqueeze(0)
+                        position_embeddings = self.rotary_emb(hidden_states, unpad_pos_ids)
+                    else:
+                        position_embeddings = gather_unpad_rotary(
+                            self.rotary_emb(hidden_states, position_ids), unpad_indices, orig_bsz, orig_seq
+                        )
+                    layer_position_ids = None
+                    layer_kwargs = {
+                        **kwargs,
+                        "cu_seq_lens_q": cu_seqlens,
+                        "cu_seq_lens_k": cu_seqlens,
+                        "max_length_q": max_seqlen,
+                        "max_length_k": max_seqlen,
+                    }
+                    causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
+                else:
+                    mask_kwargs = {
+                        "config": self.config,
+                        "inputs_embeds": inputs_embeds,
+                        "attention_mask": attention_mask,
+                        "cache": cache,
+                        "position_ids": position_ids,
+                    }
+                    causal_mask_mapping = {
+                        "full_attention": modeling_muse_spark.create_causal_mask(**mask_kwargs),
+                        "sliding_attention": modeling_muse_spark.create_sliding_window_causal_mask(**mask_kwargs),
+                    }
+            else:
+                mask_kwargs = {
+                    "config": self.config,
+                    "inputs_embeds": inputs_embeds,
+                    "attention_mask": attention_mask,
+                    "cache": cache,
+                    "position_ids": position_ids,
+                }
+                causal_mask_mapping = {
+                    "full_attention": modeling_muse_spark.create_causal_mask(**mask_kwargs),
+                    "sliding_attention": modeling_muse_spark.create_sliding_window_causal_mask(**mask_kwargs),
+                }
 
         if position_embeddings is None:
             position_embeddings = self.rotary_emb(hidden_states, position_ids)
@@ -1285,15 +1531,37 @@ def _build_model_forward(original):
                 hidden_states,
                 attention_mask=causal_mask_mapping[self.config.layer_types[i]],
                 position_embeddings=position_embeddings if self.config.layer_rope_theta[i] else None,
-                position_ids=position_ids,
+                position_ids=layer_position_ids,
                 cache=cache,
-                **kwargs,
+                **layer_kwargs,
             )
 
         hidden_states = self.norm(hidden_states)
+        if unpad_indices is not None:
+            eff_keep = min(orig_seq, unpad_keep_tail) if unpad_keep_tail > 0 else 0
+            if (
+                is_packed_unpad_tail_allowed()
+                and unpad_mask_bool is not None
+                and eff_keep > 0
+                and hidden_states.is_cuda
+                and 0 < unpad_kept_active <= int(WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO * orig_bsz * eff_keep)
+            ):
+                record_unpad_result(
+                    hidden_states,
+                    unpad_mask_bool,
+                    unpad_keep_tail,
+                    unpad_kept_active,
+                    packed_indices=unpad_indices,
+                    orig_shape=(orig_bsz, orig_seq),
+                )
+            else:
+                hidden_states = scatter_unpad_hidden(hidden_states, unpad_indices, orig_bsz, orig_seq)
+                if unpad_mask_bool is not None:
+                    record_unpad_result(hidden_states, unpad_mask_bool, unpad_keep_tail, unpad_kept_active)
         return MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
 
     setattr(forward, _MODEL_FORWARD_ATTR, True)
+    setattr(forward, USES_UNPAD_STATS_ATTR, True)
     return forward
 
 
@@ -1548,6 +1816,7 @@ def _collect_muse_spark_warmup_units(model: nn.Module) -> list[Callable[[], None
                 lora_rank=hints.lora_rank or 32,
                 max_seq_len=hints.max_seq_len,
                 max_batch_size=hints.max_batch_size,
+                min_batch_size=hints.min_batch_size,
                 per_row_position_ids=hints.per_row_position_ids,
             )
         )

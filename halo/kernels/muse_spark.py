@@ -4,8 +4,10 @@ atomic-free (deterministic) with dynamic row/sequence counts unspecialized so va
 
 from __future__ import annotations
 
+import inspect
 import os
 from collections.abc import Callable
+from types import SimpleNamespace
 
 import torch
 import triton
@@ -4146,6 +4148,180 @@ def warm_post_expert_unpermute(
     _warmed_post_expert_unpermute.add(key)
 
 
+def _resolve_rope_warmup_batches(
+    max_batch_size: int | None,
+    min_batch_size: int | None,
+    per_row_position_ids: bool | None,
+) -> tuple[int, ...]:
+    if max_batch_size == 1 or per_row_position_ids is True:
+        return (1,)
+    if min_batch_size is not None and min_batch_size > 1 and per_row_position_ids is not True:
+        return (2,)
+    return (1, 2)
+
+
+def build_centered_norm_warmup_units(
+    device: torch.device,
+    dtype: torch.dtype,
+    weight_dtype: torch.dtype,
+    centered_layouts: set[tuple[int, float]] | frozenset[tuple[int, float]],
+    *,
+    warm_trainable: bool = True,
+    warm_frozen: bool = True,
+    warm_no_grad: bool = True,
+) -> list[Callable[[], None]]:
+    """Build atomic 1-kernel forward/backward warm-up units for ``centered_rms_norm``."""
+    units: list[Callable[[], None]] = []
+    raw_centered_bwd = inspect.unwrap(_CenteredRMSNorm.backward)
+    for hidden, eps in sorted(centered_layouts):
+        if warm_trainable or warm_frozen:
+
+            def _warm_centered_fwd(h=hidden, e=eps):
+                x = torch.zeros(1, h, device=device, dtype=dtype)
+                w = torch.zeros(h, device=device, dtype=weight_dtype)
+                with torch.no_grad():
+                    _centered_rms_norm_fwd_impl(x, w, e, write_rstd=True)
+
+            _warm_centered_fwd._halo_warmup_weight = 5
+            units.append(_warm_centered_fwd)
+        if warm_trainable:
+
+            def _warm_centered_bwd_train(h=hidden, _bwd=raw_centered_bwd):
+                x = torch.zeros(1, h, device=device, dtype=dtype)
+                w = torch.zeros(h, device=device, dtype=weight_dtype)
+                rstd = torch.ones(1, device=device, dtype=torch.float32)
+                g = torch.ones(1, h, device=device, dtype=dtype)
+                ctx = SimpleNamespace(
+                    saved_tensors=(x, w, rstd), weight_shape=(h,), needs_input_grad=(True, True, False)
+                )
+                with torch.no_grad():
+                    _bwd(ctx, g)
+
+            _warm_centered_bwd_train._halo_warmup_weight = 7
+            units.append(_warm_centered_bwd_train)
+        if warm_frozen:
+
+            def _warm_centered_bwd_frozen(h=hidden, _bwd=raw_centered_bwd):
+                x = torch.zeros(1, h, device=device, dtype=dtype)
+                w = torch.zeros(h, device=device, dtype=weight_dtype)
+                rstd = torch.ones(1, device=device, dtype=torch.float32)
+                g = torch.ones(1, h, device=device, dtype=dtype)
+                ctx = SimpleNamespace(
+                    saved_tensors=(x, w, rstd), weight_shape=(h,), needs_input_grad=(True, False, False)
+                )
+                with torch.no_grad():
+                    _bwd(ctx, g)
+
+            _warm_centered_bwd_frozen._halo_warmup_weight = 6
+            units.append(_warm_centered_bwd_frozen)
+        if warm_no_grad:
+
+            def _warm_centered_ng(h=hidden, e=eps):
+                x = torch.zeros(1, h, device=device, dtype=dtype)
+                w = torch.zeros(h, device=device, dtype=weight_dtype)
+                with torch.no_grad():
+                    centered_rms_norm(x, w, e)
+
+            _warm_centered_ng._halo_warmup_weight = 4
+            units.append(_warm_centered_ng)
+    return units
+
+
+def build_qk_rope_warmup_units(
+    device: torch.device,
+    dtype: torch.dtype,
+    attn_head_layouts: set[tuple[int, int, int, float]] | frozenset[tuple[int, int, int, float]],
+    *,
+    warm_no_grad: bool = True,
+    max_batch_size: int | None = None,
+    min_batch_size: int | None = None,
+    per_row_position_ids: bool | None = None,
+) -> list[Callable[[], None]]:
+    """Build atomic 1-kernel forward/backward warm-up units for ``qk_rms_norm_rope_bthd`` (RoPE and NoPE)."""
+    units: list[Callable[[], None]] = []
+    raw_qk_bwd = inspect.unwrap(_QKRMSNormRopeBTHD.backward)
+    rope_batches = _resolve_rope_warmup_batches(max_batch_size, min_batch_size, per_row_position_ids)
+    for n_q_heads, n_k_heads, head_dim, eps in sorted(attn_head_layouts):
+        for batch in rope_batches:
+
+            def _warm_qk_rope_fwd(b=batch, nq=n_q_heads, nk=n_k_heads, hd=head_dim, e=eps):
+                cos = torch.ones(1, 1, hd, device=device, dtype=dtype)
+                sin = torch.zeros(1, 1, hd, device=device, dtype=dtype)
+                q = torch.zeros(b, 1, nq, hd, device=device, dtype=dtype)
+                k = torch.zeros(b, 1, nk, hd, device=device, dtype=dtype)
+                with torch.no_grad():
+                    _qk_rms_norm_rope_bthd_fwd_impl(q, k, cos, sin, e, 1.0, write_rstd=True)
+
+            def _warm_qk_rope_bwd(b=batch, nq=n_q_heads, nk=n_k_heads, hd=head_dim, _bwd=raw_qk_bwd):
+                cos = torch.ones(1, 1, hd, device=device, dtype=dtype)
+                sin = torch.zeros(1, 1, hd, device=device, dtype=dtype)
+                q = torch.zeros(b, 1, nq, hd, device=device, dtype=dtype)
+                k = torch.zeros(b, 1, nk, hd, device=device, dtype=dtype)
+                rstd = torch.ones(b * (nq + nk), device=device, dtype=torch.float32)
+                ctx = SimpleNamespace(
+                    saved_tensors=(q, k, rstd, cos, sin),
+                    needs_input_grad=(True, True, False, False, False, False, False),
+                    apply_rope=True,
+                    use_nope_fast=False,
+                    use_out=True,
+                    q_scale=1.0,
+                )
+                with torch.no_grad():
+                    _bwd(ctx, q, k)
+
+            _warm_qk_rope_fwd._halo_warmup_weight = 8
+            _warm_qk_rope_bwd._halo_warmup_weight = 10
+            units.extend((_warm_qk_rope_fwd, _warm_qk_rope_bwd))
+            if warm_no_grad:
+
+                def _warm_qk_rope_b_ng(b=batch, nq=n_q_heads, nk=n_k_heads, hd=head_dim, e=eps):
+                    cos = torch.ones(1, 1, hd, device=device, dtype=dtype)
+                    sin = torch.zeros(1, 1, hd, device=device, dtype=dtype)
+                    q = torch.zeros(b, 1, nq, hd, device=device, dtype=dtype)
+                    k = torch.zeros(b, 1, nk, hd, device=device, dtype=dtype)
+                    with torch.no_grad():
+                        qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
+
+                _warm_qk_rope_b_ng._halo_warmup_weight = 6
+                units.append(_warm_qk_rope_b_ng)
+
+        def _warm_qk_nope_fwd(nq=n_q_heads, nk=n_k_heads, hd=head_dim, e=eps):
+            q = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype)
+            k = torch.zeros(1, 1, nk, hd, device=device, dtype=dtype)
+            with torch.no_grad():
+                _qk_rms_norm_rope_bthd_fwd_impl(q, k, None, None, e, 1.0, write_rstd=True)
+
+        def _warm_qk_nope_bwd(nq=n_q_heads, nk=n_k_heads, hd=head_dim, _bwd=raw_qk_bwd):
+            q = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype)
+            k = torch.zeros(1, 1, nk, hd, device=device, dtype=dtype)
+            rstd = torch.ones(nq + nk, device=device, dtype=torch.float32)
+            ctx = SimpleNamespace(
+                saved_tensors=(q, k, rstd),
+                needs_input_grad=(True, True, False, False, False, False, False),
+                apply_rope=False,
+                use_nope_fast=(hd <= 256),
+                use_out=True,
+                q_scale=1.0,
+            )
+            with torch.no_grad():
+                _bwd(ctx, q, k)
+
+        _warm_qk_nope_fwd._halo_warmup_weight = 7
+        _warm_qk_nope_bwd._halo_warmup_weight = 9
+        units.extend((_warm_qk_nope_fwd, _warm_qk_nope_bwd))
+        if warm_no_grad:
+
+            def _warm_qk_nope_ng(nq=n_q_heads, nk=n_k_heads, hd=head_dim, e=eps):
+                q = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype)
+                k = torch.zeros(1, 1, nk, hd, device=device, dtype=dtype)
+                with torch.no_grad():
+                    qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
+
+            _warm_qk_nope_ng._halo_warmup_weight = 5
+            units.append(_warm_qk_nope_ng)
+    return units
+
+
 def build_muse_spark_warmup_units(
     device: torch.device,
     dtype: torch.dtype,
@@ -4169,39 +4345,25 @@ def build_muse_spark_warmup_units(
     lora_rank: int = 32,
     max_seq_len: int | None = None,
     max_batch_size: int | None = None,
+    min_batch_size: int | None = None,
     per_row_position_ids: bool | None = None,
 ) -> list[Callable[[], None]]:
-    """Build atomic Muse Spark Triton warm-up units so callers can pool and rank-rotate them across modules."""
+    """Build atomic 1-kernel Muse Spark Triton warm-up units so callers can pool and rank-rotate them across modules."""
     units: list[Callable[[], None]] = []
+    raw_attn_pre_ffn_bwd = inspect.unwrap(_RMSNormResidualGateCenteredNorm.backward)
+    raw_o_gate_bwd = inspect.unwrap(_RMSNormSigmoidGate.backward)
 
-    for hidden, eps in sorted(centered_layouts):
-        if warm_trainable:
-
-            def _warm_centered_train(h=hidden, e=eps):
-                x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-                w = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
-                out = centered_rms_norm(x, w, e)
-                torch.autograd.grad(out, (x, w), torch.ones_like(out))
-
-            units.append(_warm_centered_train)
-        if warm_frozen:
-
-            def _warm_centered_frozen(h=hidden, e=eps):
-                x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-                w = torch.zeros(h, device=device, dtype=weight_dtype)
-                out = centered_rms_norm(x, w, e)
-                torch.autograd.grad(out, (x,), torch.ones_like(out))
-
-            units.append(_warm_centered_frozen)
-        if warm_no_grad:
-
-            def _warm_centered_ng(h=hidden, e=eps):
-                x = torch.zeros(1, h, device=device, dtype=dtype)
-                w = torch.zeros(h, device=device, dtype=weight_dtype)
-                with torch.no_grad():
-                    centered_rms_norm(x, w, e)
-
-            units.append(_warm_centered_ng)
+    units.extend(
+        build_centered_norm_warmup_units(
+            device,
+            dtype,
+            weight_dtype,
+            centered_layouts,
+            warm_trainable=warm_trainable,
+            warm_frozen=warm_frozen,
+            warm_no_grad=warm_no_grad,
+        )
+    )
 
     for hidden, eps in sorted(input_scaled_layouts):
         if warm_trainable:
@@ -4212,6 +4374,7 @@ def build_muse_spark_warmup_units(
                 out = input_scaled_rms_norm(x, w, e)
                 torch.autograd.grad(out, (x, w), torch.ones_like(out))
 
+            _warm_in_scaled_train._halo_warmup_weight = 6
             units.append(_warm_in_scaled_train)
         if warm_frozen:
 
@@ -4221,6 +4384,7 @@ def build_muse_spark_warmup_units(
                 out = input_scaled_rms_norm(x, w, e)
                 torch.autograd.grad(out, (x,), torch.ones_like(out))
 
+            _warm_in_scaled_frozen._halo_warmup_weight = 5
             units.append(_warm_in_scaled_frozen)
 
     for hidden, temperature, eps in sorted(residual_layouts):
@@ -4233,6 +4397,7 @@ def build_muse_spark_warmup_units(
                 out = residual_gate_mix(res, hid, gate, temp, e)
                 torch.autograd.grad(out, (res, hid, gate), torch.ones_like(out))
 
+            _warm_residual_train._halo_warmup_weight = 5
             units.append(_warm_residual_train)
         if warm_frozen:
 
@@ -4250,6 +4415,8 @@ def build_muse_spark_warmup_units(
                 out = residual_gate_mix(res, hid, gate, temp, e)
                 torch.autograd.grad(out, (hid,), torch.ones_like(out))
 
+            _warm_residual_frozen_g._halo_warmup_weight = 5
+            _warm_residual_frozen_res._halo_warmup_weight = 5
             units.extend((_warm_residual_frozen_g, _warm_residual_frozen_res))
 
     for hidden, temperature, gate_eps, norm_eps in sorted(fused_attn_res_layouts):
@@ -4262,6 +4429,7 @@ def build_muse_spark_warmup_units(
                 out = rms_norm_residual_gate(res, x, gate, temp, ge, ne)
                 torch.autograd.grad(out, (res, x, gate), torch.ones_like(out))
 
+            _warm_attn_res_train._halo_warmup_weight = 7
             units.append(_warm_attn_res_train)
         if warm_frozen:
 
@@ -4279,48 +4447,73 @@ def build_muse_spark_warmup_units(
                 out = rms_norm_residual_gate(res, x, gate, temp, ge, ne)
                 torch.autograd.grad(out, (x,), torch.ones_like(out))
 
+            _warm_attn_res_fg._halo_warmup_weight = 7
+            _warm_attn_res_fres._halo_warmup_weight = 7
             units.extend((_warm_attn_res_fg, _warm_attn_res_fres))
 
     for hidden, temperature, gate_eps, norm1_eps, norm2_eps in sorted(fused_attn_res_pre_ffn_layouts):
         if hidden > MAX_SINGLE_PASS_NORM:
             continue
-        if warm_trainable:
+        if warm_trainable or warm_frozen:
 
-            def _warm_attn_res_pre_ffn_train(h=hidden, temp=temperature, ge=gate_eps, n1=norm1_eps, n2=norm2_eps):
-                res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-                x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-                gate = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
-                pw = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
-                r_out, n_out = rms_norm_residual_gate_centered_norm(res, x, gate, pw, temp, ge, n1, n2)
-                torch.autograd.grad(
-                    (r_out, n_out), (res, x, gate, pw), (torch.ones_like(r_out), torch.ones_like(n_out))
-                )
-
-            units.append(_warm_attn_res_pre_ffn_train)
-        if warm_frozen:
-
-            def _warm_attn_res_pre_ffn_fg(h=hidden, temp=temperature, ge=gate_eps, n1=norm1_eps, n2=norm2_eps):
-                res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-                x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
+            def _warm_attn_res_pre_ffn_fwd(h=hidden, temp=temperature, ge=gate_eps, n1=norm1_eps, n2=norm2_eps):
+                res = torch.zeros(1, h, device=device, dtype=dtype)
+                x = torch.zeros(1, h, device=device, dtype=dtype)
                 gate = torch.zeros(h, device=device, dtype=weight_dtype)
                 pw = torch.zeros(h, device=device, dtype=weight_dtype)
-                r_fg, n_fg = rms_norm_residual_gate_centered_norm(res, x, gate, pw, temp, ge, n1, n2)
-                torch.autograd.grad((r_fg, n_fg), (res, x), (torch.ones_like(r_fg), torch.ones_like(n_fg)))
+                with torch.no_grad():
+                    _rms_norm_residual_gate_centered_norm_fwd_impl(res, x, gate, pw, temp, ge, n1, n2, write_rstd=True)
 
-            _warm_attn_res_pre_ffn_fg._halo_warmup_weight = 9
-            units.append(_warm_attn_res_pre_ffn_fg)
-            if warm_frozen_res:
+            _warm_attn_res_pre_ffn_fwd._halo_warmup_weight = 8
+            units.append(_warm_attn_res_pre_ffn_fwd)
+        if warm_trainable or warm_frozen:
 
-                def _warm_attn_res_pre_ffn_fres(h=hidden, temp=temperature, ge=gate_eps, n1=norm1_eps, n2=norm2_eps):
-                    res = torch.zeros(1, h, device=device, dtype=dtype)
-                    x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-                    gate = torch.zeros(h, device=device, dtype=weight_dtype)
-                    pw = torch.zeros(h, device=device, dtype=weight_dtype)
-                    r_f, n_f = rms_norm_residual_gate_centered_norm(res, x, gate, pw, temp, ge, n1, n2)
-                    torch.autograd.grad((r_f, n_f), (x,), (torch.ones_like(r_f), torch.ones_like(n_f)))
+            def _warm_attn_res_pre_ffn_bwd_rx(h=hidden, temp=temperature, ge=gate_eps, _bwd=raw_attn_pre_ffn_bwd):
+                res_out = torch.zeros(1, h, device=device, dtype=dtype)
+                x = torch.zeros(1, h, device=device, dtype=dtype)
+                rstd1 = torch.ones(1, device=device, dtype=torch.float32)
+                rstd2 = torch.ones(1, device=device, dtype=torch.float32)
+                gate = torch.zeros(h, device=device, dtype=weight_dtype)
+                pw = torch.zeros(h, device=device, dtype=weight_dtype)
+                g = torch.ones(1, h, device=device, dtype=dtype)
+                ctx = SimpleNamespace(
+                    saved_tensors=(res_out, x, rstd1, rstd2, gate, pw),
+                    needs_input_grad=(True, True, False, False, False, False, False, False),
+                    gate_shape=(h,),
+                    pre_weight_shape=(h,),
+                    temperature=temp,
+                    gate_eps=ge,
+                    res_dtype=dtype,
+                )
+                with torch.no_grad():
+                    _bwd(ctx, g, g)
 
-                _warm_attn_res_pre_ffn_fres._halo_warmup_weight = 9
-                units.append(_warm_attn_res_pre_ffn_fres)
+            _warm_attn_res_pre_ffn_bwd_rx._halo_warmup_weight = 9
+            units.append(_warm_attn_res_pre_ffn_bwd_rx)
+        if warm_frozen and warm_frozen_res:
+
+            def _warm_attn_res_pre_ffn_bwd_x(h=hidden, temp=temperature, ge=gate_eps, _bwd=raw_attn_pre_ffn_bwd):
+                res_out = torch.zeros(1, h, device=device, dtype=dtype)
+                x = torch.zeros(1, h, device=device, dtype=dtype)
+                rstd1 = torch.ones(1, device=device, dtype=torch.float32)
+                rstd2 = torch.ones(1, device=device, dtype=torch.float32)
+                gate = torch.zeros(h, device=device, dtype=weight_dtype)
+                pw = torch.zeros(h, device=device, dtype=weight_dtype)
+                g = torch.ones(1, h, device=device, dtype=dtype)
+                ctx = SimpleNamespace(
+                    saved_tensors=(res_out, x, rstd1, rstd2, gate, pw),
+                    needs_input_grad=(False, True, False, False, False, False, False, False),
+                    gate_shape=(h,),
+                    pre_weight_shape=(h,),
+                    temperature=temp,
+                    gate_eps=ge,
+                    res_dtype=dtype,
+                )
+                with torch.no_grad():
+                    _bwd(ctx, g, g)
+
+            _warm_attn_res_pre_ffn_bwd_x._halo_warmup_weight = 9
+            units.append(_warm_attn_res_pre_ffn_bwd_x)
         if warm_no_grad:
 
             def _warm_attn_res_pre_ffn_ng(h=hidden, temp=temperature, ge=gate_eps, n1=norm1_eps, n2=norm2_eps):
@@ -4331,44 +4524,63 @@ def build_muse_spark_warmup_units(
                 with torch.no_grad():
                     rms_norm_residual_gate_centered_norm(res, x, gate, pw, temp, ge, n1, n2)
 
+            _warm_attn_res_pre_ffn_ng._halo_warmup_weight = 6
             units.append(_warm_attn_res_pre_ffn_ng)
 
     for hidden, temperature, gate_eps, norm_eps in sorted(fused_ffn_res_layouts):
-        if warm_trainable:
+        if warm_trainable or warm_frozen:
 
-            def _warm_ffn_res_train(h=hidden, temp=temperature, ge=gate_eps, ne=norm_eps):
-                res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-                x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-                w = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
-                gate = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
-                out = input_scaled_rms_norm_residual_gate(res, x, w, gate, temp, ge, ne)
-                torch.autograd.grad(out, (res, x, w, gate), torch.ones_like(out))
-
-            units.append(_warm_ffn_res_train)
-        if warm_frozen:
-
-            def _warm_ffn_res_fg(h=hidden, temp=temperature, ge=gate_eps, ne=norm_eps):
-                res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-                x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
+            def _warm_ffn_res_fwd(h=hidden, temp=temperature, ge=gate_eps, ne=norm_eps):
+                res = torch.zeros(1, h, device=device, dtype=dtype)
+                x = torch.zeros(1, h, device=device, dtype=dtype)
                 w = torch.zeros(h, device=device, dtype=weight_dtype)
                 gate = torch.zeros(h, device=device, dtype=weight_dtype)
-                out = input_scaled_rms_norm_residual_gate(res, x, w, gate, temp, ge, ne)
-                torch.autograd.grad(out, (res, x), torch.ones_like(out))
+                with torch.no_grad():
+                    _input_scaled_rms_norm_residual_gate_fwd_impl(res, x, w, gate, temp, ge, ne, write_rstd=True)
 
-            _warm_ffn_res_fg._halo_warmup_weight = 8
-            units.append(_warm_ffn_res_fg)
-            if warm_frozen_res:
+            def _warm_ffn_res_bwd_rx(h=hidden, temp=temperature, ge=gate_eps):
+                x = torch.zeros(1, h, device=device, dtype=dtype)
+                w = torch.zeros(h, device=device, dtype=weight_dtype)
+                rstd = torch.ones(1, device=device, dtype=torch.float32)
+                gate = torch.zeros(h, device=device, dtype=weight_dtype)
+                g = torch.ones(1, h, device=device, dtype=dtype)
+                ctx = SimpleNamespace(
+                    saved_tensors=(x, w, rstd, gate),
+                    needs_input_grad=(True, True, False, False),
+                    weight_shape=(h,),
+                    gate_shape=(h,),
+                    temperature=temp,
+                    gate_eps=ge,
+                    res_dtype=dtype,
+                )
+                with torch.no_grad():
+                    _input_scaled_rms_norm_residual_gate_bwd_impl(ctx, g)
 
-                def _warm_ffn_res_fres(h=hidden, temp=temperature, ge=gate_eps, ne=norm_eps):
-                    res = torch.zeros(1, h, device=device, dtype=dtype)
-                    x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-                    w = torch.zeros(h, device=device, dtype=weight_dtype)
-                    gate = torch.zeros(h, device=device, dtype=weight_dtype)
-                    out = input_scaled_rms_norm_residual_gate(res, x, w, gate, temp, ge, ne)
-                    torch.autograd.grad(out, (x,), torch.ones_like(out))
+            _warm_ffn_res_fwd._halo_warmup_weight = 7
+            _warm_ffn_res_bwd_rx._halo_warmup_weight = 8
+            units.extend((_warm_ffn_res_fwd, _warm_ffn_res_bwd_rx))
+        if warm_frozen and warm_frozen_res:
 
-                _warm_ffn_res_fres._halo_warmup_weight = 8
-                units.append(_warm_ffn_res_fres)
+            def _warm_ffn_res_bwd_x(h=hidden, temp=temperature, ge=gate_eps):
+                x = torch.zeros(1, h, device=device, dtype=dtype)
+                w = torch.zeros(h, device=device, dtype=weight_dtype)
+                rstd = torch.ones(1, device=device, dtype=torch.float32)
+                gate = torch.zeros(h, device=device, dtype=weight_dtype)
+                g = torch.ones(1, h, device=device, dtype=dtype)
+                ctx = SimpleNamespace(
+                    saved_tensors=(x, w, rstd, gate),
+                    needs_input_grad=(False, True, False, False),
+                    weight_shape=(h,),
+                    gate_shape=(h,),
+                    temperature=temp,
+                    gate_eps=ge,
+                    res_dtype=dtype,
+                )
+                with torch.no_grad():
+                    _input_scaled_rms_norm_residual_gate_bwd_impl(ctx, g)
+
+            _warm_ffn_res_bwd_x._halo_warmup_weight = 8
+            units.append(_warm_ffn_res_bwd_x)
         if warm_no_grad:
             if warm_ffn_res_plain_ng:
 
@@ -4394,54 +4606,18 @@ def build_muse_spark_warmup_units(
             _warm_ffn_res_ng_slot._halo_warmup_weight = 5
             units.append(_warm_ffn_res_ng_slot)
 
-    rope_batches = (1,) if (max_batch_size == 1 or per_row_position_ids is True) else (1, 2)
-    for n_q_heads, n_k_heads, head_dim, eps in sorted(attn_head_layouts):
-        # Split COS_BROADCAST=False (batch=1), COS_BROADCAST=True (batch=2), NoPE, no_grad, o_gate bwd, and each
-        # o_lora split_h into atomic units so multi-rank flock coordination compiles them in parallel.
-        for batch in rope_batches:
-
-            def _warm_qk_rope_b(b=batch, nq=n_q_heads, nk=n_k_heads, hd=head_dim, e=eps):
-                cos = torch.ones(1, 1, hd, device=device, dtype=dtype)
-                sin = torch.zeros(1, 1, hd, device=device, dtype=dtype)
-                q = torch.zeros(b, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
-                k = torch.zeros(b, 1, nk, hd, device=device, dtype=dtype, requires_grad=True)
-                q_out_o, k_out_o = qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
-                torch.autograd.grad((q_out_o, k_out_o), (q, k), (torch.ones_like(q_out_o), torch.ones_like(k_out_o)))
-
-            _warm_qk_rope_b._halo_warmup_weight = 10
-            units.append(_warm_qk_rope_b)
-            if warm_no_grad:
-
-                def _warm_qk_rope_b_ng(b=batch, nq=n_q_heads, nk=n_k_heads, hd=head_dim, e=eps):
-                    cos = torch.ones(1, 1, hd, device=device, dtype=dtype)
-                    sin = torch.zeros(1, 1, hd, device=device, dtype=dtype)
-                    q = torch.zeros(b, 1, nq, hd, device=device, dtype=dtype)
-                    k = torch.zeros(b, 1, nk, hd, device=device, dtype=dtype)
-                    with torch.no_grad():
-                        qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
-
-                _warm_qk_rope_b_ng._halo_warmup_weight = 6
-                units.append(_warm_qk_rope_b_ng)
-
-        def _warm_qk_nope(nq=n_q_heads, nk=n_k_heads, hd=head_dim, e=eps):
-            q = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
-            k = torch.zeros(1, 1, nk, hd, device=device, dtype=dtype, requires_grad=True)
-            q_nope, k_nope = qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
-            torch.autograd.grad((q_nope, k_nope), (q, k), (torch.ones_like(q_nope), torch.ones_like(k_nope)))
-
-        _warm_qk_nope._halo_warmup_weight = 9
-        units.append(_warm_qk_nope)
-        if warm_no_grad:
-
-            def _warm_qk_nope_ng(nq=n_q_heads, nk=n_k_heads, hd=head_dim, e=eps):
-                q = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype)
-                k = torch.zeros(1, 1, nk, hd, device=device, dtype=dtype)
-                with torch.no_grad():
-                    qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
-
-            _warm_qk_nope_ng._halo_warmup_weight = 5
-            units.append(_warm_qk_nope_ng)
-
+    units.extend(
+        build_qk_rope_warmup_units(
+            device,
+            dtype,
+            attn_head_layouts,
+            warm_no_grad=warm_no_grad,
+            max_batch_size=max_batch_size,
+            min_batch_size=min_batch_size,
+            per_row_position_ids=per_row_position_ids,
+        )
+    )
+    for n_q_heads, _n_k_heads, head_dim, eps in sorted(attn_head_layouts):
         can_o_lora = (
             warm_frozen
             and dtype in (torch.bfloat16, torch.float16)
@@ -4451,14 +4627,31 @@ def build_muse_spark_warmup_units(
         )
         if warm_trainable or not can_o_lora:
 
-            def _warm_o_gate_base(nq=n_q_heads, hd=head_dim, e=eps):
+            def _warm_o_gate_fwd(nq=n_q_heads, hd=head_dim, e=eps):
                 q = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
                 g = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
-                og_out = rms_norm_sigmoid_gate(q, g, e)
-                torch.autograd.grad(og_out, (q, g), torch.ones_like(og_out))
+                rms_norm_sigmoid_gate(q, g, e)
 
-            _warm_o_gate_base._halo_warmup_weight = 8
-            units.append(_warm_o_gate_base)
+            _warm_o_gate_fwd._halo_warmup_weight = 6
+            units.append(_warm_o_gate_fwd)
+
+        def _warm_o_gate_bwd(nq=n_q_heads, hd=head_dim, _bwd=raw_o_gate_bwd):
+            x = torch.zeros(nq, hd, device=device, dtype=dtype)
+            g = torch.zeros(nq, hd, device=device, dtype=dtype)
+            rstd = torch.ones(nq, device=device, dtype=torch.float32)
+            go = torch.ones(1, 1, nq, hd, device=device, dtype=dtype)
+            ctx = SimpleNamespace(
+                saved_tensors=(x, g, rstd),
+                needs_input_grad=(True, True, False),
+                orig_shape=(1, 1, nq, hd),
+                gate_shape=(1, 1, nq, hd),
+            )
+            with torch.no_grad():
+                _bwd(ctx, go)
+
+        _warm_o_gate_bwd._halo_warmup_weight = 8
+        units.append(_warm_o_gate_bwd)
+
         if can_o_lora:
             max_tokens = (
                 max_seq_len * max_batch_size if (max_seq_len is not None and max_batch_size is not None) else None
@@ -4467,25 +4660,17 @@ def build_muse_spark_warmup_units(
                 splits = [_select_o_lora_split_h(max_tokens, n_q_heads)]
             else:
                 splits = sorted({_select_o_lora_split_h(1024, n_q_heads), _select_o_lora_split_h(8192, n_q_heads)})
-            for split_idx, split_h in enumerate(splits):
+            for split_h in splits:
 
-                def _warm_o_lora_split(
-                    sh=split_h,
-                    nq=n_q_heads,
-                    hd=head_dim,
-                    e=eps,
-                    r=lora_rank,
-                    do_bwd=(split_idx == 0 and not warm_trainable),
-                ):
-                    q = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
-                    g = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
+                def _warm_o_lora_split_fwd(sh=split_h, nq=n_q_heads, hd=head_dim, e=eps, r=lora_rank):
+                    q = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype)
+                    g = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype)
                     a_w = torch.zeros(r, nq * hd, device=device, dtype=dtype)
-                    out_o, _ = rms_norm_sigmoid_gate_lora_a(q, g, a_w, e, split_h=sh)
-                    if do_bwd:
-                        torch.autograd.grad(out_o, (q, g), torch.ones_like(out_o))
+                    with torch.no_grad():
+                        _rms_norm_sigmoid_gate_lora_a_fwd_impl(q, g, a_w, e, split_h=sh, write_rstd=True)
 
-                _warm_o_lora_split._halo_warmup_weight = 9
-                units.append(_warm_o_lora_split)
+                _warm_o_lora_split_fwd._halo_warmup_weight = 9
+                units.append(_warm_o_lora_split_fwd)
                 if warm_no_grad:
 
                     def _warm_o_lora_split_ng(sh=split_h, nq=n_q_heads, hd=head_dim, e=eps, r=lora_rank):
@@ -4504,31 +4689,52 @@ def build_muse_spark_warmup_units(
         if hidden > MAX_FUSED_POST_EXPERT_HIDDEN or device.type != "cuda":
             continue
 
-        def _warm_ep_unperm_sw(h=hidden, k=top_k, e=eps, w_dt=pen_w_dtype):
-            y_raw = torch.zeros((k, h), device=device, dtype=dtype, requires_grad=True)
+        def _warm_ep_unperm_fwd(h=hidden, k=top_k, e=eps, w_dt=pen_w_dtype):
+            y_raw = torch.zeros((k, h), device=device, dtype=dtype)
             nw = torch.zeros(h, device=device, dtype=w_dt)
-            sw = torch.zeros(k, device=device, dtype=dtype, requires_grad=True)
-            tok_idx = torch.zeros(k, device=device, dtype=torch.long)
+            sw = torch.zeros(k, device=device, dtype=dtype)
             inv_map = torch.arange(k, device=device, dtype=torch.long).unsqueeze(0)
-            out = input_scaled_rms_norm_weighted_unpermute(y_raw, nw, sw, tok_idx, inv_map, e)
-            torch.autograd.grad(out, (y_raw, sw), torch.ones_like(out))
+            with torch.no_grad():
+                _input_scaled_norm_unpermute_fwd_impl(y_raw, nw, sw, inv_map, e, None)
+
+        def _warm_ep_unperm_bwd_sw(h=hidden, k=top_k, w_dt=pen_w_dtype):
+            y_raw = torch.zeros((k, h), device=device, dtype=dtype)
+            nw = torch.zeros(h, device=device, dtype=w_dt)
+            rstd = torch.ones(k, device=device, dtype=torch.float32)
+            sw = torch.zeros(k, device=device, dtype=dtype)
+            tok_idx = torch.zeros(k, device=device, dtype=torch.long)
+            go = torch.ones((1, h), device=device, dtype=dtype)
+            ctx = SimpleNamespace(
+                saved_tensors=(y_raw, nw, rstd, sw, tok_idx),
+                needs_input_grad=(True, False, True, False, False, False, False),
+                weight_shape=(h,),
+            )
+            with torch.no_grad():
+                _input_scaled_norm_unpermute_bwd_impl(ctx, go)
             _warmed_post_expert_unpermute.add((h, k, device.type, device.index, dtype, w_dt))
 
-        _warm_ep_unperm_sw._halo_warmup_weight = 9
-        units.append(_warm_ep_unperm_sw)
+        _warm_ep_unperm_fwd._halo_warmup_weight = 8
+        _warm_ep_unperm_bwd_sw._halo_warmup_weight = 9
+        units.extend((_warm_ep_unperm_fwd, _warm_ep_unperm_bwd_sw))
         if warm_frozen_sw:
 
-            def _warm_ep_unperm_fsw(h=hidden, k=top_k, e=eps, w_dt=pen_w_dtype):
-                y_raw = torch.zeros((k, h), device=device, dtype=dtype, requires_grad=True)
+            def _warm_ep_unperm_bwd_fsw(h=hidden, k=top_k, w_dt=pen_w_dtype):
+                y_raw = torch.zeros((k, h), device=device, dtype=dtype)
                 nw = torch.zeros(h, device=device, dtype=w_dt)
+                rstd = torch.ones(k, device=device, dtype=torch.float32)
                 sw = torch.zeros(k, device=device, dtype=dtype)
                 tok_idx = torch.zeros(k, device=device, dtype=torch.long)
-                inv_map = torch.arange(k, device=device, dtype=torch.long).unsqueeze(0)
-                out_f = input_scaled_rms_norm_weighted_unpermute(y_raw, nw, sw, tok_idx, inv_map, e)
-                torch.autograd.grad(out_f, (y_raw,), torch.ones_like(out_f))
+                go = torch.ones((1, h), device=device, dtype=dtype)
+                ctx = SimpleNamespace(
+                    saved_tensors=(y_raw, nw, rstd, sw, tok_idx),
+                    needs_input_grad=(True, False, False, False, False, False, False),
+                    weight_shape=(h,),
+                )
+                with torch.no_grad():
+                    _input_scaled_norm_unpermute_bwd_impl(ctx, go)
 
-            _warm_ep_unperm_fsw._halo_warmup_weight = 8
-            units.append(_warm_ep_unperm_fsw)
+            _warm_ep_unperm_bwd_fsw._halo_warmup_weight = 8
+            units.append(_warm_ep_unperm_bwd_fsw)
 
     for num_experts, hidden, top_k in sorted(ep_router_layouts):
         if device.type != "cuda" or num_experts > _MULTI_PASS_NORM_BLOCK:

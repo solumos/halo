@@ -93,6 +93,27 @@ def extract_fast_ipc_table(dataset: Dataset) -> pa.Table | None:
     return table
 
 
+def write_arrow_ipc_file(table: pa.Table, features: Any, path: str) -> bool:
+    """Write ``table`` directly to a single HF ``datasets``-compatible Arrow IPC stream file when ``table.schema``
+    already matches ``features.arrow_schema`` with simple Arrow types; returns ``False`` to fall back to
+    ``ArrowWriter``."""
+    target_schema = features.arrow_schema
+    if table.schema != target_schema:
+        return False
+    if not all(_is_simple_arrow_type(field.type) for field in table.schema):
+        return False
+    feat_dict = features.to_dict()
+    if not all(_is_simple_feature_dict(f) for f in feat_dict.values()):
+        return False
+    hf_meta = json.dumps({"info": {"features": feat_dict}}).encode("utf-8")
+    merged_meta = {**(table.schema.metadata or {}), b"huggingface": hf_meta}
+    schema = table.schema.with_metadata(merged_meta)
+    with pa.OSFile(path, "wb") as sink, pa.ipc.new_stream(sink, schema) as writer:
+        for batch in table.to_batches():
+            writer.write_batch(batch)
+    return True
+
+
 def write_arrow_ipc_split(
     table: pa.Table,
     dataset: Dataset,

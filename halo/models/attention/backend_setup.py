@@ -9,8 +9,13 @@ import logging
 import os
 import threading
 import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
+from torch import nn
+from torch.autograd.function import once_differentiable
 from transformers import PreTrainedModel, masking_utils
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations import sdpa_attention as _sdpa_mod
@@ -27,7 +32,13 @@ from halo.models.attention.selection import (
     flash_attention_deterministic,
     flash_kernel,
 )
-from halo.models.kernel_warmups import active_kernel_warmup_scope
+from halo.models.kernel_warmups import (
+    active_kernel_warmup_scope,
+    current_warmup_hints,
+    run_coordinated_warmup_units,
+)
+from halo.models.moe.config_fields import has_routed_experts
+from halo.models.moe.family_specs import find_moe_family_spec_for_config
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -51,6 +62,8 @@ _BOOL_MASK_MEMO_ATTR = "_halo_bool_mask"
 _ALL_ONES_MASK_MEMO_ATTR = "_halo_all_ones_mask"
 _RAW_MASK_REF_ATTR = "_halo_raw_mask_ref"
 _ASYNC_FLASH_MASK_ATTR = "_halo_async_flash_mask"
+_ASYNC_UNPAD_STATS_ATTR = "_halo_async_unpad_stats"
+USES_UNPAD_STATS_ATTR = "_halo_uses_unpad_stats"
 _ASYNC_MASK_POOL_CAP = 8
 # On ``position_ids`` and 0-dim ``max_seqlen`` tensors, keyed on ``_version``.
 _PACKED_SEQ_MEMO_ATTR = "_halo_is_packed_sequence"
@@ -59,9 +72,177 @@ _INT_SEQLEN_MEMO_ATTR = "_halo_int_seqlen_val"
 CUDNN_SDPA_HOPPER_ISSUE = "pytorch/pytorch#196678"
 # The cuDNN whose SM90 SDPA backward is fixed, as ``torch.backends.cudnn.version()`` spells 9.26.0.
 CUDNN_SDPA_HOPPER_FIXED_VERSION = 92600
+WHOLE_BACKBONE_UNPAD_MIN_TOKENS = 256
+WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO = 0.90
 
 _async_mask_pool_lock = threading.Lock()
 _async_mask_pinned_pool: dict[int, list[torch.Tensor]] = {}
+_async_unpad_pinned_pool: dict[int, list[torch.Tensor]] = {}
+_unpad_logits_to_keep: ContextVar[int] = ContextVar("_halo_unpad_logits_to_keep", default=0)
+_unpad_allow_packed_tail: ContextVar[bool] = ContextVar("_halo_unpad_allow_packed_tail", default=False)
+_unpad_verified_hooks_root: ContextVar[nn.Module | None] = ContextVar("_halo_unpad_verified_hooks_root", default=None)
+_unpad_result_info: ContextVar[dict | None] = ContextVar("_halo_unpad_result_info", default=None)
+
+
+@contextmanager
+def scoped_unpad_logits_to_keep(
+    logits_to_keep: int,
+    *,
+    allow_packed_tail: bool = False,
+    verified_hooks_root: nn.Module | None = None,
+) -> Iterator[dict]:
+    """Scope ``logits_to_keep`` from the causal LM head wrapper so whole-backbone Flash unpadding can verify the first
+    kept predicting position is active across every row on left-padded batches (e.g. Offline GRPO) and report the
+    zero-padded or packed output metadata back to the head wrapper with zero extra syncs."""
+    info: dict = {}
+    t_keep = _unpad_logits_to_keep.set(int(logits_to_keep))
+    t_packed = _unpad_allow_packed_tail.set(bool(allow_packed_tail))
+    t_root = _unpad_verified_hooks_root.set(verified_hooks_root)
+    t_info = _unpad_result_info.set(info)
+    try:
+        yield info
+    finally:
+        _unpad_result_info.reset(t_info)
+        _unpad_verified_hooks_root.reset(t_root)
+        _unpad_allow_packed_tail.reset(t_packed)
+        _unpad_logits_to_keep.reset(t_keep)
+
+
+def is_unpad_subtree_hooks_verified(module: nn.Module) -> bool:
+    """True when the enclosing head wrapper already verified :func:`has_only_unpad_safe_subtree_hooks` on ``module``
+    or its parent VLM wrapper (``root.language_model is module``)."""
+    root = _unpad_verified_hooks_root.get()
+    return root is not None and (root is module or getattr(root, "language_model", None) is module)
+
+
+def get_unpad_logits_to_keep() -> int:
+    """Active ``logits_to_keep`` scoped by the enclosing head wrapper, or ``0`` outside one."""
+    return _unpad_logits_to_keep.get()
+
+
+def is_packed_unpad_tail_allowed() -> bool:
+    """True when the enclosing head wrapper can consume packed ``[1, N_real, H]`` activations directly without a
+    round-trip scatter to ``[B, S, H]``."""
+    return _unpad_allow_packed_tail.get()
+
+
+def record_unpad_result(
+    hidden: torch.Tensor,
+    mask_bool: torch.Tensor,
+    keep_tail: int,
+    n_kept_active: int,
+    *,
+    packed_indices: torch.Tensor | None = None,
+    orig_shape: tuple[int, int] | None = None,
+) -> None:
+    """Publish whole-backbone unpad metadata into the active head-wrapper scope (no-op outside one)."""
+    info = _unpad_result_info.get()
+    if info is not None:
+        info["hidden"] = hidden
+        info["mask_bool"] = mask_bool
+        info["keep_tail"] = keep_tail
+        info["n_kept_active"] = n_kept_active
+        if packed_indices is not None and orig_shape is not None:
+            info["packed_indices"] = packed_indices
+            info["orig_shape"] = orig_shape
+        else:
+            info.pop("packed_indices", None)
+            info.pop("orig_shape", None)
+
+
+class _UnpadScatter(torch.autograd.Function):
+    """Scatter ``[1, N_real, H]`` back into ``[B, S, H]`` with zero clone in forward and direct gather in backward."""
+
+    @staticmethod
+    def forward(ctx, packed: torch.Tensor, indices: torch.Tensor, batch_size: int, seq_len: int) -> torch.Tensor:
+        ctx.save_for_backward(indices)
+        hidden = packed.shape[-1]
+        out = packed.new_zeros((batch_size * seq_len, hidden))
+        out.index_copy_(0, indices, packed.squeeze(0))
+        return out.view(batch_size, seq_len, hidden)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        (indices,) = ctx.saved_tensors
+        grad_packed = grad_output.reshape(-1, grad_output.shape[-1]).index_select(0, indices).unsqueeze(0)
+        return grad_packed, None, None, None
+
+
+def scatter_unpad_hidden(packed: torch.Tensor, indices: torch.Tensor, batch_size: int, seq_len: int) -> torch.Tensor:
+    """Scatter unpadded ``[1, N_real, H]`` activations back into zero-padded ``[B, S, H]``."""
+    return _UnpadScatter.apply(packed, indices, batch_size, seq_len)
+
+
+def gather_unpad_rotary(
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    indices: torch.Tensor,
+    batch_size: int,
+    seq_len: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather ``(cos, sin)`` rotary embeddings onto active ``indices`` as ``[1, N_real, D]`` without materializing an
+    expanded ``[B, S, D]`` buffer when ``cos``/``sin`` broadcast along batch."""
+    cos, sin = position_embeddings
+    col_idx: torch.Tensor | None = None
+    gathered = []
+    for t in (cos, sin):
+        t3 = t.unsqueeze(0) if t.ndim == 2 else t
+        if t3.shape[0] == 1:
+            if col_idx is None:
+                col_idx = indices.remainder(seq_len)
+            gathered.append(t3[0].index_select(0, col_idx).unsqueeze(0))
+        else:
+            gathered.append(t3.reshape(batch_size * seq_len, t3.shape[-1]).index_select(0, indices).unsqueeze(0))
+    return gathered[0], gathered[1]
+
+
+def has_only_unpad_safe_subtree_hooks(module: nn.Module) -> bool:
+    """True when ``module`` and all its submodules have no global hooks and only FSDP/distributed hooks (rejecting
+    ``transformers.utils.output_capturing`` and user/profiler hooks that expect ``[B, S, H]``)."""
+    if (
+        nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_backward_pre_hooks
+        or nn.modules.module._global_backward_hooks
+    ):
+        return False
+    for sub in module.modules():
+        if not (sub._forward_hooks or sub._forward_pre_hooks or sub._backward_hooks or sub._backward_pre_hooks):
+            continue
+        for table in (
+            sub._forward_hooks,
+            sub._forward_pre_hooks,
+            sub._backward_hooks,
+            sub._backward_pre_hooks,
+        ):
+            if not table:
+                continue
+            for hook in table.values():
+                owner = getattr(hook, "__self__", None)
+                mod = (
+                    getattr(owner, "__module__", None)
+                    or getattr(hook, "__module__", None)
+                    or getattr(type(hook), "__module__", "")
+                )
+                if not (isinstance(mod, str) and mod.startswith(("torch.distributed.", "halo.distributed.fsdp"))):
+                    return False
+    return True
+
+
+def _record_flash_mask_memo(attention_mask: torch.Tensor, version: int, seq_len: int, is_all_nonzero: bool) -> None:
+    memo = getattr(attention_mask, _FLASH_MASK_MEMO_ATTR, None)
+    if memo is None or memo[0] != version:
+        memo = (version, {})
+        setattr(attention_mask, _FLASH_MASK_MEMO_ATTR, memo)
+    memo[1][seq_len] = None if is_all_nonzero else attention_mask
+
+
+def has_pending_async_unpad_stats(attention_mask: torch.Tensor | None) -> bool:
+    """True when ``attention_mask`` carries a version-matched pending :func:`start_async_unpad_stats_check` probe."""
+    if not torch.is_tensor(attention_mask) or attention_mask.is_inference():
+        return False
+    probe = getattr(attention_mask, _ASYNC_UNPAD_STATS_ATTR, None)
+    return probe is not None and probe[0] == attention_mask._version
 
 
 def _consume_async_all_ones(attention_mask: torch.Tensor) -> bool | None:
@@ -70,29 +251,43 @@ def _consume_async_all_ones(attention_mask: torch.Tensor) -> bool | None:
     is all-ones, or ``None`` when no matching probe was pending."""
     version = attention_mask._version
     async_probe = getattr(attention_mask, _ASYNC_FLASH_MASK_ATTR, None)
-    if async_probe is None or async_probe[0] != version:
+    if async_probe is not None and async_probe[0] == version:
+        _, seq_len, dev_idx, host_flag, done_event, _ = async_probe
+        setattr(attention_mask, _ASYNC_FLASH_MASK_ATTR, None)
+        done_event.synchronize()
+        if host_flag.numel() == 2:
+            is_all_ones = bool(host_flag[0].item())
+            is_all_nonzero: bool | None = bool(host_flag[1].item())
+        else:
+            is_all_ones = bool(host_flag.item())
+            is_all_nonzero = is_all_ones if (attention_mask.dtype == torch.bool or is_all_ones) else None
+        with _async_mask_pool_lock:
+            pool = _async_mask_pinned_pool.setdefault(dev_idx, [])
+            if host_flag.numel() == 2 and host_flag.is_pinned() and len(pool) < _ASYNC_MASK_POOL_CAP:
+                pool.append(host_flag)
+        if is_all_ones:
+            setattr(attention_mask, _ALL_ONES_MASK_MEMO_ATTR, version)
+        if is_all_nonzero is not None and attention_mask.ndim == 2 and attention_mask.shape[1] == seq_len:
+            _record_flash_mask_memo(attention_mask, version, seq_len, is_all_nonzero)
+        return is_all_ones
+
+    unpad_probe = getattr(attention_mask, _ASYNC_UNPAD_STATS_ATTR, None)
+    if unpad_probe is None or unpad_probe[0] != version:
         return None
-    _, seq_len, dev_idx, host_flag, done_event, _ = async_probe
-    setattr(attention_mask, _ASYNC_FLASH_MASK_ATTR, None)
+    delattr(attention_mask, _ASYNC_UNPAD_STATS_ATTR)
+    _, _probed_tail, dev_idx, _stored_mask_bool, _seqlens, host_stats, done_event, _stats_ref = unpad_probe
     done_event.synchronize()
-    if host_flag.numel() == 2:
-        is_all_ones = bool(host_flag[0].item())
-        is_all_nonzero: bool | None = bool(host_flag[1].item())
-    else:
-        is_all_ones = bool(host_flag.item())
-        is_all_nonzero = is_all_ones if (attention_mask.dtype == torch.bool or is_all_ones) else None
+    values = host_stats.tolist()
     with _async_mask_pool_lock:
-        pool = _async_mask_pinned_pool.setdefault(dev_idx, [])
-        if host_flag.numel() == 2 and host_flag.is_pinned() and len(pool) < _ASYNC_MASK_POOL_CAP:
-            pool.append(host_flag)
+        pool = _async_unpad_pinned_pool.setdefault(dev_idx, [])
+        if host_stats.numel() == 6 and host_stats.is_pinned() and len(pool) < _ASYNC_MASK_POOL_CAP:
+            pool.append(host_stats)
+    is_all_ones = bool(values[5] == 1) if len(values) >= 6 else False
+    is_all_nonzero = values[0] == attention_mask.numel()
     if is_all_ones:
         setattr(attention_mask, _ALL_ONES_MASK_MEMO_ATTR, version)
-    if is_all_nonzero is not None and attention_mask.ndim == 2 and attention_mask.shape[1] == seq_len:
-        memo = getattr(attention_mask, _FLASH_MASK_MEMO_ATTR, None)
-        if memo is None or memo[0] != version:
-            memo = (version, {})
-            setattr(attention_mask, _FLASH_MASK_MEMO_ATTR, memo)
-        memo[1][seq_len] = None if is_all_nonzero else attention_mask
+    if attention_mask.ndim == 2:
+        _record_flash_mask_memo(attention_mask, version, attention_mask.shape[1], is_all_nonzero)
     return is_all_ones
 
 
@@ -361,6 +556,112 @@ def start_async_flash_mask_check(attention_mask: torch.Tensor | None, side_strea
     setattr(attention_mask, _ASYNC_FLASH_MASK_ATTR, (version, seq_len, dev_idx, host_flags, done_event, dev_flags))
 
 
+def _compute_unpad_stats_tensors(
+    attention_mask: torch.Tensor, keep_tail: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute ``(mask_bool, seqlens, stats_6_int32)`` for whole-backbone Flash unpadding and all-ones memoization."""
+    orig_seq = attention_mask.shape[1]
+    mask_bool = attention_mask.bool()
+    seqlens = mask_bool.sum(dim=1, dtype=torch.int32)
+    n_real_t = seqlens.sum(dtype=torch.int32)
+    safe_col = (orig_seq - keep_tail) if (0 < keep_tail <= orig_seq) else 0
+    safe_pad_flag = mask_bool[:, safe_col].all().to(torch.int32)
+    kept_active_t = mask_bool[:, -keep_tail:].sum(dtype=torch.int32) if (0 < keep_tail <= orig_seq) else n_real_t
+    all_ones_flag = (
+        (n_real_t == attention_mask.numel()).to(torch.int32)
+        if attention_mask.dtype == torch.bool
+        else (attention_mask == 1).all().to(torch.int32)
+    )
+    stats = torch.stack((n_real_t, seqlens.max(), seqlens.min(), safe_pad_flag, kept_active_t, all_ones_flag))
+    return mask_bool, seqlens, stats
+
+
+def start_async_unpad_stats_check(
+    attention_mask: torch.Tensor | None, keep_tail: int, side_stream: torch.cuda.Stream
+) -> None:
+    """Launch the 6-int32 whole-backbone unpad stat reduction + 24-byte pinned D2H copy on ``side_stream`` before
+    ``self.model(...)`` so :func:`resolve_unpad_stats` avoids draining the main CUDA stream behind ``embed_tokens``."""
+    if (
+        attention_mask is None
+        or not torch.is_tensor(attention_mask)
+        or attention_mask.device.type != "cuda"
+        or side_stream.device != attention_mask.device
+        or attention_mask.ndim != 2
+        or attention_mask.is_floating_point()
+        or attention_mask.is_inference()
+        or attention_mask.numel() < WHOLE_BACKBONE_UNPAD_MIN_TOKENS
+        or torch.cuda.get_sync_debug_mode() != 0
+        or torch.cuda.is_current_stream_capturing()
+        or torch.compiler.is_compiling()
+    ):
+        return
+    version = attention_mask._version
+    if getattr(attention_mask, _ALL_ONES_MASK_MEMO_ATTR, None) == version:
+        return
+    existing = getattr(attention_mask, _ASYNC_UNPAD_STATS_ATTR, None)
+    if existing is not None and existing[0] == version and existing[1] == keep_tail:
+        return
+    dev_idx = attention_mask.device.index or 0
+    with _async_mask_pool_lock:
+        pool = _async_unpad_pinned_pool.setdefault(dev_idx, [])
+        host_stats = pool.pop() if pool else torch.empty((6,), dtype=torch.int32, pin_memory=True)
+    done_event = torch.cuda.Event()
+    side_stream.wait_stream(torch.cuda.current_stream(attention_mask.device))
+    with torch.cuda.stream(side_stream):
+        attention_mask.record_stream(side_stream)
+        mask_bool, seqlens, stats = _compute_unpad_stats_tensors(attention_mask, keep_tail)
+        host_stats.copy_(stats, non_blocking=True)
+        done_event.record(side_stream)
+    # Avoid a self-reference cycle when attention_mask is already torch.bool (mask_bool is attention_mask).
+    stored_mask_bool = None if mask_bool is attention_mask else mask_bool
+    setattr(
+        attention_mask,
+        _ASYNC_UNPAD_STATS_ATTR,
+        (version, keep_tail, dev_idx, stored_mask_bool, seqlens, host_stats, done_event, stats),
+    )
+
+
+def resolve_unpad_stats(
+    attention_mask: torch.Tensor, keep_tail: int
+) -> tuple[torch.Tensor, torch.Tensor, int, int, int, int, int]:
+    """Return ``(mask_bool, seqlens, n_real, max_seqlen, min_seqlen, safe_pad, n_kept_active)``, consuming any
+    side-stream probe launched by :func:`start_async_unpad_stats_check` without draining the main CUDA stream."""
+    probe = getattr(attention_mask, _ASYNC_UNPAD_STATS_ATTR, None)
+    if probe is not None:
+        delattr(attention_mask, _ASYNC_UNPAD_STATS_ATTR)
+        version, probed_tail, dev_idx, stored_mask_bool, seqlens, host_stats, done_event, _stats_ref = probe
+        done_event.synchronize()
+        values = host_stats.tolist()
+        with _async_mask_pool_lock:
+            pool = _async_unpad_pinned_pool.setdefault(dev_idx, [])
+            if host_stats.numel() == 6 and host_stats.is_pinned() and len(pool) < _ASYNC_MASK_POOL_CAP:
+                pool.append(host_stats)
+        if not attention_mask.is_inference() and attention_mask._version == version and probed_tail == keep_tail:
+            main_stream = torch.cuda.current_stream(attention_mask.device)
+            main_stream.wait_event(done_event)
+            mask_bool = attention_mask if stored_mask_bool is None else stored_mask_bool
+            if stored_mask_bool is not None:
+                mask_bool.record_stream(main_stream)
+            seqlens.record_stream(main_stream)
+            if len(values) >= 6 and values[5] == 1:
+                mark_all_ones_mask(attention_mask)
+            if attention_mask.ndim == 2:
+                _record_flash_mask_memo(
+                    attention_mask, version, attention_mask.shape[1], values[0] == attention_mask.numel()
+                )
+            return mask_bool, seqlens, values[0], values[1], values[2], values[3], values[4]
+    mask_bool, seqlens, stats = _compute_unpad_stats_tensors(attention_mask, keep_tail)
+    n_real, max_seqlen, min_seqlen, safe_pad, n_kept_active, all_ones_flag = stats.tolist()
+    if not attention_mask.is_inference():
+        if all_ones_flag == 1:
+            mark_all_ones_mask(attention_mask)
+        if attention_mask.ndim == 2:
+            _record_flash_mask_memo(
+                attention_mask, attention_mask._version, attention_mask.shape[1], n_real == attention_mask.numel()
+            )
+    return mask_bool, seqlens, n_real, max_seqlen, min_seqlen, safe_pad, n_kept_active
+
+
 def ensure_flash_mask_memo(bool_mask: torch.Tensor, mask_all: torch.Tensor) -> None:
     """Record an all-ones 2-D mask in both flash and recurrent mask caches after ``mask_all`` has synced."""
     if bool(mask_all):
@@ -563,10 +864,322 @@ def patch_flex_attention_compile(reason: str):
         logger.info(f"Patched FlexAttention: disabled torch.compile wrapper ({reason})")
 
 
+_DIRECT_FLASH_IMPLS = frozenset(("flash_attention_2", "flash_attention_3", "flash_attention_4"))
+_SINGLE_DOC_VARLEN_KWARGS = frozenset(("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"))
+_ALLOWED_DIRECT_FLASH_KWARGS = frozenset(
+    (
+        "position_ids",
+        "output_attentions",
+        "head_mask",
+        "is_causal",
+        "cu_seq_lens_q",
+        "cu_seq_lens_k",
+        "max_length_q",
+        "max_length_k",
+    )
+)
+
+
+@functools.cache
+def _direct_flash_backend(impl: str):
+    """Cache resolved FlashAttention dense/varlen callables and supported kwargs per implementation name."""
+    (flash_fn, varlen_fn, *_), (process_fn, _) = flash_utils.lazy_import_flash_attention(impl)
+    supports = getattr(process_fn, "keywords", None)
+    supports = supports.get("supports_mapping") if isinstance(supports, dict) else None
+    if not isinstance(supports, dict):
+        return None
+    return (
+        flash_fn,
+        varlen_fn,
+        bool(supports.get("dropout_p")),
+        bool(supports.get("deterministic")),
+        bool(supports.get("window_size")),
+        bool(supports.get("max_seqlen_q") and supports.get("max_seqlen_k")),
+    )
+
+
+def _is_single_dense_varlen(kwargs: dict, batch_size: int, seq_length: int) -> bool:
+    """True when ``kwargs`` carries Halo's single-row ``[0, seq_length]`` varlen markers for an unpacked B=1 batch."""
+    cu_q = kwargs.get("cu_seq_lens_q")
+    cu_k = kwargs.get("cu_seq_lens_k")
+    max_q = kwargs.get("max_length_q")
+    max_k = kwargs.get("max_length_k")
+    return (
+        batch_size == 1
+        and isinstance(cu_q, torch.Tensor)
+        and isinstance(cu_k, torch.Tensor)
+        and cu_q.ndim == 1
+        and cu_q.numel() == 2
+        and cu_k.ndim == 1
+        and cu_k.numel() == 2
+        and isinstance(max_q, int)
+        and isinstance(max_k, int)
+        and max_q == seq_length
+        and max_k == seq_length
+    )
+
+
+def _extract_varlen_bounds(kwargs: dict) -> tuple[torch.Tensor, torch.Tensor, int, int] | None:
+    cu_q = kwargs.get("cu_seq_lens_q")
+    cu_k = kwargs.get("cu_seq_lens_k")
+    max_q = kwargs.get("max_length_q")
+    max_k = kwargs.get("max_length_k")
+    if (
+        isinstance(cu_q, torch.Tensor)
+        and isinstance(cu_k, torch.Tensor)
+        and cu_q.ndim == 1
+        and cu_k.ndim == 1
+        and cu_q.numel() >= 2
+        and cu_k.numel() >= 2
+        and cu_q.dtype == torch.int32
+        and cu_k.dtype == torch.int32
+        and cu_q.is_cuda
+        and cu_k.is_cuda
+        and isinstance(max_q, int)
+        and isinstance(max_k, int)
+    ):
+        return cu_q, cu_k, max_q, max_k
+    return None
+
+
+def resolve_direct_flash_call(
+    module,
+    attn_impl: str,
+    attention_mask: torch.Tensor | None,
+    batch_size: int,
+    seq_length: int,
+    query_states: torch.Tensor,
+    kwargs: dict,
+):
+    """Return ``(flash_fn, call_kwargs, is_varlen)`` for direct BSHD/varlen FlashAttention dispatch on unmasked
+    contiguous inputs (including single-row ``B=1`` unpacked varlen upgrade and sliding windows), or ``None``."""
+    if (
+        attention_mask is not None
+        or not query_states.is_cuda
+        or query_states.dtype not in (torch.bfloat16, torch.float16)
+        or (module.training and getattr(module, "attention_dropout", 0.0) != 0.0)
+        or attn_impl not in _DIRECT_FLASH_IMPLS
+    ):
+        return None
+    has_varlen_keys = False
+    if kwargs:
+        if kwargs.get("output_attentions") or kwargs.get("head_mask") is not None:
+            return None
+        for key in kwargs:
+            if key not in _ALLOWED_DIRECT_FLASH_KWARGS:
+                return None
+            if key in _SINGLE_DOC_VARLEN_KWARGS:
+                has_varlen_keys = True
+    backend = _direct_flash_backend(attn_impl)
+    if backend is None:
+        return None
+    flash_fn, varlen_fn, supports_dropout, supports_deterministic, supports_window_size, supports_max_seqlen = backend
+    is_causal = kwargs.get("is_causal")
+    is_causal = bool(is_causal) if is_causal is not None else bool(getattr(module, "is_causal", True))
+    sliding_window = getattr(module, "sliding_window", None)
+    call_kwargs: dict = {"softmax_scale": module.scaling}
+    if supports_dropout:
+        call_kwargs["dropout_p"] = 0.0
+    if supports_deterministic:
+        call_kwargs["deterministic"] = flash_attention_deterministic()
+
+    def _attach_window(eff_len: int) -> bool:
+        if sliding_window is not None and eff_len > sliding_window:
+            if not supports_window_size:
+                return False
+            call_kwargs["window_size"] = (sliding_window - 1, sliding_window - 1)
+        return True
+
+    if has_varlen_keys:
+        if _is_single_dense_varlen(kwargs, batch_size, seq_length):
+            if not _attach_window(seq_length):
+                return None
+            call_kwargs["causal"] = is_causal and seq_length > 1
+            return flash_fn, call_kwargs, False
+        bounds = _extract_varlen_bounds(kwargs)
+        if varlen_fn is None or bounds is None:
+            return None
+        cu_q, cu_k, max_q, max_k = bounds
+        if not _attach_window(max_q):
+            return None
+        call_kwargs["causal"] = is_causal
+        call_kwargs["cu_seqlens_q"] = cu_q
+        call_kwargs["cu_seqlens_k"] = cu_k
+        if supports_max_seqlen:
+            call_kwargs["max_seqlen_q"] = max_q
+            call_kwargs["max_seqlen_k"] = max_k
+        return varlen_fn, call_kwargs, True
+
+    position_ids = kwargs.get("position_ids")
+    if position_ids is not None and flash_utils._is_packed_sequence(position_ids, batch_size):
+        if varlen_fn is None:
+            return None
+        (cu_q, cu_k), (max_q, max_k) = flash_utils.prepare_fa_kwargs_from_position_ids(position_ids)
+        if torch.is_tensor(max_q):
+            max_q_int = _cached_int_scalar(max_q)
+            max_k = (
+                max_q_int if max_k is max_q else (_cached_int_scalar(max_k) if torch.is_tensor(max_k) else int(max_k))
+            )
+            max_q = max_q_int
+        elif torch.is_tensor(max_k):
+            max_k = _cached_int_scalar(max_k)
+        if not _attach_window(max_q):
+            return None
+        call_kwargs["causal"] = is_causal
+        call_kwargs["cu_seqlens_q"] = cu_q
+        call_kwargs["cu_seqlens_k"] = cu_k
+        if supports_max_seqlen:
+            call_kwargs["max_seqlen_q"] = max_q
+            call_kwargs["max_seqlen_k"] = max_k
+        return varlen_fn, call_kwargs, True
+
+    if not _attach_window(seq_length):
+        return None
+    call_kwargs["causal"] = is_causal and seq_length > 1
+    return flash_fn, call_kwargs, False
+
+
 def _fa4_bwd_pack_gqa_choices() -> tuple[str, ...]:
     """Both of FA4's backward packing choices, unless the run pins one."""
     pinned = os.environ.get(FA4_BWD_PACK_GQA_ENV)
     return (pinned,) if pinned in ("0", "1") else ("0", "1")
+
+
+def _fa4_bwd_packable(heads: int, kv_heads: int, head_dim: int, *, has_sink: bool) -> bool:
+    """Whether FA4's SM100 backward can pack query heads per KV head (128-row query tile, GQA, no sink, dim != 256)."""
+    if kv_heads <= 0 or heads <= kv_heads or has_sink or head_dim == 256:
+        return False
+    ratio = heads // kv_heads
+    return heads % kv_heads == 0 and 128 % ratio == 0
+
+
+def _sample_reachable_seqlens(lo: int, hi: int) -> tuple[int, ...]:
+    """Representative endpoints, powers of two, and 128-tile boundaries across ``[lo, hi]``."""
+    pts: set[int] = {lo, hi}
+    p = 1
+    while p <= hi:
+        if p >= lo:
+            pts.add(p)
+        p <<= 1
+    step = max(_FA4_QUERY_TILE_ROWS, ((hi - lo) // 64 // _FA4_QUERY_TILE_ROWS) * _FA4_QUERY_TILE_ROWS)
+    cur = ((lo + _FA4_QUERY_TILE_ROWS - 1) // _FA4_QUERY_TILE_ROWS) * _FA4_QUERY_TILE_ROWS
+    while cur <= hi:
+        pts.add(cur)
+        cur += step
+    return tuple(sorted(pts))
+
+
+def _resolve_fixed_shape_pack_gqa_choices(
+    pack_choices: tuple[str, ...],
+    *,
+    heads: int,
+    kv_heads: int,
+    head_dim: int,
+    causal: bool,
+    use_varlen: bool,
+    has_ulysses_cp: bool,
+    scope,
+    hints=None,
+    window: int | None = None,
+    warmup_length: int | None = None,
+    layer_uses_varlen: bool = False,
+) -> tuple[str, ...]:
+    """Narrow ``("0", "1")`` to FA4's single runtime ``pack_gqa`` choice on fixed-shape or bounded-domain dense causal
+    runs (including Ulysses CP when ``scope.cp_size`` is known, since Ulysses gathers the full global sequence before
+    calling dense FA4) when FA4's heuristic exposes verified keyword parameters and agrees across every reachable
+    ``(batch_size, seq_len)`` in this ``(window, length)`` slice, else keep ``pack_choices`` unchanged."""
+    cp_size = int(getattr(scope, "cp_size", 1) or 1)
+    if (
+        len(pack_choices) <= 1
+        or use_varlen
+        or (has_ulysses_cp and (cp_size <= 1 or heads % cp_size != 0 or kv_heads % cp_size != 0))
+        or not causal
+    ):
+        return pack_choices
+
+    is_fixed = (
+        scope.batch_size is not None
+        and scope.min_tokens is not None
+        and scope.max_tokens is not None
+        and scope.min_tokens == scope.max_tokens
+        and scope.batch_size > 0
+    )
+    if is_fixed:
+        local_seq = scope.min_tokens // scope.batch_size
+        if local_seq <= 0:
+            return pack_choices
+        domain_pairs: list[tuple[int, int]] = [
+            (int(scope.batch_size), int(local_seq) * cp_size if has_ulysses_cp else int(local_seq))
+        ]
+        if layer_uses_varlen and int(scope.batch_size) > 1:
+            # A packed multi-row bin can also hit _is_single_dense_varlen with (1, min_tokens).
+            domain_pairs.append((1, int(scope.min_tokens) * cp_size if has_ulysses_cp else int(scope.min_tokens)))
+    else:
+        if hints is None or hints.max_batch_size is None or hints.max_seq_len is None:
+            return pack_choices
+        max_bsz = int(hints.max_batch_size)
+        max_seq = int(hints.max_seq_len)
+        if max_bsz <= 0 or max_bsz > 32 or max_seq <= 0:
+            return pack_choices
+        if warmup_length == _FA4_QUERY_TILE_ROWS:
+            hi = min(_FA4_QUERY_TILE_ROWS, max_seq)
+            domain_seqlens = tuple(sorted({1, hi, *(x for x in (16, 32, 64, 96, 128) if 1 <= x <= hi)}))
+        elif window is not None:
+            lo = int(window) + 1
+            if lo > max_seq:
+                return pack_choices
+            domain_seqlens = _sample_reachable_seqlens(lo, max_seq)
+        else:
+            lo = (_FA4_QUERY_TILE_ROWS + 1) if (scope.warm_short_rows and max_seq > _FA4_QUERY_TILE_ROWS) else 1
+            domain_seqlens = _sample_reachable_seqlens(lo, max_seq)
+        # hints.max_seq_len and window are already global sequence lengths (including under Ulysses CP).
+        domain_pairs = [(bsz, eff_s) for bsz in range(1, max_bsz + 1) for eff_s in domain_seqlens]
+
+    try:
+        from flash_attn.cute import interface as fa4_iface  # noqa: PLC0415
+
+        heuristic = getattr(fa4_iface, "_bwd_pack_gqa_heuristic", None)
+        if not callable(heuristic):
+            return pack_choices
+        eff_heads = heads // cp_size if has_ulysses_cp else heads
+        eff_kv_heads = kv_heads // cp_size if has_ulysses_cp else kv_heads
+        sig = inspect.signature(heuristic)
+        for param in sig.parameters.values():
+            if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                return pack_choices
+        verdict: bool | None = None
+        for bsz, eff_seq in domain_pairs:
+            known = {
+                "batch_size": bsz,
+                "seqlen_q": eff_seq,
+                "seqlen_k": eff_seq,
+                "seqlen": eff_seq,
+                "num_heads": eff_heads,
+                "nheads": eff_heads,
+                "num_heads_kv": eff_kv_heads,
+                "nheads_kv": eff_kv_heads,
+                "head_dim": head_dim,
+                "headdim": head_dim,
+                "causal": causal,
+            }
+            call_kwargs: dict[str, object] = {}
+            for pname, param in sig.parameters.items():
+                if pname in known:
+                    call_kwargs[pname] = known[pname]
+                elif param.default is inspect.Parameter.empty:
+                    return pack_choices
+            choice = heuristic(**call_kwargs)
+            if not isinstance(choice, bool):
+                return pack_choices
+            if verdict is None:
+                verdict = choice
+            elif verdict != choice:
+                return pack_choices
+        if verdict is not None:
+            return ("1",) if verdict else ("0",)
+    except Exception:
+        return pack_choices
+    return pack_choices
 
 
 def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torch.device | None = None) -> None:
@@ -589,52 +1202,235 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
             raise ValueError(f"{type(model).__name__} holds no attention module to read the kernel geometry from")
         if device is None:
             device = torch.device(f"cuda:{torch.cuda.current_device()}")
-        longest_window = max((w for ws in windows.values() for w in ws if w), default=0)
+        hints = current_warmup_hints()
+        max_seq_len = hints.max_seq_len
+        longest_window = max(
+            (w for ws in windows.values() for w in ws if w and (max_seq_len is None or max_seq_len > w)),
+            default=0,
+        )
         seq_len = max(WARMUP_MIN_SEQ_LEN, longest_window + _WARMUP_WINDOW_MARGIN)
         sinks = uses_gpt_oss_sinks(config)
         deterministic = flash_attention_deterministic()
         pack_choices = _fa4_bwd_pack_gqa_choices()
         scope = active_kernel_warmup_scope()
-
-        def _warm(flash_fn, q_shape, kv_shape, *, causal=True, **kw) -> None:
-            q, k, v = (torch.zeros(*shape, device=device, dtype=dtype) for shape in (q_shape, kv_shape, kv_shape))
-            call = functools.partial(
-                flash_fn, softmax_scale=q_shape[-1] ** -0.5, causal=causal, deterministic=deterministic, **kw
-            )
-            # Inputs needing no gradient (no_grad, frozen layers, a reentrant checkpoint's first pass) key a forward
-            # that writes no log-sum-exp.
-            with torch.no_grad():
-                call(q, k, v)
-            q, k, v = (t.requires_grad_() for t in (q, k, v))
-            # MHA (heads == kv_heads) never packs GQA in FA4 backward, so skip the redundant pack_gqa="1" pass.
-            choices = ("0",) if q_shape[-2] == kv_shape[-2] and len(pack_choices) > 1 else pack_choices
-            for choice in choices:
-                with env_pinned(FA4_BWD_PACK_GQA_ENV, choice):
-                    out = call(q, k, v)
-                    (out[0] if isinstance(out, tuple) else out).sum().backward()
-
         dense_fn = flash_kernel("flash_attention_4", varlen=False)
         varlen_fn = flash_kernel("flash_attention_4") if scope.warm_varlen else None
-        row_lengths = (seq_len, _FA4_QUERY_TILE_ROWS) if scope.warm_short_rows else (seq_len,)
 
-        def _warm_rows(heads, kv_heads, head_dim, *, varlen=True, **kw) -> int:
-            """A dense row and two varlen documents (a real ``cu_seqlens``) at each warm-up length; returns how many."""
-            calls = 0
+        def _build_extra(varlen_len: int | None, kw: dict) -> dict:
+            extra = dict(kw)
+            if varlen_len is not None:
+                cu_seqlens = torch.arange(0, 3 * varlen_len, varlen_len, device=device, dtype=torch.int32)
+                extra |= {
+                    "cu_seqlens_q": cu_seqlens,
+                    "cu_seqlens_k": cu_seqlens,
+                    "max_seqlen_q": varlen_len,
+                    "max_seqlen_k": varlen_len,
+                }
+            return extra
+
+        def _run_no_grad_unit(flash_fn, q_shape, kv_shape, *, causal, varlen_len, kw) -> None:
+            q, k, v = (torch.zeros(*shape, device=device, dtype=dtype) for shape in (q_shape, kv_shape, kv_shape))
+            # Inputs needing no gradient (no_grad, frozen layers, a reentrant checkpoint's first pass) key a forward
+            # that writes no log-sum-exp; kept as its own unit so multi-rank rotation compiles it concurrently with bwd.
+            with torch.no_grad():
+                flash_fn(
+                    q,
+                    k,
+                    v,
+                    softmax_scale=q_shape[-1] ** -0.5,
+                    causal=causal,
+                    deterministic=deterministic,
+                    **_build_extra(varlen_len, kw),
+                )
+
+        def _run_fwd_lse_unit(flash_fn, q_shape, kv_shape, *, causal, varlen_len, kw) -> None:
+            q, k, v = (
+                torch.zeros(*shape, device=device, dtype=dtype, requires_grad=True)
+                for shape in (q_shape, kv_shape, kv_shape)
+            )
+            # Compile the unique forward-with-LSE kernel once in Phase 1 so multiple bwd units (pack_gqa=0/1,
+            # length=seq_len/128) do not race to compile the same forward kernel across sibling ranks in Phase 2.
+            flash_fn(
+                q,
+                k,
+                v,
+                softmax_scale=q_shape[-1] ** -0.5,
+                causal=causal,
+                deterministic=deterministic,
+                **_build_extra(varlen_len, kw),
+            )
+
+        def _run_unit(flash_fn, q_shape, kv_shape, *, causal, varlen_len, choice, kw) -> None:
+            q, k, v = (
+                torch.zeros(*shape, device=device, dtype=dtype, requires_grad=True)
+                for shape in (q_shape, kv_shape, kv_shape)
+            )
+            with env_pinned(FA4_BWD_PACK_GQA_ENV, choice):
+                out = flash_fn(
+                    q,
+                    k,
+                    v,
+                    softmax_scale=q_shape[-1] ** -0.5,
+                    causal=causal,
+                    deterministic=deterministic,
+                    **_build_extra(varlen_len, kw),
+                )
+                (out[0] if isinstance(out, tuple) else out).sum().backward()
+
+        warm_no_grad_enabled = (hints.needs_no_grad is not False) or has_routed_experts(getattr(model, "config", None))
+        has_ulysses_cp = (hints.is_cp_mode is True) or any(
+            type(m).__name__.endswith("UlyssesAttention") for m in model.modules()
+        )
+        fwd_units: list[tuple[str, functools.partial]] = []
+        bwd_units: list[tuple[str, functools.partial]] = []
+        seen_fwd_keys: set[str] = set()
+
+        def _add_fwd_unit(key: str, fn: functools.partial, weight: int) -> None:
+            if key in seen_fwd_keys:
+                return
+            seen_fwd_keys.add(key)
+            fn._halo_warmup_weight = weight  # type: ignore[attr-defined]
+            fwd_units.append((key, fn))
+
+        def _add_bwd_unit(key: str, fn: functools.partial, weight: int) -> None:
+            fn._halo_warmup_weight = weight  # type: ignore[attr-defined]
+            bwd_units.append((key, fn))
+
+        def _enqueue_rows(heads, kv_heads, head_dim, *, varlen=True, causal=True, window=None, **kw) -> int:
+            """Queue Phase-1 unique forward units and Phase-2 backward units; returns the variant count."""
+            # Only a frozen learnable sink goes through FA4's sink path (which rejects pack_gqa); a trainable sink
+            # calls _with_sink_grad, which strips learnable_sink and runs sink-less FA4 with pack_gqa enabled.
+            sink = kw.get("learnable_sink")
+            has_frozen_sink = sink is not None and not sink.requires_grad
             use_varlen = varlen and scope.warm_varlen and varlen_fn is not None
-            for length in row_lengths:
-                _warm(dense_fn, (1, length, heads, head_dim), (1, length, kv_heads, head_dim), **kw)
+            packable = _fa4_bwd_packable(heads, kv_heads, head_dim, has_sink=has_frozen_sink)
+            # Any sequence of <= 128 tokens has seq_len <= window whenever window >= 128, so FA4 strips window_size
+            # and dispatches the windowless single-block kernel instead; warming length=128 with that window is dead.
+            lengths = (
+                (seq_len,)
+                if (not scope.warm_short_rows or (window is not None and window >= _FA4_QUERY_TILE_ROWS))
+                else (seq_len, _FA4_QUERY_TILE_ROWS)
+            )
+            softcap_key = kw.get("softcap")
+            sink_key = None if sink is None else bool(sink.requires_grad)
+            varlen_choices = pack_choices if packable else (pack_choices[0],)
+            calls = 0
+            for length in lengths:
+                dense_choices = (
+                    _resolve_fixed_shape_pack_gqa_choices(
+                        pack_choices,
+                        heads=heads,
+                        kv_heads=kv_heads,
+                        head_dim=head_dim,
+                        causal=causal,
+                        use_varlen=False,
+                        has_ulysses_cp=has_ulysses_cp,
+                        scope=scope,
+                        hints=hints,
+                        window=window,
+                        warmup_length=length,
+                        layer_uses_varlen=use_varlen,
+                    )
+                    if packable
+                    else (pack_choices[0],)
+                )
+                # Only FA4 backward specializes on length <= 128; forward (ng and lse) compiles once at seq_len.
+                if length == seq_len:
+                    if warm_no_grad_enabled:
+                        _add_fwd_unit(
+                            f"dense:ng:{heads}:{kv_heads}:{head_dim}:{causal}:{window}:{softcap_key}:{sink_key}:{dtype}:{deterministic}",
+                            functools.partial(
+                                _run_no_grad_unit,
+                                dense_fn,
+                                (1, length, heads, head_dim),
+                                (1, length, kv_heads, head_dim),
+                                causal=causal,
+                                varlen_len=None,
+                                kw=kw,
+                            ),
+                            weight=6 if window is not None else 5,
+                        )
+                    _add_fwd_unit(
+                        f"dense:fwd:{heads}:{kv_heads}:{head_dim}:{causal}:{window}:{softcap_key}:{sink_key}:{dtype}:{deterministic}",
+                        functools.partial(
+                            _run_fwd_lse_unit,
+                            dense_fn,
+                            (1, length, heads, head_dim),
+                            (1, length, kv_heads, head_dim),
+                            causal=causal,
+                            varlen_len=None,
+                            kw=kw,
+                        ),
+                        weight=7 if window is not None else 6,
+                    )
+                for choice in dense_choices:
+                    _add_bwd_unit(
+                        f"dense:bwd:{heads}:{kv_heads}:{head_dim}:{length}:{causal}:{window}:{softcap_key}:{sink_key}:{choice}:{dtype}:{deterministic}",
+                        functools.partial(
+                            _run_unit,
+                            dense_fn,
+                            (1, length, heads, head_dim),
+                            (1, length, kv_heads, head_dim),
+                            causal=causal,
+                            varlen_len=None,
+                            choice=choice,
+                            kw=kw,
+                        ),
+                        weight=(9 if window is not None else 8) if length == seq_len else 6,
+                    )
                 calls += 1
                 if use_varlen:
-                    cu_seqlens = torch.arange(0, 3 * length, length, device=device, dtype=torch.int32)
-                    bounds = {"cu_seqlens_q": cu_seqlens, "cu_seqlens_k": cu_seqlens}
-                    bounds |= {"max_seqlen_q": length, "max_seqlen_k": length}
-                    _warm(varlen_fn, (2 * length, heads, head_dim), (2 * length, kv_heads, head_dim), **bounds, **kw)
+                    if length == seq_len:
+                        if warm_no_grad_enabled:
+                            _add_fwd_unit(
+                                f"varlen:ng:{heads}:{kv_heads}:{head_dim}:{causal}:{window}:{softcap_key}:{sink_key}:{dtype}:{deterministic}",
+                                functools.partial(
+                                    _run_no_grad_unit,
+                                    varlen_fn,
+                                    (2 * length, heads, head_dim),
+                                    (2 * length, kv_heads, head_dim),
+                                    causal=causal,
+                                    varlen_len=length,
+                                    kw=kw,
+                                ),
+                                weight=8 if window is not None else 7,
+                            )
+                        _add_fwd_unit(
+                            f"varlen:fwd:{heads}:{kv_heads}:{head_dim}:{causal}:{window}:{softcap_key}:{sink_key}:{dtype}:{deterministic}",
+                            functools.partial(
+                                _run_fwd_lse_unit,
+                                varlen_fn,
+                                (2 * length, heads, head_dim),
+                                (2 * length, kv_heads, head_dim),
+                                causal=causal,
+                                varlen_len=length,
+                                kw=kw,
+                            ),
+                            weight=9 if window is not None else 8,
+                        )
+                    for choice in varlen_choices:
+                        _add_bwd_unit(
+                            f"varlen:bwd:{heads}:{kv_heads}:{head_dim}:{length}:{causal}:{window}:{softcap_key}:{sink_key}:{choice}:{dtype}:{deterministic}",
+                            functools.partial(
+                                _run_unit,
+                                varlen_fn,
+                                (2 * length, heads, head_dim),
+                                (2 * length, kv_heads, head_dim),
+                                causal=causal,
+                                varlen_len=length,
+                                choice=choice,
+                                kw=kw,
+                            ),
+                            weight=(10 if window is not None else 9) if length == seq_len else 7,
+                        )
                     calls += 1
             return calls
 
         # Geometry x sink x full/sliding x length x dense/varlen; a missed variant compiles mid-run. A sinks model calls
         # FA4 with its frozen sink, sink-less under a trained sink's rescale (whose backward takes the LSE's gradient),
-        # and sink-less under Ulysses: no sink, a frozen one and a trained one.
+        # and sink-less under Ulysses: no sink, a frozen one and a trained one. Ulysses CP refuses packed rows and never
+        # calls varlen FA4.
+        allow_varlen = (hints.needs_varlen is not False) and not has_ulysses_cp
         sink_grads = (None, False, True) if sinks else (None,)
         variants = 0
         for (heads, kv_heads, head_dim, softcap), layer_windows in sorted(windows.items(), key=str):
@@ -645,12 +1441,29 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
                         heads, device=device, dtype=dtype, requires_grad=sink_grad
                     )
                 for window in sorted(layer_windows, key=lambda w: w or 0):
+                    if window is not None and max_seq_len is not None and max_seq_len <= window:
+                        continue
                     kwargs = {**layer_kwargs, **({"window_size": (window - 1, window - 1)} if window else {})}
-                    variants += _warm_rows(heads, kv_heads, head_dim, varlen=not softcap, **kwargs)
-        # One image reaches the dense call and several the varlen one, each image alone; text-only runs skip them.
-        if scope.warm_non_causal:
+                    variants += _enqueue_rows(
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        varlen=(not softcap) and allow_varlen,
+                        window=window,
+                        **kwargs,
+                    )
+        # One image reaches the dense call and several the varlen one, each image alone; skip families whose image
+        # rows are refused and runs scoped to text-only inputs, as their non-causal vision/audio towers never run.
+        family_spec = find_moe_family_spec_for_config(config)
+        if (
+            scope.warm_non_causal
+            and hints.has_images is not False
+            and (family_spec is None or family_spec.image_rows_refusal is None)
+        ):
             for heads, head_dim in sorted(non_causal_attention_calls(model, "flash_attention_4")):
-                variants += _warm_rows(heads, heads, head_dim, causal=False)
+                variants += _enqueue_rows(heads, heads, head_dim, causal=False)
+        run_coordinated_warmup_units(fwd_units, cache_dir_env="FLASH_ATTENTION_CUTE_DSL_CACHE_DIR", lock_prefix="fa4")
+        run_coordinated_warmup_units(bwd_units, cache_dir_env="FLASH_ATTENTION_CUTE_DSL_CACHE_DIR", lock_prefix="fa4")
         torch.cuda.synchronize()
         if is_global_main_process():
             logger.info(

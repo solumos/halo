@@ -35,24 +35,6 @@ static int bpe_init_worker_attr(pthread_attr_t *attr) {
 
 /* ---------------------- IdVec, FbVec & WordCache lifecycle --------------- */
 
-int idvec_grow(IdVec *v, int64_t extra) {
-    int64_t ncap = v->cap ? v->cap * 2 : 4096;
-    while (ncap < v->len + extra) ncap *= 2;
-    int32_t *nd;
-    if (v->is_slab) {
-        nd = (int32_t *)malloc((size_t)ncap * sizeof(int32_t));
-        if (!nd) return -1;
-        if (v->len > 0) memcpy(nd, v->data, (size_t)v->len * sizeof(int32_t));
-        v->is_slab = 0;
-    } else {
-        nd = (int32_t *)realloc(v->data, (size_t)ncap * sizeof(int32_t));
-        if (!nd) return -1;
-    }
-    v->data = nd;
-    v->cap = ncap;
-    return 0;
-}
-
 void fbvec_free(FbVec *f) {
     free(f->doc_idx);
     free(f->insert_pos);
@@ -159,132 +141,6 @@ void bpe_cache_reset(BpeWorkerCache *c) {
     memset(c->slots, 0, WORD_CACHE_SLOTS * sizeof(WordCacheSlot));
     c->key_used = 0;
     c->val_used = 0;
-}
-
-/* ---------------------- Long-word priority-queue BPE merge --------------- */
-
-typedef struct {
-    int32_t id;
-    int32_t prev;
-    int32_t next;
-} BpeNode;
-
-typedef struct {
-    uint32_t rank;
-    int32_t  pos;
-    int32_t  right_pos;
-    int32_t  left_id;
-    int32_t  right_id;
-    int32_t  new_id;
-} HeapItem;
-
-static inline int heap_less(const HeapItem *a, const HeapItem *b) {
-    return a->rank < b->rank || (a->rank == b->rank && a->pos < b->pos);
-}
-
-static int heap_push(HeapItem **hp, size_t *hlen, size_t *hcap, HeapItem item) {
-    if (*hlen == *hcap) {
-        size_t ncap = *hcap ? (*hcap) * 2 : 256;
-        HeapItem *nh = (HeapItem *)realloc(*hp, ncap * sizeof(HeapItem));
-        if (!nh) return -1;
-        *hp = nh;
-        *hcap = ncap;
-    }
-    size_t i = (*hlen)++;
-    HeapItem *h = *hp;
-    while (i > 0) {
-        size_t parent = (i - 1) >> 1;
-        if (!heap_less(&item, &h[parent])) break;
-        h[i] = h[parent];
-        i = parent;
-    }
-    h[i] = item;
-    return 0;
-}
-
-static HeapItem heap_pop(HeapItem *h, size_t *hlen) {
-    HeapItem top = h[0];
-    size_t n = --(*hlen);
-    if (n == 0) return top;
-    HeapItem last = h[n];
-    size_t i = 0;
-    for (;;) {
-        size_t l = (i << 1) + 1;
-        if (l >= n) break;
-        size_t r = l + 1;
-        size_t best = (r < n && heap_less(&h[r], &h[l])) ? r : l;
-        if (!heap_less(&h[best], &last)) break;
-        h[i] = h[best];
-        i = best;
-    }
-    h[i] = last;
-    return top;
-}
-
-int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdVec *out) {
-    if (n == 0) return 0;
-    if (n == 1) {
-        if (idvec_reserve(out, 1) != 0) return -1;
-        out->data[out->len++] = init_ids[0];
-        return 0;
-    }
-    if (n > (size_t)INT32_MAX) return -1;
-    BpeNode *nodes = (BpeNode *)malloc(n * sizeof(BpeNode));
-    if (!nodes) return -1;
-    for (size_t i = 0; i < n; i++) {
-        nodes[i].id = init_ids[i];
-        nodes[i].prev = (int32_t)i - 1;
-        nodes[i].next = (i + 1 < n) ? (int32_t)(i + 1) : -1;
-    }
-    HeapItem *heap = NULL;
-    size_t hlen = 0, hcap = 0;
-    for (size_t i = 0; i + 1 < n; i++) {
-        uint32_t r;
-        int32_t nid;
-        if (merge_lookup(m, nodes[i].id, nodes[i + 1].id, &r, &nid)) {
-            HeapItem it = {r, (int32_t)i, (int32_t)(i + 1), nodes[i].id, nodes[i + 1].id, nid};
-            if (heap_push(&heap, &hlen, &hcap, it) != 0) { free(heap); free(nodes); return -1; }
-        }
-    }
-    while (hlen > 0) {
-        HeapItem it = heap_pop(heap, &hlen);
-        int32_t p = it.pos;
-        int32_t rp = nodes[p].next;
-        if (rp != it.right_pos || rp < 0) continue;
-        if (nodes[p].id != it.left_id || nodes[rp].id != it.right_id) continue;
-
-        nodes[p].id = it.new_id;
-        nodes[rp].id = -1;
-        int32_t rn = nodes[rp].next;
-        nodes[p].next = rn;
-        if (rn >= 0) nodes[rn].prev = p;
-
-        int32_t lp = nodes[p].prev;
-        if (lp >= 0) {
-            uint32_t r;
-            int32_t nid;
-            if (merge_lookup(m, nodes[lp].id, nodes[p].id, &r, &nid)) {
-                HeapItem nit = {r, lp, p, nodes[lp].id, nodes[p].id, nid};
-                if (heap_push(&heap, &hlen, &hcap, nit) != 0) { free(heap); free(nodes); return -1; }
-            }
-        }
-        if (rn >= 0) {
-            uint32_t r;
-            int32_t nid;
-            if (merge_lookup(m, nodes[p].id, nodes[rn].id, &r, &nid)) {
-                HeapItem nit = {r, p, rn, nodes[p].id, nodes[rn].id, nid};
-                if (heap_push(&heap, &hlen, &hcap, nit) != 0) { free(heap); free(nodes); return -1; }
-            }
-        }
-    }
-    free(heap);
-
-    size_t count = 0;
-    for (int32_t p = 0; p >= 0; p = nodes[p].next) count++;
-    if (idvec_reserve(out, (int64_t)count) != 0) { free(nodes); return -1; }
-    for (int32_t p = 0; p >= 0; p = nodes[p].next) out->data[out->len++] = nodes[p].id;
-    free(nodes);
-    return 0;
 }
 
 /* ---------------------- Single-chunk encode & splice --------------------- */
@@ -1233,4 +1089,14 @@ int32_t bpe_finalize_batches_mt(BpeBatchesResult *res, const int32_t *fb_ids, co
     for (int32_t b = 0; b < res->num_batches; b++) kept += res->batches[b].kept_rows;
     res->kept_rows = kept;
     return 0;
+}
+
+static const BpeChatEncodeOps BPE_CHAT_ENCODE_OPS = {
+    bpe_cache_create,
+    bpe_cache_free,
+    bpe_encode_span_for_chat,
+};
+
+const BpeChatEncodeOps *bpe_get_chat_encode_ops(void) {
+    return &BPE_CHAT_ENCODE_OPS;
 }

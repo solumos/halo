@@ -211,12 +211,28 @@ static inline int pretok8_emit_batch(
         uint8_t kind = batch[k].kind;
         size_t bp = batch[k].p;
         size_t wlen = batch[k].q - bp;
-        if (kind == 0u) {
+        if (__builtin_expect(kind == 1u, 1)) {
+            const FastWordSlot *set = &cache->fast[batch[k].idx];
+            uint64_t w0 = batch[k].w0;
+            uint32_t want_len = (uint32_t)wlen;
+            unsigned eq =
+                (unsigned)((set[0].k0 == w0) & ((set[0].meta >> FAST_META_LEN_SHIFT) == want_len))
+                | ((unsigned)((set[1].k0 == w0) & ((set[1].meta >> FAST_META_LEN_SHIFT) == want_len)) << 1)
+                | ((unsigned)((set[2].k0 == w0) & ((set[2].meta >> FAST_META_LEN_SHIFT) == want_len)) << 2)
+                | ((unsigned)((set[3].k0 == w0) & ((set[3].meta >> FAST_META_LEN_SHIFT) == want_len)) << 3);
+            if (__builtin_expect(eq != 0u, 1)) {
+                const FastWordSlot *h = &set[__builtin_ctz(eq)];
+                uint32_t meta = h->meta;
+                wp[0] = (int32_t)(meta & FAST_META_VAL0_MASK);
+                wp[1] = h->val1;
+                wp += 1u + ((meta >> FAST_META_PAIR_SHIFT) & 1u);
+                continue;
+            }
+        } else if (kind == 0u) {
             uint8_t c = s[bp];
             *wp++ = is_sp ? (c < 0x80u ? m->sp_ascii_to_id[c] : m->sp_byte_to_id[c]) : m->byte_to_id[c];
             continue;
-        }
-        if (kind == 4u) {
+        } else if (kind == 4u) {
             AsciiPairMerge ap = m->ascii_pair[batch[k].idx];
             if (ap.rank != UINT32_MAX) {
                 *wp++ = ap.merged;
@@ -227,44 +243,20 @@ static inline int pretok8_emit_batch(
                 wp += 2;
             }
             continue;
-        }
-        if (kind == 1u) {
-            const FastWordSlot *set = &cache->fast[batch[k].idx];
-            uint64_t w0 = batch[k].w0;
-            uint32_t want_len = (uint32_t)wlen;
-            int hit = 0;
-            for (uint32_t w = 0u; w < 4u; w++) {
-                uint32_t meta = set[w].meta;
-                if (set[w].k0 == w0 && (meta >> FAST_META_LEN_SHIFT) == want_len) {
-                    wp[0] = (int32_t)(meta & FAST_META_VAL0_MASK);
-                    wp[1] = set[w].val1;
-                    wp += 1u + ((meta >> FAST_META_PAIR_SHIFT) & 1u);
-                    hit = 1;
-                    break;
-                }
-            }
-            if (__builtin_expect(hit, 1)) continue;
         } else if (kind == 2u) {
             const WordCacheSlot *sl = &cache->slots[batch[k].idx];
-            if (__builtin_expect(
-                    sl->k0 == batch[k].w0 && sl->k1 == batch[k].w1 && sl->key_len == (uint16_t)wlen &&
-                    (unsigned)(sl->val_len - 1u) <= 2u, 1
-                )) {
-                wp[0] = sl->val0;
-                wp[1] = sl->val1;
-                wp[2] = sl->val2;
-                wp += sl->val_len;
-                continue;
-            }
-            const WordCacheSlot *sl1 = sl + 1;
-            if (__builtin_expect(
-                    sl1->k0 == batch[k].w0 && sl1->k1 == batch[k].w1 && sl1->key_len == (uint16_t)wlen &&
-                    (unsigned)(sl1->val_len - 1u) <= 2u, 1
-                )) {
-                wp[0] = sl1->val0;
-                wp[1] = sl1->val1;
-                wp[2] = sl1->val2;
-                wp += sl1->val_len;
+            uint64_t w0 = batch[k].w0;
+            uint64_t w1 = batch[k].w1;
+            uint16_t wl16 = (uint16_t)wlen;
+            unsigned eq2 =
+                (unsigned)((sl[0].k0 == w0) & (sl[0].k1 == w1) & (sl[0].key_len == wl16) & ((unsigned)(sl[0].val_len - 1u) <= 2u))
+                | ((unsigned)((sl[1].k0 == w0) & (sl[1].k1 == w1) & (sl[1].key_len == wl16) & ((unsigned)(sl[1].val_len - 1u) <= 2u)) << 1);
+            if (__builtin_expect(eq2 != 0u, 1)) {
+                const WordCacheSlot *h = &sl[(eq2 & 1u) ? 0 : 1];
+                wp[0] = h->val0;
+                wp[1] = h->val1;
+                wp[2] = h->val2;
+                wp += h->val_len;
                 continue;
             }
         }

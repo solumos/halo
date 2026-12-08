@@ -76,6 +76,7 @@ static inline unsigned bpe_v32_movemask(bpe_v32c v) {
 #define BPE_FLAG_SKIP_NFC        1
 #define BPE_FLAG_SKIP_ADDED      2
 #define BPE_FLAG_NO_INLINE_ADDED 4
+#define BPE_FLAG_CHAT_PREENCODE  8
 
 #define MERGE_EMPTY_KEY UINT64_MAX
 
@@ -515,8 +516,24 @@ static inline size_t decode_utf8_cp(const uint8_t *s, size_t p, size_t end, uint
     return 0;
 }
 
-/* Cross-unit prototypes. */
-int idvec_grow(IdVec *v, int64_t extra);
+/* Inline so both the full BPE library and the standalone chat-pack library share it. */
+static inline int idvec_grow(IdVec *v, int64_t extra) {
+    int64_t ncap = v->cap ? v->cap * 2 : 4096;
+    while (ncap < v->len + extra) ncap *= 2;
+    int32_t *nd;
+    if (v->is_slab) {
+        nd = (int32_t *)malloc((size_t)ncap * sizeof(int32_t));
+        if (!nd) return -1;
+        if (v->len > 0) memcpy(nd, v->data, (size_t)v->len * sizeof(int32_t));
+        v->is_slab = 0;
+    } else {
+        nd = (int32_t *)realloc(v->data, (size_t)ncap * sizeof(int32_t));
+        if (!nd) return -1;
+    }
+    v->data = nd;
+    v->cap = ncap;
+    return 0;
+}
 
 static inline int idvec_reserve(IdVec *v, int64_t extra) {
     if (__builtin_expect(v->len + extra <= v->cap, 1)) return 0;
@@ -646,7 +663,7 @@ int bpe_locate_model_fields(
     int allow_tail_fast
 );
 
-/* bpe_stack_merge.c */
+/* bpe_word.c (stack merger) */
 int bpe_merge_stack_ids(const BpeModel *m, int32_t *syms, int n);
 int bpe_merge_stack_ascii(const BpeModel *m, const uint8_t *word, int n, int32_t *syms);
 
@@ -758,6 +775,21 @@ int bpe_encode_one_doc_flags(
     int32_t doc_idx, int32_t chunk_id, int32_t eos_id, int32_t cap, int32_t flags,
     IdVec *ids, FbVec *fb, int32_t *doc_offs, int *has_empty_doc
 );
+int bpe_encode_span_for_chat(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t dlen,
+    int32_t cap, int32_t flags, IdVec *ids, int *out_fallback
+);
+
+typedef struct {
+    BpeWorkerCache *(*cache_create)(void);
+    void (*cache_free)(BpeWorkerCache *c);
+    int (*encode_span)(
+        const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t dlen,
+        int32_t cap, int32_t flags, IdVec *ids, int *out_fallback
+    );
+} BpeChatEncodeOps;
+
+const BpeChatEncodeOps *bpe_get_chat_encode_ops(void);
 
 /* bpe_pack.c */
 void bfd_scratch_free(BfdScratch *sc);
@@ -827,6 +859,26 @@ typedef struct {
     ChatRenderOutChunk *chunks;
 } ChatRenderResult;
 
+typedef struct {
+    int32_t *ids;
+    int32_t *offsets;
+    uint8_t *flags;
+    int64_t num_rows;
+    int64_t total_ids;
+    int32_t *fb_local_row;
+    int64_t *fb_text_offs;
+    uint8_t *fb_text_data;
+    int32_t fb_count;
+    int64_t fb_text_bytes;
+} ChatEncodeOutChunk;
+
+typedef struct {
+    int32_t num_out_chunks;
+    int32_t total_fallbacks;
+    int32_t status;
+    ChatEncodeOutChunk *chunks;
+} ChatEncodeResult;
+
 ChatRenderResult *bpe_render_muse_chat_arrow(
     const ChatArrowChunkDesc *in_chunks,
     int32_t num_in_chunks,
@@ -834,6 +886,18 @@ ChatRenderResult *bpe_render_muse_chat_arrow(
     int32_t num_threads
 );
 void bpe_chat_render_result_free(ChatRenderResult *res);
+
+ChatEncodeResult *bpe_render_and_encode_muse_chat_arrow(
+    const ChatArrowChunkDesc *in_chunks,
+    int32_t num_in_chunks,
+    const ChatRenderTemplateParams *params,
+    const BpeChatEncodeOps *ops,
+    const void *bpe_model,
+    int32_t max_length,
+    int32_t encode_flags,
+    int32_t num_threads
+);
+void bpe_chat_encode_result_free(ChatEncodeResult *res);
 
 int32_t bpe_finalize_chat_ids(
     const int32_t *in_ids, const int32_t *in_offs, int32_t num_rows,
@@ -851,6 +915,26 @@ int32_t bpe_fill_chat_ids_chunks_mt(
     int32_t bos_id, const int32_t *row_closer_id, int32_t max_length,
     int32_t num_threads, int32_t *out_ids, int32_t *out_offs
 );
+typedef struct {
+    int32_t *ids;
+    int32_t *offsets;
+    int32_t *seq_lengths;
+    int32_t *seq_offsets;
+    int64_t  num_ids;
+    int32_t  num_frags;
+    int32_t  num_bins;
+    int32_t  kept_rows;
+} BpeChatPackedResult;
+
+BpeChatPackedResult *bpe_pack_bfd_chat_chunks_mt(
+    const int32_t * const *chunk_ids, const int32_t * const *chunk_offs,
+    const int32_t *chunk_rows, int32_t num_chunks,
+    int32_t bos_id, const int32_t *row_closer_id, int32_t max_length,
+    int32_t seq_length, int32_t split_overflow, int32_t pack_batch_rows,
+    int32_t num_threads
+);
+void bpe_chat_packed_result_free(BpeChatPackedResult *res);
+
 int bpe_build_chat_labels(
     const int32_t *ids, const int32_t *offs, int32_t num_rows,
     const int32_t *resp, int32_t resp_len, const int32_t *eos, int32_t n_eos,
