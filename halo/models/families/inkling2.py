@@ -21,6 +21,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from torch.autograd.function import once_differentiable
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.env import uses_direct_flash_replay
 from halo.hardware import supports_flash_attention
 from halo.kernels.inkling2_attention import (
     FactorizedRelativeBias,
@@ -61,10 +62,13 @@ from halo.kernels.lowp.frozen_bank import (
     frozen_bank_output_replay,
     has_all_replayed_frozen_banks,
     register_backward_prefetch_cleanup,
+    reserve_post_budget_replay_bytes,
+    resolve_post_budget_replay_spare_bytes,
     try_prefetch_frozen_banks,
     uses_frozen_bank_output_replay,
 )
 from halo.kernels.rms_norm import fused_rms_norm, supports_fused_rms_norm
+from halo.models.attention.backend_setup import reserve_recompute_replay_bytes
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
     POSITION_IS_ARANGE_ATTR,
@@ -514,6 +518,41 @@ class _FusedFrozenBaseLoraLinear(torch.autograd.Function):
                 grad_x = grad_x.to(x_dtype)
             grad_x = grad_x.view(in_shape)
         return grad_x, None, grad_a, grad_b, None, None
+
+
+class _ReplayFrozenBaseLoraLinear(torch.autograd.Function):
+    """Pass-2 zero-GEMM replay for :class:`_FusedFrozenBaseLoraLinear` using exact live-weight backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        base_weight: torch.Tensor,
+        lora_a_weight: torch.Tensor,
+        lora_b_weight: torch.Tensor,
+        scaling: float,
+        compute_dtype: torch.dtype,
+        saved_out: torch.Tensor,
+        saved_h: torch.Tensor,
+    ) -> torch.Tensor:
+        in_shape = x.shape
+        x_2d = x.reshape(-1, in_shape[-1])
+        if x_2d.dtype != compute_dtype:
+            x_2d = x_2d.to(compute_dtype)
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+        w = base_weight if base_weight.dtype == compute_dtype else base_weight.to(compute_dtype)
+        a = lora_a_weight if lora_a_weight.dtype == compute_dtype else lora_a_weight.to(compute_dtype)
+        b = lora_b_weight if lora_b_weight.dtype == compute_dtype else lora_b_weight.to(compute_dtype)
+        ctx.save_for_backward(x_2d, saved_h.detach(), w, a, b)
+        ctx.meta = (scaling, in_shape, x.dtype, lora_a_weight.dtype, lora_b_weight.dtype, compute_dtype)
+        out = saved_out.detach()
+        return out.view_as(out)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        return (*_FusedFrozenBaseLoraLinear.backward(ctx, grad_out), None, None)
 
 
 def _resolve_cuda_compute_dtype(
@@ -1044,6 +1083,138 @@ class _FusedSharedInputProjections(torch.autograd.Function):
         return (grad_x, None, None, *grad_tensors)
 
 
+class _ReplaySharedInputProjections(torch.autograd.Function):
+    """Pass-2 zero-GEMM replay for :class:`_FusedSharedInputProjections` using exact live-weight backward.
+
+    Packs ``(slot_meta, saved_outs, saved_h_cat)`` into argument 1 so ``*tensors`` stays at offset 3 and
+    :meth:`_FusedSharedInputProjections.backward` can run unmodified."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        payload: tuple[
+            tuple[tuple[int, float, torch.dtype | None, torch.dtype | None, int], ...],
+            tuple[torch.Tensor, ...],
+            torch.Tensor | None,
+        ],
+        compute_dtype: torch.dtype,
+        *tensors: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        ctx.set_materialize_grads(False)
+        slot_meta, saved_outs, saved_h_cat = payload
+        (
+            tensor_offsets,
+            _out_widths,
+            lora_slot_indices,
+            lora_ranks,
+            _lora_scalings,
+            lora_pos,
+            _tiny_widths,
+            tiny_slot_indices,
+            _tiny_pos,
+            tiny_slot_set,
+            _n_small_ws,
+        ) = _resolve_shared_proj_plan(slot_meta)
+        needs_grad = ctx.needs_input_grad
+        need_x = needs_grad[0]
+        any_need_a = False
+        any_need_b = False
+        ws_raw = [tensors[off] for off in tensor_offsets]
+        lora_as_raw: list[torch.Tensor] = []
+        lora_bs_raw: list[torch.Tensor] = []
+        for idx in lora_slot_indices:
+            off = tensor_offsets[idx]
+            lora_as_raw.append(tensors[off + 1])
+            lora_bs_raw.append(tensors[off + 2])
+            any_need_a = any_need_a or needs_grad[3 + off + 1]
+            any_need_b = any_need_b or needs_grad[3 + off + 2]
+
+        x_2d = None
+        if any_need_a:
+            x_2d = x.reshape(-1, x.shape[-1])
+            if x_2d.dtype != compute_dtype:
+                x_2d = x_2d.to(compute_dtype)
+            if not x_2d.is_contiguous():
+                x_2d = x_2d.contiguous()
+
+        save_b = need_x or any_need_a
+        ws = [w if w.dtype == compute_dtype else w.to(compute_dtype) for w in ws_raw] if need_x else []
+        lora_as = [a if a.dtype == compute_dtype else a.to(compute_dtype) for a in lora_as_raw] if need_x else []
+        lora_bs = [b if b.dtype == compute_dtype else b.to(compute_dtype) for b in lora_bs_raw] if save_b else []
+        saved_h = saved_h_cat.detach() if (any_need_b and saved_h_cat is not None) else None
+        ctx.save_for_backward(x_2d, saved_h, None, *ws, *lora_as, *lora_bs)
+        ctx.meta = (
+            slot_meta,
+            tensor_offsets,
+            lora_slot_indices,
+            lora_ranks,
+            lora_pos,
+            tiny_slot_indices,
+            tiny_slot_set,
+            x.shape,
+            x.dtype,
+            compute_dtype,
+            len(tensors),
+            need_x,
+            save_b,
+        )
+        return tuple(o.detach().view_as(o) for o in saved_outs)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, *grad_outs: torch.Tensor | None):
+        return _FusedSharedInputProjections.backward(ctx, *grad_outs)
+
+
+def _reserve_inkling2_proj_replay_bytes(device: torch.device, extra_bytes: int):
+    """Reserve Pass-1 attention-projection replay bytes from the shared post-Step-5 persistent-bank pool (falling
+    back to the general recompute replay pool on non-frozen-bank BF16 runs)."""
+    if extra_bytes <= 0:
+        return None
+    spare = resolve_post_budget_replay_spare_bytes(device)
+    if spare is None:
+        return reserve_recompute_replay_bytes(device, extra_bytes)
+    return reserve_post_budget_replay_bytes(device, extra_bytes)
+
+
+def _release_inkling2_proj_replay_slot(slot: dict | None) -> None:
+    if not slot:
+        return
+    for entry in slot.values():
+        lease = entry[-1] if isinstance(entry, tuple) and entry else None
+        if lease is not None:
+            lease.release()
+    slot.clear()
+
+
+@contextlib.contextmanager
+def _inkling2_proj_replay_scope(attn_mod: nn.Module):
+    scope = active_recompute_scope()
+    if (
+        scope is None
+        or not scope.is_reentrant
+        or not scope.grad_enabled
+        or not uses_direct_flash_replay()
+        or torch.compiler.is_compiling()
+        or torch.is_inference_mode_enabled()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        yield None, False
+        return
+    slot = scope.slot(attn_mod, "attn_proj_replay")
+    is_recompute = scope.is_recompute
+    try:
+        yield slot, is_recompute
+    except BaseException:
+        if not is_recompute:
+            _release_inkling2_proj_replay_slot(slot)
+        raise
+    finally:
+        if is_recompute:
+            _release_inkling2_proj_replay_slot(slot)
+
+
 def _apply_fused_frozen_base_lora_linear(
     x: torch.Tensor,
     base_weight: torch.Tensor,
@@ -1051,15 +1222,53 @@ def _apply_fused_frozen_base_lora_linear(
     lora_b_weight: torch.Tensor,
     scaling: float,
     compute_dtype: torch.dtype,
+    *,
+    replay_slot: dict | None = None,
+    replay_key: str = "",
+    is_recompute: bool = False,
 ) -> torch.Tensor:
     if not torch.is_grad_enabled():
-        return _run_fused_frozen_base_lora_fwd(x, base_weight, lora_a_weight, lora_b_weight, scaling, compute_dtype)[0]
+        out, _x_2d, h, _w, _a, _b = _run_fused_frozen_base_lora_fwd(
+            x, base_weight, lora_a_weight, lora_b_weight, scaling, compute_dtype
+        )
+        if replay_slot is not None and not is_recompute and replay_key:
+            prev_entry = replay_slot.pop(replay_key, None)
+            if prev_entry is not None and prev_entry[-1] is not None:
+                prev_entry[-1].release()
+            lease = _reserve_inkling2_proj_replay_bytes(x.device, out.nbytes + h.nbytes)
+            if lease is not None:
+                replay_slot[replay_key] = (out.detach(), h.detach(), scaling, compute_dtype, lease)
+        return out
+    if replay_slot is not None and is_recompute and replay_key:
+        entry = replay_slot.pop(replay_key, None)
+        if entry is not None:
+            saved_out, saved_h, saved_scaling, saved_dtype, lease = entry
+            if lease is not None:
+                lease.release()
+            if (
+                (x.requires_grad or lora_a_weight.requires_grad or lora_b_weight.requires_grad)
+                and saved_scaling == scaling
+                and saved_dtype == compute_dtype
+                and saved_out.shape == (*x.shape[:-1], base_weight.shape[0])
+                and saved_out.dtype == compute_dtype
+                and saved_out.device == x.device
+                and saved_h.shape == (x.numel() // x.shape[-1], lora_a_weight.shape[0])
+                and saved_h.dtype == compute_dtype
+                and saved_h.device == x.device
+            ):
+                return _ReplayFrozenBaseLoraLinear.apply(
+                    x, base_weight, lora_a_weight, lora_b_weight, scaling, compute_dtype, saved_out, saved_h
+                )
     return _FusedFrozenBaseLoraLinear.apply(x, base_weight, lora_a_weight, lora_b_weight, scaling, compute_dtype)
 
 
 def _apply_fused_shared_projections(
     x: torch.Tensor,
     specs: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, torch.dtype]],
+    *,
+    replay_slot: dict | None = None,
+    replay_key: str = "",
+    is_recompute: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     compute_dtype = specs[0][4]
     if not torch.is_grad_enabled():
@@ -1087,7 +1296,7 @@ def _apply_fused_shared_projections(
                 tiny_pos[idx] = len(tiny_slot_indices)
                 tiny_slot_indices.append(idx)
                 tiny_widths.append(out_f)
-        return _run_fused_shared_projections_fwd(
+        outs, _x_2d, _ws, _la, _lb, h_cat, _sw = _run_fused_shared_projections_fwd(
             x,
             ws_raw,
             lora_as_raw,
@@ -1100,7 +1309,29 @@ def _apply_fused_shared_projections(
             tiny_pos,
             out_widths,
             compute_dtype,
-        )[0]
+        )
+        if replay_slot is not None and not is_recompute and replay_key:
+            prev_entry = replay_slot.pop(replay_key, None)
+            if prev_entry is not None and prev_entry[-1] is not None:
+                prev_entry[-1].release()
+            stash_bytes = sum(o.nbytes for o in outs) + (0 if h_cat is None else h_cat.nbytes)
+            lease = _reserve_inkling2_proj_replay_bytes(x.device, stash_bytes)
+            if lease is not None:
+                stash_meta = tuple(
+                    (base_w.shape[0], scaling, lora_a_w.dtype, lora_b_w.dtype, lora_a_w.shape[0])
+                    if (lora_a_w is not None and lora_b_w is not None)
+                    else (base_w.shape[0], 0.0, None, None, 0)
+                    for base_w, lora_a_w, lora_b_w, scaling, _ in specs
+                )
+                replay_slot[replay_key] = (
+                    tuple(o.detach() for o in outs),
+                    None if h_cat is None else h_cat.detach(),
+                    stash_meta,
+                    compute_dtype,
+                    x.shape,
+                    lease,
+                )
+        return outs
 
     slot_meta: list[tuple[int, float, torch.dtype | None, torch.dtype | None, int]] = []
     tensors: list[torch.Tensor] = []
@@ -1111,7 +1342,26 @@ def _apply_fused_shared_projections(
         else:
             slot_meta.append((base_w.shape[0], 0.0, None, None, 0))
             tensors.append(base_w)
-    return _FusedSharedInputProjections.apply(x, tuple(slot_meta), compute_dtype, *tensors)
+    slot_meta_t = tuple(slot_meta)
+    if replay_slot is not None and is_recompute and replay_key:
+        entry = replay_slot.pop(replay_key, None)
+        if entry is not None:
+            saved_outs, saved_h_cat, saved_meta, saved_dtype, saved_x_shape, lease = entry
+            if lease is not None:
+                lease.release()
+            if (
+                (x.requires_grad or any(t.requires_grad for t in tensors))
+                and saved_meta == slot_meta_t
+                and saved_dtype == compute_dtype
+                and saved_x_shape == x.shape
+                and len(saved_outs) == len(specs)
+                and all(o.device == x.device and o.dtype == compute_dtype for o in saved_outs)
+                and (saved_h_cat is None or (saved_h_cat.device == x.device and saved_h_cat.dtype == compute_dtype))
+            ):
+                return _ReplaySharedInputProjections.apply(
+                    x, (slot_meta_t, saved_outs, saved_h_cat), compute_dtype, *tensors
+                )
+    return _FusedSharedInputProjections.apply(x, slot_meta_t, compute_dtype, *tensors)
 
 
 def _apply_maybe_fused_lora_linear(
@@ -2820,6 +3070,8 @@ def _try_run_attn_fusion_plan(
     *,
     key_hidden_states: torch.Tensor | None = None,
     value_hidden_states: torch.Tensor | None = None,
+    replay_slot: dict | None = None,
+    is_recompute: bool = False,
 ) -> (
     tuple[
         tuple[torch.Tensor, ...],
@@ -2909,10 +3161,21 @@ def _try_run_attn_fusion_plan(
             return None
         v_kv_specs = [s0, s1]
 
-    return _apply_fused_shared_projections(hidden_states, specs), o_spec, k_kv_specs, v_kv_specs
+    return (
+        _apply_fused_shared_projections(
+            hidden_states,
+            specs,
+            replay_slot=replay_slot,
+            replay_key="shared",
+            is_recompute=is_recompute,
+        ),
+        o_spec,
+        k_kv_specs,
+        v_kv_specs,
+    )
 
 
-def _run_fused_gated_attention(
+def _run_fused_gated_attention_body(
     attn_mod: nn.Module,
     hidden_states: torch.Tensor,
     key_hidden_states: torch.Tensor,
@@ -2922,9 +3185,10 @@ def _run_fused_gated_attention(
     conv_mask: torch.Tensor | None,
     cache_offset: int,
     kwargs: dict,
+    *,
+    attn_replay_slot: dict | None,
+    is_recompute: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Fuse shared-input attention projections (packed LoRA A + in-place ``grad_x.addmm_``) and ``o_proj.gate_proj``
-    sigmoid gating into the Triton attention epilogue."""
     input_shape = hidden_states.shape[:-1]
     position_ids = kwargs["position_ids"]
     q_mod = attn_mod.q_proj
@@ -3004,6 +3268,8 @@ def _run_fused_gated_attention(
             mod_refs,
             key_hidden_states=key_hidden_states,
             value_hidden_states=value_hidden_states,
+            replay_slot=attn_replay_slot,
+            is_recompute=is_recompute,
         )
         if plan_res is not None:
             raw_outs, o_spec, k_kv_specs, v_kv_specs = plan_res
@@ -3062,7 +3328,13 @@ def _run_fused_gated_attention(
                 fused_specs.append(spec)
 
         if len(fused_specs) >= 2:
-            raw_outs = _apply_fused_shared_projections(hidden_states, fused_specs)
+            raw_outs = _apply_fused_shared_projections(
+                hidden_states,
+                fused_specs,
+                replay_slot=attn_replay_slot,
+                replay_key="shared",
+                is_recompute=is_recompute,
+            )
             compute_dtype = fused_specs[0][4]
             pos_list = [-1, -1, -1, -1, -1, -1, -1, -1]
             plan_slots: list[_AttnFusionSlot] = []
@@ -3214,7 +3486,13 @@ def _run_fused_gated_attention(
             del k_states
         del k_raw
     elif k_kv_specs is not None:
-        k_states, k_dyn = _apply_fused_shared_projections(key_hidden_states, k_kv_specs)
+        k_states, k_dyn = _apply_fused_shared_projections(
+            key_hidden_states,
+            k_kv_specs,
+            replay_slot=attn_replay_slot,
+            replay_key="k_kv",
+            is_recompute=is_recompute,
+        )
         key_states = _apply_dynamic_conv_and_norm(k_mod, k_states, k_dyn, conv_mask, k_sconv_pos, input_shape)
         del k_states, k_dyn
     else:
@@ -3250,7 +3528,13 @@ def _run_fused_gated_attention(
             del v_states
         del v_raw
     elif v_kv_specs is not None:
-        v_states, v_dyn = _apply_fused_shared_projections(value_hidden_states, v_kv_specs)
+        v_states, v_dyn = _apply_fused_shared_projections(
+            value_hidden_states,
+            v_kv_specs,
+            replay_slot=attn_replay_slot,
+            replay_key="v_kv",
+            is_recompute=is_recompute,
+        )
         value_states = _apply_dynamic_conv_and_norm(v_mod, v_states, v_dyn, conv_mask, v_sconv_pos, input_shape)
         del v_states, v_dyn
     else:
@@ -3286,7 +3570,8 @@ def _run_fused_gated_attention(
     if gate_i >= 0:
         gate_logits = raw_outs_list[gate_i]
         raw_outs_list[gate_i] = None
-        gate_from_fresh_linear = True
+        # Do not let Triton attention overwrite gate_logits in place when Pass-1 stashed raw_outs for Pass-2 replay.
+        gate_from_fresh_linear = attn_replay_slot is None or "shared" not in attn_replay_slot
     else:
         gate_logits = _apply_maybe_fused_lora_linear(gate_proj, hidden_states, autocast_dtype=ac_dtype)
         gate_from_fresh_linear = (
@@ -3387,13 +3672,51 @@ def _run_fused_gated_attention(
         and attn_output.dtype == hidden_states.dtype
         and type(attn_output) in (torch.Tensor, nn.Parameter)
     ):
-        return _apply_fused_frozen_base_lora_linear(attn_output, *o_spec), attn_weights
+        return (
+            _apply_fused_frozen_base_lora_linear(
+                attn_output,
+                *o_spec,
+                replay_slot=attn_replay_slot,
+                replay_key="o_proj",
+                is_recompute=is_recompute,
+            ),
+            attn_weights,
+        )
     return (
         _apply_maybe_fused_lora_linear(
             attn_mod.o_proj.linear, attn_output, autocast_dtype=ac_dtype, checked_fsdp_groups=checked_fsdp_groups
         ),
         attn_weights,
     )
+
+
+def _run_fused_gated_attention(
+    attn_mod: nn.Module,
+    hidden_states: torch.Tensor,
+    key_hidden_states: torch.Tensor,
+    value_hidden_states: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    relative_distance: torch.Tensor,
+    conv_mask: torch.Tensor | None,
+    cache_offset: int,
+    kwargs: dict,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Fuse shared-input attention projections (packed LoRA A + in-place ``grad_x.addmm_``) and ``o_proj.gate_proj``
+    sigmoid gating into the Triton attention epilogue."""
+    with _inkling2_proj_replay_scope(attn_mod) as (attn_replay_slot, is_recompute):
+        return _run_fused_gated_attention_body(
+            attn_mod,
+            hidden_states,
+            key_hidden_states,
+            value_hidden_states,
+            attention_mask,
+            relative_distance,
+            conv_mask,
+            cache_offset,
+            kwargs,
+            attn_replay_slot=attn_replay_slot,
+            is_recompute=is_recompute,
+        )
 
 
 def _sliding_attention_forward(upstream):

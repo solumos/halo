@@ -50,6 +50,7 @@ from halo.models.attention.inkling2_relative_flex import (
 from halo.models.attention.selection import _TOOLKIT_ATTENTION_REGISTRARS, resolve_attn_implementation
 from halo.models.families import inkling2 as inkling2_family
 from halo.models.families.inkling2 import UPSTREAM_GET_RELATIVE_DISTANCE, apply_inkling2_patches
+from halo.models.gradient_checkpointing import RecomputeScope
 from halo.models.introspection.loops import layer_passes
 from halo.models.moe.family_specs import MOE_FAMILY_SPECS, find_moe_family_spec
 from tests.common.composite_rows import composite_model_and_rows
@@ -1924,6 +1925,161 @@ def test_maybe_disable_ckpt_rng_state_guards():
         hooked.self_attn.register_forward_hook(lambda _m, _i, o: o)
         inkling2_family._maybe_disable_ckpt_rng_state(hooked)
         assert not getattr(hooked._gradient_checkpointing_func, inkling2_family._NO_RNG_CKPT_ATTR, False)
+
+
+def test_inkling2_proj_replay_exact_parity_and_lease_cleanup():
+    """Pass-1/Pass-2 replay for ``_FusedFrozenBaseLoraLinear`` and ``_FusedSharedInputProjections`` skips Pass-2
+    forward GEMMs, matches eager forward/backward outputs bit-for-bit, and releases leases on replay and exception."""
+    torch.manual_seed(7)
+    live_leases: list[int] = [0]
+
+    class _FakeLease:
+        def __init__(self, nbytes: int):
+            self.nbytes = nbytes
+            self.released = False
+            live_leases[0] += nbytes
+
+        def release(self) -> None:
+            if not self.released:
+                self.released = True
+                live_leases[0] -= self.nbytes
+
+    def fake_reserve(_device, nbytes: int):
+        return _FakeLease(nbytes) if nbytes > 0 else None
+
+    # 1. _FusedFrozenBaseLoraLinear Pass-1 stash -> Pass-2 replay vs eager.
+    x_base = torch.randn(2, 6, 32)
+    w_base = torch.randn(24, 32)
+    a_base = torch.randn(4, 32)
+    b_base = torch.randn(24, 4)
+    dy = torch.randn(2, 6, 24)
+
+    x_ref = x_base.clone().requires_grad_()
+    a_ref = a_base.clone().requires_grad_()
+    b_ref = b_base.clone().requires_grad_()
+    y_ref = inkling2_family._apply_fused_frozen_base_lora_linear(x_ref, w_base, a_ref, b_ref, 1.5, torch.float32)
+    y_ref.backward(dy)
+
+    x_got = x_base.clone().requires_grad_()
+    a_got = a_base.clone().requires_grad_()
+    b_got = b_base.clone().requires_grad_()
+    slot: dict = {}
+    with mock.patch.object(inkling2_family, "_reserve_inkling2_proj_replay_bytes", fake_reserve):
+        with torch.no_grad():
+            y_p1 = inkling2_family._apply_fused_frozen_base_lora_linear(
+                x_got,
+                w_base,
+                a_got,
+                b_got,
+                1.5,
+                torch.float32,
+                replay_slot=slot,
+                replay_key="o_proj",
+                is_recompute=False,
+            )
+        assert "o_proj" in slot and live_leases[0] > 0
+        assert torch.equal(y_p1, y_ref.detach())
+        with mock.patch.object(
+            inkling2_family,
+            "_run_fused_frozen_base_lora_fwd",
+            side_effect=AssertionError("Pass-2 must replay without recomputing forward GEMMs"),
+        ):
+            y_p2 = inkling2_family._apply_fused_frozen_base_lora_linear(
+                x_got,
+                w_base,
+                a_got,
+                b_got,
+                1.5,
+                torch.float32,
+                replay_slot=slot,
+                replay_key="o_proj",
+                is_recompute=True,
+            )
+        assert live_leases[0] == 0
+        y_p2.backward(dy)
+    assert torch.equal(y_p2.detach(), y_ref.detach())
+    assert torch.equal(x_got.grad, x_ref.grad)
+    assert torch.equal(a_got.grad, a_ref.grad)
+    assert torch.equal(b_got.grad, b_ref.grad)
+
+    # 2. _FusedSharedInputProjections (mixed LoRA + plain frozen + tiny frozen slots) Pass-1 -> Pass-2 replay.
+    w0, a0, b0 = torch.randn(32, 32), torch.randn(4, 32), torch.randn(32, 4)
+    w1, a1, b1 = torch.randn(16, 32), torch.randn(6, 32), torch.randn(16, 6)
+    w2 = torch.randn(8, 32)  # tiny plain frozen (<= 128)
+    w3 = torch.randn(144, 32)  # large plain frozen (> 128)
+    dys = (torch.randn(2, 6, 32), torch.randn(2, 6, 16), torch.randn(2, 6, 8), torch.randn(2, 6, 144))
+
+    xs_ref = x_base.clone().requires_grad_()
+    a0_r, b0_r = a0.clone().requires_grad_(), b0.clone().requires_grad_()
+    a1_r, b1_r = a1.clone().requires_grad_(), b1.clone().requires_grad_()
+    specs_ref = [
+        (w0, a0_r, b0_r, 2.0, torch.float32),
+        (w1, a1_r, b1_r, 0.5, torch.float32),
+        (w2, None, None, 0.0, torch.float32),
+        (w3, None, None, 0.0, torch.float32),
+    ]
+    outs_ref = inkling2_family._apply_fused_shared_projections(xs_ref, specs_ref)
+    sum((o * g).sum() for o, g in zip(outs_ref, dys, strict=True)).backward()
+
+    xs_got = x_base.clone().requires_grad_()
+    a0_g, b0_g = a0.clone().requires_grad_(), b0.clone().requires_grad_()
+    a1_g, b1_g = a1.clone().requires_grad_(), b1.clone().requires_grad_()
+    specs_got = [
+        (w0, a0_g, b0_g, 2.0, torch.float32),
+        (w1, a1_g, b1_g, 0.5, torch.float32),
+        (w2, None, None, 0.0, torch.float32),
+        (w3, None, None, 0.0, torch.float32),
+    ]
+    shared_slot: dict = {}
+    with mock.patch.object(inkling2_family, "_reserve_inkling2_proj_replay_bytes", fake_reserve):
+        with torch.no_grad():
+            outs_p1 = inkling2_family._apply_fused_shared_projections(
+                xs_got, specs_got, replay_slot=shared_slot, replay_key="shared", is_recompute=False
+            )
+        assert "shared" in shared_slot and live_leases[0] > 0
+        for o1, o_r in zip(outs_p1, outs_ref, strict=True):
+            assert torch.equal(o1, o_r.detach())
+        with mock.patch.object(
+            inkling2_family,
+            "_run_fused_shared_projections_fwd",
+            side_effect=AssertionError("Pass-2 must replay without recomputing shared forward GEMMs"),
+        ):
+            outs_p2 = inkling2_family._apply_fused_shared_projections(
+                xs_got, specs_got, replay_slot=shared_slot, replay_key="shared", is_recompute=True
+            )
+        assert live_leases[0] == 0
+        sum((o * g).sum() for o, g in zip(outs_p2, dys, strict=True)).backward()
+    for o2, o_r in zip(outs_p2, outs_ref, strict=True):
+        assert torch.equal(o2.detach(), o_r.detach())
+    for g_got, g_ref in (
+        (xs_got.grad, xs_ref.grad),
+        (a0_g.grad, a0_r.grad),
+        (b0_g.grad, b0_r.grad),
+        (a1_g.grad, a1_r.grad),
+        (b1_g.grad, b1_r.grad),
+    ):
+        assert torch.equal(g_got, g_ref)
+
+    # 3. _inkling2_proj_replay_scope releases Pass-1 stashed leases if an exception aborts Pass 1, and skips non-reentrant.
+    dummy_mod = nn.Module()
+    scope = RecomputeScope(is_reentrant=True)
+    with mock.patch.object(inkling2_family, "_reserve_inkling2_proj_replay_bytes", fake_reserve):
+        with (
+            pytest.raises(RuntimeError, match="abort"),
+            scope,
+            inkling2_family._inkling2_proj_replay_scope(dummy_mod) as (sc_slot, is_rec),
+        ):
+            assert sc_slot is not None and not is_rec
+            with torch.no_grad():
+                inkling2_family._apply_fused_frozen_base_lora_linear(
+                    x_got, w_base, a_got, b_got, 1.5, torch.float32, replay_slot=sc_slot, replay_key="o_proj"
+                )
+            assert live_leases[0] > 0
+            raise RuntimeError("abort")
+    assert live_leases[0] == 0
+    non_reentrant = RecomputeScope(is_reentrant=False)
+    with non_reentrant, inkling2_family._inkling2_proj_replay_scope(dummy_mod) as (nr_slot, nr_rec):
+        assert nr_slot is None and not nr_rec
 
 
 if __name__ == "__main__":
