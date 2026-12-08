@@ -1626,8 +1626,9 @@ class _ReplayFrozenBankGroupedMM(Function):
 
 
 def uses_frozen_bank_output_replay() -> bool:
-    """Whether Pass-1 frozen-bank GEMM outputs may be stashed and replayed during Pass-2 checkpoint recompute."""
-    return env_flag("HALO_FROZEN_BANK_REPLAY", default=True)
+    """Whether Pass-1 frozen-bank GEMM outputs may be stashed and replayed during Pass-2 checkpoint recompute
+    (opt-in: default off so Pass-1 stashing does not shrink the persistent bf16 bank cache)."""
+    return env_flag("HALO_FROZEN_BANK_REPLAY", default=False)
 
 
 def has_all_replayed_frozen_banks(

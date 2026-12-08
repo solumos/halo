@@ -110,15 +110,20 @@ class _FusedStackedLinear(torch.autograd.Function):
         if grad_out.dtype != x.dtype:
             grad_out = grad_out.to(x.dtype)
         dx: torch.Tensor | None = None
+        go_2d = grad_out.reshape(-1, grad_out.shape[-1])
         if ctx.needs_input_grad[0]:
             w_cat = _try_alias_cat2_dim0_no_grad(*weights) if len(weights) == 2 else None
-            if w_cat is None:
-                w_cat = torch.cat(weights, dim=0)
-            dx = torch.matmul(grad_out, w_cat)
-            del w_cat
+            if w_cat is not None:
+                dx = torch.matmul(grad_out, w_cat)
+                del w_cat
+            else:
+                go_parts = go_2d.split(ctx.out_sizes, dim=-1)
+                dx_2d = torch.mm(go_parts[0], weights[0])
+                for part, w in zip(go_parts[1:], weights[1:], strict=True):
+                    torch.addmm(dx_2d, part, w, out=dx_2d)
+                dx = dx_2d.view_as(x)
         needs_w = ctx.needs_input_grad[1:]
         if any(needs_w):
-            go_2d = grad_out.reshape(-1, grad_out.shape[-1])
             x_2d = x.reshape(-1, x.shape[-1])
             dw_cat = torch.mm(go_2d.T, x_2d)
             dw_parts = dw_cat.split(ctx.out_sizes, dim=0)
@@ -129,7 +134,8 @@ class _FusedStackedLinear(torch.autograd.Function):
 
 
 class _FusedMultiProjLinear(torch.autograd.Function):
-    """Separate bias-free linear projections whose backward folds input gradients with ``beta=1`` ``addmm``."""
+    """Separate bias-free linear projections whose backward folds ``dx`` with ``beta=1`` ``addmm`` and runs ``dW``
+    GEMMs back-to-back while ``x2d`` stays hot in L2."""
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, *weights: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -141,25 +147,30 @@ class _FusedMultiProjLinear(torch.autograd.Function):
     def backward(ctx, *grads: torch.Tensor | None):
         saved = ctx.saved_tensors
         x, weights = saved[0], saved[1:]
-        x2d = x.reshape(-1, x.shape[-1])
-        dx: torch.Tensor | None = None
         needs_x = ctx.needs_input_grad[0]
-        d_weights: list[torch.Tensor | None] = []
-        for grad, w, needs_w in zip(grads, weights, ctx.needs_input_grad[1:], strict=True):
+        needs_ws = ctx.needs_input_grad[1:]
+        g2ds: list[torch.Tensor | None] = []
+        dx: torch.Tensor | None = None
+        for grad, w in zip(grads, weights, strict=True):
             if grad is None:
-                d_weights.append(None)
+                g2ds.append(None)
                 continue
             if grad.dtype != x.dtype:
                 grad = grad.to(x.dtype)
             g2d = grad.reshape(-1, w.shape[0])
+            g2ds.append(g2d)
             if needs_x:
                 if dx is None:
                     dx = torch.mm(g2d, w)
                 else:
                     torch.addmm(dx, g2d, w, out=dx)
-            d_weights.append(torch.mm(g2d.t(), x2d) if needs_w else None)
         if dx is not None:
             dx = dx.view_as(x)
+        x2d = x.reshape(-1, x.shape[-1]) if any(needs_ws) else None
+        d_weights = tuple(
+            torch.mm(g2d.t(), x2d) if (g2d is not None and needs_w) else None
+            for g2d, needs_w in zip(g2ds, needs_ws, strict=True)
+        )
         return (dx, *d_weights)
 
 

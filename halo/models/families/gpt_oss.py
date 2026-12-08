@@ -286,6 +286,42 @@ def _has_no_hooks(module: nn.Module) -> bool:
     )
 
 
+def _qkv_backward_core(
+    x: torch.Tensor,
+    weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    grads: tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None],
+    needs: tuple[bool, ...],
+):
+    """Fold QKV ``dx`` via ``mm`` + ``addmm`` first, then run ``dW`` GEMMs back-to-back while ``x2d`` stays L2-hot."""
+    needs_x = needs[0]
+    g2ds: list[torch.Tensor | None] = []
+    dx: torch.Tensor | None = None
+    for grad, w in zip(grads, weights, strict=True):
+        if grad is None:
+            g2ds.append(None)
+            continue
+        if grad.dtype != x.dtype:
+            grad = grad.to(x.dtype)
+        g2d = grad.reshape(-1, w.shape[0])
+        g2ds.append(g2d)
+        if needs_x:
+            if dx is None:
+                dx = torch.mm(g2d, w)
+            else:
+                torch.addmm(dx, g2d, w, out=dx)
+    if dx is not None:
+        dx = dx.view_as(x)
+    x2d = x.reshape(-1, x.shape[-1]) if any(needs[1:4]) else None
+    d_weights = tuple(
+        torch.mm(g2d.t(), x2d) if (g2d is not None and need_w) else None
+        for g2d, need_w in zip(g2ds, needs[1:4], strict=True)
+    )
+    d_biases = tuple(
+        g2d.sum(dim=0) if (g2d is not None and need_b) else None for g2d, need_b in zip(g2ds, needs[4:7], strict=True)
+    )
+    return dx, d_weights[0], d_weights[1], d_weights[2], d_biases[0], d_biases[1], d_biases[2]
+
+
 class _FusedStackedQKVLinear(torch.autograd.Function):
     """Single stacked QKV forward GEMM saving original weights (FSDP2-reshard safe), copying only the compact V slice
     so the combined QKV buffer frees right after RoPE, and folding ``dx`` via ``beta=1`` ``addmm``."""
@@ -316,40 +352,39 @@ class _FusedStackedQKVLinear(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
         x, wq, wk, wv = ctx.saved_tensors
-        x2d = x.reshape(-1, x.shape[-1])
-        needs = ctx.needs_input_grad
-        needs_x = needs[0]
-        dx: torch.Tensor | None = None
-        d_weights: list[torch.Tensor | None] = []
-        d_biases: list[torch.Tensor | None] = []
-        for grad, w, need_w, need_b in (
-            (grad_q, wq, needs[1], needs[4]),
-            (grad_k, wk, needs[2], needs[5]),
-            (grad_v, wv, needs[3], needs[6]),
-        ):
-            if grad is None:
-                d_weights.append(None)
-                d_biases.append(None)
-                continue
-            if grad.dtype != x.dtype:
-                grad = grad.to(x.dtype)
-            g2d = grad.reshape(-1, w.shape[0])
-            if needs_x:
-                if dx is None:
-                    dx = torch.mm(g2d, w)
-                else:
-                    torch.addmm(dx, g2d, w, out=dx)
-            d_weights.append(torch.mm(g2d.t(), x2d) if need_w else None)
-            d_biases.append(g2d.sum(dim=0) if need_b else None)
-        if dx is not None:
-            dx = dx.view_as(x)
-        return dx, d_weights[0], d_weights[1], d_weights[2], d_biases[0], d_biases[1], d_biases[2]
+        return _qkv_backward_core(x, (wq, wk, wv), (grad_q, grad_k, grad_v), ctx.needs_input_grad)
 
 
-def _can_use_fused_qkv(module: nn.Module, hidden_states: torch.Tensor) -> bool:
+class _FusedSeparateQKVLinear(torch.autograd.Function):
+    """Separate QKV forward GEMMs (zero weight concat below ``_FUSED_QKV_MIN_ROWS``) whose backward folds ``dx`` via
+    ``mm`` + ``addmm`` to eliminate two ``AddBackward0`` launches and two transient ``[T, H]`` buffers per layer."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        wq: torch.Tensor,
+        wk: torch.Tensor,
+        wv: torch.Tensor,
+        bq: torch.Tensor | None,
+        bk: torch.Tensor | None,
+        bv: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        q = F.linear(x, wq, bq)
+        k = F.linear(x, wk, bk)
+        v = F.linear(x, wv, bv)
+        ctx.save_for_backward(x, wq, wk, wv)
+        return q, k, v
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
+        x, wq, wk, wv = ctx.saved_tensors
+        return _qkv_backward_core(x, (wq, wk, wv), (grad_q, grad_k, grad_v), ctx.needs_input_grad)
+
+
+def _can_use_fused_qkv_projs(module: nn.Module, hidden_states: torch.Tensor) -> bool:
     if not hidden_states.is_cuda or hidden_states.numel() == 0:
-        return False
-    if hidden_states.numel() // hidden_states.shape[-1] < _FUSED_QKV_MIN_ROWS:
         return False
     if torch.is_autocast_enabled(hidden_states.device.type) and hidden_states.dtype != torch.get_autocast_dtype(
         hidden_states.device.type
@@ -379,6 +414,14 @@ def _can_use_fused_qkv(module: nn.Module, hidden_states: torch.Tensor) -> bool:
     )
 
 
+def _can_use_fused_qkv(module: nn.Module, hidden_states: torch.Tensor) -> bool:
+    return (
+        hidden_states.numel() > 0
+        and hidden_states.numel() // hidden_states.shape[-1] >= _FUSED_QKV_MIN_ROWS
+        and _can_use_fused_qkv_projs(module, hidden_states)
+    )
+
+
 def patch_gpt_oss_attention_sinks_fast_path() -> None:
     """Pass ``s_aux=None`` to FA3/FA4 when sinks are neutralized, dispatching the faster sink-less kernel and skipping
     per-layer ``s_aux.to(query.dtype)`` casts while keeping ``attn.sinks`` as a frozen parameter."""
@@ -398,17 +441,23 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
-        if _can_use_fused_qkv(self, hidden_states):
+        if _can_use_fused_qkv_projs(self, hidden_states):
             wq, wk, wv = self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
             bq, bk, bv = self.q_proj.bias, self.k_proj.bias, self.v_proj.bias
+            stack_qkv = hidden_states.numel() // hidden_states.shape[-1] >= _FUSED_QKV_MIN_ROWS
             if torch.is_grad_enabled():
-                q_raw, k_raw, v_raw = _FusedStackedQKVLinear.apply(hidden_states, wq, wk, wv, bq, bk, bv)
-            else:
+                qkv_cls = _FusedStackedQKVLinear if stack_qkv else _FusedSeparateQKVLinear
+                q_raw, k_raw, v_raw = qkv_cls.apply(hidden_states, wq, wk, wv, bq, bk, bv)
+            elif stack_qkv:
                 w_cat = torch.cat((wq, wk, wv), dim=0)
                 b_cat = torch.cat((bq, bk, bv), dim=0) if bq is not None else None
                 qkv = F.linear(hidden_states, w_cat, b_cat)
                 dq, dk = wq.shape[0], wk.shape[0]
                 q_raw, k_raw, v_raw = qkv[..., :dq], qkv[..., dq : dq + dk], qkv[..., dq + dk :].contiguous()
+            else:
+                q_raw = F.linear(hidden_states, wq, bq)
+                k_raw = F.linear(hidden_states, wk, bk)
+                v_raw = F.linear(hidden_states, wv, bv)
         else:
             q_raw = self.q_proj(hidden_states)
             k_raw = self.k_proj(hidden_states)
