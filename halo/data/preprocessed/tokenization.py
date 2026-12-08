@@ -16,6 +16,7 @@ from halo.data.chat_render import (
     probe_tokenizer_specials,
     render_conversation,
     tokenize_rendered_batch,
+    warn_if_reply_misses_generation_prompt,
 )
 from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
@@ -541,6 +542,7 @@ def tokenize_vlm_dataset(
 
     processor = install_processor_backend(processor, config.tokenizer_backend)
     tokenizer = resolve_tokenizer(processor)
+    warn_if_reply_misses_generation_prompt(processor)
     if eos_token_ids is None:
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
     tokenize_batch = functools.partial(
