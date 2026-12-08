@@ -930,9 +930,7 @@ def _gemma4_decoder_layer_forward(
             and not torch.is_anomaly_enabled()
             and has_only_chaining_safe_hooks(self)
         )
-    post_ffn_eps = (
-        None if skip_terminal else _resolve_post_ffn_fusion_eps(self, residual, fused_layer=fused_layer)
-    )
+    post_ffn_eps = None if skip_terminal else _resolve_post_ffn_fusion_eps(self, residual, fused_layer=fused_layer)
     if _can_fuse_triple_rmsnorm(self, residual, fused_layer=fused_layer):
         mlp_in, moe_in, router_scaled, residual = triple_rmsnorm(
             residual,
@@ -947,9 +945,9 @@ def _gemma4_decoder_layer_forward(
         _, top_k_weights, top_k_index = _router_project_and_select(
             self.router, router_scaled.reshape(-1, router_scaled.shape[-1]), fused_layer=fused_layer
         )
-        moe_out = _run_gemma4_experts(
-            self, moe_in.reshape(-1, moe_in.shape[-1]), top_k_index, top_k_weights
-        ).reshape(residual.shape)
+        moe_out = _run_gemma4_experts(self, moe_in.reshape(-1, moe_in.shape[-1]), top_k_index, top_k_weights).reshape(
+            residual.shape
+        )
         if post_ffn_eps is not None and supports_fused_post_ffn_norm_res_scale(
             mlp_out,
             moe_out,

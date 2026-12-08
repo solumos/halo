@@ -3321,11 +3321,7 @@ class _FusedPostAttnNormResAdd(torch.autograd.Function):
         sm_count = device_sm_count(dev_idx)
         n_ctas = min(sm_count, max(1, triton.cdiv(n_rows, 8)))
         rows_per_cta = triton.cdiv(n_rows, n_ctas)
-        dw_part = (
-            torch.empty((n_ctas, hidden), dtype=torch.float32, device=x_2d.device)
-            if needs_w
-            else rstd
-        )
+        dw_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=x_2d.device) if needs_w else rstd
         block_h = triton.next_power_of_2(hidden)
         aligned_h = (hidden & 7) == 0
         bwd_warps = 16 if block_h >= 4096 else _NORM_WARPS
