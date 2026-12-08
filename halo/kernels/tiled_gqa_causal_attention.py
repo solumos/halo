@@ -130,9 +130,6 @@ def _plan_query_tiles(batch: int, heads: int, seq: int, *, budget: int | None = 
     # while keeping every batched GEMM Tensor-Core saturated and the score/prob planes L2-friendly.
     if seq <= 1024 or (seq <= 2048 and batch >= 2):
         max_tile_q = min(_MAX_TILE_Q, 256)
-    elif seq == 8192 and batch == 1:
-        # Exact 16 * 1024 * 8192 == TILE_SCORE_ELEMENTS (1<<27): halves 16 -> 8 tiles (half K/V reads & dK/dV RMWs).
-        max_tile_q = min(_MAX_TILE_Q, 1024)
     elif seq <= 8192:
         max_tile_q = min(_MAX_TILE_Q, 512)
     else:

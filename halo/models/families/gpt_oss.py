@@ -27,9 +27,7 @@ from halo.kernels.moe_routing import (
 from halo.kernels.rms_norm import residual_add_rms_norm, supports_residual_add_rms_norm
 from halo.kernels.rotary import (
     fused_rotary_pos_emb_half,
-    fused_rotary_pos_emb_half_bwd,
     packed_qkv_half_rope_bwd,
-    packed_qkv_half_rope_fwd,
     supports_fused_rotary_pair,
     supports_packed_qkv_half_rope,
 )
@@ -363,11 +361,9 @@ class _FusedStackedQKVLinear(torch.autograd.Function):
 
 
 class _FusedQKVLinearAndHalfRoPE(torch.autograd.Function):
-    """Unified single-node QKV projection + half-cos BSHD RoPE + fused ``d_bias`` backward.
-
-    Short rows (``T < _FUSED_QKV_MIN_ROWS``) avoid the 28 MiB ``w_cat`` copy by running 3 forward linears and zero-copy
-    strided ``mm``/``addmm`` backward GEMMs; long rows run 1 packed forward GEMM + 1 fused QKV+RoPE+V kernel and 2
-    packed backward GEMMs while saving only the original ``(x, wq, wk, wv, cos, sin)`` tensors (FSDP2-reshard safe)."""
+    """Single-node short-row (``T < _FUSED_QKV_MIN_ROWS``) QKV projection + half-cos BSHD RoPE + fused ``d_bias``
+    backward: avoids the 28 MiB ``w_cat`` copy via 3 forward linears and zero-copy strided ``mm``/``addmm`` backward
+    GEMMs while saving only the original ``(x, wq, wk, wv, cos, sin)`` tensors (FSDP2-reshard safe)."""
 
     @staticmethod
     def forward(
@@ -384,26 +380,15 @@ class _FusedQKVLinearAndHalfRoPE(torch.autograd.Function):
         head_dim: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         batch, seq_len = x.shape[0], x.shape[1]
-        n_tokens = batch * seq_len
         q_heads = wq.shape[0] // head_dim
         kv_heads = wk.shape[0] // head_dim
-        use_packed = n_tokens >= _FUSED_QKV_MIN_ROWS
-        if use_packed:
-            w_cat = torch.cat((wq, wk, wv), dim=0)
-            b_cat = torch.cat((bq, bk, bv), dim=0) if bq is not None else None
-            qkv = F.linear(x, w_cat, b_cat)
-            del w_cat, b_cat
-            q_rot, k_rot, v_bshd = packed_qkv_half_rope_fwd(qkv, cos, sin, q_heads, kv_heads, head_dim)
-            del qkv
-        else:
-            q_raw = F.linear(x, wq, bq).view(batch, seq_len, q_heads, head_dim)
-            k_raw = F.linear(x, wk, bk).view(batch, seq_len, kv_heads, head_dim)
-            v_bshd = F.linear(x, wv, bv).view(batch, seq_len, kv_heads, head_dim)
-            q_rot, k_rot = fused_rotary_pos_emb_half(q_raw, k_raw, cos, sin, unsqueeze_dim=2)
-            del q_raw, k_raw
+        q_raw = F.linear(x, wq, bq).view(batch, seq_len, q_heads, head_dim)
+        k_raw = F.linear(x, wk, bk).view(batch, seq_len, kv_heads, head_dim)
+        v_bshd = F.linear(x, wv, bv).view(batch, seq_len, kv_heads, head_dim)
+        q_rot, k_rot = fused_rotary_pos_emb_half(q_raw, k_raw, cos, sin, unsqueeze_dim=2)
+        del q_raw, k_raw
         ctx.save_for_backward(x, wq, wk, wv, cos, sin)
         ctx.head_dim = head_dim
-        ctx.use_packed = use_packed
         ctx.bias_dtype = bq.dtype if bq is not None else None
         return q_rot, k_rot, v_bshd
 
@@ -417,16 +402,6 @@ class _FusedQKVLinearAndHalfRoPE(torch.autograd.Function):
             return (None,) * 10
         x, wq, wk, wv, cos, sin = ctx.saved_tensors
         head_dim = ctx.head_dim
-        if ctx.use_packed:
-            # At >=8k tokens, contiguous Q/K inverse RoPE + zero-copy V into _qkv_backward_core avoids both a
-            # 168+ MiB packed dqkv allocation and a 29.5 MiB w_cat backward copy while preserving 1 autograd node.
-            dq_bshd, dk_bshd = fused_rotary_pos_emb_half_bwd(
-                grad_q, grad_k, cos, sin, out_dtype=x.dtype, unsqueeze_dim=2
-            )
-            dx, dwq, dwk, dwv, db_q, db_k, db_v = _qkv_backward_core(
-                x, (wq, wk, wv), (dq_bshd, dk_bshd, grad_v), ctx.needs_input_grad[:7]
-            )
-            return dx, dwq, dwk, dwv, db_q, db_k, db_v, None, None, None
         dq, dk = wq.shape[0], wk.shape[0]
         q_heads, kv_heads = dq // head_dim, dk // head_dim
         dqkv, db_cat = packed_qkv_half_rope_bwd(
@@ -531,9 +506,15 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
         attn_impl = self.config._attn_implementation
         skip_sinks = getattr(self, SKIP_FLASH_SINKS_ATTR, False) and attn_impl in FLASH_SINK_ATTN_IMPLEMENTATIONS
 
-        # Fast path: when QKV weights match hidden_states dtype (no autocast cast or wrapper), output dtype is
-        # guaranteed equal to hidden_states.dtype, so direct-flash resolution runs before QKV to fuse QKV+RoPE.
-        if cache is None and skip_sinks and len(input_shape) == 2 and _can_use_fused_qkv_weights(self, hidden_states):
+        # Short-row fast path (T < 8192): collapse 3 nn.Linears + half-cos RoPE into 1 autograd node with fused d_bias
+        # backward (proven +19% @1k / +4% @4k on H200); >=8k stays on _FusedStackedQKVLinear + 16-head/CTA RoPE.
+        if (
+            cache is None
+            and skip_sinks
+            and len(input_shape) == 2
+            and input_shape[0] * input_shape[1] < _FUSED_QKV_MIN_ROWS
+            and _can_use_fused_qkv_weights(self, hidden_states)
+        ):
             wq, wk, wv = self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
             q_heads = wq.shape[0] // self.head_dim
             kv_heads = wk.shape[0] // self.head_dim
@@ -552,13 +533,6 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                     if torch.is_grad_enabled():
                         query_states, key_states, value_states = _FusedQKVLinearAndHalfRoPE.apply(
                             hidden_states, wq, wk, wv, bq, bk, bv, cos, sin, self.head_dim
-                        )
-                    elif input_shape[0] * input_shape[1] >= _FUSED_QKV_MIN_ROWS:
-                        w_cat = torch.cat((wq, wk, wv), dim=0)
-                        b_cat = torch.cat((bq, bk, bv), dim=0) if bq is not None else None
-                        qkv = F.linear(hidden_states, w_cat, b_cat)
-                        query_states, key_states, value_states = packed_qkv_half_rope_fwd(
-                            qkv, cos, sin, q_heads, kv_heads, self.head_dim
                         )
                     else:
                         q_bshd = F.linear(hidden_states, wq, bq).view(hidden_shape)
@@ -1177,13 +1151,12 @@ def _warm_gpt_oss_kernels(model: nn.Module) -> None:
             torch.autograd.grad(qo.sum() + ko.sum(), (q, k))
         x_probe = torch.zeros((1, 16, 1), device=device, dtype=dtype)
         if supports_packed_qkv_half_rope(x_probe, cos, sin, n_q, n_kv, hd):
-            qkv = torch.zeros((1, 16, (n_q + 2 * n_kv) * hd), device=device, dtype=dtype)
-            qo, ko, vo = packed_qkv_half_rope_fwd(qkv, cos, sin, n_q, n_kv, hd)
+            v = torch.zeros((1, 16, n_kv, hd), device=device, dtype=dtype)
             packed_qkv_half_rope_bwd(
-                qo, ko, vo, cos, sin, n_q, n_kv, hd, out_dtype=dtype, need_dqkv=True, need_db=True
+                q, k, v, cos, sin, n_q, n_kv, hd, out_dtype=dtype, need_dqkv=True, need_db=True
             )
             packed_qkv_half_rope_bwd(
-                qo, ko, vo, cos, sin, n_q, n_kv, hd, out_dtype=dtype, need_dqkv=True, need_db=False
+                q, k, v, cos, sin, n_q, n_kv, hd, out_dtype=dtype, need_dqkv=True, need_db=False
             )
 
 
