@@ -1778,24 +1778,32 @@ def test_frozen_bank_auto_replay_guards_budget_and_releases_lease(monkeypatch):
         frozen_bank._persistent_device_budget[0] = 10 << 30
         frozen_bank._persistent_allowed_keys[0] = {k1}
         frozen_bank._persistent_cache_bytes[0] = 0
-        frozen_bank._persistent_device_usable_total[0] = 113 << 30
+        frozen_bank._persistent_device_usable_total[0] = 125 << 30
         frozen_bank._persistent_device_peak_allocated[0] = 102 << 30
         frozen_bank._persistent_device_headroom[0] = 6 << 30
         assert frozen_bank._reserve_post_budget_auto_replay(fake_dev, 1 << 30) is None
 
-        # 3. Allowed bank pinned, leaving 113 - 102 - 6 - 2 = 3 GiB post-Step-5 spare -> admits 2 GiB, rejects +2 GiB,
-        #    then admits again after release (even though budget - cached is 0!).
+        # 3. Allowed bank pinned (10 GiB), so post-pin peak = 102 + 10 = 112 GiB -> spare = 125 - 112 - 6 - 2 = 5 GiB.
+        #    _reserve_post_budget_auto_replay reserves a 2 GiB cushion for higher-ROI attn/proj replay (leaving 3 GiB),
+        #    skips already-pinned keys (k1), and admits uncached keys up to 3 GiB with clean release.
+        k2 = (0, 3, 4, 0, "nvfp4", (2, 4, 4), torch.bfloat16)
         frozen_bank._persistent_cache[k1] = SimpleNamespace(device_index=0, nbytes=10 << 30)  # type: ignore[assignment]
         frozen_bank._persistent_cache_bytes[0] = 10 << 30
-        lease1 = frozen_bank._reserve_post_budget_auto_replay(fake_dev, 2 << 30)
+        assert frozen_bank._reserve_post_budget_auto_replay(fake_dev, 1 << 30, key=k1) is None
+        lease1 = frozen_bank._reserve_post_budget_auto_replay(fake_dev, 2 << 30, key=k2)
         assert lease1 is not None
         assert frozen_bank._auto_replay_live_bytes.get(0) == (2 << 30)
-        assert frozen_bank._reserve_post_budget_auto_replay(fake_dev, 2 << 30) is None
+        assert frozen_bank._reserve_post_budget_auto_replay(fake_dev, 2 << 30, key=k2) is None
         lease1.release()
         assert frozen_bank._auto_replay_live_bytes.get(0, 0) == 0
-        lease2 = frozen_bank._reserve_post_budget_auto_replay(fake_dev, 2 << 30)
+        lease2 = frozen_bank._reserve_post_budget_auto_replay(fake_dev, 2 << 30, key=k2)
         assert lease2 is not None
         lease2.release()
+
+        # 4. Eviction disables further post-budget replay to prevent eviction-vs-replay feedback loops.
+        frozen_bank._persistent_evicted_devices.add(0)
+        assert frozen_bank.resolve_post_budget_replay_spare_bytes(fake_dev) == 0
+        assert frozen_bank._reserve_post_budget_auto_replay(fake_dev, 1 << 20, key=k2) is None
     finally:
         frozen_bank._persistent_cache.pop(k1, None)
         frozen_bank._auto_replay_live_bytes.clear()
@@ -1804,11 +1812,13 @@ def test_frozen_bank_auto_replay_guards_budget_and_releases_lease(monkeypatch):
 
 def test_post_budget_replay_spare_bytes_waits_for_pinning_and_bounds_headroom(monkeypatch):
     """``resolve_post_budget_replay_spare_bytes`` returns ``None`` with no registered banks, ``0`` during calibration,
-    partial Step-5 pinning, or ``budget==0``, and ``usable - peak - headroom - 2 GiB`` once all allowed banks pin."""
+    partial Step-5 pinning, eviction, or ``budget==0``, and ``usable - post_pin_peak - headroom - 2 GiB`` once
+    all allowed banks pin."""
     gib = 1 << 30
     fake_dev = SimpleNamespace(type="cuda", index=0)
     k1 = (0, 1, 2, 0, "nvfp4", (2, 4, 4), torch.bfloat16)
-    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _d: 124 * gib)
+    cur_max_alloc = [124 * gib]
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _d: cur_max_alloc[0])
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 104 * gib)
 
     clear_persistent_bank_cache()
@@ -1836,10 +1846,18 @@ def test_post_budget_replay_spare_bytes_waits_for_pinning_and_bounds_headroom(mo
         assert frozen_bank.is_persistent_bank_budget_pending(fake_dev)
         assert frozen_bank.resolve_post_budget_replay_spare_bytes(fake_dev) == 0
 
-        # Step-6+ after k1 pinned -> spare = 140 - max(120, 124, 104) - 8 - 2 = 6 GiB.
+        # Step-6+ after k1 (2 GiB) pinned -> post_pin_peak = max(120 + 2, 124, 104) = 124 GiB -> spare = 6 GiB.
         frozen_bank._persistent_cache[k1] = SimpleNamespace(device_index=0, nbytes=2 * gib)  # type: ignore[assignment]
+        frozen_bank._persistent_cache_bytes[0] = 2 * gib
         assert not frozen_bank.is_persistent_bank_budget_pending(fake_dev)
         assert frozen_bank.resolve_post_budget_replay_spare_bytes(fake_dev) == 6 * gib
+
+        # When reset_peak_memory_stats() lowers max_memory_allocated, high_water resets to live so steady_peak + cached
+        # (122 GiB) bounds spare accurately rather than letting stale high_water blind peak tracking.
+        frozen_bank._auto_replay_high_water_bytes[0] = 4 * gib
+        cur_max_alloc[0] = 106 * gib
+        assert frozen_bank.resolve_post_budget_replay_spare_bytes(fake_dev) == 8 * gib
+        assert frozen_bank._auto_replay_high_water_bytes[0] == 0
     finally:
         frozen_bank._persistent_cache.pop(k1, None)
         clear_persistent_bank_cache()

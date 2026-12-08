@@ -1061,7 +1061,7 @@ def reserve_recompute_replay_bytes(
             cap = total_mem // 16
         else:
             effective_used = max(reserved, peak_alloc)
-            if opt_steps >= 1 or reserved >= (total_mem * 3) // 5:
+            if opt_steps >= 2 or reserved >= (total_mem * 3) // 5:
                 unreserved_budget = completed_peak + (total_mem - effective_used) - _REPLAY_STEP2_MARGIN_BYTES
                 cap = min(total_mem // 4, max(0, unreserved_budget))
             else:

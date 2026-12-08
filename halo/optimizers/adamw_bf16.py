@@ -1166,6 +1166,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         param_grad_scales = self._param_grad_scales
         self._param_grad_scales = []
         if self._step_plan is not None and self._run_steady_step(grad_scale, param_grad_scales):
+            self._record_replay_opt_step()
             return loss
 
         skip = self._take_step_skip(self.param_groups)
@@ -1414,17 +1415,25 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 fused_params,
                 recorded_launches,
             )
-        seen_cuda_devs: set[int] = set()
-        for group in self.param_groups:
-            for p in group["params"]:
-                if p.is_cuda:
-                    dev_idx = p.device.index if p.device.index is not None else torch.cuda.current_device()
-                    if dev_idx not in seen_cuda_devs:
-                        seen_cuda_devs.add(dev_idx)
-                        record_replay_optimizer_step(dev_idx)
         else:
             self._step_plan = None
+        self._record_replay_opt_step()
         return loss
+
+    def _record_replay_opt_step(self) -> None:
+        devs = getattr(self, "_replay_cuda_devs", None)
+        if devs is None:
+            seen: list[int] = []
+            for group in self.param_groups:
+                for p in group["params"]:
+                    if p.is_cuda:
+                        dev_idx = p.device.index if p.device.index is not None else torch.cuda.current_device()
+                        if dev_idx not in seen:
+                            seen.append(dev_idx)
+            devs = tuple(seen)
+            self._replay_cuda_devs = devs
+        for dev_idx in devs:
+            record_replay_optimizer_step(dev_idx)
 
     def _get_table_ring(
         self, device: torch.device, table_rings: dict[torch.device, _PinnedTableRing]

@@ -1737,9 +1737,6 @@ def resolve_post_budget_replay_spare_bytes(device: torch.device) -> int | None:
         )
         cached_bytes = _persistent_cache_bytes.get(dev, 0)
         steady_peak = _persistent_device_peak_allocated.get(dev, 0) + cached_bytes
-        live = _auto_replay_live_bytes.get(dev, 0)
-        high_water = _auto_replay_high_water_bytes.get(dev, 0)
-        last_max_alloc = _auto_replay_last_max_alloc.get(dev, 0)
     if usable_total <= 0:
         return 0
     try:
@@ -1748,14 +1745,17 @@ def resolve_post_budget_replay_spare_bytes(device: torch.device) -> int | None:
     except RuntimeError:
         return 0
     # Detect per-step reset_peak_memory_stats() (e.g. EfficiencyCallback) so stale high_water never blinds peak checks.
-    if cur_max_alloc < last_max_alloc:
-        high_water = live
-        with _persistent_cache_lock:
+    with _persistent_cache_lock:
+        live = _auto_replay_live_bytes.get(dev, 0)
+        cur_last_max = _auto_replay_last_max_alloc.get(dev, 0)
+        if cur_max_alloc < cur_last_max:
+            high_water = live
             _auto_replay_high_water_bytes[dev] = live
             _auto_replay_last_max_alloc[dev] = cur_max_alloc
-    elif cur_max_alloc > last_max_alloc:
-        with _persistent_cache_lock:
-            _auto_replay_last_max_alloc[dev] = cur_max_alloc
+        else:
+            high_water = _auto_replay_high_water_bytes.get(dev, 0)
+            if cur_max_alloc > cur_last_max:
+                _auto_replay_last_max_alloc[dev] = cur_max_alloc
     # Subtract high-water/live replay bytes already accounted for in PyTorch peak/allocated counters so active
     # stashes never double-count or ratchet the budget down across steps, while still reacting to real spikes.
     peak = max(
