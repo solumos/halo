@@ -1689,17 +1689,47 @@ def uses_frozen_bank_output_replay() -> bool:
 
 
 def is_persistent_bank_budget_pending(device: torch.device) -> bool:
-    """True on CUDA while frozen banks are registered on ``device`` and persistent-cache peak calibration has not yet
-    settled, so transient Pass-1 stashes wait until after calibration instead of shrinking the persistent bank cap."""
-    if device.type != "cuda":
+    """True on CUDA while frozen banks are registered on ``device`` and persistent-cache calibration or initial
+    allowed-bank pinning has not yet finished, so transient Pass-1 stashes wait instead of shrinking the bank cap."""
+    if device.type != "cuda" or not _uses_persistent_bank_cache():
         return False
     dev = _device_key(device)
-    if dev in _persistent_device_budget:
-        return False
     with _persistent_cache_lock:
-        if dev in _persistent_device_budget:
-            return False
-        return any(key[0] == dev for key in _bank_registered_bytes)
+        if dev not in _persistent_device_budget:
+            return any(key[0] == dev for key in _bank_registered_bytes)
+        allowed = _persistent_allowed_keys.get(dev)
+        return bool(allowed) and not all(key in _persistent_cache for key in allowed)
+
+
+def resolve_post_budget_replay_spare_bytes(device: torch.device) -> int | None:
+    """Post-Step-5 safe transient Pass-1 replay headroom in bytes when frozen banks are registered on ``device``,
+    computed against settled usable VRAM, observed peak allocation, persistent headroom floor, and a 2 GiB cushion.
+
+    Returns ``None`` when no frozen banks are registered (or persistent caching is disabled), ``0`` while calibration
+    or initial allowed-bank pinning is pending or when ``budget == 0``, and a non-negative byte cap once settled."""
+    if device.type != "cuda" or not _uses_persistent_bank_cache():
+        return None
+    dev = _device_key(device)
+    with _persistent_cache_lock:
+        if dev not in _persistent_device_budget:
+            return 0 if any(key[0] == dev for key in _bank_registered_bytes) else None
+        budget = _persistent_device_budget[dev]
+        allowed = _persistent_allowed_keys.get(dev)
+        if budget <= 0 or (allowed and not all(key in _persistent_cache for key in allowed)):
+            return 0
+        usable_total = _persistent_device_usable_total.get(dev, 0)
+        headroom = max(
+            _persistent_device_headroom.get(dev, _PERSISTENT_CACHE_MIN_HEADROOM_BYTES),
+            _PERSISTENT_CACHE_MIN_HEADROOM_BYTES,
+        )
+        steady_peak = _persistent_device_peak_allocated.get(dev, 0)
+    if usable_total <= 0:
+        return 0
+    try:
+        peak = max(steady_peak, torch.cuda.max_memory_allocated(dev), torch.cuda.memory_allocated(dev))
+    except RuntimeError:
+        return 0
+    return max(0, usable_total - peak - headroom - _OUTPUT_REPLAY_POST_PERSIST_CUSHION_BYTES)
 
 
 def _reserve_post_budget_auto_replay(device: torch.device, extra_bytes: int) -> _AutoReplayLease | None:

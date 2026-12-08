@@ -41,7 +41,7 @@ from halo.kernels.inkling2_glu import warm_inkling2_glu_kernels
 from halo.kernels.inkling2_norm import warm_inkling2_norm_kernels
 from halo.kernels.inkling2_residual import warm_inkling2_residual_kernels
 from halo.kernels.inkling2_sink import fused_sink_scale_transpose, supports_fused_sink_scale
-from halo.kernels.lowp.frozen_bank import is_persistent_bank_budget_pending
+from halo.kernels.lowp.frozen_bank import resolve_post_budget_replay_spare_bytes
 from halo.models.gradient_checkpointing import active_recompute_scope
 
 logger = logging.getLogger(__name__)
@@ -231,18 +231,61 @@ def _inkling2_device_total_memory(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).total_memory
 
 
-def _has_inkling2_replay_headroom(device: torch.device, extra_bytes: int) -> bool:
-    """True when persistent frozen-bank calibration is settled (if any) and stashing one layer's Pass-1 ``(out, lse)``
-    keeps at least 8 GiB above allocated CUDA memory."""
-    if extra_bytes <= 0 or device.type != "cuda" or is_persistent_bank_budget_pending(device):
-        return False
+_inkling2_replay_live_lock = threading.Lock()
+_inkling2_replay_live_bytes: dict[int, int] = {}
+
+
+class _Inkling2ReplayLease:
+    """Tracks live Pass-1 attention replay stash bytes for one layer and releases them on Pass-2 consume or GC."""
+
+    __slots__ = ("_dev_idx", "_nbytes")
+
+    def __init__(self, dev_idx: int, nbytes: int) -> None:
+        self._dev_idx = dev_idx
+        self._nbytes = nbytes
+
+    def release(self) -> None:
+        nbytes = self._nbytes
+        if nbytes <= 0:
+            return
+        self._nbytes = 0
+        with _inkling2_replay_live_lock:
+            cur = _inkling2_replay_live_bytes.get(self._dev_idx, 0)
+            _inkling2_replay_live_bytes[self._dev_idx] = max(0, cur - nbytes)
+
+    def __del__(self) -> None:
+        self.release()
+
+
+def _reserve_inkling2_replay_bytes(device: torch.device, extra_bytes: int) -> _Inkling2ReplayLease | None:
+    """Reserve ``extra_bytes`` for one layer's Pass-1 ``(out, lse)`` stash.
+
+    When persistent frozen expert banks are active on ``device``, waits until Step-5 calibration and initial bank
+    pinning finish and bounds cumulative live stashes strictly within the post-peak headroom cushion (never evicting
+    pinned banks and refusing ``budget == 0`` tight-VRAM runs); otherwise enforces an 8 GiB free floor."""
+    if extra_bytes <= 0 or device.type != "cuda":
+        return None
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    spare = resolve_post_budget_replay_spare_bytes(device)
+    if spare is not None:
+        if spare < extra_bytes:
+            return None
+        with _inkling2_replay_live_lock:
+            live = _inkling2_replay_live_bytes.get(dev_idx, 0)
+            if live + extra_bytes > spare:
+                return None
+            _inkling2_replay_live_bytes[dev_idx] = live + extra_bytes
+        return _Inkling2ReplayLease(dev_idx, extra_bytes)
     try:
         total_mem = _inkling2_device_total_memory(dev_idx)
         allocated = torch.cuda.memory_allocated(dev_idx)
     except RuntimeError:
-        return False
-    return (total_mem - allocated - _INKLING2_REPLAY_MIN_FREE_BYTES) >= extra_bytes
+        return None
+    if (total_mem - allocated - _INKLING2_REPLAY_MIN_FREE_BYTES) < extra_bytes:
+        return None
+    with _inkling2_replay_live_lock:
+        _inkling2_replay_live_bytes[dev_idx] = _inkling2_replay_live_bytes.get(dev_idx, 0) + extra_bytes
+    return _Inkling2ReplayLease(dev_idx, extra_bytes)
 
 
 def run_triton_inkling2_attention(
@@ -290,34 +333,39 @@ def run_triton_inkling2_attention(
         slot = scope.slot(replay_module, "inkling2_attn_replay")
         if not scope.is_recompute:
             extra_bytes = query.numel() * query.element_size() + batch * heads * length * 4
-            if not torch.is_grad_enabled() and _has_inkling2_replay_headroom(query.device, extra_bytes):
-                if is_factorized:
-                    out, lse_log2, meta = fused_inkling2_attention_factorized_with_lse(
-                        query,
-                        key,
-                        value,
-                        relative_states,
-                        proj,
-                        sinks,
-                        first,
-                        valid,
-                        scaling,
-                        output_gate=output_gate,
-                        has_far=has_far,
-                    )
-                else:
-                    out, lse_log2, meta = fused_inkling2_attention_with_lse(
-                        query,
-                        key,
-                        value,
-                        position_bias,
-                        sinks,
-                        first,
-                        valid,
-                        scaling,
-                        output_gate=output_gate,
-                        has_far=has_far,
-                    )
+            lease = _reserve_inkling2_replay_bytes(query.device, extra_bytes) if not torch.is_grad_enabled() else None
+            if lease is not None:
+                try:
+                    if is_factorized:
+                        out, lse_log2, meta = fused_inkling2_attention_factorized_with_lse(
+                            query,
+                            key,
+                            value,
+                            relative_states,
+                            proj,
+                            sinks,
+                            first,
+                            valid,
+                            scaling,
+                            output_gate=output_gate,
+                            has_far=has_far,
+                        )
+                    else:
+                        out, lse_log2, meta = fused_inkling2_attention_with_lse(
+                            query,
+                            key,
+                            value,
+                            position_bias,
+                            sinks,
+                            first,
+                            valid,
+                            scaling,
+                            output_gate=output_gate,
+                            has_far=has_far,
+                        )
+                except BaseException:
+                    lease.release()
+                    raise
                 slot["replay"] = (
                     is_factorized,
                     out.detach(),
@@ -329,11 +377,12 @@ def run_triton_inkling2_attention(
                     extent,
                     kv_heads,
                     valid_is_none,
+                    lease,
                 )
                 return out
         else:
             entry = slot.pop("replay", None)
-            if entry is not None and torch.is_grad_enabled():
+            if entry is not None:
                 (
                     saved_fac,
                     saved_out,
@@ -345,7 +394,10 @@ def run_triton_inkling2_attention(
                     saved_extent,
                     saved_kv_heads,
                     saved_valid_is_none,
+                    lease,
                 ) = entry
+                lease.release()
+            if entry is not None and torch.is_grad_enabled():
                 needs_any_grad = (
                     query.requires_grad
                     or key.requires_grad

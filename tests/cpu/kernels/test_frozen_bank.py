@@ -1796,5 +1796,48 @@ def test_frozen_bank_auto_replay_guards_budget_and_releases_lease(monkeypatch):
         clear_persistent_bank_cache()
 
 
+def test_post_budget_replay_spare_bytes_waits_for_pinning_and_bounds_headroom(monkeypatch):
+    """``resolve_post_budget_replay_spare_bytes`` returns ``None`` with no registered banks, ``0`` during calibration,
+    partial Step-5 pinning, or ``budget==0``, and ``usable - peak - headroom - 2 GiB`` once all allowed banks pin."""
+    gib = 1 << 30
+    fake_dev = SimpleNamespace(type="cuda", index=0)
+    k1 = (0, 1, 2, 0, "nvfp4", (2, 4, 4), torch.bfloat16)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _d: 124 * gib)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 104 * gib)
+
+    clear_persistent_bank_cache()
+    try:
+        # No registered frozen banks -> None (caller uses standard VRAM floor).
+        assert frozen_bank.resolve_post_budget_replay_spare_bytes(fake_dev) is None
+        assert not frozen_bank.is_persistent_bank_budget_pending(fake_dev)
+
+        # Registered bank before calibration -> pending, spare=0.
+        frozen_bank._bank_registered_bytes[k1] = 2 * gib
+        assert frozen_bank.is_persistent_bank_budget_pending(fake_dev)
+        assert frozen_bank.resolve_post_budget_replay_spare_bytes(fake_dev) == 0
+
+        # Tight-VRAM budget==0 -> settled but spare=0 (refuses replay to prevent OOM).
+        frozen_bank._persistent_device_budget[0] = 0
+        frozen_bank._persistent_allowed_keys[0] = set()
+        assert frozen_bank.resolve_post_budget_replay_spare_bytes(fake_dev) == 0
+
+        # Step-5 partial pinning (budget>0 but k1 not yet pinned) -> pending, spare=0.
+        frozen_bank._persistent_device_budget[0] = 10 * gib
+        frozen_bank._persistent_allowed_keys[0] = {k1}
+        frozen_bank._persistent_device_usable_total[0] = 140 * gib
+        frozen_bank._persistent_device_headroom[0] = 8 * gib
+        frozen_bank._persistent_device_peak_allocated[0] = 120 * gib
+        assert frozen_bank.is_persistent_bank_budget_pending(fake_dev)
+        assert frozen_bank.resolve_post_budget_replay_spare_bytes(fake_dev) == 0
+
+        # Step-6+ after k1 pinned -> spare = 140 - max(120, 124, 104) - 8 - 2 = 6 GiB.
+        frozen_bank._persistent_cache[k1] = SimpleNamespace(device_index=0, nbytes=2 * gib)  # type: ignore[assignment]
+        assert not frozen_bank.is_persistent_bank_budget_pending(fake_dev)
+        assert frozen_bank.resolve_post_budget_replay_spare_bytes(fake_dev) == 6 * gib
+    finally:
+        frozen_bank._persistent_cache.pop(k1, None)
+        clear_persistent_bank_cache()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

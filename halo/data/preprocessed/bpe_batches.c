@@ -649,7 +649,8 @@ static void *ipc_drain_worker(void *arg) {
         while (shard->next_b < shard->b_end) {
             int32_t nb = shard->next_b;
             BatchSlot *s = &res->batches[nb];
-            if (s->pending_res != NULL) {
+            int from_drain = (s->pending_res != NULL);
+            if (from_drain) {
                 rc = finalize_one_fallback_slot(
                     res, s, dctx->fb_ids, dctx->fb_offsets,
                     &bfd_sc, &splice_ids_sc, &splice_offs_sc, &splice_offs_cap, &drain_slab
@@ -659,7 +660,8 @@ static void *ipc_drain_worker(void *arg) {
             }
             if (s->ipc_state != 2) {
                 int can_rewind = (
-                    s->ids_from_slab && s->ids != NULL && drain_slab.buf != NULL &&
+                    from_drain && s->ids_from_slab && s->ids != NULL && drain_slab.buf != NULL &&
+                    drain_slab.used >= s->num_ids &&
                     s->ids + s->num_ids == drain_slab.buf + drain_slab.used
                 );
                 int64_t rewind_n = can_rewind ? s->num_ids : 0;
