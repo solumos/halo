@@ -507,8 +507,10 @@ def _reduce_quad(a, b, c, d):
 def _tile_reduce(v, TILE_H: tl.constexpr, LANE_REDUCE: tl.constexpr):
     """Per-lane thread-local sum for 1-warp tiles (zero warp shuffles inside the loop), or full reduction."""
     if LANE_REDUCE:
-        return tl.sum(tl.reshape(v, (32, TILE_H // 32)), axis=1)
-    return tl.sum(v, axis=0)
+        res = tl.sum(tl.reshape(v, (32, TILE_H // 32)), axis=1)
+    else:
+        res = tl.sum(v, axis=0)
+    return res
 
 
 @triton.jit(do_not_specialize=["num_rows", "num_blocks", "block_row_stride"])
