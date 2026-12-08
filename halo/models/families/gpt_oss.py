@@ -27,6 +27,7 @@ from halo.kernels.moe_routing import (
 from halo.kernels.rms_norm import residual_add_rms_norm, supports_residual_add_rms_norm
 from halo.kernels.rotary import (
     fused_rotary_pos_emb_half,
+    fused_rotary_pos_emb_half_bwd,
     packed_qkv_half_rope_bwd,
     packed_qkv_half_rope_fwd,
     supports_fused_rotary_pair,
@@ -416,6 +417,16 @@ class _FusedQKVLinearAndHalfRoPE(torch.autograd.Function):
             return (None,) * 10
         x, wq, wk, wv, cos, sin = ctx.saved_tensors
         head_dim = ctx.head_dim
+        if ctx.use_packed:
+            # At >=8k tokens, contiguous Q/K inverse RoPE + zero-copy V into _qkv_backward_core avoids both a
+            # 168+ MiB packed dqkv allocation and a 29.5 MiB w_cat backward copy while preserving 1 autograd node.
+            dq_bshd, dk_bshd = fused_rotary_pos_emb_half_bwd(
+                grad_q, grad_k, cos, sin, out_dtype=x.dtype, unsqueeze_dim=2
+            )
+            dx, dwq, dwk, dwv, db_q, db_k, db_v = _qkv_backward_core(
+                x, (wq, wk, wv), (dq_bshd, dk_bshd, grad_v), ctx.needs_input_grad[:7]
+            )
+            return dx, dwq, dwk, dwv, db_q, db_k, db_v, None, None, None
         dq, dk = wq.shape[0], wk.shape[0]
         q_heads, kv_heads = dq // head_dim, dk // head_dim
         dqkv, db_cat = packed_qkv_half_rope_bwd(
@@ -443,37 +454,20 @@ class _FusedQKVLinearAndHalfRoPE(torch.autograd.Function):
         dx = dwq = dwk = dwv = None
         if dqkv is not None:
             n_tokens = dqkv.shape[0]
-            if ctx.use_packed:
-                if needs_x:
-                    w_cat = torch.cat((wq, wk, wv), dim=0)
-                    dx = torch.mm(dqkv, w_cat).view_as(x)
-                    del w_cat
-                if needs_wq and needs_wk and needs_wv:
-                    dw_cat = torch.mm(dqkv.t(), x.reshape(n_tokens, -1))
-                    dwq, dwk, dwv = dw_cat.split((dq, dk, dk), dim=0)
-                elif needs_wq or needs_wk or needs_wv:
-                    x2d = x.reshape(n_tokens, -1)
-                    if needs_wq:
-                        dwq = torch.mm(dqkv[:, :dq].t(), x2d)
-                    if needs_wk:
-                        dwk = torch.mm(dqkv[:, dq : dq + dk].t(), x2d)
-                    if needs_wv:
-                        dwv = torch.mm(dqkv[:, dq + dk :].t(), x2d)
-            else:
-                dq_2d, dk_2d, dv_2d = dqkv[:, :dq], dqkv[:, dq : dq + dk], dqkv[:, dq + dk :]
-                if needs_x:
-                    dx = torch.mm(dq_2d, wq)
-                    torch.addmm(dx, dk_2d, wk, out=dx)
-                    torch.addmm(dx, dv_2d, wv, out=dx)
-                    dx = dx.view_as(x)
-                if needs_wq or needs_wk or needs_wv:
-                    x2d = x.reshape(n_tokens, -1)
-                    if needs_wq:
-                        dwq = torch.mm(dq_2d.t(), x2d)
-                    if needs_wk:
-                        dwk = torch.mm(dk_2d.t(), x2d)
-                    if needs_wv:
-                        dwv = torch.mm(dv_2d.t(), x2d)
+            dq_2d, dk_2d, dv_2d = dqkv[:, :dq], dqkv[:, dq : dq + dk], dqkv[:, dq + dk :]
+            if needs_x:
+                dx = torch.mm(dq_2d, wq)
+                torch.addmm(dx, dk_2d, wk, out=dx)
+                torch.addmm(dx, dv_2d, wv, out=dx)
+                dx = dx.view_as(x)
+            if needs_wq or needs_wk or needs_wv:
+                x2d = x.reshape(n_tokens, -1)
+                if needs_wq:
+                    dwq = torch.mm(dq_2d.t(), x2d)
+                if needs_wk:
+                    dwk = torch.mm(dk_2d.t(), x2d)
+                if needs_wv:
+                    dwv = torch.mm(dv_2d.t(), x2d)
         return dx, dwq, dwk, dwv, db_q, db_k, db_v, None, None, None
 
 
@@ -536,16 +530,10 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
         cos, sin = position_embeddings
         attn_impl = self.config._attn_implementation
         skip_sinks = getattr(self, SKIP_FLASH_SINKS_ATTR, False) and attn_impl in FLASH_SINK_ATTN_IMPLEMENTATIONS
-        direct = (
-            _resolve_direct_flash(
-                self, attn_impl, attention_mask, input_shape[0], input_shape[1], hidden_states, kwargs
-            )
-            if (cache is None and skip_sinks and len(input_shape) == 2)
-            else None
-        )
 
-        if direct is not None:
-            flash_fn, call_kwargs = direct
+        # Fast path: when QKV weights match hidden_states dtype (no autocast cast or wrapper), output dtype is
+        # guaranteed equal to hidden_states.dtype, so direct-flash resolution runs before QKV to fuse QKV+RoPE.
+        if cache is None and skip_sinks and len(input_shape) == 2 and _can_use_fused_qkv_weights(self, hidden_states):
             wq, wk, wv = self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
             q_heads = wq.shape[0] // self.head_dim
             kv_heads = wk.shape[0] // self.head_dim
@@ -553,50 +541,42 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                 wq.shape[0] == q_heads * self.head_dim
                 and wk.shape[0] == kv_heads * self.head_dim
                 and wv.shape[0] == kv_heads * self.head_dim
-                and _can_use_fused_qkv_weights(self, hidden_states)
                 and supports_packed_qkv_half_rope(hidden_states, cos, sin, q_heads, kv_heads, self.head_dim)
             ):
-                bq, bk, bv = self.q_proj.bias, self.k_proj.bias, self.v_proj.bias
-                if torch.is_grad_enabled():
-                    query_states, key_states, value_states = _FusedQKVLinearAndHalfRoPE.apply(
-                        hidden_states, wq, wk, wv, bq, bk, bv, cos, sin, self.head_dim
-                    )
-                elif input_shape[0] * input_shape[1] >= _FUSED_QKV_MIN_ROWS:
-                    w_cat = torch.cat((wq, wk, wv), dim=0)
-                    b_cat = torch.cat((bq, bk, bv), dim=0) if bq is not None else None
-                    qkv = F.linear(hidden_states, w_cat, b_cat)
-                    query_states, key_states, value_states = packed_qkv_half_rope_fwd(
-                        qkv, cos, sin, q_heads, kv_heads, self.head_dim
-                    )
-                else:
-                    q_bshd = F.linear(hidden_states, wq, bq).view(hidden_shape)
-                    k_bshd = F.linear(hidden_states, wk, bk).view(hidden_shape)
-                    value_states = F.linear(hidden_states, wv, bv).view(hidden_shape)
-                    query_states, key_states = fused_rotary_pos_emb_half(q_bshd, k_bshd, cos, sin, unsqueeze_dim=2)
-            else:
-                q_bshd = self.q_proj(hidden_states).view(hidden_shape)
-                k_bshd = self.k_proj(hidden_states).view(hidden_shape)
-                value_states = self.v_proj(hidden_states).view(hidden_shape)
-                if supports_fused_rotary_pair(q_bshd, k_bshd, cos, sin, 2, half_cos=True):
-                    query_states, key_states = fused_rotary_pos_emb_half(q_bshd, k_bshd, cos, sin, unsqueeze_dim=2)
-                else:
-                    query_states, key_states = gpt_oss_modeling.apply_rotary_pos_emb(
-                        q_bshd.transpose(1, 2), k_bshd.transpose(1, 2), cos, sin
-                    )
-                    query_states = query_states.transpose(1, 2)
-                    key_states = key_states.transpose(1, 2)
-            if active_recompute_scope() is None:
-                attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
-                if isinstance(attn_output, tuple):
-                    attn_output = attn_output[0]
-            else:
-                attn_output = run_replayed_direct_flash(
-                    self, attn_impl, flash_fn, query_states, key_states, value_states, call_kwargs
+                direct = _resolve_direct_flash(
+                    self, attn_impl, attention_mask, input_shape[0], input_shape[1], hidden_states, kwargs
                 )
-            attn_output = attn_output.reshape(*input_shape, -1)
-            if not attn_output.is_contiguous():
-                attn_output = attn_output.contiguous()
-            return self.o_proj(attn_output), None
+                if direct is not None:
+                    flash_fn, call_kwargs = direct
+                    bq, bk, bv = self.q_proj.bias, self.k_proj.bias, self.v_proj.bias
+                    if torch.is_grad_enabled():
+                        query_states, key_states, value_states = _FusedQKVLinearAndHalfRoPE.apply(
+                            hidden_states, wq, wk, wv, bq, bk, bv, cos, sin, self.head_dim
+                        )
+                    elif input_shape[0] * input_shape[1] >= _FUSED_QKV_MIN_ROWS:
+                        w_cat = torch.cat((wq, wk, wv), dim=0)
+                        b_cat = torch.cat((bq, bk, bv), dim=0) if bq is not None else None
+                        qkv = F.linear(hidden_states, w_cat, b_cat)
+                        query_states, key_states, value_states = packed_qkv_half_rope_fwd(
+                            qkv, cos, sin, q_heads, kv_heads, self.head_dim
+                        )
+                    else:
+                        q_bshd = F.linear(hidden_states, wq, bq).view(hidden_shape)
+                        k_bshd = F.linear(hidden_states, wk, bk).view(hidden_shape)
+                        value_states = F.linear(hidden_states, wv, bv).view(hidden_shape)
+                        query_states, key_states = fused_rotary_pos_emb_half(q_bshd, k_bshd, cos, sin, unsqueeze_dim=2)
+                    if active_recompute_scope() is None:
+                        attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
+                        if isinstance(attn_output, tuple):
+                            attn_output = attn_output[0]
+                    else:
+                        attn_output = run_replayed_direct_flash(
+                            self, attn_impl, flash_fn, query_states, key_states, value_states, call_kwargs
+                        )
+                    attn_output = attn_output.reshape(*input_shape, -1)
+                    if not attn_output.is_contiguous():
+                        attn_output = attn_output.contiguous()
+                    return self.o_proj(attn_output), None
 
         if _can_use_fused_qkv(self, hidden_states):
             wq, wk, wv = self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
@@ -617,6 +597,33 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
         q_bshd = q_raw.view(hidden_shape)
         k_bshd = k_raw.view(hidden_shape)
         value_states = v_raw.view(hidden_shape)
+
+        if cache is None and skip_sinks and len(input_shape) == 2:
+            direct = _resolve_direct_flash(
+                self, attn_impl, attention_mask, input_shape[0], input_shape[1], q_bshd, kwargs
+            )
+            if direct is not None:
+                flash_fn, call_kwargs = direct
+                if supports_fused_rotary_pair(q_bshd, k_bshd, cos, sin, 2, half_cos=True):
+                    query_states, key_states = fused_rotary_pos_emb_half(q_bshd, k_bshd, cos, sin, unsqueeze_dim=2)
+                else:
+                    query_states, key_states = gpt_oss_modeling.apply_rotary_pos_emb(
+                        q_bshd.transpose(1, 2), k_bshd.transpose(1, 2), cos, sin
+                    )
+                    query_states = query_states.transpose(1, 2)
+                    key_states = key_states.transpose(1, 2)
+                if active_recompute_scope() is None:
+                    attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
+                    if isinstance(attn_output, tuple):
+                        attn_output = attn_output[0]
+                else:
+                    attn_output = run_replayed_direct_flash(
+                        self, attn_impl, flash_fn, query_states, key_states, value_states, call_kwargs
+                    )
+                attn_output = attn_output.reshape(*input_shape, -1)
+                if not attn_output.is_contiguous():
+                    attn_output = attn_output.contiguous()
+                return self.o_proj(attn_output), None
 
         q_bhsd = q_bshd.transpose(1, 2)
         k_bhsd = k_bshd.transpose(1, 2)

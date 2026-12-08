@@ -734,6 +734,65 @@ def fused_rotary_pos_emb_half(
     return _eager_half_single(q, cos, sin, unsqueeze_dim), _eager_half_single(k, cos, sin, unsqueeze_dim)
 
 
+def fused_rotary_pos_emb_half_bwd(
+    grad_q: torch.Tensor | None,
+    grad_k: torch.Tensor | None,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    out_dtype: torch.dtype,
+    unsqueeze_dim: int = 2,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Inverse half-cos Q/K RoPE directly into contiguous ``out_dtype`` tensors without copying V."""
+    if grad_q is not None and grad_k is not None:
+        dq4 = _prepare_4d(grad_q, unsqueeze_dim)
+        dk4 = _prepare_4d(grad_k, unsqueeze_dim)
+        out_q, out_k = _launch_rotary(
+            dq4,
+            dk4,
+            cos,
+            sin,
+            out_q_dtype=out_dtype,
+            out_k_dtype=out_dtype,
+            interleaved_in=False,
+            half_cos=True,
+            is_bwd=True,
+        )
+        assert out_k is not None
+        if unsqueeze_dim == 2:
+            return out_q.transpose(1, 2), out_k.transpose(1, 2)
+        return out_q, out_k
+    if grad_q is not None:
+        dq4 = _prepare_4d(grad_q, unsqueeze_dim)
+        out_q, _ = _launch_rotary(
+            dq4,
+            None,
+            cos,
+            sin,
+            out_q_dtype=out_dtype,
+            out_k_dtype=None,
+            interleaved_in=False,
+            half_cos=True,
+            is_bwd=True,
+        )
+        return (out_q.transpose(1, 2) if unsqueeze_dim == 2 else out_q), None
+    if grad_k is not None:
+        dk4 = _prepare_4d(grad_k, unsqueeze_dim)
+        out_k, _ = _launch_rotary(
+            dk4,
+            None,
+            cos,
+            sin,
+            out_q_dtype=out_dtype,
+            out_k_dtype=None,
+            interleaved_in=False,
+            half_cos=True,
+            is_bwd=True,
+        )
+        return None, (out_k.transpose(1, 2) if unsqueeze_dim == 2 else out_k)
+    return None, None
+
+
 def fused_rotary_pos_emb_interleave(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -896,24 +955,22 @@ def _packed_qkv_half_rope_bwd_kernel(
 
     is_q = pid_h < q_blocks
     is_v = pid_h >= q_blocks + kv_blocks
+    has_grad = tl.where(is_q, HAS_GQ, tl.where(is_v, HAS_GV, HAS_GK))
     if is_q:
         h_base = pid_h * HEADS_PER_CTA
         col_base = h_base * head_dim
         in_stride = dq
         in_ptr = gq_ptr
-        has_grad = HAS_GQ
     elif not is_v:
         h_base = (pid_h - q_blocks) * HEADS_PER_CTA
         col_base = dq + h_base * head_dim
         in_stride = dk
         in_ptr = gk_ptr
-        has_grad = HAS_GK
     else:
         h_base = (pid_h - q_blocks - kv_blocks) * HEADS_PER_CTA
         col_base = dq + dk + h_base * head_dim
         in_stride = dk
         in_ptr = gv_ptr
-        has_grad = HAS_GV
 
     h_offs = (h_base + heads[:, None]) * head_dim
     out_col_offs = col_base + heads[:, None] * head_dim
@@ -972,6 +1029,11 @@ def supports_packed_qkv_half_rope(
         x.is_cuda
         and cos.is_cuda
         and sin.is_cuda
+        and type(x) is torch.Tensor
+        and type(cos) is torch.Tensor
+        and type(sin) is torch.Tensor
+        and not cos.requires_grad
+        and not sin.requires_grad
         and x.device == cos.device == sin.device
         and x.ndim == 3
         and x.numel() > 0
@@ -1019,15 +1081,19 @@ def packed_qkv_half_rope_fwd(
     sin_sb = 0 if sin_c.shape[0] == 1 else sin_c.stride(0)
     block_half = head_dim // 2
     dev_idx = qkv_c.device.index
-    key = ("rotary_packed_qkv_half_fwd", dev_idx, qkv_c.dtype, block_half)
+    key = ("rotary_packed_qkv_half_fwd", dev_idx, qkv_c.dtype, cos_c.dtype, sin_c.dtype, block_half)
+    max_int = max(seq_len, total_dim, cos_sb, cos_c.stride(1), sin_sb, sin_c.stride(1))
     align = (
-        qkv_c.data_ptr()
-        | out_q.data_ptr()
-        | out_k.data_ptr()
-        | out_v.data_ptr()
-        | cos_c.data_ptr()
-        | sin_c.data_ptr()
-    ) & 15
+        (
+            qkv_c.data_ptr()
+            | out_q.data_ptr()
+            | out_k.data_ptr()
+            | out_v.data_ptr()
+            | cos_c.data_ptr()
+            | sin_c.data_ptr()
+        )
+        & 15
+    ) | (max_int >> 31)
     args = (
         qkv_c,
         out_q,
@@ -1109,6 +1175,8 @@ def packed_qkv_half_rope_bwd(
         "rotary_packed_qkv_half_bwd",
         dev_idx,
         out_dtype,
+        cos_c.dtype,
+        sin_c.dtype,
         block_half,
         has_gq,
         has_gk,
@@ -1116,15 +1184,19 @@ def packed_qkv_half_rope_bwd(
         need_dqkv,
         need_db,
     )
+    max_int = max(n_tokens, seq_len, rows_per_cta, total_dim, cos_sb, cos_c.stride(1), sin_sb, sin_c.stride(1))
     align = (
-        gq_p.data_ptr()
-        | gk_p.data_ptr()
-        | gv_p.data_ptr()
-        | cos_c.data_ptr()
-        | sin_c.data_ptr()
-        | dqkv.data_ptr()
-        | db_part.data_ptr()
-    ) & 15
+        (
+            gq_p.data_ptr()
+            | gk_p.data_ptr()
+            | gv_p.data_ptr()
+            | cos_c.data_ptr()
+            | sin_c.data_ptr()
+            | dqkv.data_ptr()
+            | db_part.data_ptr()
+        )
+        & 15
+    ) | (max_int >> 31)
     args = (
         gq_p,
         gk_p,
