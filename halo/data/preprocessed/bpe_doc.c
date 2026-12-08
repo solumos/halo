@@ -1,5 +1,5 @@
 /*
- * Single-document BPE dispatch, inline added-token splitting, and NFC gap resolution (compiled at -O0).
+ * Single-document BPE dispatch, inline added-token splitting, and NFC gap resolution (compiled at -O2).
  */
 #include "bpe_utf8.h"
 
@@ -12,7 +12,7 @@ static inline int encode_segment_mode(
     int mode = m->regex_mode;
 #if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
     if (mode == BPE_REGEX_SP_REPLACE_SPACE) {
-        return bpe_encode_segment_sp(m, cache, s, start, end, out, stop_at_len, scan_mode);
+        return bpe_encode_segment_sp(m, cache, s, start, end, out, stop_at_len, scan_mode, out_resume_pos);
     }
 #endif
 #if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 1
@@ -151,9 +151,9 @@ int bpe_encode_one_doc_flags(
     size_t resume_pos = 0;
     int can_resume = (!check_added || m->inline_simple_added == 1) && !(flags & BPE_FLAG_NO_INLINE_ADDED);
     if (cache != NULL && dlen >= 64u &&
-        (!check_added || (m->num_added_starts >= 1 && m->num_added_starts <= 2)) &&
+        (!check_added || m->num_added_starts >= 1) &&
         (cap < 0 || !check_added || (m->inline_simple_added == 1 && !(flags & BPE_FLAG_NO_INLINE_ADDED)))) {
-        int scan_mode = check_added ? (1 + m->num_added_starts) : 1;
+        int scan_mode = !check_added ? 1 : (m->num_added_starts <= 2 ? (1 + m->num_added_starts) : 4);
         int64_t stop_at = (cap >= 0) ? (doc_id_start + (int64_t)cap + 2) : -1;
         int rc = encode_segment_mode(
             m, cache, s, 0, dlen, ids, stop_at, eff_nfc, scan_mode, can_resume ? &resume_pos : NULL
@@ -357,9 +357,9 @@ int bpe_encode_span_for_chat(
     size_t resume_pos = 0;
     int can_resume = (!check_added || m->inline_simple_added == 1) && !(flags & BPE_FLAG_NO_INLINE_ADDED);
     if (cache != NULL && dlen >= 64u &&
-        (!check_added || (m->num_added_starts >= 1 && m->num_added_starts <= 2)) &&
+        (!check_added || m->num_added_starts >= 1) &&
         (cap < 0 || !check_added || (m->inline_simple_added == 1 && !(flags & BPE_FLAG_NO_INLINE_ADDED)))) {
-        int scan_mode = check_added ? (1 + m->num_added_starts) : 1;
+        int scan_mode = !check_added ? 1 : (m->num_added_starts <= 2 ? (1 + m->num_added_starts) : 4);
         int64_t stop_at = (cap >= 0) ? (doc_id_start + (int64_t)cap + 2) : -1;
         int rc = encode_segment_mode(
             m, cache, s, 0, dlen, ids, stop_at, eff_nfc, scan_mode, can_resume ? &resume_pos : NULL

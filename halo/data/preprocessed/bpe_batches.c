@@ -4,7 +4,6 @@
  */
 #define _DEFAULT_SOURCE
 #include "bpe_types.h"
-#include "bpe_unicode_table.h"
 #include <limits.h>
 #include <pthread.h>
 #ifdef __linux__
@@ -1087,8 +1086,9 @@ static int encode_and_finish_whole_batch(
     IdVec local_ids = {0};
     IdVec *ids_p = (res->pack_mode != 0) ? scratch_ids : &local_ids;
     ids_p->len = 0;
-    if (use_unpacked_slabs && est > 0 && est <= BPE_SLAB_INTS) {
-        if (slab->cap - slab->used < est) {
+    int64_t slab_need = est + ((res->cap < 0) ? 65536 : 0);
+    if (use_unpacked_slabs && est > 0 && slab_need <= BPE_SLAB_INTS) {
+        if (slab->cap - slab->used < slab_need) {
             BpeSlabNode *node = (BpeSlabNode *)malloc(sizeof(BpeSlabNode));
             int32_t *mem = node ? (int32_t *)alloc_batch_ids((size_t)BPE_SLAB_INTS * sizeof(int32_t)) : NULL;
             if (!node || !mem) {

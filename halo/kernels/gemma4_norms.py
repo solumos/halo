@@ -1275,6 +1275,271 @@ def _router_renorm_scale_bwd_kernel(
         r += ROWS
 
 
+@triton.jit(do_not_specialize=["n_rows", "rows_per_cta", "n_experts"])
+def _router_post_proj_bwd_kernel(
+    w_ptr,
+    idx_ptr,
+    scale_ptr,
+    dout_ptr,
+    dscores_ptr,
+    dscale_fp32_ptr,
+    n_rows,
+    rows_per_cta,
+    n_experts,
+    NEEDS_DSCORES: tl.constexpr,
+    NEEDS_DSCALE: tl.constexpr,
+    E_PAD: tl.constexpr,
+    K: tl.constexpr,
+):
+    """Fused backward for ``softmax -> topk -> renorm * scale[idx]`` exploiting the exact identity
+    ``sum_k w_k * dw_k == 0`` so ``d_scores[idx_k] = w_k * dw_k`` and ``0`` elsewhere without saving ``probs``."""
+    pid = tl.program_id(0).to(tl.int64)
+    start = pid * rows_per_cta
+    end = tl.minimum(start + rows_per_cta, n_rows)
+    ks = tl.arange(0, K)
+    cols = tl.arange(0, E_PAD)
+    col_mask = cols < n_experts
+    out_ty = dscores_ptr.dtype.element_ty
+    for row in range(start, end):
+        offs_k = row * K + ks
+        w = tl.load(w_ptr + offs_k).to(tl.float32)
+        idx = tl.load(idx_ptr + offs_k).to(tl.int64)
+        dy = tl.load(dout_ptr + offs_k).to(tl.float32)
+        sum_w = tl.sum(w, axis=0)
+        normed = tl.math.div_rn(w, sum_w)
+        if NEEDS_DSCALE:
+            tl.atomic_add(dscale_fp32_ptr + idx, dy * normed)
+        if NEEDS_DSCORES:
+            sc = tl.load(scale_ptr + idx).to(tl.float32)
+            d_normed = dy * sc
+            dot = tl.sum(d_normed * normed, axis=0)
+            w_dw = w * tl.math.div_rn(d_normed - dot, sum_w)
+            match = idx[:, None] == cols[None, :]
+            d_row = tl.sum(tl.where(match, w_dw[:, None], 0.0), axis=0)
+            tl.store(
+                dscores_ptr + row * n_experts + cols,
+                d_row.to(out_ty),
+                mask=col_mask,
+                eviction_policy="evict_first",
+            )
+
+
+def _launch_router_renorm_scale_fwd(w_c: torch.Tensor, idx_c: torch.Tensor, scale_c: torch.Tensor) -> torch.Tensor:
+    n_rows, k = w_c.shape
+    out = torch.empty_like(w_c)
+    if n_rows > 0:
+        gx = triton.cdiv(n_rows, _ROUTER_ROWS)
+        dev_idx = w_c.device.index if w_c.is_cuda and w_c.device.index is not None else -1
+        cache_key = ("g4_router_fwd", dev_idx, w_c.dtype, idx_c.dtype, scale_c.dtype, k)
+        ptr_align = (w_c.data_ptr() | idx_c.data_ptr() | scale_c.data_ptr() | out.data_ptr()) & 15
+        runtime_args = (w_c, idx_c, scale_c, out, n_rows)
+        if not try_direct_launch(
+            _router_renorm_scale_fwd_kernel, gx, 1, 1, cache_key, dev_idx, ptr_align, runtime_args
+        ):
+            launch_triton_kernel(
+                _router_renorm_scale_fwd_kernel,
+                (gx,),
+                cache_key,
+                dev_idx,
+                ptr_align,
+                runtime_args,
+                {"ROWS": _ROUTER_ROWS, "K": k, "num_warps": 4},
+            )
+    return out
+
+
+def _router_post_proj_bwd_core(ctx, dout: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    needs_dscores = ctx.needs_input_grad[0]
+    needs_dscale = ctx.needs_input_grad[1]
+    if not (needs_dscores or needs_dscale):
+        return None, None
+    w_c, idx_c, scale_c = ctx.saved_tensors
+    n_rows, k = w_c.shape
+    n_experts = ctx.scores_shape[-1]
+    if n_rows == 0:
+        return (
+            torch.zeros(ctx.scores_shape, dtype=ctx.scores_dtype, device=w_c.device) if needs_dscores else None,
+            torch.zeros_like(scale_c) if needs_dscale else None,
+        )
+    dout_c = dout.to(torch.float32).contiguous()
+    dscores = torch.empty((n_rows, n_experts), dtype=ctx.scores_dtype, device=w_c.device) if needs_dscores else w_c
+    dscale_fp32 = torch.zeros(scale_c.shape, dtype=torch.float32, device=scale_c.device) if needs_dscale else w_c
+    if w_c.is_cuda:
+        bwd_dev_idx = w_c.device.index if w_c.device.index is not None else torch.cuda.current_device()
+        sm_count = device_sm_count(bwd_dev_idx)
+    else:
+        bwd_dev_idx = -1
+        sm_count = 1
+    e_pad = triton.next_power_of_2(n_experts)
+    n_ctas = min(sm_count, max(1, triton.cdiv(n_rows, 8)))
+    rows_per_cta = triton.cdiv(n_rows, n_ctas)
+    cache_key = (
+        "g4_router_post_proj_bwd",
+        bwd_dev_idx,
+        w_c.dtype,
+        idx_c.dtype,
+        scale_c.dtype,
+        dscores.dtype,
+        dscale_fp32.dtype,
+        needs_dscores,
+        needs_dscale,
+        e_pad,
+        k,
+    )
+    ptr_align = (
+        w_c.data_ptr()
+        | idx_c.data_ptr()
+        | scale_c.data_ptr()
+        | dout_c.data_ptr()
+        | dscores.data_ptr()
+        | dscale_fp32.data_ptr()
+    ) & 15
+    runtime_args = (w_c, idx_c, scale_c, dout_c, dscores, dscale_fp32, n_rows, rows_per_cta, n_experts)
+    if not try_direct_launch(
+        _router_post_proj_bwd_kernel, n_ctas, 1, 1, cache_key, bwd_dev_idx, ptr_align, runtime_args
+    ):
+        launch_triton_kernel(
+            _router_post_proj_bwd_kernel,
+            (n_ctas,),
+            cache_key,
+            bwd_dev_idx,
+            ptr_align,
+            runtime_args,
+            {
+                "NEEDS_DSCORES": needs_dscores,
+                "NEEDS_DSCALE": needs_dscale,
+                "E_PAD": e_pad,
+                "K": k,
+                "num_warps": 4,
+            },
+        )
+    return (
+        dscores.view(ctx.scores_shape) if needs_dscores else None,
+        dscale_fp32.to(scale_c.dtype) if needs_dscale else None,
+    )
+
+
+class _FusedGemma4RouterPostProj(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx, expert_scores: torch.Tensor, per_expert_scale: torch.Tensor, top_k: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with torch.no_grad():
+            probs = torch.nn.functional.softmax(expert_scores, dim=-1, dtype=torch.float32)
+            raw_w, idx = torch.topk(probs, k=top_k, dim=-1)
+            del probs
+            w_c = raw_w.contiguous()
+            idx_c = idx.contiguous()
+            scale_c = per_expert_scale.contiguous()
+            out_w = _launch_router_renorm_scale_fwd(w_c, idx_c, scale_c)
+        ctx.mark_non_differentiable(idx_c)
+        ctx.scores_shape = expert_scores.shape
+        ctx.scores_dtype = expert_scores.dtype
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
+            ctx.save_for_backward(w_c, idx_c, scale_c)
+        return out_w, idx_c
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dout_w: torch.Tensor, _dout_idx: torch.Tensor | None):
+        dscores, dscale = _router_post_proj_bwd_core(ctx, dout_w)
+        return dscores, dscale, None
+
+
+class _ReplayGemma4RouterPostProj(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        expert_scores: torch.Tensor,
+        per_expert_scale: torch.Tensor,
+        saved_raw_w: torch.Tensor,
+        saved_idx: torch.Tensor,
+        saved_out_w: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        w_d = saved_raw_w.detach()
+        idx_d = saved_idx.detach()
+        out_d = saved_out_w.detach()
+        if w_d.is_cuda:
+            stream = torch.cuda.current_stream(w_d.device)
+            w_d.record_stream(stream)
+            idx_d.record_stream(stream)
+            out_d.record_stream(stream)
+        w_c = w_d if w_d.is_contiguous() else w_d.contiguous()
+        idx_c = idx_d if idx_d.is_contiguous() else idx_d.contiguous()
+        idx_ret = idx_c.view_as(idx_c)
+        scale_c = per_expert_scale.contiguous()
+        ctx.mark_non_differentiable(idx_ret)
+        ctx.scores_shape = expert_scores.shape
+        ctx.scores_dtype = expert_scores.dtype
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
+            ctx.save_for_backward(w_c, idx_c, scale_c)
+        return out_d.view_as(out_d), idx_ret
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dout_w: torch.Tensor, _dout_idx: torch.Tensor | None):
+        dscores, dscale = _router_post_proj_bwd_core(ctx, dout_w)
+        return dscores, dscale, None, None, None
+
+
+def supports_fused_router_post_proj(expert_scores: torch.Tensor, per_expert_scale: torch.Tensor, top_k: int) -> bool:
+    """Whether ``softmax -> topk -> renorm * scale[idx]`` can fuse backward without saving ``[T, E]`` fp32 probs."""
+    if (
+        not expert_scores.is_cuda
+        or not per_expert_scale.is_cuda
+        or expert_scores.device != per_expert_scale.device
+        or expert_scores.ndim != 2
+        or per_expert_scale.ndim != 1
+        or type(per_expert_scale.data) is not torch.Tensor
+        or expert_scores.dtype not in _SUPPORTED_DTYPES
+        or per_expert_scale.dtype not in _SUPPORTED_DTYPES
+        or torch.are_deterministic_algorithms_enabled()
+    ):
+        return False
+    n_experts = expert_scores.shape[-1]
+    if n_experts <= 0 or n_experts > 256 or per_expert_scale.shape[0] != n_experts:
+        return False
+    if top_k < 1 or top_k > _ROUTER_MAX_K or (top_k & (top_k - 1)) != 0 or top_k > n_experts:
+        return False
+    return top_k * triton.next_power_of_2(n_experts) <= 2048
+
+
+def fused_router_post_proj(
+    expert_scores: torch.Tensor, per_expert_scale: torch.Tensor, top_k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact 0-ULP forward ``softmax -> topk -> renorm * scale[idx]`` with 1-kernel backward saving zero ``probs``."""
+    if not torch.is_grad_enabled() or not (expert_scores.requires_grad or per_expert_scale.requires_grad):
+        _, idx_c, out_w = fused_router_post_proj_with_raw(expert_scores, per_expert_scale, top_k)
+        return out_w, idx_c
+    return _FusedGemma4RouterPostProj.apply(expert_scores, per_expert_scale, top_k)
+
+
+def fused_router_post_proj_with_raw(
+    expert_scores: torch.Tensor, per_expert_scale: torch.Tensor, top_k: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pass-1 no-grad helper returning ``(raw_top_k_weights, top_k_index, scaled_top_k_weights)``."""
+    with torch.no_grad():
+        probs = torch.nn.functional.softmax(expert_scores, dim=-1, dtype=torch.float32)
+        raw_w, idx = torch.topk(probs, k=top_k, dim=-1)
+        del probs
+        w_c = raw_w.contiguous()
+        idx_c = idx.contiguous()
+        scale_c = per_expert_scale.contiguous()
+        out_w = _launch_router_renorm_scale_fwd(w_c, idx_c, scale_c)
+    return w_c, idx_c, out_w
+
+
+def replay_fused_router_post_proj(
+    expert_scores: torch.Tensor,
+    per_expert_scale: torch.Tensor,
+    saved_raw_w: torch.Tensor,
+    saved_idx: torch.Tensor,
+    saved_out_w: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pass-2 zero-kernel replay for ``fused_router_post_proj`` reusing Pass-1 ``(raw_w, idx, out_w)``."""
+    return _ReplayGemma4RouterPostProj.apply(expert_scores, per_expert_scale, saved_raw_w, saved_idx, saved_out_w)
+
+
 class _FusedRouterRenormScale(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -1283,26 +1548,7 @@ class _FusedRouterRenormScale(torch.autograd.Function):
         w_c = top_k_weights.contiguous()
         idx_c = top_k_index.contiguous()
         scale_c = per_expert_scale.contiguous()
-        n_rows, k = w_c.shape
-        out = torch.empty_like(w_c)
-        if n_rows > 0:
-            gx = triton.cdiv(n_rows, _ROUTER_ROWS)
-            dev_idx = w_c.device.index if w_c.is_cuda and w_c.device.index is not None else -1
-            cache_key = ("g4_router_fwd", dev_idx, w_c.dtype, idx_c.dtype, scale_c.dtype, k)
-            ptr_align = (w_c.data_ptr() | idx_c.data_ptr() | scale_c.data_ptr() | out.data_ptr()) & 15
-            runtime_args = (w_c, idx_c, scale_c, out, n_rows)
-            if not try_direct_launch(
-                _router_renorm_scale_fwd_kernel, gx, 1, 1, cache_key, dev_idx, ptr_align, runtime_args
-            ):
-                launch_triton_kernel(
-                    _router_renorm_scale_fwd_kernel,
-                    (gx,),
-                    cache_key,
-                    dev_idx,
-                    ptr_align,
-                    runtime_args,
-                    {"ROWS": _ROUTER_ROWS, "K": k, "num_warps": 4},
-                )
+        out = _launch_router_renorm_scale_fwd(w_c, idx_c, scale_c)
         if ctx.needs_input_grad[0] or ctx.needs_input_grad[2]:
             ctx.save_for_backward(w_c, idx_c, scale_c)
         return out
@@ -3840,6 +4086,91 @@ def _post_ffn_norm_res_scale_bwd_kernel(
         tl.store(dw3_part_ptr + part_base + cols, dw3_acc, mask=mask)
 
 
+def _launch_post_ffn_norm_res_scale_fwd(
+    m1_2d: torch.Tensor,
+    m2_2d: torch.Tensor,
+    res_2d: torch.Tensor,
+    w1_c: torch.Tensor,
+    w2_c: torch.Tensor,
+    w3_c: torch.Tensor,
+    scale_c: torch.Tensor,
+    orig_shape: tuple[int, ...],
+    eps1: float,
+    eps2: float,
+    eps3: float,
+    *,
+    save_rstd: bool,
+    skip_terminal: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    n_rows, hidden = m1_2d.shape
+    if skip_terminal:
+        out_ret = torch.empty((1,), dtype=m1_2d.dtype, device=m1_2d.device).expand(orig_shape)
+        out_2d = m1_2d
+    else:
+        out_2d = torch.empty_like(res_2d)
+        out_ret = out_2d.view(orig_shape)
+    if save_rstd:
+        rstd_stride = (n_rows + 3) & ~3
+        rstd_all = torch.empty((3, rstd_stride), dtype=torch.float32, device=m1_2d.device)
+        rstd1, rstd2, rstd3 = rstd_all[0, :n_rows], rstd_all[1, :n_rows], rstd_all[2, :n_rows]
+    else:
+        rstd_all = None
+        rstd1 = rstd2 = rstd3 = out_2d
+    if not skip_terminal or save_rstd:
+        block_h = triton.next_power_of_2(hidden)
+        aligned_h = (hidden & 7) == 0
+        dev_idx = m1_2d.device.index
+        key = ("g4_pffn_norm_res_scale_fwd", dev_idx, m1_2d.dtype, save_rstd, skip_terminal, aligned_h, block_h)
+        align = (
+            m1_2d.data_ptr()
+            | m2_2d.data_ptr()
+            | res_2d.data_ptr()
+            | w1_c.data_ptr()
+            | w2_c.data_ptr()
+            | w3_c.data_ptr()
+            | scale_c.data_ptr()
+            | out_2d.data_ptr()
+            | rstd1.data_ptr()
+            | rstd2.data_ptr()
+            | rstd3.data_ptr()
+        ) & 15
+        args = (
+            m1_2d,
+            m2_2d,
+            res_2d,
+            w1_c,
+            w2_c,
+            w3_c,
+            scale_c,
+            out_2d,
+            rstd1,
+            rstd2,
+            rstd3,
+            n_rows,
+            hidden,
+            float(eps1),
+            float(eps2),
+            float(eps3),
+        )
+        if not try_direct_launch(_post_ffn_norm_res_scale_fwd_kernel, n_rows, 1, 1, key, dev_idx, align, args):
+            launch_triton_kernel(
+                _post_ffn_norm_res_scale_fwd_kernel,
+                (n_rows,),
+                key,
+                dev_idx,
+                align,
+                args,
+                {
+                    "SAVE_RSTD": save_rstd,
+                    "SKIP_TERMINAL": skip_terminal,
+                    "ALIGNED_H": aligned_h,
+                    "BLOCK_H": block_h,
+                    "num_warps": _NORM_WARPS,
+                },
+            )
+    return out_ret, rstd_all
+
+
 class _FusedPostFfnNormResScale(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -3867,72 +4198,34 @@ class _FusedPostFfnNormResScale(torch.autograd.Function):
         w3_c = w3.contiguous()
         scale_c = scale.contiguous()
         save_rstd = any(ctx.needs_input_grad[i] for i in (0, 1, 3, 4, 5))
-        if skip_terminal:
-            out_ret = torch.empty((1,), dtype=m1_2d.dtype, device=m1_2d.device).expand(orig_shape)
-            out_2d = m1_2d
-        else:
-            out_2d = torch.empty_like(res_2d)
-            out_ret = out_2d.view(orig_shape)
+        out_ret, rstd_all = _launch_post_ffn_norm_res_scale_fwd(
+            m1_2d,
+            m2_2d,
+            res_2d,
+            w1_c,
+            w2_c,
+            w3_c,
+            scale_c,
+            orig_shape,
+            eps1,
+            eps2,
+            eps3,
+            save_rstd=save_rstd,
+            skip_terminal=skip_terminal,
+        )
         if save_rstd:
-            rstd_stride = (n_rows + 3) & ~3
-            rstd_all = torch.empty((3, rstd_stride), dtype=torch.float32, device=m1_2d.device)
-            rstd1, rstd2, rstd3 = rstd_all[0, :n_rows], rstd_all[1, :n_rows], rstd_all[2, :n_rows]
-        else:
-            rstd1 = rstd2 = rstd3 = out_2d
-        if not skip_terminal or save_rstd:
-            block_h = triton.next_power_of_2(hidden)
-            aligned_h = (hidden & 7) == 0
-            dev_idx = m1_2d.device.index
-            key = ("g4_pffn_norm_res_scale_fwd", dev_idx, m1_2d.dtype, save_rstd, skip_terminal, aligned_h, block_h)
-            align = (
-                m1_2d.data_ptr()
-                | m2_2d.data_ptr()
-                | res_2d.data_ptr()
-                | w1_c.data_ptr()
-                | w2_c.data_ptr()
-                | w3_c.data_ptr()
-                | scale_c.data_ptr()
-                | out_2d.data_ptr()
-                | rstd1.data_ptr()
-                | rstd2.data_ptr()
-                | rstd3.data_ptr()
-            ) & 15
-            args = (
+            assert rstd_all is not None
+            ctx.save_for_backward(
                 m1_2d,
                 m2_2d,
-                res_2d,
                 w1_c,
                 w2_c,
                 w3_c,
                 scale_c,
-                out_2d,
-                rstd1,
-                rstd2,
-                rstd3,
-                n_rows,
-                hidden,
-                float(eps1),
-                float(eps2),
-                float(eps3),
+                rstd_all[0, :n_rows],
+                rstd_all[1, :n_rows],
+                rstd_all[2, :n_rows],
             )
-            if not try_direct_launch(_post_ffn_norm_res_scale_fwd_kernel, n_rows, 1, 1, key, dev_idx, align, args):
-                launch_triton_kernel(
-                    _post_ffn_norm_res_scale_fwd_kernel,
-                    (n_rows,),
-                    key,
-                    dev_idx,
-                    align,
-                    args,
-                    {
-                        "SAVE_RSTD": save_rstd,
-                        "SKIP_TERMINAL": skip_terminal,
-                        "ALIGNED_H": aligned_h,
-                        "BLOCK_H": block_h,
-                        "num_warps": _NORM_WARPS,
-                    },
-                )
-        if save_rstd:
-            ctx.save_for_backward(m1_2d, m2_2d, w1_c, w2_c, w3_c, scale_c, rstd1, rstd2, rstd3)
         else:
             ctx.save_for_backward(scale_c)
         ctx.orig_shape = orig_shape
@@ -4094,6 +4387,102 @@ class _FusedPostFfnNormResScale(torch.autograd.Function):
         )
 
 
+class _ReplayPostFfnNormResScale(torch.autograd.Function):
+    """Zero-kernel Pass-2 terminal replay for :class:`_FusedPostFfnNormResScale` reusing Pass-1 ``rstd_all``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        m1: torch.Tensor,
+        m2: torch.Tensor,
+        residual: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        w3: torch.Tensor,
+        scale: torch.Tensor,
+        saved_rstd_all: torch.Tensor,
+    ) -> torch.Tensor:
+        orig_shape = residual.shape
+        hidden = orig_shape[-1]
+        n_rows = residual.numel() // hidden
+        m1_2d = m1.contiguous().view(n_rows, hidden)
+        m2_2d = m2.contiguous().view(n_rows, hidden)
+        w1_c = w1.contiguous()
+        w2_c = w2.contiguous()
+        w3_c = w3.contiguous()
+        scale_c = scale.contiguous()
+        save_rstd = any(ctx.needs_input_grad[i] for i in (0, 1, 3, 4, 5))
+        if save_rstd:
+            rstd_d = saved_rstd_all.detach()
+            if rstd_d.is_cuda:
+                rstd_d.record_stream(torch.cuda.current_stream(rstd_d.device))
+            ctx.save_for_backward(
+                m1_2d, m2_2d, w1_c, w2_c, w3_c, scale_c, rstd_d[0, :n_rows], rstd_d[1, :n_rows], rstd_d[2, :n_rows]
+            )
+        else:
+            ctx.save_for_backward(scale_c)
+        ctx.orig_shape = orig_shape
+        ctx.weight_dtype = w1_c.dtype
+        return torch.empty((1,), dtype=m1_2d.dtype, device=m1_2d.device).expand(orig_shape)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        return (*_FusedPostFfnNormResScale.backward(ctx, grad_out)[:7], None)
+
+
+def fused_post_ffn_norm_res_scale_with_rstd(
+    m1: torch.Tensor,
+    m2: torch.Tensor,
+    residual: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w3: torch.Tensor,
+    scale: torch.Tensor,
+    eps1: float,
+    eps2: float,
+    eps3: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pass-1 no-grad helper returning ``(out, rstd_all)`` for zero-kernel Pass-2 terminal replay."""
+    orig_shape = residual.shape
+    hidden = orig_shape[-1]
+    n_rows = residual.numel() // hidden
+    m1_2d = m1.contiguous().view(n_rows, hidden)
+    m2_2d = m2.contiguous().view(n_rows, hidden)
+    res_2d = residual.contiguous().view(n_rows, hidden)
+    out_ret, rstd_all = _launch_post_ffn_norm_res_scale_fwd(
+        m1_2d,
+        m2_2d,
+        res_2d,
+        w1.contiguous(),
+        w2.contiguous(),
+        w3.contiguous(),
+        scale.contiguous(),
+        orig_shape,
+        eps1,
+        eps2,
+        eps3,
+        save_rstd=True,
+        skip_terminal=False,
+    )
+    assert rstd_all is not None
+    return out_ret, rstd_all
+
+
+def replay_fused_post_ffn_norm_res_scale(
+    m1: torch.Tensor,
+    m2: torch.Tensor,
+    residual: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w3: torch.Tensor,
+    scale: torch.Tensor,
+    saved_rstd_all: torch.Tensor,
+) -> torch.Tensor:
+    """Zero-kernel Pass-2 terminal replay for ``fused_post_ffn_norm_res_scale`` reusing Pass-1 ``rstd_all``."""
+    return _ReplayPostFfnNormResScale.apply(m1, m2, residual, w1, w2, w3, scale, saved_rstd_all)
+
+
 def fused_post_ffn_norm_res_scale(
     m1: torch.Tensor,
     m2: torch.Tensor,
@@ -4176,6 +4565,10 @@ def warm_gemma4_norm_kernels(
         ri = torch.zeros((4, router_top_k), dtype=torch.long, device=device)
         rscale = torch.ones((router_num_experts,), dtype=dtype, device=device, requires_grad=True)
         fused_router_renorm_scale(rw, ri, rscale).sum().backward()
+        rscores = torch.zeros((4, router_num_experts), dtype=dtype, device=device, requires_grad=True)
+        if supports_fused_router_post_proj(rscores, rscale, router_top_k):
+            out_rw, _ = fused_router_post_proj(rscores, rscale, router_top_k)
+            out_rw.sum().backward()
     if kv_shared_head_dim is not None and 1 <= kv_shared_head_dim <= _KV_SHARED_MAX_D:
         k_s = torch.zeros((1, 4, 2, kv_shared_head_dim), dtype=dtype, device=device, requires_grad=True)
         wk_s = torch.ones((kv_shared_head_dim,), dtype=dtype, device=device, requires_grad=True)

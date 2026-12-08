@@ -536,6 +536,10 @@ class _FusedFrozenBaseLoraLinear(torch.autograd.Function):
         return grad_x, None, grad_a, grad_b, None, None
 
 
+def _weight_cast_sig(t: torch.Tensor) -> tuple[torch.Size, torch.dtype, torch.device, int]:
+    return (t.shape, t.dtype, t.device, t._version)
+
+
 class _ReplayFrozenBaseLoraLinear(torch.autograd.Function):
     """Pass-2 zero-GEMM replay for :class:`_FusedFrozenBaseLoraLinear` using exact live-weight backward."""
 
@@ -550,25 +554,51 @@ class _ReplayFrozenBaseLoraLinear(torch.autograd.Function):
         compute_dtype: torch.dtype,
         saved_out: torch.Tensor,
         saved_h: torch.Tensor,
+        saved_a: torch.Tensor | None = None,
+        saved_b: torch.Tensor | None = None,
     ) -> torch.Tensor:
         in_shape = x.shape
-        x_2d = x.reshape(-1, in_shape[-1])
-        if x_2d.dtype != compute_dtype:
-            x_2d = x_2d.to(compute_dtype)
-        if not x_2d.is_contiguous():
-            x_2d = x_2d.contiguous()
+        need_x, _, need_a, need_b = ctx.needs_input_grad[:4]
+        x_2d = None
+        if need_a:
+            x_2d = x.reshape(-1, in_shape[-1])
+            if x_2d.dtype != compute_dtype:
+                x_2d = x_2d.to(compute_dtype)
+            if not x_2d.is_contiguous():
+                x_2d = x_2d.contiguous()
         w = base_weight if base_weight.dtype == compute_dtype else base_weight.to(compute_dtype)
-        a = lora_a_weight if lora_a_weight.dtype == compute_dtype else lora_a_weight.to(compute_dtype)
-        b = lora_b_weight if lora_b_weight.dtype == compute_dtype else lora_b_weight.to(compute_dtype)
-        ctx.save_for_backward(x_2d, saved_h.detach(), w, a, b)
+        a = None
+        if need_x:
+            if saved_a is not None:
+                if saved_a.is_cuda:
+                    saved_a.record_stream(torch.cuda.current_stream(saved_a.device))
+                a = saved_a
+            else:
+                a = lora_a_weight if lora_a_weight.dtype == compute_dtype else lora_a_weight.to(compute_dtype)
+        b = None
+        if need_x or need_a:
+            if saved_b is not None:
+                if saved_b.is_cuda:
+                    saved_b.record_stream(torch.cuda.current_stream(saved_b.device))
+                b = saved_b
+            else:
+                b = lora_b_weight if lora_b_weight.dtype == compute_dtype else lora_b_weight.to(compute_dtype)
+        h_saved = None
+        if need_b:
+            if saved_h.is_cuda:
+                saved_h.record_stream(torch.cuda.current_stream(saved_h.device))
+            h_saved = saved_h.detach()
+        ctx.save_for_backward(x_2d, h_saved, w, a, b)
         ctx.meta = (scaling, in_shape, x.dtype, lora_a_weight.dtype, lora_b_weight.dtype, compute_dtype)
+        if saved_out.is_cuda:
+            saved_out.record_stream(torch.cuda.current_stream(saved_out.device))
         out = saved_out.detach()
         return out.view_as(out)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        return (*_FusedFrozenBaseLoraLinear.backward(ctx, grad_out), None, None)
+        return (*_FusedFrozenBaseLoraLinear.backward(ctx, grad_out), None, None, None, None)
 
 
 def _resolve_cuda_compute_dtype(
@@ -1113,12 +1143,15 @@ class _ReplaySharedInputProjections(torch.autograd.Function):
             tuple[tuple[int, float, torch.dtype | None, torch.dtype | None, int], ...],
             list[torch.Tensor | None] | tuple[torch.Tensor | None, ...],
             torch.Tensor | None,
+            torch.Tensor | None,
+            tuple[torch.Tensor | None, ...] | None,
+            tuple[torch.Tensor | None, ...] | None,
         ],
         compute_dtype: torch.dtype,
         *tensors: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
         ctx.set_materialize_grads(False)
-        slot_meta, saved_outs, saved_h_cat = payload
+        slot_meta, saved_outs, saved_h_cat, saved_small_w, saved_la, saved_lb = payload
         (
             tensor_offsets,
             _out_widths,
@@ -1130,7 +1163,7 @@ class _ReplaySharedInputProjections(torch.autograd.Function):
             tiny_slot_indices,
             _tiny_pos,
             tiny_slot_set,
-            _n_small_ws,
+            n_small_ws,
         ) = _resolve_shared_proj_plan(slot_meta)
         needs_grad = ctx.needs_input_grad
         need_x = needs_grad[0]
@@ -1154,12 +1187,40 @@ class _ReplaySharedInputProjections(torch.autograd.Function):
             if not x_2d.is_contiguous():
                 x_2d = x_2d.contiguous()
 
+        cur_stream = torch.cuda.current_stream(x.device) if x.is_cuda else None
         save_b = need_x or any_need_a
         ws = [w if w.dtype == compute_dtype else w.to(compute_dtype) for w in ws_raw] if need_x else []
-        lora_as = [a if a.dtype == compute_dtype else a.to(compute_dtype) for a in lora_as_raw] if need_x else []
-        lora_bs = [b if b.dtype == compute_dtype else b.to(compute_dtype) for b in lora_bs_raw] if save_b else []
-        saved_h = saved_h_cat.detach() if (any_need_b and saved_h_cat is not None) else None
-        ctx.save_for_backward(x_2d, saved_h, None, *ws, *lora_as, *lora_bs)
+        lora_as: list[torch.Tensor] = []
+        if need_x:
+            for pos, a in enumerate(lora_as_raw):
+                cached_a = saved_la[pos] if (saved_la is not None and pos < len(saved_la)) else None
+                if cached_a is not None:
+                    if cur_stream is not None and cached_a.is_cuda:
+                        cached_a.record_stream(cur_stream)
+                    lora_as.append(cached_a)
+                else:
+                    lora_as.append(a if a.dtype == compute_dtype else a.to(compute_dtype))
+        lora_bs: list[torch.Tensor] = []
+        if save_b:
+            for pos, b in enumerate(lora_bs_raw):
+                cached_b = saved_lb[pos] if (saved_lb is not None and pos < len(saved_lb)) else None
+                if cached_b is not None:
+                    if cur_stream is not None and cached_b.is_cuda:
+                        cached_b.record_stream(cur_stream)
+                    lora_bs.append(cached_b)
+                else:
+                    lora_bs.append(b if b.dtype == compute_dtype else b.to(compute_dtype))
+        saved_h = None
+        if any_need_b and saved_h_cat is not None:
+            if cur_stream is not None and saved_h_cat.is_cuda:
+                saved_h_cat.record_stream(cur_stream)
+            saved_h = saved_h_cat.detach()
+        saved_sw = None
+        if need_x and n_small_ws > 1 and saved_small_w is not None:
+            if cur_stream is not None and saved_small_w.is_cuda:
+                saved_small_w.record_stream(cur_stream)
+            saved_sw = saved_small_w.detach()
+        ctx.save_for_backward(x_2d, saved_h, saved_sw, *ws, *lora_as, *lora_bs)
         ctx.meta = (
             slot_meta,
             tensor_offsets,
@@ -1175,12 +1236,17 @@ class _ReplaySharedInputProjections(torch.autograd.Function):
             need_x,
             save_b,
         )
-        return tuple(
-            torch.empty((1,), device=x.device, dtype=compute_dtype).expand(*x.shape[:-1], slot_meta[idx][0])
-            if o is None
-            else o.detach().view_as(o)
-            for idx, o in enumerate(saved_outs)
-        )
+        out_views: list[torch.Tensor] = []
+        for idx, o in enumerate(saved_outs):
+            if o is None:
+                out_views.append(
+                    torch.empty((1,), device=x.device, dtype=compute_dtype).expand(*x.shape[:-1], slot_meta[idx][0])
+                )
+            else:
+                if cur_stream is not None and o.is_cuda:
+                    o.record_stream(cur_stream)
+                out_views.append(o.detach().view_as(o))
+        return tuple(out_views)
 
     @staticmethod
     @once_differentiable
@@ -1250,27 +1316,47 @@ def _apply_fused_frozen_base_lora_linear(
     reserve_margin_bytes: int = 0,
 ) -> torch.Tensor:
     if not torch.is_grad_enabled():
-        out, _x_2d, h, _w, _a, _b = _run_fused_frozen_base_lora_fwd(
+        out, _x_2d, h, _w, a_cast, b_cast = _run_fused_frozen_base_lora_fwd(
             x, base_weight, lora_a_weight, lora_b_weight, scaling, compute_dtype
         )
         if replay_slot is not None and not is_recompute and replay_key:
             prev_entry = replay_slot.pop(replay_key, None)
             if prev_entry is not None and prev_entry[-1] is not None:
                 prev_entry[-1].release()
+            # Never stash aliasing views of live parameters (FSDP2 safety): only keep fresh cast copies.
+            stashed_a = a_cast.detach() if lora_a_weight.dtype != compute_dtype else None
+            stashed_b = b_cast.detach() if lora_b_weight.dtype != compute_dtype else None
+            stash_bytes = (
+                out.nbytes
+                + h.nbytes
+                + (0 if stashed_a is None else stashed_a.nbytes)
+                + (0 if stashed_b is None else stashed_b.nbytes)
+            )
             lease = _reserve_inkling2_proj_replay_bytes(
-                x.device, out.nbytes + h.nbytes, reserve_margin_bytes=reserve_margin_bytes
+                x.device, stash_bytes, reserve_margin_bytes=reserve_margin_bytes
             )
             if lease is not None:
-                replay_slot[replay_key] = (out.detach(), h.detach(), scaling, compute_dtype, lease)
+                w_sig = (_weight_cast_sig(lora_a_weight), _weight_cast_sig(lora_b_weight))
+                replay_slot[replay_key] = (
+                    out.detach(),
+                    h.detach(),
+                    scaling,
+                    compute_dtype,
+                    (stashed_a, stashed_b, w_sig),
+                    lease,
+                )
         return out
     if replay_slot is not None and is_recompute and replay_key:
         entry = replay_slot.pop(replay_key, None)
         if entry is not None:
-            saved_out, saved_h, saved_scaling, saved_dtype, lease = entry
+            saved_out, saved_h, saved_scaling, saved_dtype, saved_w_cache, lease = entry
             if lease is not None:
                 lease.release()
+            saved_a, saved_b, saved_w_sig = saved_w_cache
+            live_w_sig = (_weight_cast_sig(lora_a_weight), _weight_cast_sig(lora_b_weight))
             if (
-                (x.requires_grad or lora_a_weight.requires_grad or lora_b_weight.requires_grad)
+                saved_w_sig == live_w_sig
+                and (x.requires_grad or lora_a_weight.requires_grad or lora_b_weight.requires_grad)
                 and saved_scaling == scaling
                 and saved_dtype == compute_dtype
                 and saved_out.shape == (*x.shape[:-1], base_weight.shape[0])
@@ -1281,7 +1367,16 @@ def _apply_fused_frozen_base_lora_linear(
                 and saved_h.device == x.device
             ):
                 return _ReplayFrozenBaseLoraLinear.apply(
-                    x, base_weight, lora_a_weight, lora_b_weight, scaling, compute_dtype, saved_out, saved_h
+                    x,
+                    base_weight,
+                    lora_a_weight,
+                    lora_b_weight,
+                    scaling,
+                    compute_dtype,
+                    saved_out,
+                    saved_h,
+                    saved_a,
+                    saved_b,
                 )
     return _FusedFrozenBaseLoraLinear.apply(x, base_weight, lora_a_weight, lora_b_weight, scaling, compute_dtype)
 
@@ -1322,7 +1417,7 @@ def _apply_fused_shared_projections(
                 tiny_pos[idx] = len(tiny_slot_indices)
                 tiny_slot_indices.append(idx)
                 tiny_widths.append(out_f)
-        outs, _x_2d, _ws, _la, _lb, h_cat, _sw = _run_fused_shared_projections_fwd(
+        outs, _x_2d, _ws, la_cast, lb_cast, h_cat, small_w_cat = _run_fused_shared_projections_fwd(
             x,
             ws_raw,
             lora_as_raw,
@@ -1340,7 +1435,25 @@ def _apply_fused_shared_projections(
             prev_entry = replay_slot.pop(replay_key, None)
             if prev_entry is not None and prev_entry[-1] is not None:
                 prev_entry[-1].release()
-            stash_bytes = sum(o.nbytes for o in outs) + (0 if h_cat is None else h_cat.nbytes)
+            # Never stash aliasing views of live parameters (FSDP2 safety): only keep fresh cast copies and cat buffers.
+            stashed_la = tuple(
+                a.detach() if raw.dtype != compute_dtype else None for raw, a in zip(lora_as_raw, la_cast, strict=True)
+            )
+            stashed_lb = tuple(
+                b.detach() if raw.dtype != compute_dtype else None for raw, b in zip(lora_bs_raw, lb_cast, strict=True)
+            )
+            stashed_sw = (
+                small_w_cat.detach()
+                if (small_w_cat is not None and (len(lora_as_raw) + len(tiny_slot_indices)) > 1)
+                else None
+            )
+            stash_bytes = (
+                sum(o.nbytes for o in outs)
+                + (0 if h_cat is None else h_cat.nbytes)
+                + (0 if stashed_sw is None else stashed_sw.nbytes)
+                + sum(0 if t is None else t.nbytes for t in stashed_la)
+                + sum(0 if t is None else t.nbytes for t in stashed_lb)
+            )
             lease = _reserve_inkling2_proj_replay_bytes(
                 x.device, stash_bytes, reserve_margin_bytes=reserve_margin_bytes
             )
@@ -1351,6 +1464,12 @@ def _apply_fused_shared_projections(
                     else (base_w.shape[0], 0.0, None, None, 0)
                     for base_w, lora_a_w, lora_b_w, scaling, _ in specs
                 )
+                w_sig = (
+                    tuple(_weight_cast_sig(t) for t in lora_as_raw),
+                    tuple(_weight_cast_sig(t) for t in lora_bs_raw),
+                    tuple(_weight_cast_sig(ws_raw[idx]) for idx in tiny_slot_indices),
+                )
+                # Keep indices 0 (outs), 5 (evicted_keys), and -1 (lease) stable for _apply_head_norm_transposed.
                 replay_slot[replay_key] = (
                     [o.detach() for o in outs],
                     None if h_cat is None else h_cat.detach(),
@@ -1359,28 +1478,53 @@ def _apply_fused_shared_projections(
                     x.shape,
                     {},
                     slot_tag,
+                    (stashed_sw, stashed_la, stashed_lb, w_sig),
                     lease,
                 )
         return outs
 
     slot_meta: list[tuple[int, float, torch.dtype | None, torch.dtype | None, int]] = []
     tensors: list[torch.Tensor] = []
+    live_la: list[torch.Tensor] = []
+    live_lb: list[torch.Tensor] = []
+    live_tiny_w: list[torch.Tensor] = []
     for base_w, lora_a_w, lora_b_w, scaling, _ in specs:
         if lora_a_w is not None and lora_b_w is not None:
             slot_meta.append((base_w.shape[0], scaling, lora_a_w.dtype, lora_b_w.dtype, lora_a_w.shape[0]))
             tensors.extend((base_w, lora_a_w, lora_b_w))
+            live_la.append(lora_a_w)
+            live_lb.append(lora_b_w)
         else:
             slot_meta.append((base_w.shape[0], 0.0, None, None, 0))
             tensors.append(base_w)
+            if base_w.shape[0] <= _TINY_PROJ_MAX_OUT:
+                live_tiny_w.append(base_w)
     slot_meta_t = tuple(slot_meta)
     if replay_slot is not None and is_recompute and replay_key:
         entry = replay_slot.pop(replay_key, None)
         if entry is not None:
-            saved_outs, saved_h_cat, saved_meta, saved_dtype, saved_x_shape, evicted_keys, saved_tag, lease = entry
+            (
+                saved_outs,
+                saved_h_cat,
+                saved_meta,
+                saved_dtype,
+                saved_x_shape,
+                evicted_keys,
+                saved_tag,
+                saved_w_cache,
+                lease,
+            ) = entry
             if lease is not None:
                 lease.release()
+            saved_sw, saved_la, saved_lb, saved_w_sig = saved_w_cache
+            live_w_sig = (
+                tuple(_weight_cast_sig(t) for t in live_la),
+                tuple(_weight_cast_sig(t) for t in live_lb),
+                tuple(_weight_cast_sig(t) for t in live_tiny_w),
+            )
             if (
-                (x.requires_grad or any(t.requires_grad for t in tensors))
+                saved_w_sig == live_w_sig
+                and (x.requires_grad or any(t.requires_grad for t in tensors))
                 and saved_meta == slot_meta_t
                 and saved_tag == slot_tag
                 and saved_dtype == compute_dtype
@@ -1395,7 +1539,10 @@ def _apply_fused_shared_projections(
                 and (saved_h_cat is None or (saved_h_cat.device == x.device and saved_h_cat.dtype == compute_dtype))
             ):
                 return _ReplaySharedInputProjections.apply(
-                    x, (slot_meta_t, saved_outs, saved_h_cat), compute_dtype, *tensors
+                    x,
+                    (slot_meta_t, saved_outs, saved_h_cat, saved_sw, saved_la, saved_lb),
+                    compute_dtype,
+                    *tensors,
                 )
     return _FusedSharedInputProjections.apply(x, slot_meta_t, compute_dtype, *tensors)
 

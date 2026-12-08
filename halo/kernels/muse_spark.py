@@ -3894,12 +3894,18 @@ class _ReplayQKRMSNormRopeBTHD(torch.autograd.Function):
         cos: torch.Tensor | None,
         sin: torch.Tensor | None,
         q_scale: float,
+        in_place_dqk: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if q_scale == 0.0:
             raise ValueError("replay_qk_rms_norm_rope_bthd requires non-zero q_scale")
         q_out = saved_q_out.detach().contiguous()
         k_out = saved_k_out.detach().contiguous()
         rstd = saved_rstd.detach().contiguous()
+        if q_out.is_cuda:
+            stream = torch.cuda.current_stream(q_out.device)
+            q_out.record_stream(stream)
+            k_out.record_stream(stream)
+            rstd.record_stream(stream)
         apply_rope = cos is not None and sin is not None
         use_nope_fast = (not apply_rope) and q_out.shape[-1] <= 256
         if apply_rope and not use_nope_fast:
@@ -3912,13 +3918,14 @@ class _ReplayQKRMSNormRopeBTHD(torch.autograd.Function):
         ctx.use_nope_fast = use_nope_fast
         ctx.use_out = True
         ctx.q_scale = q_scale
+        ctx.in_place_dqk = in_place_dqk
         return q_out.view_as(q_out), k_out.view_as(k_out)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_q: torch.Tensor, grad_k: torch.Tensor):
         dq, dk, *_ = _QKRMSNormRopeBTHD.backward(ctx, grad_q, grad_k)
-        return dq, dk, None, None, None, None, None, None
+        return dq, dk, None, None, None, None, None, None, None
 
 
 class _QKRMSNormRopeBTHD(torch.autograd.Function):
@@ -3934,6 +3941,7 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
         orthogonal_rope: bool = False,
         rstd_slot: dict | None = None,
         replay_data: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        in_place_dqk: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         apply_rope = cos is not None and sin is not None
         use_out = (not apply_rope or orthogonal_rope) and q_scale != 0.0
@@ -3959,6 +3967,7 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
             ctx.use_nope_fast = use_nope_fast
             ctx.use_out = True
             ctx.q_scale = q_scale
+            ctx.in_place_dqk = in_place_dqk
             return q_out.view_as(q_out), k_out.view_as(k_out)
         q_4d, k_4d, q_out, k_out, rstd, cos_3d, sin_3d, apply_rope, use_nope_fast = _qk_rms_norm_rope_bthd_fwd_impl(
             q, k, cos, sin, eps, q_scale, write_rstd=True
@@ -3974,6 +3983,7 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
         ctx.use_nope_fast = use_nope_fast
         ctx.use_out = use_out
         ctx.q_scale = q_scale
+        ctx.in_place_dqk = in_place_dqk
         return q_out, k_out
 
     @staticmethod
@@ -3985,11 +3995,51 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
         n_k_heads = k_ref.shape[2]
         write_q = ctx.needs_input_grad[0] and grad_q is not None
         write_k = ctx.needs_input_grad[1] and grad_k is not None
-        dq = torch.empty_like(q_ref) if write_q else q_ref
-        dk = torch.empty_like(k_ref) if write_k else k_ref
+        gq_4d = grad_q.contiguous() if write_q else q_ref
+        gk_4d = grad_k.contiguous() if write_k else k_ref
+        in_place_dqk = getattr(ctx, "in_place_dqk", False)
+        distinct_qk = (not (write_q and write_k)) or (gq_4d.data_ptr() != gk_4d.data_ptr())
+        use_ip_q = (
+            in_place_dqk
+            and write_q
+            and distinct_qk
+            and gq_4d.dtype == q_ref.dtype
+            and gq_4d.shape == q_ref.shape
+            and gq_4d.is_contiguous()
+            and 0 not in gq_4d.stride()
+            and gq_4d.data_ptr() != q_ref.data_ptr()
+            and gq_4d.data_ptr() != k_ref.data_ptr()
+            and (
+                gq_4d._base is None
+                or (
+                    gq_4d.storage_offset() == 0
+                    and gq_4d._base.numel() == gq_4d.numel()
+                    and gq_4d._base.nbytes == gq_4d.nbytes
+                )
+            )
+        )
+        use_ip_k = (
+            in_place_dqk
+            and write_k
+            and distinct_qk
+            and gk_4d.dtype == k_ref.dtype
+            and gk_4d.shape == k_ref.shape
+            and gk_4d.is_contiguous()
+            and 0 not in gk_4d.stride()
+            and gk_4d.data_ptr() != k_ref.data_ptr()
+            and gk_4d.data_ptr() != q_ref.data_ptr()
+            and (
+                gk_4d._base is None
+                or (
+                    gk_4d.storage_offset() == 0
+                    and gk_4d._base.numel() == gk_4d.numel()
+                    and gk_4d._base.nbytes == gk_4d.nbytes
+                )
+            )
+        )
+        dq = gq_4d if use_ip_q else (torch.empty_like(q_ref) if write_q else q_ref)
+        dk = gk_4d if use_ip_k else (torch.empty_like(k_ref) if write_k else k_ref)
         if (batch * seq_len) > 0 and (write_q or write_k):
-            gq_4d = grad_q.contiguous() if write_q else q_ref
-            gk_4d = grad_k.contiguous() if write_k else k_ref
             inv_q_scale = (1.0 / ctx.q_scale) if ctx.q_scale != 0.0 else 0.0
             dev_idx = (q_ref.device.index or 0) if q_ref.is_cuda else -1
             if ctx.use_nope_fast:
@@ -4864,6 +4914,7 @@ def qk_rms_norm_rope_bthd(
     orthogonal_rope: bool = False,
     rstd_slot: dict | None = None,
     replay_data: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    in_place_dqk: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused Q+K weightless RMSNorm, ``q_scale`` multiply on Q, and optional concatenated-halves RoPE in contiguous
     ``[B, T, H, D]`` layout. When ``orthogonal_rope=True`` (standard duplicated-halves RoPE), saves ``(q_out, k_out)``
@@ -4877,9 +4928,9 @@ def qk_rms_norm_rope_bthd(
             if (cos is None or sin is None or orthogonal_rope) and q_scale != 0.0:
                 rstd_slot["qk_out"] = (q_out.detach(), k_out.detach(), rstd.detach())
         return q_out, k_out
-    if rstd_slot is not None or replay_data is not None:
-        return _QKRMSNormRopeBTHD.apply(q, k, cos, sin, eps, q_scale, orthogonal_rope, rstd_slot, replay_data)
-    return _QKRMSNormRopeBTHD.apply(q, k, cos, sin, eps, q_scale, orthogonal_rope)
+    return _QKRMSNormRopeBTHD.apply(
+        q, k, cos, sin, eps, q_scale, orthogonal_rope, rstd_slot, replay_data, in_place_dqk
+    )
 
 
 @torch.compiler.disable
@@ -4892,9 +4943,13 @@ def replay_qk_rms_norm_rope_bthd(
     cos: torch.Tensor | None,
     sin: torch.Tensor | None,
     q_scale: float = 1.0,
+    *,
+    in_place_dqk: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Zero-launch Pass-2 replay for orthogonal-RoPE/NoPE ``qk_rms_norm_rope_bthd``."""
-    return _ReplayQKRMSNormRopeBTHD.apply(q_stub, k_stub, saved_q_out, saved_k_out, saved_rstd, cos, sin, q_scale)
+    return _ReplayQKRMSNormRopeBTHD.apply(
+        q_stub, k_stub, saved_q_out, saved_k_out, saved_rstd, cos, sin, q_scale, in_place_dqk
+    )
 
 
 @torch.compiler.disable

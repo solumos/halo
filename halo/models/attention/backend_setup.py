@@ -1036,6 +1036,7 @@ def reserve_recompute_replay_bytes(
     *,
     reserve_margin_bytes: int = 0,
     max_cap_ratio: tuple[int, int] = (1, 4),
+    min_free_bytes: int | None = None,
 ) -> _ReplayByteLease | None:
     """Reserve ``extra_bytes`` from a step-wide Pass-1 replay cap that accounts for backward transient peaks and
     Step-1 lazy AdamW optimizer-state creation (Steps 1–2 reject single-layer stashes above 1/128 VRAM and cap total
@@ -1051,7 +1052,9 @@ def reserve_recompute_replay_bytes(
         peak_alloc = torch.cuda.max_memory_allocated(dev_idx)
     except RuntimeError:
         return None
-    if (total_mem - allocated - _REPLAY_BUDGET_MIN_FREE_BYTES) < extra_bytes:
+    eff_min_free = _REPLAY_BUDGET_MIN_FREE_BYTES if min_free_bytes is None else min_free_bytes
+    eff_step2_margin = _REPLAY_STEP2_MARGIN_BYTES if min_free_bytes is None else min_free_bytes
+    if (total_mem - allocated - eff_min_free) < extra_bytes:
         return None
     max_cap = (total_mem * max_cap_ratio[0]) // max_cap_ratio[1]
     with _replay_budget_lock:
@@ -1066,12 +1069,12 @@ def reserve_recompute_replay_bytes(
         else:
             effective_used = max(reserved, peak_alloc)
             if opt_steps >= 2 or reserved >= (total_mem * 3) // 5:
-                unreserved_budget = completed_peak + (total_mem - effective_used) - _REPLAY_STEP2_MARGIN_BYTES
+                unreserved_budget = completed_peak + (total_mem - effective_used) - eff_step2_margin
                 cap = min(max_cap, max(0, unreserved_budget))
             else:
                 # Before the first optimizer step (or with plain PyTorch AdamW on low-VRAM runs), keep an extra
                 # ``effective_used`` buffer for lazy AdamW states while still unlocking replay when >60% VRAM is idle.
-                safe_unopt_budget = completed_peak + total_mem - 2 * effective_used - _REPLAY_STEP2_MARGIN_BYTES
+                safe_unopt_budget = completed_peak + total_mem - 2 * effective_used - eff_step2_margin
                 if safe_unopt_budget > total_mem // 16:
                     cap = min(max_cap, safe_unopt_budget)
                 else:
@@ -1387,6 +1390,7 @@ def run_replayed_direct_flash(
     min_seq_len: int = _FA_REPLAY_DEFAULT_MIN_SEQ_LEN,
     reserve_margin_bytes: int | None = None,
     max_cap_ratio: tuple[int, int] = (1, 4),
+    min_free_bytes: int | None = None,
 ) -> torch.Tensor:
     """Run direct dense 4D BSHD or varlen 3D FlashAttention, caching Pass-1 ``(out, lse)`` inside reentrant and
     non-reentrant checkpoint scopes when ``seq >= min_seq_len`` and VRAM headroom permits so Pass-2 skips attention
@@ -1428,6 +1432,7 @@ def run_replayed_direct_flash(
                                 extra_bytes,
                                 reserve_margin_bytes=reserve_margin_bytes,
                                 max_cap_ratio=max_cap_ratio,
+                                min_free_bytes=min_free_bytes,
                             )
                             can_stash = fa_lease is not None
                         else:
@@ -1547,6 +1552,7 @@ def run_replayed_direct_flash(
                             extra_bytes,
                             reserve_margin_bytes=0 if reserve_margin_bytes is None else reserve_margin_bytes,
                             max_cap_ratio=max_cap_ratio,
+                            min_free_bytes=min_free_bytes,
                         )
                         if lease is not None:
                             slot["nr_replay"] = (

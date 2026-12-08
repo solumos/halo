@@ -710,10 +710,19 @@ def fused_rotary_pos_emb_half(
     cos: torch.Tensor,
     sin: torch.Tensor,
     unsqueeze_dim: int = 1,
+    *,
+    q_bias: torch.Tensor | None = None,
+    k_bias: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused Q/K half-width ``cos``/``sin`` RoPE in one Triton launch, matching GptOss's ``apply_rotary_pos_emb``."""
+    """Fused Q/K half-width ``cos``/``sin`` RoPE in one Triton launch, matching GptOss's ``apply_rotary_pos_emb``.
+
+    When ``q_bias`` or ``k_bias`` is supplied on BSHD (``unsqueeze_dim=2``), forward runs the exact 16-head/CTA kernel
+    and backward accumulates ``dq.sum(0)`` / ``dk.sum(0)`` in registers without packing ``dqkv`` or touching ``grad_v``."""
+    has_bias_grad = torch.is_grad_enabled() and (
+        (q_bias is not None and q_bias.requires_grad) or (k_bias is not None and k_bias.requires_grad)
+    )
     if supports_fused_rotary_pair(q, k, cos, sin, unsqueeze_dim, half_cos=True):
-        if not torch.is_grad_enabled() or not (q.requires_grad or k.requires_grad):
+        if not torch.is_grad_enabled() or not (q.requires_grad or k.requires_grad or has_bias_grad):
             q4 = _prepare_4d(q, unsqueeze_dim)
             k4 = _prepare_4d(k, unsqueeze_dim)
             out_q, out_k = _launch_rotary(
@@ -730,7 +739,30 @@ def fused_rotary_pos_emb_half(
             if unsqueeze_dim == 2:
                 return out_q.transpose(1, 2), out_k.transpose(1, 2)
             return out_q, out_k
+        if has_bias_grad:
+            hd = q.shape[-1]
+            if (
+                unsqueeze_dim == 2
+                and q.dtype == k.dtype
+                and hd >= 16
+                and (hd & (hd - 1)) == 0
+                and hd == cos.shape[-1] * 2
+                and q.shape[2] % _PACKED_QKV_HEADS_PER_CTA == 0
+                and k.shape[2] % _PACKED_QKV_HEADS_PER_CTA == 0
+            ):
+                return _FusedRotaryQKHalfWithBiasGrad.apply(q, k, cos, sin, q_bias, k_bias)
+            raise ValueError(
+                "fused_rotary_pos_emb_half with requires_grad q_bias/k_bias requires BSHD (unsqueeze_dim=2), "
+                "matching q/k dtypes, power-of-2 head_dim >= 16 matching 2*cos.shape[-1], and head counts divisible "
+                f"by {_PACKED_QKV_HEADS_PER_CTA}; got unsqueeze_dim={unsqueeze_dim}, q.shape={tuple(q.shape)}, "
+                f"k.shape={tuple(k.shape)}, cos.shape={tuple(cos.shape)}."
+            )
         return _FusedRotaryQK.apply(q, k, cos, sin, unsqueeze_dim, False, True)
+    if has_bias_grad:
+        raise ValueError(
+            "fused_rotary_pos_emb_half with requires_grad q_bias/k_bias requires supports_fused_rotary_pair; "
+            "refusing to silently drop bias gradients on the eager fallback."
+        )
     return _eager_half_single(q, cos, sin, unsqueeze_dim), _eager_half_single(k, cos, sin, unsqueeze_dim)
 
 
@@ -1035,3 +1067,326 @@ def packed_qkv_half_rope_bwd(
         )
     db_cat = db_part.sum(dim=0) if need_db else None
     return (dqkv if need_dqkv else None), db_cat
+
+
+@triton.jit(
+    do_not_specialize=[
+        "n_tokens",
+        "seq_len",
+        "rows_per_cta",
+        "q_blocks",
+        "dq",
+        "dk",
+        "db_dim",
+        "cos_sb",
+        "cos_ss",
+        "sin_sb",
+        "sin_ss",
+    ]
+)
+def _rotary_qk_half_bwd_db_kernel(
+    gq_ptr,
+    gk_ptr,
+    cos_ptr,
+    sin_ptr,
+    dq_ptr,
+    dk_ptr,
+    db_part_ptr,
+    n_tokens,
+    seq_len,
+    rows_per_cta,
+    q_blocks,
+    dq,
+    dk,
+    db_dim,
+    cos_sb,
+    cos_ss,
+    sin_sb,
+    sin_ss,
+    BLOCK_HALF: tl.constexpr,
+    HEADS_PER_CTA: tl.constexpr,
+    HAS_GQ: tl.constexpr,
+    HAS_GK: tl.constexpr,
+    NEEDS_DQ: tl.constexpr,
+    NEEDS_DK: tl.constexpr,
+    NEEDS_DB_Q: tl.constexpr,
+    NEEDS_DB_K: tl.constexpr,
+):
+    """2-D column-tiled persistent inverse half-cos RoPE writing separate contiguous ``dq``/``dk`` with fused
+    ``db_q``/``db_k`` accumulation in registers (zero packed ``dqkv`` allocation and zero ``grad_v`` copy)."""
+    pid_t = tl.program_id(0).to(tl.int64)
+    pid_h = tl.program_id(1)
+    head_dim = 2 * BLOCK_HALF
+    half_cols = tl.arange(0, BLOCK_HALF)
+    heads = tl.arange(0, HEADS_PER_CTA)
+    out_ty = dq_ptr.dtype.element_ty
+
+    is_q = pid_h < q_blocks
+    has_grad = HAS_GQ if is_q else HAS_GK
+    need_out = NEEDS_DQ if is_q else NEEDS_DK
+    need_db = NEEDS_DB_Q if is_q else NEEDS_DB_K
+    if is_q:
+        h_base = pid_h * HEADS_PER_CTA
+        col_base = h_base * head_dim
+        stride = dq
+        in_ptr = gq_ptr
+        out_ptr = dq_ptr
+    else:
+        h_base = (pid_h - q_blocks) * HEADS_PER_CTA
+        col_base = dq + h_base * head_dim
+        stride = dk
+        in_ptr = gk_ptr
+        out_ptr = dk_ptr
+
+    h_offs = (h_base + heads[:, None]) * head_dim
+    db_col_offs = col_base + heads[:, None] * head_dim
+    db1 = tl.zeros((HEADS_PER_CTA, BLOCK_HALF), dtype=tl.float32)
+    db2 = tl.zeros((HEADS_PER_CTA, BLOCK_HALF), dtype=tl.float32)
+    t_start = pid_t * rows_per_cta
+
+    for r_idx in range(0, rows_per_cta):
+        t = t_start + r_idx
+        if t < n_tokens and has_grad and (need_out or need_db):
+            rows = t * stride + h_offs
+            g1 = tl.load(in_ptr + rows + half_cols[None, :], eviction_policy="evict_first").to(tl.float32)
+            g2 = tl.load(in_ptr + rows + BLOCK_HALF + half_cols[None, :], eviction_policy="evict_first").to(tl.float32)
+            b = t // seq_len
+            s = t - b * seq_len
+            cos1 = tl.load(cos_ptr + b * cos_sb + s * cos_ss + half_cols).to(tl.float32)
+            sin1 = tl.load(sin_ptr + b * sin_sb + s * sin_ss + half_cols).to(tl.float32)
+            dx1 = (g1 * cos1[None, :] + g2 * sin1[None, :]).to(out_ty)
+            dx2 = (g2 * cos1[None, :] - g1 * sin1[None, :]).to(out_ty)
+            if need_out:
+                tl.store(out_ptr + rows + half_cols[None, :], dx1, eviction_policy="evict_first")
+                tl.store(out_ptr + rows + BLOCK_HALF + half_cols[None, :], dx2, eviction_policy="evict_first")
+            if need_db:
+                db1 += dx1.to(tl.float32)
+                db2 += dx2.to(tl.float32)
+
+    if need_db:
+        db_rows = pid_t * db_dim + db_col_offs
+        tl.store(db_part_ptr + db_rows + half_cols[None, :], db1)
+        tl.store(db_part_ptr + db_rows + BLOCK_HALF + half_cols[None, :], db2)
+
+
+def rotary_qk_half_bwd_with_db(
+    grad_q: torch.Tensor | None,
+    grad_k: torch.Tensor | None,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    *,
+    out_dtype: torch.dtype,
+    need_dq: bool,
+    need_dk: bool,
+    need_db_q: bool,
+    need_db_k: bool,
+    q_bias_dtype: torch.dtype | None = None,
+    k_bias_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Separate-output inverse half-cos BSHD RoPE producing contiguous ``(dq, dk)`` and fused ``(db_q, db_k)``."""
+    ref = grad_q if grad_q is not None else grad_k
+    if ref is None or not (need_dq or need_dk or need_db_q or need_db_k):
+        return None, None, None, None
+    batch, seq_len = ref.shape[0], ref.shape[1]
+    n_tokens = batch * seq_len
+    dq_dim = q_heads * head_dim
+    dk_dim = kv_heads * head_dim
+    db_dim = dq_dim + dk_dim
+    device = ref.device
+    gq = (grad_q if grad_q.dtype == out_dtype else grad_q.to(out_dtype)).contiguous() if grad_q is not None else None
+    gk = (grad_k if grad_k.dtype == out_dtype else grad_k.to(out_dtype)).contiguous() if grad_k is not None else None
+    dummy_g = gq if gq is not None else gk
+    assert dummy_g is not None
+    has_gq, has_gk = gq is not None, gk is not None
+    eff_need_dq = need_dq and has_gq
+    eff_need_dk = need_dk and has_gk
+    eff_need_db_q = need_db_q and has_gq
+    eff_need_db_k = need_db_k and has_gk
+    if not (eff_need_dq or eff_need_dk or eff_need_db_q or eff_need_db_k):
+        return None, None, None, None
+    if n_tokens == 0:
+        dq_empty = (
+            torch.empty((batch, seq_len, q_heads, head_dim), dtype=out_dtype, device=device) if eff_need_dq else None
+        )
+        dk_empty = (
+            torch.empty((batch, seq_len, kv_heads, head_dim), dtype=out_dtype, device=device) if eff_need_dk else None
+        )
+        db_q_empty = (
+            torch.zeros((dq_dim,), dtype=out_dtype if q_bias_dtype is None else q_bias_dtype, device=device)
+            if eff_need_db_q
+            else None
+        )
+        db_k_empty = (
+            torch.zeros((dk_dim,), dtype=out_dtype if k_bias_dtype is None else k_bias_dtype, device=device)
+            if eff_need_db_k
+            else None
+        )
+        return dq_empty, dk_empty, db_q_empty, db_k_empty
+    gq_p = gq if has_gq else dummy_g
+    gk_p = gk if has_gk else dummy_g
+    cos_c = cos if cos.stride(-1) == 1 else cos.contiguous()
+    sin_c = sin if sin.stride(-1) == 1 else sin.contiguous()
+    q_blocks = q_heads // _PACKED_QKV_HEADS_PER_CTA
+    kv_blocks = kv_heads // _PACKED_QKV_HEADS_PER_CTA
+    total_blocks = q_blocks + kv_blocks
+    dev_idx = device.index
+    sm_count = device_sm_count(dev_idx)
+    n_tok_ctas = min(n_tokens, max(1, triton.cdiv(sm_count * 4, total_blocks)))
+    rows_per_cta = triton.cdiv(n_tokens, n_tok_ctas)
+    dq_out = (
+        torch.empty((batch, seq_len, q_heads, head_dim), dtype=out_dtype, device=device) if eff_need_dq else dummy_g
+    )
+    dk_out = (
+        torch.empty((batch, seq_len, kv_heads, head_dim), dtype=out_dtype, device=device) if eff_need_dk else dummy_g
+    )
+    need_any_db = eff_need_db_q or eff_need_db_k
+    db_part = torch.empty((n_tok_ctas, db_dim), dtype=torch.float32, device=device) if need_any_db else cos_c
+    cos_sb = 0 if cos_c.shape[0] == 1 else cos_c.stride(0)
+    sin_sb = 0 if sin_c.shape[0] == 1 else sin_c.stride(0)
+    block_half = head_dim // 2
+    key = (
+        "rotary_qk_half_bwd_db",
+        dev_idx,
+        out_dtype,
+        cos_c.dtype,
+        sin_c.dtype,
+        block_half,
+        has_gq,
+        has_gk,
+        eff_need_dq,
+        eff_need_dk,
+        eff_need_db_q,
+        eff_need_db_k,
+    )
+    max_int = max(n_tokens, seq_len, rows_per_cta, db_dim, cos_sb, cos_c.stride(1), sin_sb, sin_c.stride(1))
+    align = (
+        (
+            gq_p.data_ptr()
+            | gk_p.data_ptr()
+            | cos_c.data_ptr()
+            | sin_c.data_ptr()
+            | dq_out.data_ptr()
+            | dk_out.data_ptr()
+            | db_part.data_ptr()
+        )
+        & 15
+    ) | (max_int >> 31)
+    args = (
+        gq_p,
+        gk_p,
+        cos_c,
+        sin_c,
+        dq_out,
+        dk_out,
+        db_part,
+        n_tokens,
+        seq_len,
+        rows_per_cta,
+        q_blocks,
+        dq_dim,
+        dk_dim,
+        db_dim,
+        cos_sb,
+        cos_c.stride(1),
+        sin_sb,
+        sin_c.stride(1),
+    )
+    if not try_direct_launch(_rotary_qk_half_bwd_db_kernel, n_tok_ctas, total_blocks, 1, key, dev_idx, align, args):
+        launch_triton_kernel(
+            _rotary_qk_half_bwd_db_kernel,
+            (n_tok_ctas, total_blocks),
+            key,
+            dev_idx,
+            align,
+            args,
+            {
+                "BLOCK_HALF": block_half,
+                "HEADS_PER_CTA": _PACKED_QKV_HEADS_PER_CTA,
+                "HAS_GQ": has_gq,
+                "HAS_GK": has_gk,
+                "NEEDS_DQ": eff_need_dq,
+                "NEEDS_DK": eff_need_dk,
+                "NEEDS_DB_Q": eff_need_db_q,
+                "NEEDS_DB_K": eff_need_db_k,
+                "num_warps": 4,
+            },
+        )
+    db_q = db_k = None
+    if need_any_db:
+        if eff_need_db_q and eff_need_db_k:
+            db_sum = db_part.sum(dim=0)
+            dt_q = out_dtype if q_bias_dtype is None else q_bias_dtype
+            dt_k = out_dtype if k_bias_dtype is None else k_bias_dtype
+            db_q = db_sum[:dq_dim].to(dt_q) if dt_q != torch.float32 else db_sum[:dq_dim]
+            db_k = db_sum[dq_dim:].to(dt_k) if dt_k != torch.float32 else db_sum[dq_dim:]
+        elif eff_need_db_q:
+            db_sum_q = db_part[:, :dq_dim].sum(dim=0)
+            dt_q = out_dtype if q_bias_dtype is None else q_bias_dtype
+            db_q = db_sum_q.to(dt_q) if dt_q != torch.float32 else db_sum_q
+        elif eff_need_db_k:
+            db_sum_k = db_part[:, dq_dim:].sum(dim=0)
+            dt_k = out_dtype if k_bias_dtype is None else k_bias_dtype
+            db_k = db_sum_k.to(dt_k) if dt_k != torch.float32 else db_sum_k
+    return (dq_out if eff_need_dq else None), (dk_out if eff_need_dk else None), db_q, db_k
+
+
+class _FusedRotaryQKHalfWithBiasGrad(torch.autograd.Function):
+    """Exact 16-head/CTA half-cos BSHD RoPE forward with separate-output persistent backward fusing ``db_q``/``db_k``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        q_bias: torch.Tensor | None,
+        k_bias: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        q4 = _prepare_4d(q, 2)
+        k4 = _prepare_4d(k, 2)
+        out_q_dtype = torch.promote_types(q4.dtype, cos.dtype)
+        out_k_dtype = torch.promote_types(k4.dtype, cos.dtype)
+        out_q, out_k = _launch_rotary(
+            q4,
+            k4,
+            cos,
+            sin,
+            out_q_dtype=out_q_dtype,
+            out_k_dtype=out_k_dtype,
+            interleaved_in=False,
+            half_cos=True,
+            is_bwd=False,
+        )
+        ctx.save_for_backward(cos, sin)
+        ctx.q_dtype = q4.dtype
+        ctx.q_heads = q.shape[2]
+        ctx.kv_heads = k.shape[2]
+        ctx.head_dim = q.shape[3]
+        ctx.q_bias_dtype = q_bias.dtype if q_bias is not None else q4.dtype
+        ctx.k_bias_dtype = k_bias.dtype if k_bias is not None else k4.dtype
+        return out_q.transpose(1, 2), out_k.transpose(1, 2)
+
+    @staticmethod
+    def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None):
+        cos, sin = ctx.saved_tensors
+        dq, dk, db_q, db_k = rotary_qk_half_bwd_with_db(
+            grad_q,
+            grad_k,
+            cos,
+            sin,
+            ctx.q_heads,
+            ctx.kv_heads,
+            ctx.head_dim,
+            out_dtype=ctx.q_dtype,
+            need_dq=ctx.needs_input_grad[0],
+            need_dk=ctx.needs_input_grad[1],
+            need_db_q=ctx.needs_input_grad[4],
+            need_db_k=ctx.needs_input_grad[5],
+            q_bias_dtype=ctx.q_bias_dtype,
+            k_bias_dtype=ctx.k_bias_dtype,
+        )
+        return dq, dk, None, None, db_q, db_k

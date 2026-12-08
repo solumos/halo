@@ -45,11 +45,12 @@ _C_BUILDER_ONLY_UNITS: tuple[tuple[str, str], ...] = (
 )
 _C_BUILDER_UNITS: tuple[tuple[str, str], ...] = (*_C_BUILDER_ONLY_UNITS, _C_SHARED_STACK_UNIT)
 _C_RUNTIME_COMMON_UNITS: tuple[tuple[str, str], ...] = (
-    ("bpe_batches.c", "-O0"),
-    ("bpe_scan.c", "-O1"),
-    ("bpe_doc.c", "-O1"),
-    ("bpe_word.c", "-O1"),
-    ("bpe_pack.c", "-O1"),
+    ("bpe_uni_data.c", "-O0"),
+    ("bpe_batches.c", "-O1"),
+    ("bpe_scan.c", "-O2"),
+    ("bpe_doc.c", "-O2"),
+    ("bpe_word.c", "-O2"),
+    ("bpe_pack.c", "-O2"),
 )
 _BUILDER_H_FILES: tuple[str, ...] = (
     "bpe_types.h",
@@ -1256,7 +1257,7 @@ _DEFAULT_LOAD_NATIVE_LIBRARY = _load_native_library
 
 
 def _load_native_library_for(family_key: int = 0, has_nfc: bool = True) -> _SplitBpeLibs | ctypes.CDLL | None:
-    """Compile only the active BPE family's encoder TU (12-13 split units vs 16) when ``family_key`` is known."""
+    """Compile only the active BPE family's encoder TU (13-14 split units vs 17) when ``family_key`` is known."""
     if _load_native_library is not _DEFAULT_LOAD_NATIVE_LIBRARY:
         return _load_native_library()
     fam, eff_nfc = _normalize_family_cap(family_key, has_nfc)

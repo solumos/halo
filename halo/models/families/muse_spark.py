@@ -1032,13 +1032,17 @@ def _proj_in_features(proj: nn.Module | None) -> int:
     return int(getattr(getattr(proj, "base_layer", proj), "in_features", 0) or 0)
 
 
-def _resolve_spark_replay_margins(layer: nn.Module, n_tokens: int, hidden: int, itemsize: int) -> tuple[int, int]:
-    """Return ``(tier2_margin, tier3_base_margin)`` protecting remaining layers' higher-ROI Pass-2 replays."""
+def _resolve_spark_replay_margins(
+    layer: nn.Module, n_tokens: int, hidden: int, itemsize: int, *, has_frozen: bool = False
+) -> tuple[int, int, int, int]:
+    """Return ``(tier2_margin, tier3_base_margin, fa_margin, norm_margin)`` protecting remaining layers' higher-ROI
+    Pass-2 replays (demoting low-ROI norms and sliding-window FA4 below routed BF16 expert GEMMs)."""
     attn = getattr(layer, "self_attn", None)
-    n_layers = getattr(getattr(attn, "config", None), "num_hidden_layers", 0) or 0
+    cfg = getattr(attn, "config", None)
+    n_layers = getattr(cfg, "num_hidden_layers", 0) or 0
     layer_idx = getattr(attn, "layer_idx", None)
     if n_layers <= 0 or not isinstance(layer_idx, int) or layer_idx >= n_layers - 1 or n_tokens <= 0:
-        return 0, 0
+        return 0, 0, 0, 0
     rem = n_layers - 1 - layer_idx
     q_out = _proj_out_features(getattr(attn, "q_proj", None))
     k_out = _proj_out_features(getattr(attn, "k_proj", None))
@@ -1049,10 +1053,26 @@ def _resolve_spark_replay_margins(layer: nn.Module, n_tokens: int, hidden: int, 
     head_dim = int(getattr(attn, "head_dim", 128) or 128)
     n_q = q_out // head_dim
     n_k = k_out // head_dim
-    moe_hidden = _proj_out_features(getattr(getattr(layer, "mlp", None), "pre_expert_proj", None))
+    mlp = getattr(layer, "mlp", None)
+    moe_hidden = _proj_out_features(getattr(mlp, "pre_expert_proj", None))
     tier1_per_layer = n_tokens * ((q_out + k_out + v_out + g_out + moe_hidden) * itemsize + (n_q + n_k) * 4)
     tier2_per_layer = n_tokens * ((o_in + o_out + (hidden if moe_hidden > 0 else 0)) * itemsize + n_q * 4)
-    return rem * tier1_per_layer, rem * (tier1_per_layer + tier2_per_layer)
+    tier2_margin = rem * tier1_per_layer
+    tier3_base_margin = rem * (tier1_per_layer + tier2_per_layer)
+    rem_gmm_down = 0
+    rem_gmm_gu = 0
+    if not has_frozen and getattr(mlp, "ep_size", 1) > 1 and getattr(mlp, "_use_grouped_mm", False):
+        top_k = int(getattr(mlp, "top_k", 0) or getattr(cfg, "num_experts_per_tok", 0) or 0)
+        moe_inter = int(getattr(cfg, "moe_intermediate_size", 0) or getattr(cfg, "intermediate_size", 0) or 0)
+        etp = max(1, int(getattr(mlp, "expert_tp_size", 1) or 1))
+        eff_moe_h = moe_hidden if moe_hidden > 0 else hidden
+        if top_k > 0 and moe_inter > 0:
+            rem_gmm_down = rem * n_tokens * top_k * eff_moe_h * itemsize
+            rem_gmm_gu = rem * n_tokens * top_k * ((2 * moe_inter) // etp) * itemsize
+    is_sliding = getattr(attn, "sliding_window", None) is not None
+    fa_margin = (tier3_base_margin + rem_gmm_down) if is_sliding else tier2_margin
+    norm_margin = tier3_base_margin + rem_gmm_down + rem_gmm_gu
+    return tier2_margin, tier3_base_margin, fa_margin, norm_margin
 
 
 def _latent_replay_linear_forward(self: nn.Linear, x: torch.Tensor) -> torch.Tensor:
@@ -1124,7 +1144,10 @@ def _reserve_spark_attn_replay_bytes(device: torch.device, extra_bytes: int, *, 
         return None
     spare = resolve_post_budget_replay_spare_bytes(device)
     if spare is None:
-        return reserve_recompute_replay_bytes(device, extra_bytes, reserve_margin_bytes=reserve_margin_bytes)
+        min_free = getattr(_latent_replay_tls, "min_free_bytes", None)
+        return reserve_recompute_replay_bytes(
+            device, extra_bytes, reserve_margin_bytes=reserve_margin_bytes, min_free_bytes=min_free
+        )
     return reserve_post_budget_replay_bytes(device, extra_bytes, reserve_margin_bytes=reserve_margin_bytes)
 
 
@@ -1529,8 +1552,10 @@ def _decoder_layer_forward(
             and has_replayed_frozen_bank(replay_slot, mlp_banks[0], dtype)
         )
     layer_tokens = hidden_states.shape[0] * hidden_states.shape[1]
-    tier2_margin, tier3_base_margin = (
-        _resolve_spark_replay_margins(self, layer_tokens, hidden_states.shape[-1], dtype.itemsize)
+    tier2_margin, tier3_base_margin, fa_margin, norm_margin = (
+        _resolve_spark_replay_margins(
+            self, layer_tokens, hidden_states.shape[-1], dtype.itemsize, has_frozen=has_frozen
+        )
         if (
             scope is not None
             and scope.is_reentrant
@@ -1538,8 +1563,11 @@ def _decoder_layer_forward(
             and not scope.is_recompute
             and cache is None
         )
-        else (0, 0)
+        else (0, 0, 0, 0)
     )
+    bf16_frozen_lora = (not has_frozen) and not any(p.requires_grad for p in self.mlp.parameters())
+    prev_min_free = getattr(_latent_replay_tls, "min_free_bytes", None)
+    _latent_replay_tls.min_free_bytes = (8 * 1024**3) if bf16_frozen_lora else None
     try:
         if has_frozen and cache is None:
             evict_persistent_for_headroom(prefetch_device, early_attn_headroom)
@@ -1597,7 +1625,7 @@ def _decoder_layer_forward(
                     in_rstd = in_rstd_box.get("rstd")
                     if in_rstd is not None:
                         in_lease = _reserve_spark_attn_replay_bytes(
-                            in_out.device, in_out.nbytes + in_rstd.nbytes, reserve_margin_bytes=tier2_margin
+                            in_out.device, in_out.nbytes + in_rstd.nbytes, reserve_margin_bytes=norm_margin
                         )
                         if in_lease is not None:
                             in_slot["entry"] = (in_out.detach(), in_rstd, in_sig, in_lease)
@@ -1622,7 +1650,9 @@ def _decoder_layer_forward(
         else:
             hidden_states = in_norm(hidden_states)
         prev_o_margin = getattr(_latent_replay_tls, "o_proj_margin", 0)
+        prev_fa_margin = getattr(_latent_replay_tls, "fa_margin", None)
         _latent_replay_tls.o_proj_margin = tier2_margin
+        _latent_replay_tls.fa_margin = fa_margin
         try:
             hidden_states, _ = self.self_attn(
                 hidden_states=hidden_states,
@@ -1634,6 +1664,7 @@ def _decoder_layer_forward(
             )
         finally:
             _latent_replay_tls.o_proj_margin = prev_o_margin
+            _latent_replay_tls.fa_margin = prev_fa_margin
         if _can_fuse_attn_residual_pre_ffn(self, residual, hidden_states, check_env=False):
             width = self.post_attention_residual_gate.gate.numel()
             res_2d = residual.reshape(-1, width)
@@ -1685,7 +1716,7 @@ def _decoder_layer_forward(
                         prev_entry[-1].release()
                     stash_bytes = residual_out.nbytes + normed_out.nbytes + rstd1.nbytes + rstd2.nbytes
                     ar_lease = _reserve_spark_attn_replay_bytes(
-                        residual_out.device, stash_bytes, reserve_margin_bytes=tier2_margin
+                        residual_out.device, stash_bytes, reserve_margin_bytes=norm_margin
                     )
                     if ar_lease is not None:
                         ar_slot["entry"] = (residual_out.detach(), normed_out.detach(), rstd1, rstd2, ar_sig, ar_lease)
@@ -1823,9 +1854,13 @@ def _decoder_layer_forward(
                     nbytes: int,
                     _base: int = tier3_base_margin,
                     _extra: int = gate_up_extra,
+                    _min_free: int | None = (8 * 1024**3) if bf16_frozen_lora else None,
                 ):
                     return reserve_recompute_replay_bytes(
-                        dev, nbytes, reserve_margin_bytes=_base + (_extra if call_idx == 0 else 0)
+                        dev,
+                        nbytes,
+                        reserve_margin_bytes=_base + (_extra if call_idx == 0 else 0),
+                        min_free_bytes=_min_free,
                     )
 
                 with grouped_mm_output_replay(
@@ -1846,6 +1881,8 @@ def _decoder_layer_forward(
     else:
         if (prefetched or retry_banks) and not keep_prefetch_for_bwd:
             clear_prefetched_frozen_bank(prefetch_device)
+    finally:
+        _latent_replay_tls.min_free_bytes = prev_min_free
     if _can_fuse_ffn_residual(self, residual, hidden_states, check_env=False):
         width = self.post_feedforward_residual_gate.gate.numel()
         can_replay = (
@@ -1950,6 +1987,17 @@ def _attention_forward(
         and not torch.cuda.is_current_stream_capturing()
     ):
         attn_replay_slot = scope.slot(self, "attn_proj_replay")
+
+    attention_interface = modeling_muse_spark.ALL_ATTENTION_FUNCTIONS.get_interface(
+        self.config._attn_implementation, modeling_muse_spark.eager_attention_forward
+    )
+    use_flash_path = (
+        cache is None
+        and kwargs.get("head_mask") is None
+        and not kwargs.get("output_attentions", False)
+        and attention_interface is flash_attention.flash_attention_forward
+    )
+    can_ip_dqk = use_flash_path and not torch.is_anomaly_enabled()
 
     qkv_replayed = False
     if attn_replay_slot is not None and scope is not None:
@@ -2063,6 +2111,7 @@ def _attention_forward(
                             cos,
                             sin,
                             q_scale,
+                            in_place_dqk=can_ip_dqk,
                         )
                         value_states = v_raw.view(hidden_shape)
                         qkv_replayed = True
@@ -2148,6 +2197,7 @@ def _attention_forward(
                                 cos,
                                 sin,
                                 q_scale,
+                                in_place_dqk=can_ip_dqk,
                             )
                             value_states = v_raw.view(hidden_shape)
                             qkv_replayed = True
@@ -2162,19 +2212,12 @@ def _attention_forward(
             self.qk_norm.eps,
             q_scale,
             orthogonal_rope=True,
+            in_place_dqk=can_ip_dqk,
         )
         del q_raw, k_raw
         value_states = v_raw.view(hidden_shape)
 
-    attention_interface = modeling_muse_spark.ALL_ATTENTION_FUNCTIONS.get_interface(
-        self.config._attn_implementation, modeling_muse_spark.eager_attention_forward
-    )
-    if (
-        cache is None
-        and kwargs.get("head_mask") is None
-        and not kwargs.get("output_attentions", False)
-        and attention_interface is flash_attention.flash_attention_forward
-    ):
+    if use_flash_path:
         batch_size, seq_length = input_shape[0], input_shape[1]
         direct = resolve_direct_flash_call(
             self,
@@ -2187,6 +2230,8 @@ def _attention_forward(
         )
         if direct is not None:
             flash_fn, call_kwargs, is_varlen = direct
+            fa_margin = getattr(_latent_replay_tls, "fa_margin", None)
+            fa_min_free = getattr(_latent_replay_tls, "min_free_bytes", None)
             if is_varlen:
                 total_tokens = batch_size * seq_length
                 attn_output = run_replayed_direct_flash(
@@ -2197,6 +2242,8 @@ def _attention_forward(
                     key_states.view(total_tokens, -1, self.head_dim),
                     value_states.view(total_tokens, -1, self.head_dim),
                     call_kwargs,
+                    reserve_margin_bytes=fa_margin,
+                    min_free_bytes=fa_min_free,
                 )
             else:
                 attn_output = run_replayed_direct_flash(
@@ -2207,6 +2254,8 @@ def _attention_forward(
                     key_states,
                     value_states,
                     call_kwargs,
+                    reserve_margin_bytes=fa_margin,
+                    min_free_bytes=fa_min_free,
                 )
         else:
             is_causal = kwargs.get("is_causal")

@@ -484,6 +484,85 @@ def _dual_llama_rms_norm_split_fwd_kernel(
 
 
 @triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
+def _dual_llama_rms_norm_split_scale_with_rstd_kernel(
+    x_ptr,
+    wq_ptr,
+    wkv_ptr,
+    yq_ptr,
+    ykv_ptr,
+    yrot_ptr,
+    rstd_q_ptr,
+    rstd_kv_ptr,
+    n_rows,
+    x_row_stride,
+    d_q,
+    d_kv,
+    d_rot,
+    rows_per_cta,
+    BLOCK_Q: tl.constexpr,
+    BLOCK_KV: tl.constexpr,
+    BLOCK_ROT: tl.constexpr,
+    EVEN_Q: tl.constexpr,
+    EVEN_KV: tl.constexpr,
+    EVEN_ROT: tl.constexpr,
+):
+    """Reduction-free Pass-2 replay for split + dual Llama-mode RMSNorm reusing Pass-1 ``(rstd_q, rstd_kv)``."""
+    pid = tl.program_id(0).to(tl.int64)
+    cols_q = tl.arange(0, BLOCK_Q)
+    cols_kv = tl.arange(0, BLOCK_KV)
+    cols_rot = tl.arange(0, BLOCK_ROT)
+    if EVEN_Q:
+        wq_raw = tl.load(wq_ptr + cols_q)
+    else:
+        mask_q = cols_q < d_q
+        wq_raw = tl.load(wq_ptr + cols_q, mask=mask_q, other=0.0)
+    if EVEN_KV:
+        wkv_raw = tl.load(wkv_ptr + cols_kv)
+    else:
+        mask_kv = cols_kv < d_kv
+        wkv_raw = tl.load(wkv_ptr + cols_kv, mask=mask_kv, other=0.0)
+    if not EVEN_ROT:
+        mask_rot = cols_rot < d_rot
+
+    start_row = pid * rows_per_cta
+    end_row = tl.minimum(start_row + rows_per_cta, n_rows)
+    for row in range(start_row, end_row):
+        row_off = row * x_row_stride
+        kv_off = row_off + d_q
+        rot_off = kv_off + d_kv
+        if EVEN_Q:
+            xq_raw = tl.load(x_ptr + row_off + cols_q, eviction_policy="evict_first")
+        else:
+            xq_raw = tl.load(x_ptr + row_off + cols_q, mask=mask_q, other=0.0, eviction_policy="evict_first")
+        if EVEN_KV:
+            xkv_raw = tl.load(x_ptr + kv_off + cols_kv, eviction_policy="evict_first")
+        else:
+            xkv_raw = tl.load(x_ptr + kv_off + cols_kv, mask=mask_kv, other=0.0, eviction_policy="evict_first")
+        if EVEN_ROT:
+            rot = tl.load(x_ptr + rot_off + cols_rot, eviction_policy="evict_first")
+            tl.store(yrot_ptr + row * d_rot + cols_rot, rot)
+        else:
+            rot = tl.load(x_ptr + rot_off + cols_rot, mask=mask_rot, other=0.0, eviction_policy="evict_first")
+            tl.store(yrot_ptr + row * d_rot + cols_rot, rot, mask=mask_rot)
+        rstd_q = tl.load(rstd_q_ptr + row)
+        rstd_kv = tl.load(rstd_kv_ptr + row)
+        yq = ((xq_raw.to(tl.float32) * rstd_q).to(xq_raw.dtype).to(tl.float32) * wq_raw.to(tl.float32)).to(
+            yq_ptr.dtype.element_ty
+        )
+        if EVEN_Q:
+            tl.store(yq_ptr + row * d_q + cols_q, yq)
+        else:
+            tl.store(yq_ptr + row * d_q + cols_q, yq, mask=mask_q)
+        ykv = ((xkv_raw.to(tl.float32) * rstd_kv).to(xkv_raw.dtype).to(tl.float32) * wkv_raw.to(tl.float32)).to(
+            ykv_ptr.dtype.element_ty
+        )
+        if EVEN_KV:
+            tl.store(ykv_ptr + row * d_kv + cols_kv, ykv)
+        else:
+            tl.store(ykv_ptr + row * d_kv + cols_kv, ykv, mask=mask_kv)
+
+
+@triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
 def _dual_llama_rms_norm_split_bwd_kernel(
     dy_q_ptr,
     dy_kv_ptr,
@@ -1590,6 +1669,136 @@ def _dual_llama_rms_norm_split_fwd(
     return y_q, y_kv, y_rot, rstd_pair
 
 
+def _dual_llama_rms_norm_split_scale_with_rstd_fwd(
+    x2d: torch.Tensor,
+    x_row_stride: int,
+    lead: tuple[int, ...],
+    w_q: torch.Tensor,
+    w_kv: torch.Tensor,
+    rstd_pair: torch.Tensor,
+    d_q: int,
+    d_kv: int,
+    d_rot: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    n_rows = x2d.shape[0]
+    out_q_dtype = x2d.dtype if x2d.dtype == w_q.dtype else torch.promote_types(x2d.dtype, w_q.dtype)
+    out_kv_dtype = x2d.dtype if x2d.dtype == w_kv.dtype else torch.promote_types(x2d.dtype, w_kv.dtype)
+    y_q = torch.empty((*lead, d_q), device=x2d.device, dtype=out_q_dtype)
+    y_kv = torch.empty((*lead, d_kv), device=x2d.device, dtype=out_kv_dtype)
+    y_rot = torch.empty((*lead, d_rot), device=x2d.device, dtype=x2d.dtype)
+    if n_rows == 0:
+        return y_q, y_kv, y_rot
+    rstd_q = rstd_pair[0]
+    rstd_kv = rstd_pair[1]
+    dev_idx = (x2d.device.index or 0) if x2d.device.type == "cuda" else -1
+    rows_per_cta = 8 if n_rows >= 16384 else (4 if n_rows >= 4096 else 1)
+    n_ctas = (n_rows + rows_per_cta - 1) // rows_per_cta
+    align_or = (
+        (
+            x2d.data_ptr()
+            | w_q.data_ptr()
+            | w_kv.data_ptr()
+            | y_q.data_ptr()
+            | y_kv.data_ptr()
+            | y_rot.data_ptr()
+            | rstd_q.data_ptr()
+            | rstd_kv.data_ptr()
+        )
+        & 15
+    ) | ((n_rows | x_row_stride | d_q | d_kv | d_rot | rows_per_cta) >> 31)
+    cache_key = (
+        _dual_llama_rms_norm_split_scale_with_rstd_kernel,
+        dev_idx,
+        x2d.dtype,
+        w_q.dtype,
+        w_kv.dtype,
+        out_q_dtype,
+        out_kv_dtype,
+        rstd_q.dtype,
+        x_row_stride,
+        d_q,
+        d_kv,
+        d_rot,
+    )
+    runtime_args = (
+        x2d,
+        w_q,
+        w_kv,
+        y_q,
+        y_kv,
+        y_rot,
+        rstd_q,
+        rstd_kv,
+        n_rows,
+        x_row_stride,
+        d_q,
+        d_kv,
+        d_rot,
+        rows_per_cta,
+    )
+    if not try_direct_launch(
+        _dual_llama_rms_norm_split_scale_with_rstd_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args
+    ):
+        block_q, block_kv, block_rot, bwd_warps = _dual_split_launch_shape(d_q, d_kv, d_rot)
+        fwd_warps = 1 if max(block_q, block_kv, block_rot) <= 1024 else bwd_warps
+        launch_triton_kernel(
+            _dual_llama_rms_norm_split_scale_with_rstd_kernel,
+            (n_ctas,),
+            cache_key,
+            dev_idx,
+            align_or,
+            runtime_args,
+            {
+                "BLOCK_Q": block_q,
+                "BLOCK_KV": block_kv,
+                "BLOCK_ROT": block_rot,
+                "EVEN_Q": d_q == block_q,
+                "EVEN_KV": d_kv == block_kv,
+                "EVEN_ROT": d_rot == block_rot,
+                "num_warps": fwd_warps,
+            },
+        )
+    return y_q, y_kv, y_rot
+
+
+class _ReplayDualLlamaRmsNormSplit(torch.autograd.Function):
+    """Pass-2 reduction-free replay for :class:`_DualLlamaRmsNormSplit` reusing Pass-1 ``rstd_pair``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        qkv_a: torch.Tensor,
+        w_q: torch.Tensor,
+        w_kv: torch.Tensor,
+        saved_rstd_pair: torch.Tensor,
+        d_q: int,
+        d_kv: int,
+        d_rot: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        lead = qkv_a.shape[:-1]
+        x2d, x_row_stride = _as_strided_2d(qkv_a)
+        wq = w_q if w_q.is_contiguous() else w_q.contiguous()
+        wkv = w_kv if w_kv.is_contiguous() else w_kv.contiguous()
+        rstd_d = saved_rstd_pair.detach()
+        if rstd_d.is_cuda:
+            rstd_d.record_stream(torch.cuda.current_stream(rstd_d.device))
+        rstd_c = rstd_d if rstd_d.is_contiguous() else rstd_d.contiguous()
+        y_q, y_kv, y_rot = _dual_llama_rms_norm_split_scale_with_rstd_fwd(
+            x2d, x_row_stride, lead, wq, wkv, rstd_c, d_q, d_kv, d_rot
+        )
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(x2d, wq, wkv, rstd_c)
+        ctx.in_shape = qkv_a.shape
+        ctx.dims = (d_q, d_kv, d_rot)
+        return y_q, y_kv, y_rot
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_q: torch.Tensor | None, grad_kv: torch.Tensor | None, grad_rot: torch.Tensor | None):
+        dx, dw_q, dw_kv, *_ = _DualLlamaRmsNormSplit.backward(ctx, grad_q, grad_kv, grad_rot)
+        return dx, dw_q, dw_kv, None, None, None, None
+
+
 class _DualLlamaRmsNormSplit(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -1989,6 +2198,45 @@ def fused_dual_llama_rms_norm_split(
     return _DualLlamaRmsNormSplit.apply(qkv_a, w_q, w_kv, d_q, d_kv, d_rot, eps_q, eps_kv)
 
 
+def fused_dual_llama_rms_norm_split_with_rstd(
+    qkv_a: torch.Tensor,
+    w_q: torch.Tensor,
+    w_kv: torch.Tensor,
+    d_q: int,
+    d_kv: int,
+    d_rot: int,
+    eps_q: float,
+    eps_kv: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pass-1 no-grad helper returning ``(q_normed, kv_normed, k_rot, rstd_pair)`` for Pass-2 replay."""
+    if torch.is_grad_enabled() and (qkv_a.requires_grad or w_q.requires_grad or w_kv.requires_grad):
+        raise RuntimeError(
+            "fused_dual_llama_rms_norm_split_with_rstd is a Pass-1 no-grad helper; use fused_dual_llama_rms_norm_split"
+        )
+    lead = qkv_a.shape[:-1]
+    x2d, x_row_stride = _as_strided_2d(qkv_a)
+    wq = w_q if w_q.is_contiguous() else w_q.contiguous()
+    wkv = w_kv if w_kv.is_contiguous() else w_kv.contiguous()
+    y_q, y_kv, y_rot, rstd_pair = _dual_llama_rms_norm_split_fwd(
+        x2d, x_row_stride, lead, wq, wkv, d_q, d_kv, d_rot, eps_q, eps_kv, save_rstd=True
+    )
+    assert rstd_pair is not None
+    return y_q, y_kv, y_rot, rstd_pair
+
+
+def replay_dual_llama_rms_norm_split(
+    qkv_a: torch.Tensor,
+    w_q: torch.Tensor,
+    w_kv: torch.Tensor,
+    saved_rstd_pair: torch.Tensor,
+    d_q: int,
+    d_kv: int,
+    d_rot: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pass-2 reduction-free replay for ``fused_dual_llama_rms_norm_split`` reusing Pass-1 ``rstd_pair``."""
+    return _ReplayDualLlamaRmsNormSplit.apply(qkv_a, w_q, w_kv, saved_rstd_pair, d_q, d_kv, d_rot)
+
+
 def warm_dual_llama_rms_norm_split_kernels(
     device: torch.device,
     act_dtype: torch.dtype,
@@ -2016,12 +2264,15 @@ def warm_dual_llama_rms_norm_split_kernels(
     wkv = torch.ones(d_kv, device=device, dtype=w_kv_dtype)
     with torch.no_grad():
         fused_dual_llama_rms_norm_split(x_ng, wq, wkv, d_q, d_kv, d_rot, 1e-6, 1e-6)
+        _, _, _, rstd_s = fused_dual_llama_rms_norm_split_with_rstd(x_ng, wq, wkv, d_q, d_kv, d_rot, 1e-6, 1e-6)
     with torch.enable_grad():
         x = x_ng.detach().clone().requires_grad_(True)
         wq_g = wq.detach().clone().requires_grad_(True)
         wkv_g = wkv.detach().clone().requires_grad_(True)
         yq, ykv, yrot = fused_dual_llama_rms_norm_split(x, wq_g, wkv_g, d_q, d_kv, d_rot, 1e-6, 1e-6)
         torch.autograd.grad(yq.sum() + ykv.sum() + yrot.sum(), (x, wq_g, wkv_g))
+        yqr, ykvr, yrotr = replay_dual_llama_rms_norm_split(x, wq_g, wkv_g, rstd_s, d_q, d_kv, d_rot)
+        torch.autograd.grad(yqr.sum() + ykvr.sum() + yrotr.sum(), (x, wq_g, wkv_g))
 
 
 def warm_llama_rms_norm_kernels(

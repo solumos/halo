@@ -722,6 +722,7 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
     BLOCK_V: tl.constexpr,
     UNIFIED: tl.constexpr = False,
     POW2_SEQ: tl.constexpr = False,
+    IN_PLACE_DQ: tl.constexpr = False,
 ):
     """Single-launch 1-D backward. With ``UNIFIED=True`` (1 CTA/token, ``HEAD_TILE == NUM_HEADS``), a single CTA
     computes ``dk_rot``, ``dq``, and ``dk_nope`` contiguously with zero role-split div/mod and 1x ``cos``/``sin``
@@ -838,10 +839,13 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
     nope_off = tl.arange(0, BLOCK_NOPE)
     nope_mask = h_mask[:, None] & (nope_off < D_NOPE)[None, :]
     if is_unit_scale:
-        dy_nope_raw = _load_opt_mask(dq_out_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True)
-        _store_opt_mask(
-            dq_tok_ptr + q_rows[:, None] + nope_off[None, :], dy_nope_raw, nope_mask, EVEN_DIMS, SKIP_DV_COPY
-        )
+        if not IN_PLACE_DQ:
+            dy_nope_raw = _load_opt_mask(
+                dq_out_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True
+            )
+            _store_opt_mask(
+                dq_tok_ptr + q_rows[:, None] + nope_off[None, :], dy_nope_raw, nope_mask, EVEN_DIMS, SKIP_DV_COPY
+            )
     else:
         dy_nope = _load_opt_mask(dq_out_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True).to(
             tl.float32
@@ -1291,10 +1295,22 @@ def _launch_mla_qkv_bwd_fused(
     k_rot_shape: tuple[int, ...],
     *,
     skip_dv_copy: bool,
+    in_place_dq: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     batch_size, seq_len, num_heads, _ = dy.shape
     cos_b_s, cos_s_s, sin_b_s, sin_s_s, pos_b_s, pos_s_s = strides
-    dq = torch.empty_like(dy)
+    use_in_place_dq = (
+        in_place_dq
+        and dy.is_contiguous()
+        and 0 not in dy.stride()
+        and dy.data_ptr() != dk.data_ptr()
+        and (skip_dv_copy or dy.data_ptr() != dv.data_ptr())
+        and (
+            dy._base is None
+            or (dy.storage_offset() == 0 and dy._base.numel() == dy.numel() and dy._base.nbytes == dy.nbytes)
+        )
+    )
+    dq = dy if use_in_place_dq else torch.empty_like(dy)
     dkv_b = dy.new_empty(batch_size, seq_len, num_heads, d_nope if skip_dv_copy else (d_nope + d_v))
     dk_rot = dy.new_empty(k_rot_shape)
     block_nope, block_rope_half, block_v, even_dims, n_head_tiles, reduce_tile, even_reduce = _mla_qkv_launch_shape(
@@ -1338,6 +1354,7 @@ def _launch_mla_qkv_bwd_fused(
         pow2_seq,
         skip_dv_copy,
         use_unified,
+        use_in_place_dq,
     )
     runtime_args = (
         dy,
@@ -1388,6 +1405,7 @@ def _launch_mla_qkv_bwd_fused(
                 "BLOCK_V": block_v,
                 "UNIFIED": use_unified,
                 "POW2_SEQ": pow2_seq,
+                "IN_PLACE_DQ": use_in_place_dq,
                 "num_warps": bwd_warps,
             },
         )
@@ -1412,6 +1430,7 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
         interleave: bool,
         in_place_q: bool = False,
         zero_copy_v: bool = False,
+        in_place_dq: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         q_out, k_out, v_out, q_c, use_in_place_q, cos_t, sin_t, pos_t, strides = _launch_mla_qkv_fwd(
             q,
@@ -1437,6 +1456,7 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
         ctx.dims = (d_nope, d_rope, d_v, float(beta), float(orig_max_pe), interleave)
         ctx.q_shape = q.shape
         ctx.k_rot_shape = k_rot.shape
+        ctx.in_place_dq = in_place_dq
         return q_out, k_out, v_out
 
     @staticmethod
@@ -1484,11 +1504,13 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
                 interleave,
                 ctx.k_rot_shape,
                 skip_dv_copy=False,
+                in_place_dq=ctx.in_place_dq,
             )
             return (
                 dq.view(ctx.q_shape),
                 dkv_b if ctx.needs_input_grad[1] else None,
                 dk_rot if ctx.needs_input_grad[2] else None,
+                None,
                 None,
                 None,
                 None,
@@ -1597,6 +1619,7 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -1647,6 +1670,7 @@ def mla_qkv_rope_scale_expand(
     interleave: bool,
     in_place_q: bool = False,
     zero_copy_v: bool = False,
+    in_place_dq: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Single-launch BSHD MLA Q-RoPE+llama-4 scale and KV-RoPE+expand, loading ``cos``/``sin`` once per token.
     ``in_place_q`` overwrites a non-leaf non-view contiguous ``q`` and skips ``q_nope`` where ``scale == 1.0``;
@@ -1684,6 +1708,7 @@ def mla_qkv_rope_scale_expand(
         interleave,
         in_place_q,
         zero_copy_v,
+        in_place_dq,
     )
 
 
@@ -1705,6 +1730,7 @@ def _mla_kv_proj_bwd_core(
     need_w_kv: bool,
     need_k_rot: bool,
     skip_dv_copy: bool = True,
+    in_place_dq: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Shared backward for ``_MlaKvProjQkvRopeScaleExpand`` and ``_ReplayMlaPreAttn``."""
     d_nope, d_rope, d_v, beta, orig_max_pe, interleave = dims
@@ -1756,6 +1782,7 @@ def _mla_kv_proj_bwd_core(
                 interleave,
                 k_rot_shape,
                 skip_dv_copy=False,
+                in_place_dq=in_place_dq,
             )
             d_kv_normed = None
             d_w_kv_b = None
@@ -1782,6 +1809,7 @@ def _mla_kv_proj_bwd_core(
             interleave,
             k_rot_shape,
             skip_dv_copy=True,
+            in_place_dq=in_place_dq,
         )
         d_kv_normed = None
         d_w_kv_b = None
@@ -1948,6 +1976,7 @@ class _MlaKvProjQkvRopeScaleExpand(torch.autograd.Function):
         interleave: bool,
         in_place_q: bool = False,
         zero_copy_v: bool = False,
+        in_place_dq: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if q.ndim == 3:
             batch_size, seq_len, flat_q = q.shape
@@ -1979,6 +2008,7 @@ class _MlaKvProjQkvRopeScaleExpand(torch.autograd.Function):
         ctx.dims = (d_nope, d_rope, d_v, float(beta), float(orig_max_pe), interleave)
         ctx.q_shape = q.shape
         ctx.k_rot_shape = k_rot.shape
+        ctx.in_place_dq = in_place_dq
         return q_out, k_out, v_out
 
     @staticmethod
@@ -2001,12 +2031,14 @@ class _MlaKvProjQkvRopeScaleExpand(torch.autograd.Function):
             need_kv_in=ctx.needs_input_grad[1],
             need_w_kv=ctx.needs_input_grad[2],
             need_k_rot=ctx.needs_input_grad[3],
+            in_place_dq=ctx.in_place_dq,
         )
         return (
             dq.view(ctx.q_shape) if dq is not None else None,
             d_kv_normed,
             d_w_kv_b,
             dk_rot,
+            None,
             None,
             None,
             None,
@@ -2044,6 +2076,7 @@ def _replay_mla_bwd_core(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor 
         need_w_kv=ctx.needs_input_grad[3],
         need_k_rot=ctx.needs_input_grad[4],
         skip_dv_copy=n_tokens >= _MIN_SKIP_DV_COPY_TOKENS,
+        in_place_dq=getattr(ctx, "in_place_dq", False),
     )
     d_q_in = None
     d_w_q = None
@@ -2090,6 +2123,7 @@ class _ReplayMlaPreAttn(torch.autograd.Function):
         beta: float,
         orig_max_pe: int,
         interleave: bool,
+        in_place_dq: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         cos_t, cos_b_s, cos_s_s = _prepare_bs_strides(cos, has_feature_dim=True)
         sin_t, sin_b_s, sin_s_s = _prepare_bs_strides(sin, has_feature_dim=True)
@@ -2099,6 +2133,7 @@ class _ReplayMlaPreAttn(torch.autograd.Function):
         ctx.strides = (cos_b_s, cos_s_s, sin_b_s, sin_s_s, pos_b_s, pos_s_s)
         ctx.dims = (d_nope, d_rope, d_v, float(beta), float(orig_max_pe), interleave)
         ctx.k_rot_shape = k_rot.shape
+        ctx.in_place_dq = in_place_dq
         q_out = saved_q.detach()
         k_out = saved_k.detach()
         v_out = saved_v.detach()
@@ -2112,7 +2147,7 @@ class _ReplayMlaPreAttn(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
-        return (*_replay_mla_bwd_core(ctx, grad_q, grad_k, grad_v), *(None,) * 12)
+        return (*_replay_mla_bwd_core(ctx, grad_q, grad_k, grad_v), *(None,) * 13)
 
 
 class _ReplayMlaQProj(torch.autograd.Function):
@@ -2138,6 +2173,7 @@ class _ReplayMlaQProj(torch.autograd.Function):
         orig_max_pe: int,
         interleave: bool,
         zero_copy_v: bool = True,
+        in_place_dq: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         batch_size, seq_len, num_heads, _ = saved_q.shape
         kv_b = F.linear(kv_normed, w_kv_b).view(batch_size, seq_len, num_heads, d_nope + d_v)
@@ -2163,6 +2199,7 @@ class _ReplayMlaQProj(torch.autograd.Function):
         ctx.strides = strides
         ctx.dims = (d_nope, d_rope, d_v, float(beta), float(orig_max_pe), interleave)
         ctx.k_rot_shape = k_rot.shape
+        ctx.in_place_dq = in_place_dq
         q_out = saved_q.detach()
         if q_out.is_cuda:
             q_out.record_stream(torch.cuda.current_stream(q_out.device))
@@ -2171,7 +2208,7 @@ class _ReplayMlaQProj(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
-        return (*_replay_mla_bwd_core(ctx, grad_q, grad_k, grad_v), *(None,) * 11)
+        return (*_replay_mla_bwd_core(ctx, grad_q, grad_k, grad_v), *(None,) * 12)
 
 
 def mla_q_replay_kv_proj_rope_expand(
@@ -2192,6 +2229,7 @@ def mla_q_replay_kv_proj_rope_expand(
     orig_max_pe: int,
     interleave: bool,
     zero_copy_v: bool = True,
+    in_place_dq: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Lean Pass-2 MLA replay: reuses Pass-1 ``saved_q`` while recomputing ``kv_b_proj`` + KV RoPE-expand."""
     return _ReplayMlaQProj.apply(
@@ -2211,6 +2249,7 @@ def mla_q_replay_kv_proj_rope_expand(
         orig_max_pe,
         interleave,
         zero_copy_v,
+        in_place_dq,
     )
 
 
@@ -2233,6 +2272,7 @@ def mla_pre_attn_replay(
     beta: float,
     orig_max_pe: int,
     interleave: bool,
+    in_place_dq: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pass-2 recompute replay for ``q_proj/q_b_proj`` + ``kv_b_proj`` + MLA RoPE+scale+expand."""
     return _ReplayMlaPreAttn.apply(
@@ -2253,6 +2293,7 @@ def mla_pre_attn_replay(
         beta,
         orig_max_pe,
         interleave,
+        in_place_dq,
     )
 
 
@@ -2273,6 +2314,7 @@ def mla_kv_proj_qkv_rope_scale_expand(
     interleave: bool,
     in_place_q: bool = False,
     zero_copy_v: bool = False,
+    in_place_dq: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused ``kv_b_proj`` + ``mla_qkv_rope_scale_expand`` avoiding the ``dv`` backward packing copy into ``dkv_b``."""
     return _MlaKvProjQkvRopeScaleExpand.apply(
@@ -2291,6 +2333,7 @@ def mla_kv_proj_qkv_rope_scale_expand(
         interleave,
         in_place_q,
         zero_copy_v,
+        in_place_dq,
     )
 
 
@@ -2372,6 +2415,7 @@ def warm_mla_rotary_kernels(
                             interleave=interleave,
                             in_place_q=True,
                             zero_copy_v=zero_copy_v,
+                            in_place_dq=True,
                         )
                         torch.autograd.grad(
                             q_out.sum() + k_out.sum() + v_out.sum(), (q_base, kv_normed, w_kv_b, k_rot)
@@ -2398,5 +2442,6 @@ def warm_mla_rotary_kernels(
                             orig_max_pe=16384,
                             interleave=interleave,
                             zero_copy_v=zero_copy_v,
+                            in_place_dq=True,
                         )
                         torch.autograd.grad(qr.sum() + kr.sum() + vr.sum(), (q_in_r, w_q_r, kv_normed, w_kv_b, k_rot))

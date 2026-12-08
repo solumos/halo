@@ -211,6 +211,8 @@ typedef struct {
     int32_t    sp_ascii_to_id[128];
     int32_t    sp_byte_to_id[256];
     uint8_t    sp_u_left_ok[256];
+    uint8_t    sp_space_all_alpha;
+    uint8_t    sp_u_left_no_alpha;
     uint64_t   sp_cross[128][2]; /* bit (a, b) = 1 if any merge has p1 ending in a and p2 starting in b (' ' = U+2581) */
     SpCpSlot  *sp_cp_map;
     uint32_t   sp_cp_mask;
@@ -833,7 +835,8 @@ int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdV
 /* bpe_encode_sp.c */
 int bpe_encode_segment_sp(
     const BpeModel *m, BpeWorkerCache *cache,
-    const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len, int scan_mode
+    const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len, int scan_mode,
+    size_t *out_resume_pos
 );
 
 /* bpe_encode_qwen.c */

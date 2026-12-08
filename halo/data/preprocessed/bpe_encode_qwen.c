@@ -85,7 +85,9 @@ static inline int encode_qwen_fast_loop(
         size_t blk = p;
         size_t checked_end = blk + 64u;
         uint64_t alpha_m, space_m, non_ascii_m, add_m;
-        bpe_block64_alpha_space_masks_scan(s + blk, &alpha_m, &space_m, &non_ascii_m, &add_m, scan_mode, a0, a1);
+        bpe_block64_alpha_space_masks_scan(
+            s + blk, &alpha_m, &space_m, &non_ascii_m, &add_m, scan_mode, a0, a1, m->added_ascii_lut
+        );
         if (scan_mode > 0) {
             if (__builtin_expect(non_ascii_m != 0ULL, 0)) {
                 if (reject_non_ascii || !bpe_block64_check_non_ascii(s, blk, end, non_ascii_m, has_nfc, &checked_end)) {

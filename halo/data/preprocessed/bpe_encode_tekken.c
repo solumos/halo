@@ -81,7 +81,7 @@ static inline int encode_tekken_fast_loop(
         size_t checked_end = blk + 64u;
         uint64_t upper_m, lower_m, space_m, non_ascii_m, add_m;
         bpe_block64_case_space_masks_scan(
-            s + blk, &upper_m, &lower_m, &space_m, &non_ascii_m, &add_m, scan_mode, a0, a1
+            s + blk, &upper_m, &lower_m, &space_m, &non_ascii_m, &add_m, scan_mode, a0, a1, m->added_ascii_lut
         );
         if (scan_mode > 0) {
             if (__builtin_expect(non_ascii_m != 0ULL, 0)) {

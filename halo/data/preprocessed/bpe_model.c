@@ -623,7 +623,21 @@ BpeModel *bpe_model_create(
             }
         }
     }
-    if (is_sp_mode) m->sp_u_left_ok[' '] = 1u;
+    if (is_sp_mode) {
+        m->sp_u_left_ok[' '] = 1u;
+        uint8_t all_alpha = 1u;
+        uint8_t no_left_alpha = 1u;
+        for (int c = 'A'; c <= 'Z'; c++) {
+            if (!(m->sp_cross[' '][c >> 6] & (1ULL << (c & 63)))) all_alpha = 0u;
+            if (m->sp_u_left_ok[c]) no_left_alpha = 0u;
+        }
+        for (int c = 'a'; c <= 'z'; c++) {
+            if (!(m->sp_cross[' '][c >> 6] & (1ULL << (c & 63)))) all_alpha = 0u;
+            if (m->sp_u_left_ok[c]) no_left_alpha = 0u;
+        }
+        m->sp_space_all_alpha = all_alpha;
+        m->sp_u_left_no_alpha = no_left_alpha;
+    }
     if (m_err) goto fail_all;
 
     int m_segmented = (m_count >= 4096u && team_t > 1);

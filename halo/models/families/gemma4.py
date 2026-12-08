@@ -36,14 +36,20 @@ from halo.kernels.gemma4_norms import (
     fused_kv_packed_rmsnorm,
     fused_kv_shared_rmsnorm_bhsd,
     fused_post_ffn_norm_res_scale,
+    fused_post_ffn_norm_res_scale_with_rstd,
     fused_qk_shared_rmsnorm_rotary,
     fused_qk_shared_rmsnorm_rotary_sep,
     fused_qkv_rmsnorm_rotary,
     fused_qkv_rmsnorm_rotary_sep,
     fused_residual_add_scale,
     fused_router_norm_scale,
+    fused_router_post_proj,
+    fused_router_post_proj_with_raw,
     fused_router_renorm_scale,
+    replay_fused_post_ffn_norm_res_scale,
+    replay_fused_router_post_proj,
     supports_fused_post_ffn_norm_res_scale,
+    supports_fused_router_post_proj,
     supports_triple_rmsnorm,
     supports_triple_rmsnorm_input,
     triple_rmsnorm,
@@ -70,6 +76,7 @@ from halo.models.recompute_terminal import (
     ReplayDualLinear,
     ReplayLinear,
     ReplayTripleLinear,
+    SkipFwdLinearZeroAlloc,
     has_only_chaining_safe_hooks,
     install_rng_free_ckpt,
     is_plain_replay_linear,
@@ -1084,18 +1091,164 @@ def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor, *, fused_layer: bool) -> to
 
 
 def _router_project_and_select(
-    router, scaled_hidden: torch.Tensor, *, fused_layer: bool
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exact upstream ``Gemma4TextRouter`` projection and top-k selection with fused post-topk renorm + scaling."""
+    router, scaled_hidden: torch.Tensor, *, fused_layer: bool, scope=None
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """Exact upstream ``Gemma4TextRouter`` projection and top-k selection with zero-probs-save fused backward and
+    Pass-1->Pass-2 zero-alloc ``router.proj`` replay under reentrant gradient checkpointing."""
+    top_k = router.config.top_k_experts
+    per_scale = router.per_expert_scale
+    can_replay = (
+        fused_layer
+        and scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and uses_direct_flash_replay()
+        and is_plain_replay_linear(router.proj, scaled_hidden)
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and not torch.is_anomaly_enabled()
+        and not (scaled_hidden.is_cuda and torch.cuda.is_current_stream_capturing())
+    )
+    if can_replay:
+        slot = scope.slot(router, "gemma4_router_replay")
+        r_sig = (
+            scaled_hidden.shape,
+            scaled_hidden.dtype,
+            scaled_hidden.device,
+            router.proj.weight.shape,
+            router.proj.weight.dtype,
+            router.proj.weight._version,
+            per_scale.shape,
+            per_scale.dtype,
+            per_scale._version,
+            top_k,
+        )
+        if not scope.is_recompute and not torch.is_grad_enabled():
+            prev = slot.pop("router", None)
+            if prev is not None and prev[-1] is not None:
+                prev[-1].release()
+            expert_scores = router.proj(scaled_hidden)
+            if supports_fused_router_post_proj(expert_scores, per_scale, top_k):
+                raw_w, top_k_index, top_k_weights = fused_router_post_proj_with_raw(expert_scores, per_scale, top_k)
+                stash_bytes = raw_w.nbytes + top_k_index.nbytes + top_k_weights.nbytes
+                lease = reserve_recompute_replay_bytes(scaled_hidden.device, stash_bytes, reserve_margin_bytes=0)
+                if lease is not None:
+                    slot["router"] = (raw_w.detach(), top_k_index.detach(), top_k_weights.detach(), r_sig, lease)
+                return None, top_k_weights, top_k_index
+            router_probabilities = F.softmax(expert_scores, dim=-1, dtype=torch.float32)
+            top_k_weights, top_k_index = torch.topk(router_probabilities, k=top_k, dim=-1)
+            top_k_weights = fused_router_renorm_scale(top_k_weights, top_k_index, per_scale)
+            return router_probabilities, top_k_weights, top_k_index
+        if scope.is_recompute and torch.is_grad_enabled():
+            entry = slot.pop("router", None)
+            if entry is not None:
+                saved_raw_w, saved_idx, saved_out_w, saved_sig, lease = entry
+                if lease is not None:
+                    lease.release()
+                if saved_sig == r_sig and (
+                    scaled_hidden.requires_grad or router.proj.weight.requires_grad or per_scale.requires_grad
+                ):
+                    scores_stub = SkipFwdLinearZeroAlloc.apply(scaled_hidden, router.proj.weight)
+                    if supports_fused_router_post_proj(scores_stub, per_scale, top_k):
+                        top_k_weights, top_k_index = replay_fused_router_post_proj(
+                            scores_stub, per_scale, saved_raw_w, saved_idx, saved_out_w
+                        )
+                        return None, top_k_weights, top_k_index
     expert_scores = router.proj(scaled_hidden)
+    if fused_layer and supports_fused_router_post_proj(expert_scores, per_scale, top_k):
+        top_k_weights, top_k_index = fused_router_post_proj(expert_scores, per_scale, top_k)
+        return None, top_k_weights, top_k_index
     router_probabilities = F.softmax(expert_scores, dim=-1, dtype=torch.float32)
-    top_k_weights, top_k_index = torch.topk(router_probabilities, k=router.config.top_k_experts, dim=-1)
+    top_k_weights, top_k_index = torch.topk(router_probabilities, k=top_k, dim=-1)
     if fused_layer:
-        top_k_weights = fused_router_renorm_scale(top_k_weights, top_k_index, router.per_expert_scale)
+        top_k_weights = fused_router_renorm_scale(top_k_weights, top_k_index, per_scale)
     else:
         top_k_weights = top_k_weights / top_k_weights.sum(dim=-1, keepdim=True)
-        top_k_weights = top_k_weights * router.per_expert_scale[top_k_index]
+        top_k_weights = top_k_weights * per_scale[top_k_index]
     return router_probabilities, top_k_weights, top_k_index
+
+
+def _run_post_ffn_norm_res_scale_with_replay(
+    layer,
+    mlp_out: torch.Tensor,
+    moe_out: torch.Tensor,
+    residual: torch.Tensor,
+    post_ffn_eps: tuple[float, float, float],
+    *,
+    scope,
+    skip_terminal: bool,
+) -> torch.Tensor:
+    w1 = layer.post_feedforward_layernorm_1.weight
+    w2 = layer.post_feedforward_layernorm_2.weight
+    w3 = layer.post_feedforward_layernorm.weight
+    scale = layer.layer_scalar
+    eps1, eps2, eps3 = post_ffn_eps
+    can_replay = (
+        scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and uses_direct_flash_replay()
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and not torch.is_anomaly_enabled()
+        and not (residual.is_cuda and torch.cuda.is_current_stream_capturing())
+    )
+    if can_replay:
+        slot = scope.slot(layer, "gemma4_post_ffn_rstd")
+        p_sig = (
+            mlp_out.shape,
+            mlp_out.dtype,
+            mlp_out.device,
+            w1.shape,
+            w1.dtype,
+            w1._version,
+            w2.shape,
+            w2.dtype,
+            w2._version,
+            w3.shape,
+            w3.dtype,
+            w3._version,
+            eps1,
+            eps2,
+            eps3,
+        )
+        if not scope.is_recompute and not torch.is_grad_enabled():
+            prev = slot.pop("rstd", None)
+            if prev is not None and prev[-1] is not None:
+                prev[-1].release()
+            out, rstd_all = fused_post_ffn_norm_res_scale_with_rstd(
+                mlp_out, moe_out, residual, w1, w2, w3, scale, eps1, eps2, eps3
+            )
+            lease = reserve_recompute_replay_bytes(residual.device, rstd_all.nbytes, reserve_margin_bytes=0)
+            if lease is not None:
+                slot["rstd"] = (rstd_all.detach(), p_sig, lease)
+            return out
+        if scope.is_recompute and torch.is_grad_enabled():
+            entry = slot.pop("rstd", None)
+            if entry is not None:
+                saved_rstd, saved_sig, lease = entry
+                if lease is not None:
+                    lease.release()
+                if (
+                    skip_terminal
+                    and saved_sig == p_sig
+                    and saved_rstd.device == residual.device
+                    and saved_rstd.dtype == torch.float32
+                    and (
+                        mlp_out.requires_grad
+                        or moe_out.requires_grad
+                        or residual.requires_grad
+                        or w1.requires_grad
+                        or w2.requires_grad
+                        or w3.requires_grad
+                    )
+                ):
+                    return replay_fused_post_ffn_norm_res_scale(
+                        mlp_out, moe_out, residual, w1, w2, w3, scale, saved_rstd
+                    )
+    return fused_post_ffn_norm_res_scale(
+        mlp_out, moe_out, residual, w1, w2, w3, scale, eps1, eps2, eps3, skip_terminal=skip_terminal
+    )
 
 
 def _can_fuse_triple_rmsnorm(layer, residual: torch.Tensor, *, fused_layer: bool) -> bool:
@@ -1260,7 +1413,7 @@ def _gemma4_decoder_layer_forward(
         )
         mlp_out = _run_gemma4_mlp(self.mlp, mlp_in, fused_layer=fused_layer)
         _, top_k_weights, top_k_index = _router_project_and_select(
-            self.router, router_scaled.reshape(-1, router_scaled.shape[-1]), fused_layer=fused_layer
+            self.router, router_scaled.reshape(-1, router_scaled.shape[-1]), fused_layer=fused_layer, scope=scope
         )
         moe_out = _run_gemma4_experts(self, moe_in.reshape(-1, moe_in.shape[-1]), top_k_index, top_k_weights).reshape(
             residual.shape
@@ -1274,18 +1427,8 @@ def _gemma4_decoder_layer_forward(
             self.post_feedforward_layernorm.weight,
             self.layer_scalar,
         ):
-            return fused_post_ffn_norm_res_scale(
-                mlp_out,
-                moe_out,
-                residual,
-                self.post_feedforward_layernorm_1.weight,
-                self.post_feedforward_layernorm_2.weight,
-                self.post_feedforward_layernorm.weight,
-                self.layer_scalar,
-                post_ffn_eps[0],
-                post_ffn_eps[1],
-                post_ffn_eps[2],
-                skip_terminal=skip_terminal,
+            return _run_post_ffn_norm_res_scale_with_replay(
+                self, mlp_out, moe_out, residual, post_ffn_eps, scope=scope, skip_terminal=skip_terminal
             )
         hidden_states = self.post_feedforward_layernorm_1(mlp_out) + self.post_feedforward_layernorm_2(moe_out)
     else:
@@ -1306,7 +1449,7 @@ def _gemma4_decoder_layer_forward(
                     hidden_states_flat, self.router.scale, self.router.scalar_root_size, self.router.eps
                 )
                 _, top_k_weights, top_k_index = _router_project_and_select(
-                    self.router, router_scaled, fused_layer=fused_layer
+                    self.router, router_scaled, fused_layer=fused_layer, scope=scope
                 )
             else:
                 _, top_k_weights, top_k_index = self.router(hidden_states_flat)
@@ -1321,18 +1464,8 @@ def _gemma4_decoder_layer_forward(
                 self.post_feedforward_layernorm.weight,
                 self.layer_scalar,
             ):
-                return fused_post_ffn_norm_res_scale(
-                    mlp_out,
-                    moe_out,
-                    residual,
-                    self.post_feedforward_layernorm_1.weight,
-                    self.post_feedforward_layernorm_2.weight,
-                    self.post_feedforward_layernorm.weight,
-                    self.layer_scalar,
-                    post_ffn_eps[0],
-                    post_ffn_eps[1],
-                    post_ffn_eps[2],
-                    skip_terminal=skip_terminal,
+                return _run_post_ffn_norm_res_scale_with_replay(
+                    self, mlp_out, moe_out, residual, post_ffn_eps, scope=scope, skip_terminal=skip_terminal
                 )
             hidden_states = self.post_feedforward_layernorm_1(mlp_out) + self.post_feedforward_layernorm_2(moe_out)
 

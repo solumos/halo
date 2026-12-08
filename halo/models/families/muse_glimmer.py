@@ -99,9 +99,9 @@ _LORA_FIRST_MIN_ROWS = 4096
 # MLP gate+up weights are 532 MiB combined at H=6656, M=19968; stacking only pays off once activation traffic dominates.
 _FUSED_MLP_STACK_MIN_ROWS = 16384
 _SWIGLU_LORA_FWD_MIN_ROWS = 2048
-# Below 2048 tokens, per-layer replay allocator/bookkeeping overhead exceeds the tiny Pass-2 GEMM savings;
-# TP rowwise projections skip a full-hidden AllReduce in addition to the GEMM, so they pay off from 1024 tokens.
-_MIN_PROJ_REPLAY_TOKENS = 2048
+# At >= 1024 tokens (official 1024x1 SFT/GRPO and up), Pass-2 GEMM savings outweigh replay bookkeeping overhead;
+# TP rowwise projections skip a full-hidden AllReduce in addition to the GEMM, matching the same 1024-token floor.
+_MIN_PROJ_REPLAY_TOKENS = 1024
 _MIN_TP_ROWWISE_REPLAY_TOKENS = 1024
 _glimmer_replay_tls = threading.local()
 _FLASH_EXPLICIT_KEYS = frozenset(("is_causal", "sliding_window", "dropout", "softmax_scale", "layer_idx", "head_mask"))
@@ -1859,6 +1859,17 @@ def _attention_forward(
     can_qkv_replay = attn_slot is not None and n_tokens >= _MIN_PROJ_REPLAY_TOKENS
     qkv_margin = step_state["qkv_margin"] if step_state is not None else 0
     o_proj_margin = step_state["o_proj_margin"] if step_state is not None else 0
+    fa_margin = step_state["fa_margin"] if step_state is not None else 0
+    attention_interface = modeling_muse_glimmer.ALL_ATTENTION_FUNCTIONS.get_interface(
+        self.config._attn_implementation, modeling_muse_glimmer.eager_attention_forward
+    )
+    use_flash_path = (
+        cache is None
+        and kwargs.get("head_mask") is None
+        and not kwargs.get("output_attentions", False)
+        and attention_interface is flash_attention.flash_attention_forward
+    )
+    can_ip_dqk = use_flash_path and not torch.is_anomaly_enabled()
 
     if can_qkv_replay and attn_slot is not None and scope is not None and not scope.is_recompute:
         proj_stash: dict = {}
@@ -1877,6 +1888,7 @@ def _attention_forward(
             q_scale,
             orthogonal_rope=True,
             rstd_slot=qk_box,
+            in_place_dqk=can_ip_dqk,
         )
         del q_raw, k_raw
         can_commit_qkv = (
@@ -1937,6 +1949,7 @@ def _attention_forward(
             q_scale,
             orthogonal_rope=True,
             replay_data=use_qk_replay,
+            in_place_dqk=can_ip_dqk,
         )
         del q_raw, k_raw
     else:
@@ -1949,19 +1962,12 @@ def _attention_forward(
             self.qk_norm.eps,
             q_scale,
             orthogonal_rope=True,
+            in_place_dqk=can_ip_dqk,
         )
         del q_raw, k_raw
     value_states = v_raw.view(hidden_shape)
 
-    attention_interface = modeling_muse_glimmer.ALL_ATTENTION_FUNCTIONS.get_interface(
-        self.config._attn_implementation, modeling_muse_glimmer.eager_attention_forward
-    )
-    if (
-        cache is None
-        and kwargs.get("head_mask") is None
-        and not kwargs.get("output_attentions", False)
-        and attention_interface is flash_attention.flash_attention_forward
-    ):
+    if use_flash_path:
         batch_size, seq_length = input_shape[0], input_shape[1]
         direct = resolve_direct_flash_call(
             self,
@@ -1984,6 +1990,7 @@ def _attention_forward(
                     key_states.view(total_tokens, -1, self.head_dim),
                     value_states.view(total_tokens, -1, self.head_dim),
                     call_kwargs,
+                    reserve_margin_bytes=fa_margin,
                 )
             else:
                 attn_output = run_replayed_direct_flash(
@@ -1994,6 +2001,7 @@ def _attention_forward(
                     key_states,
                     value_states,
                     call_kwargs,
+                    reserve_margin_bytes=fa_margin,
                 )
         else:
             is_causal = kwargs.get("is_causal")
@@ -3071,6 +3079,8 @@ def _build_model_forward(original):
 
         unchained_from = [0] * (n_layers + 1)
         ckpt_from = [0] * (n_layers + 1)
+        full_attn_from = [0] * (n_layers + 1)
+        layer_types = getattr(self.config, "layer_types", None)
         for i in range(n_layers - 1, -1, -1):
             is_ckpt_i = (
                 1
@@ -3079,6 +3089,8 @@ def _build_model_forward(original):
             )
             ckpt_from[i] = ckpt_from[i + 1] + is_ckpt_i
             unchained_from[i] = unchained_from[i + 1] + (is_ckpt_i if not return_pair_flags[i] else 0)
+            is_full_i = 1 if (is_ckpt_i and (layer_types is None or layer_types[i] == "full_attention")) else 0
+            full_attn_from[i] = full_attn_from[i + 1] + is_full_i
 
         if tp_leases:
             needed_tp_slots = ckpt_from[0] + unchained_from[0]
@@ -3094,11 +3106,15 @@ def _build_model_forward(original):
         local_kv = max(1, n_kv_heads // max(1, tp_world)) if n_kv_heads > 0 else 0
         qkv_per_layer = n_tokens * (((2 * local_q + 2 * local_kv) * head_dim) * itemsize + (local_q + local_kv) * 4)
         fa_per_layer = n_tokens * (local_q * head_dim * itemsize + local_q * 4)
+        inter_size = int(getattr(self.config, "intermediate_size", 0) or 0)
+        local_inter = max(1, inter_size // max(1, tp_world)) if inter_size > 0 else 0
+        gate_up_per_layer = n_tokens * local_inter * itemsize
 
         step_state = {
             "has_tp": has_tp,
             "tp_leases": tp_leases,
             "qkv_margin": 0,
+            "fa_margin": 0,
             "gate_up_margin": 0,
             "o_proj_margin": 0,
         }
@@ -3112,11 +3128,29 @@ def _build_model_forward(original):
                     _install_rng_free_ckpt(decoder_layer)
                 rem_ckpt_layers = ckpt_from[i + 1]
                 rem_unchained = unchained_from[i]
+                rem_full_attn = full_attn_from[i + 1]
+                is_full_layer = layer_types is None or layer_types[i] == "full_attention"
                 down_reserve = 0 if has_tp else rem_unchained * out_bytes
-                step_state["qkv_margin"] = down_reserve
-                tier3_margin = down_reserve + rem_ckpt_layers * (qkv_per_layer + fa_per_layer)
-                step_state["gate_up_margin"] = tier3_margin
-                step_state["o_proj_margin"] = tier3_margin
+                # FLOP/byte priority: down_proj (unchained) > full-attn FA4 > QKV > gate_up > sliding-attn FA4 > o_proj.
+                step_state["qkv_margin"] = down_reserve + full_attn_from[i] * fa_per_layer
+                if is_full_layer:
+                    step_state["fa_margin"] = down_reserve
+                else:
+                    step_state["fa_margin"] = (
+                        down_reserve
+                        + rem_full_attn * fa_per_layer
+                        + rem_ckpt_layers * qkv_per_layer
+                        + ckpt_from[i] * gate_up_per_layer
+                    )
+                step_state["gate_up_margin"] = (
+                    down_reserve + rem_full_attn * fa_per_layer + rem_ckpt_layers * qkv_per_layer
+                )
+                step_state["o_proj_margin"] = (
+                    down_reserve
+                    + rem_full_attn * fa_per_layer
+                    + rem_ckpt_layers * qkv_per_layer
+                    + ckpt_from[i] * gate_up_per_layer
+                )
                 layer_mask = causal_mask_mapping[self.config.layer_types[i]]
                 layer_pos_emb = position_embeddings if self.config.layer_rope_theta[i] else None
                 return_pair = return_pair_flags[i]
