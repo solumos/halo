@@ -55,9 +55,9 @@ _TRITON_SCHEDULE_ATTR = "_inkling2_triton_attn_schedule"
 POSITION_RESTARTS_ATTR = "_inkling2_restarts"
 POSITION_IS_ARANGE_ATTR = "_inkling2_is_arange"
 _MAX_STATIC_TRITON_SCHEDULES = 32
-# Keep at least 8 GiB free above allocated CUDA memory (above persistent frozen-bank cache's 4-6 GiB floor) so
-# Inkling 2's Pass-1 attention replay stays active on steady-state steps without crowding tight H200 backward peaks.
-_INKLING2_REPLAY_MIN_FREE_BYTES = 8 * 1024**3
+# Keep at least 64 GiB free above allocated CUDA memory so Pass-1 attention replay activates on high-VRAM GPUs (e.g.
+# B300 268 GiB) without inflating warmup peak or evicting persistent bf16 frozen expert banks on H200 (141 GiB).
+_INKLING2_REPLAY_MIN_FREE_BYTES = 64 * 1024**3
 _static_triton_schedules_lock = threading.Lock()
 _static_triton_schedules: OrderedDict[
     tuple[torch.device, int | None, int, int, int], tuple[torch.Tensor, torch.Tensor]
@@ -231,7 +231,7 @@ def _inkling2_device_total_memory(device_index: int) -> int:
 
 
 def _has_inkling2_replay_headroom(device: torch.device, extra_bytes: int) -> bool:
-    """True when stashing one layer's Pass-1 ``(out, lse)`` keeps at least 8 GiB above allocated CUDA memory."""
+    """True when stashing one layer's Pass-1 ``(out, lse)`` keeps at least 64 GiB above allocated CUDA memory."""
     if extra_bytes <= 0 or device.type != "cuda":
         return False
     dev_idx = device.index or 0

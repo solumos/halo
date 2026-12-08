@@ -367,13 +367,16 @@ def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor, *, fused_layer: bool) -> to
         ):
             if (
                 uses_gemma4_fused_gate_up()
-                and not (torch.is_autocast_enabled(x.device.type) and x.dtype != torch.get_autocast_dtype(x.device.type))
+                and not (
+                    torch.is_autocast_enabled(x.device.type) and x.dtype != torch.get_autocast_dtype(x.device.type)
+                )
                 and "forward" not in vars(gate)
                 and "forward" not in vars(up)
                 and type(gate.weight.data) is torch.Tensor
                 and type(up.weight.data) is torch.Tensor
                 and (
-                    _can_alias_cat_dim0(gate.weight, up.weight) or (x.numel() // x.shape[-1]) >= _FUSED_GATE_UP_MIN_ROWS
+                    _can_alias_cat_dim0(gate.weight, up.weight)
+                    or (x.numel() // x.shape[-1]) >= _FUSED_GATE_UP_MIN_ROWS
                 )
             ):
                 return mlp.down_proj(fused_geglu_packed(_FusedStackedLinear.apply(x, gate.weight, up.weight)))
