@@ -54,10 +54,10 @@ from halo.kernels.rms_norm import (
     supports_residual_add_rms_norm,
 )
 from halo.models.attention.backend_setup import (
-    has_attention_replay_headroom,
     is_memoized_all_ones_mask,
     mark_all_ones_mask,
     mark_unpacked_position_ids,
+    reserve_recompute_replay_bytes,
     run_replayed_direct_flash,
 )
 from halo.models.attention.selection import flash_attention_deterministic
@@ -712,7 +712,7 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
                     False,
                     a_is_log=True,
                 )
-                stash_replay = False
+                replay_lease = None
                 if replay_slot is not None and not scope.is_recompute:
                     extra_b = _mamba2_core_replay_bytes(
                         batch_size,
@@ -726,7 +726,8 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
                         self.norm.group_size,
                         projected_states.dtype,
                     )
-                    stash_replay = has_attention_replay_headroom(projected_states.device, extra_b)
+                    replay_lease = reserve_recompute_replay_bytes(projected_states.device, extra_b)
+                stash_replay = replay_lease is not None
                 norm_out, scan_out_2d, _, _, rstd = grouped_gated_rmsnorm_fwd(
                     scan_out.view(batch_size, seq_len, gate_dim),
                     gate,
@@ -748,7 +749,10 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
                         rstd.detach(),
                         norm_out.detach(),
                         seq_idx is not None,
+                        replay_lease,
                     )
+                elif replay_lease is not None:
+                    replay_lease.release()
             else:
                 replayed_out: torch.Tensor | None = None
                 if replay_slot is not None and scope is not None and scope.is_recompute:
@@ -764,7 +768,10 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
                             s_rstd,
                             s_norm_out,
                             s_has_seq,
+                            s_lease,
                         ) = entry
+                        if s_lease is not None:
+                            s_lease.release()
                         if (
                             s_has_seq == (seq_idx is not None)
                             and s_xbc.shape == (batch_size, seq_len, conv_dim)

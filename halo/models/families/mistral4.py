@@ -12,13 +12,14 @@ import torch.nn.functional as F
 import torch.utils.checkpoint as torch_checkpoint
 import transformers.models.mistral4.modeling_mistral4 as mistral4_modeling
 from torch import nn
-from transformers import modeling_flash_attention_utils as flash_utils
+from torch.autograd.function import once_differentiable
 from transformers.integrations.flash_attention import flash_attention_forward
 from transformers.modeling_outputs import MoeModelOutputWithPast
 
-from halo.env import env_flag
+from halo.env import env_flag, uses_direct_flash_replay
 from halo.kernels.mla_rotary import (
     mla_kv_proj_qkv_rope_scale_expand,
+    mla_pre_attn_replay,
     mla_qkv_rope_scale_expand,
     warm_mla_rotary_kernels,
 )
@@ -35,9 +36,10 @@ from halo.log import warn_once
 from halo.models.attention.backend_setup import (
     is_memoized_all_ones_mask,
     mark_unpacked_position_ids,
+    reserve_recompute_replay_bytes,
+    resolve_direct_flash_call,
     run_replayed_direct_flash,
 )
-from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import active_kernel_warmup_scope, register_kernel_warmup
 from halo.models.recompute_terminal import (
@@ -56,19 +58,8 @@ logger = logging.getLogger(__name__)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MIN_FUSED_QKV_A_TOKENS = 1024
 _MIN_FUSED_KV_B_TOKENS = 12288
+_MLA_QKV_REPLAY_RESERVE_MARGIN_BYTES = 4 * 1024**3
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
-_INERT_DIRECT_FLASH_KWARGS = frozenset(
-    {
-        "use_cache",
-        "cache_position",
-        "output_attentions",
-        "output_hidden_states",
-        "output_router_logits",
-        "return_dict",
-    }
-)
-_SINGLE_DOC_VARLEN_KWARGS = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"})
-_ALLOWED_DIRECT_FLASH_KWARGS = _INERT_DIRECT_FLASH_KWARGS | _SINGLE_DOC_VARLEN_KWARGS
 _UPSTREAM_MISTRAL4_MLP_CLS = mistral4_modeling.Mistral4MLP
 _FORWARD_ATTR = "_halo_mistral4_mla_kernels"
 _DECODER_FORWARD_ATTR = "_halo_mistral4_residual_rms_norm"
@@ -154,6 +145,172 @@ def _has_no_hooks(module: nn.Module) -> bool:
     )
 
 
+def _can_alias_cat2_dim0(w1: torch.Tensor, w2: torch.Tensor) -> bool:
+    if (
+        type(w1.data) is not torch.Tensor
+        or type(w2.data) is not torch.Tensor
+        or w1.numel() <= 0
+        or w2.numel() <= 0
+        or not (w1.is_contiguous() and w2.is_contiguous())
+        or w1.ndim != 2
+        or w2.ndim != 2
+        or w1.shape[1] != w2.shape[1]
+        or w1.dtype != w2.dtype
+        or w1.device != w2.device
+    ):
+        return False
+    storage = w1.untyped_storage()
+    needed = (w1.storage_offset() + w1.numel() + w2.numel()) * w1.element_size()
+    return (
+        storage.data_ptr() == w2.untyped_storage().data_ptr()
+        and w1.data_ptr() + w1.nbytes == w2.data_ptr()
+        and storage.nbytes() >= needed
+    )
+
+
+def _try_alias_cat2_dim0_no_grad(w1: torch.Tensor, w2: torch.Tensor) -> torch.Tensor | None:
+    if torch.is_grad_enabled() or not _can_alias_cat2_dim0(w1, w2):
+        return None
+    out = torch.empty((0,), dtype=w1.dtype, device=w1.device)
+    out.set_(
+        w1.untyped_storage(),
+        w1.storage_offset(),
+        (w1.shape[0] + w2.shape[0], w1.shape[1]),
+        (w1.shape[1], 1),
+    )
+    return out
+
+
+def _stacked_linear_backward(
+    x: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    grad_out: torch.Tensor,
+    *,
+    need_x: bool,
+    need_w1: bool,
+    need_w2: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    if grad_out.dtype != x.dtype:
+        grad_out = grad_out.to(x.dtype)
+    go_2d = grad_out.reshape(-1, grad_out.shape[-1])
+    dx: torch.Tensor | None = None
+    if need_x:
+        g1, g2 = go_2d.split((w1.shape[0], w2.shape[0]), dim=-1)
+        dx_2d = torch.mm(g1, w1)
+        torch.addmm(dx_2d, g2, w2, out=dx_2d)
+        dx = dx_2d.view_as(x)
+    dw1: torch.Tensor | None = None
+    dw2: torch.Tensor | None = None
+    if need_w1 or need_w2:
+        x_2d = x.reshape(-1, x.shape[-1])
+        dw_cat = torch.mm(go_2d.t(), x_2d)
+        p1, p2 = dw_cat.split((w1.shape[0], w2.shape[0]), dim=0)
+        dw1 = p1 if need_w1 else None
+        dw2 = p2 if need_w2 else None
+    return dx, dw1, dw2
+
+
+class _FusedStackedLinear(torch.autograd.Function):
+    """Fused 2-way linear saving original weights rather than ``w_cat`` (FSDP2-reshard safe, zero-``w_cat`` bwd)."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor) -> torch.Tensor:
+        w_cat = _try_alias_cat2_dim0_no_grad(w1, w2)
+        if w_cat is None:
+            w_cat = torch.cat((w1, w2), dim=0)
+        ctx.save_for_backward(x, w1, w2)
+        out = F.linear(x, w_cat)
+        del w_cat
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        x, w1, w2 = ctx.saved_tensors
+        return _stacked_linear_backward(
+            x,
+            w1,
+            w2,
+            grad_out,
+            need_x=ctx.needs_input_grad[0],
+            need_w1=ctx.needs_input_grad[1],
+            need_w2=ctx.needs_input_grad[2],
+        )
+
+
+class _ReplayStackedLinear(torch.autograd.Function):
+    """Pass-2 recompute replay for stacked 2-way linear (zero fwd GEMM, exact zero-``w_cat`` bwd)."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, saved_out: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(x, w1, w2)
+        out = saved_out.detach()
+        return out.view_as(out)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        x, w1, w2 = ctx.saved_tensors
+        dx, dw1, dw2 = _stacked_linear_backward(
+            x,
+            w1,
+            w2,
+            grad_out,
+            need_x=ctx.needs_input_grad[0],
+            need_w1=ctx.needs_input_grad[2],
+            need_w2=ctx.needs_input_grad[3],
+        )
+        return dx, None, dw1, dw2
+
+
+class _ReplayLinear(torch.autograd.Function):
+    """Pass-2 recompute replay for a bias-free linear projection (zero fwd GEMM, exact bwd on live FSDP2 weight)."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, saved_out: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(x, weight)
+        out = saved_out.detach()
+        return out.view_as(out)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        x, weight = ctx.saved_tensors
+        if grad_out.dtype != x.dtype:
+            grad_out = grad_out.to(x.dtype)
+        dx = torch.matmul(grad_out, weight) if ctx.needs_input_grad[0] else None
+        dw = (
+            torch.mm(grad_out.reshape(-1, grad_out.shape[-1]).t(), x.reshape(-1, x.shape[-1]))
+            if ctx.needs_input_grad[1]
+            else None
+        )
+        return dx, dw, None
+
+
+def _is_plain_replay_linear(linear: nn.Module, x: torch.Tensor) -> bool:
+    if (
+        type(linear) is not nn.Linear
+        or linear.bias is not None
+        or "forward" in vars(linear)
+        or not _has_no_hooks(linear)
+    ):
+        return False
+    w = linear.weight
+    if (
+        type(w) not in (torch.Tensor, nn.Parameter)
+        or hasattr(w, "_local_tensor")
+        or type(w.data) is not torch.Tensor
+        or not w.is_cuda
+        or not x.is_cuda
+        or not w.is_contiguous()
+        or w.dtype != x.dtype
+        or w.dtype not in _SUPPORTED_DTYPES
+    ):
+        return False
+    return not (torch.is_autocast_enabled("cuda") and w.dtype != torch.get_autocast_dtype("cuda"))
+
+
 def _can_fuse_qkv_a(module: nn.Module, batch_size: int, seq_length: int) -> bool:
     """True when ``q_a_proj`` and ``kv_a_proj_with_mqa`` can share one input GEMM (saves 1 fwd + 1 bwd read of
     ``hidden_states``, the ``dx`` add, and unlocks fused dual RMSNorm + split at ``T >= 1024``)."""
@@ -166,6 +323,8 @@ def _can_fuse_qkv_a(module: nn.Module, batch_size: int, seq_length: int) -> bool
         and type(kv_a) is nn.Linear
         and q_a.bias is None
         and kv_a.bias is None
+        and "forward" not in vars(q_a)
+        and "forward" not in vars(kv_a)
         and _has_no_hooks(q_a)
         and _has_no_hooks(kv_a)
         and q_a.weight.dtype == kv_a.weight.dtype
@@ -173,6 +332,8 @@ def _can_fuse_qkv_a(module: nn.Module, batch_size: int, seq_length: int) -> bool
         and kv_a.weight.shape[0] == module.kv_lora_rank + module.qk_rope_head_dim
         and not hasattr(q_a.weight, "_local_tensor")
         and not hasattr(kv_a.weight, "_local_tensor")
+        and type(q_a.weight.data) is torch.Tensor
+        and type(kv_a.weight.data) is torch.Tensor
     )
 
 
@@ -240,38 +401,6 @@ def _can_fuse_kv_b_proj(
 
 
 @functools.cache
-def _direct_flash_backend(impl: str):
-    """Cache the resolved FlashAttention callable and its supported keyword flags per implementation name."""
-    (flash_fn, *_), (process_fn, _) = flash_utils.lazy_import_flash_attention(impl)
-    supports = getattr(process_fn, "keywords", None)
-    supports = supports.get("supports_mapping") if isinstance(supports, dict) else None
-    if not isinstance(supports, dict):
-        return None
-    return flash_fn, bool(supports.get("dropout_p")), bool(supports.get("deterministic"))
-
-
-def _is_single_dense_varlen(kwargs: dict, batch_size: int, seq_length: int) -> bool:
-    """True when ``kwargs`` carries Halo's single-row ``[0, seq_length]`` varlen markers for an unpacked B=1 batch."""
-    cu_q = kwargs.get("cu_seq_lens_q")
-    cu_k = kwargs.get("cu_seq_lens_k")
-    max_q = kwargs.get("max_length_q")
-    max_k = kwargs.get("max_length_k")
-    return (
-        batch_size == 1
-        and isinstance(cu_q, torch.Tensor)
-        and isinstance(cu_k, torch.Tensor)
-        and cu_q.ndim == 1
-        and cu_q.numel() == 2
-        and cu_k.ndim == 1
-        and cu_k.numel() == 2
-        and isinstance(max_q, int)
-        and isinstance(max_k, int)
-        and max_q == seq_length
-        and max_k == seq_length
-    )
-
-
-@functools.cache
 def _device_total_memory(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).total_memory
 
@@ -282,49 +411,37 @@ def _resolve_direct_flash(
     position_ids: torch.Tensor,
     batch_size: int,
     seq_length: int,
-    query_dtype: torch.dtype,
+    query_states: torch.Tensor,
     kwargs: dict,
 ):
-    """Return ``(flash_fn, call_kwargs)`` to call dense BSHD FlashAttention directly, skipping BHSD transposes and
-    transformers' per-layer wrapper chain, or ``None`` when any fallback condition holds."""
-    if (
-        attention_mask is not None
-        or (module.training and module.attention_dropout != 0.0)
-        or module.qk_head_dim != module.v_head_dim
-        or query_dtype not in (torch.bfloat16, torch.float16)
-    ):
+    """Return ``(flash_fn, call_kwargs, is_varlen)`` for direct dense BSHD or 3-D varlen FlashAttention dispatch,
+    skipping BHSD transposes and transformers' per-layer wrapper chain, or ``None`` when any fallback holds."""
+    if module.qk_head_dim != module.v_head_dim:
         return None
-    has_varlen_keys = False
-    if kwargs:
-        if kwargs.get("output_attentions"):
-            return None
-        for key in kwargs:
-            if key not in _ALLOWED_DIRECT_FLASH_KWARGS:
-                return None
-            if key in _SINGLE_DOC_VARLEN_KWARGS:
-                has_varlen_keys = True
-        if has_varlen_keys and not _is_single_dense_varlen(kwargs, batch_size, seq_length):
-            return None
     impl = module.config._attn_implementation
     if impl not in _DIRECT_FLASH_IMPLS:
         return None
     if mistral4_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(impl, None) is not flash_attention_forward:
         return None
-    if batch_size == 1 and not has_varlen_keys and flash_utils._is_packed_sequence(position_ids, batch_size):
-        return None
-    backend = _direct_flash_backend(impl)
-    if backend is None:
-        return None
-    flash_fn, supports_dropout, supports_deterministic = backend
-    call_kwargs: dict = {
-        "causal": module.is_causal and seq_length > 1,
-        "softmax_scale": module.scaling,
-    }
-    if supports_dropout:
-        call_kwargs["dropout_p"] = 0.0
-    if supports_deterministic:
-        call_kwargs["deterministic"] = flash_attention_deterministic()
-    return flash_fn, call_kwargs
+    flash_kwargs = dict(kwargs)
+    flash_kwargs.setdefault("position_ids", position_ids)
+    return resolve_direct_flash_call(module, impl, attention_mask, batch_size, seq_length, query_states, flash_kwargs)
+
+
+def _can_replay_mla_pre_attn(
+    module: nn.Module, q_proj_mod: nn.Module, q_in: torch.Tensor, kv_normed: torch.Tensor
+) -> bool:
+    if not (_is_plain_replay_linear(q_proj_mod, q_in) and _is_plain_replay_linear(module.kv_b_proj, kv_normed)):
+        return False
+    if q_in.dtype != kv_normed.dtype or not kv_normed.is_contiguous():
+        return False
+    num_heads = q_proj_mod.weight.shape[0] // module.qk_head_dim
+    return (
+        q_proj_mod.weight.shape[0] == num_heads * module.qk_head_dim
+        and q_proj_mod.weight.shape[1] == q_in.shape[-1]
+        and module.kv_b_proj.weight.shape[0] == num_heads * (module.qk_nope_head_dim + module.v_head_dim)
+        and module.kv_b_proj.weight.shape[1] == kv_normed.shape[-1]
+    )
 
 
 def _build_forward(original):
@@ -352,18 +469,58 @@ def _build_forward(original):
             )
 
         batch_size, seq_length = hidden_states.shape[:-1]
+        scope = active_recompute_scope()
+        replay_active = (
+            uses_direct_flash_replay()
+            and scope is not None
+            and scope.is_reentrant
+            and scope.grad_enabled
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+        )
+        slot = scope.slot(self, "mla_replay") if replay_active else None
+
         if self.q_lora_rank is None:
             q_proj_mod = self.q_proj
-            q_states = q_proj_mod(hidden_states)
+            q_in = hidden_states
             compressed_kv = self.kv_a_proj_with_mqa(hidden_states)
             kv_pass, k_rot = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
             kv_normed = self.kv_a_layernorm(kv_pass)
         elif _can_fuse_qkv_a(self, batch_size, seq_length):
             q_proj_mod = self.q_b_proj
-            w_qkv_a = torch.cat((self.q_a_proj.weight, self.kv_a_proj_with_mqa.weight), dim=0)
-            qkv_a = F.linear(hidden_states, w_qkv_a)
+            w_q_a = self.q_a_proj.weight
+            w_kv_a = self.kv_a_proj_with_mqa.weight
+            can_use_stacked = (
+                not (torch.is_autocast_enabled("cuda") and hidden_states.dtype != torch.get_autocast_dtype("cuda"))
+                and w_q_a.dtype == hidden_states.dtype
+            )
+            qkv_a_replayed = False
+            if slot is not None and scope.is_recompute and torch.is_grad_enabled() and can_use_stacked:
+                saved_qkv_entry = slot.pop("qkv_a", None)
+                if saved_qkv_entry is not None:
+                    saved_qkv_a, qkv_a_lease = saved_qkv_entry
+                    if qkv_a_lease is not None:
+                        qkv_a_lease.release()
+                    if (
+                        saved_qkv_a.shape == (batch_size, seq_length, w_q_a.shape[0] + w_kv_a.shape[0])
+                        and saved_qkv_a.dtype == hidden_states.dtype
+                        and saved_qkv_a.device == hidden_states.device
+                        and (hidden_states.requires_grad or w_q_a.requires_grad or w_kv_a.requires_grad)
+                    ):
+                        qkv_a = _ReplayStackedLinear.apply(hidden_states, saved_qkv_a, w_q_a, w_kv_a)
+                        qkv_a_replayed = True
+            if not qkv_a_replayed:
+                if can_use_stacked:
+                    qkv_a = _FusedStackedLinear.apply(hidden_states, w_q_a, w_kv_a)
+                else:
+                    w_qkv_a = torch.cat((w_q_a, w_kv_a), dim=0)
+                    qkv_a = F.linear(hidden_states, w_qkv_a)
+                if can_use_stacked and slot is not None and not scope.is_recompute and not torch.is_grad_enabled():
+                    qkv_a_lease = reserve_recompute_replay_bytes(qkv_a.device, qkv_a.nbytes)
+                    if qkv_a_lease is not None:
+                        slot["qkv_a"] = (qkv_a.detach(), qkv_a_lease)
             if _can_fuse_qkv_a_norms(self, qkv_a):
-                q_normed, kv_normed, k_rot = fused_dual_llama_rms_norm_split(
+                q_in, kv_normed, k_rot = fused_dual_llama_rms_norm_split(
                     qkv_a,
                     self.q_a_layernorm.weight,
                     self.kv_a_layernorm.weight,
@@ -373,90 +530,179 @@ def _build_forward(original):
                     _norm_eps(self.q_a_layernorm),
                     _norm_eps(self.kv_a_layernorm),
                 )
-                q_states = q_proj_mod(q_normed)
             else:
                 q_a, kv_pass, k_rot = torch.split(
                     qkv_a, [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
                 )
-                q_states = q_proj_mod(self.q_a_layernorm(q_a))
+                q_in = self.q_a_layernorm(q_a)
                 kv_normed = self.kv_a_layernorm(kv_pass)
         else:
             q_proj_mod = self.q_b_proj
-            q_states = q_proj_mod(self.q_a_layernorm(self.q_a_proj(hidden_states)))
+            q_in = self.q_a_layernorm(self.q_a_proj(hidden_states))
             compressed_kv = self.kv_a_proj_with_mqa(hidden_states)
             kv_pass, k_rot = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
             kv_normed = self.kv_a_layernorm(kv_pass)
+
         cos, sin = position_embeddings
         beta, orig_max_pe = scale_params
         interleave = bool(self.config.rope_interleave)
         direct_flash = _resolve_direct_flash(
-            self, attention_mask, position_ids, batch_size, seq_length, q_states.dtype, kwargs
+            self, attention_mask, position_ids, batch_size, seq_length, q_in, kwargs
         )
-        # Plain nn.Linear backward never saves its output; keeping q_states as a 3-D non-view tensor lets mark_dirty
-        # run legally on both Pass 1 (no_grad) and Pass 2 (enable_grad) inside multi-output MLA autograd functions.
-        in_place_q = (
-            type(q_proj_mod) is nn.Linear
-            and _has_no_hooks(q_proj_mod)
-            and q_states.is_contiguous()
-            and q_states._base is None
-            and not (q_states.requires_grad and q_states.is_leaf)
-        )
-        if _can_fuse_kv_b_proj(self, kv_normed, q_states, batch_size, seq_length):
-            zero_copy_v = direct_flash is not None and self.qk_nope_head_dim % 8 == 0 and self.v_head_dim % 8 == 0
-            query_states, key_states, value_states = mla_kv_proj_qkv_rope_scale_expand(
-                q_states,
-                kv_normed,
-                self.kv_b_proj.weight,
-                k_rot,
-                cos,
-                sin,
-                position_ids,
-                d_nope=self.qk_nope_head_dim,
-                d_rope=self.qk_rope_head_dim,
-                d_v=self.v_head_dim,
-                beta=beta,
-                orig_max_pe=orig_max_pe,
-                interleave=interleave,
-                in_place_q=in_place_q,
-                zero_copy_v=zero_copy_v,
+        is_varlen = direct_flash is not None and direct_flash[2]
+
+        mla_qkv_replayed = False
+        if (
+            slot is not None
+            and scope.is_recompute
+            and torch.is_grad_enabled()
+            and _can_replay_mla_pre_attn(self, q_proj_mod, q_in, kv_normed)
+        ):
+            saved_qkv = slot.pop("mla_qkv", None)
+            if saved_qkv is not None:
+                saved_q, saved_k, saved_v, qkv_lease = saved_qkv
+                if qkv_lease is not None:
+                    qkv_lease.release()
+                num_heads = q_proj_mod.weight.shape[0] // self.qk_head_dim
+                if (
+                    saved_q.shape == (batch_size, seq_length, num_heads, self.qk_head_dim)
+                    and saved_k.shape == (batch_size, seq_length, num_heads, self.qk_head_dim)
+                    and saved_v.shape == (batch_size, seq_length, num_heads, self.v_head_dim)
+                    and saved_q.dtype == q_in.dtype
+                    and saved_q.device == q_in.device
+                    and (
+                        q_in.requires_grad
+                        or q_proj_mod.weight.requires_grad
+                        or kv_normed.requires_grad
+                        or self.kv_b_proj.weight.requires_grad
+                        or k_rot.requires_grad
+                    )
+                ):
+                    query_states, key_states, value_states = mla_pre_attn_replay(
+                        q_in,
+                        q_proj_mod.weight,
+                        kv_normed,
+                        self.kv_b_proj.weight,
+                        k_rot,
+                        cos,
+                        sin,
+                        position_ids,
+                        saved_q,
+                        saved_k,
+                        saved_v,
+                        d_nope=self.qk_nope_head_dim,
+                        d_rope=self.qk_rope_head_dim,
+                        d_v=self.v_head_dim,
+                        beta=beta,
+                        orig_max_pe=orig_max_pe,
+                        interleave=interleave,
+                    )
+                    mla_qkv_replayed = True
+
+        if not mla_qkv_replayed:
+            q_states = q_proj_mod(q_in)
+            # Plain nn.Linear backward never saves its output; keeping q_states as a 3-D non-view tensor lets mark_dirty
+            # run legally on both Pass 1 (no_grad) and Pass 2 (enable_grad) inside multi-output MLA autograd functions.
+            in_place_q = (
+                type(q_proj_mod) is nn.Linear
+                and _has_no_hooks(q_proj_mod)
+                and q_states.is_contiguous()
+                and q_states._base is None
+                and not (q_states.requires_grad and q_states.is_leaf)
             )
-        else:
-            kv_b = self.kv_b_proj(kv_normed).view(batch_size, seq_length, -1, self.qk_nope_head_dim + self.v_head_dim)
-            # Direct dense FlashAttention reads 16B-aligned strided V views natively without copying V.
-            zero_copy_v = (
+            can_zero_copy_v = (
                 direct_flash is not None
-                and kv_b.is_contiguous()
+                and (not is_varlen or batch_size == 1)
                 and self.qk_nope_head_dim % 8 == 0
                 and self.v_head_dim % 8 == 0
             )
-            query_states, key_states, value_states = mla_qkv_rope_scale_expand(
-                q_states,
-                kv_b,
-                k_rot,
-                cos,
-                sin,
-                position_ids,
-                d_nope=self.qk_nope_head_dim,
-                d_rope=self.qk_rope_head_dim,
-                d_v=self.v_head_dim,
-                beta=beta,
-                orig_max_pe=orig_max_pe,
-                interleave=interleave,
-                in_place_q=in_place_q,
-                zero_copy_v=zero_copy_v,
-            )
-        query_states = query_states.view(batch_size, seq_length, -1, self.qk_head_dim)
+            if _can_fuse_kv_b_proj(self, kv_normed, q_states, batch_size, seq_length):
+                query_states, key_states, value_states = mla_kv_proj_qkv_rope_scale_expand(
+                    q_states,
+                    kv_normed,
+                    self.kv_b_proj.weight,
+                    k_rot,
+                    cos,
+                    sin,
+                    position_ids,
+                    d_nope=self.qk_nope_head_dim,
+                    d_rope=self.qk_rope_head_dim,
+                    d_v=self.v_head_dim,
+                    beta=beta,
+                    orig_max_pe=orig_max_pe,
+                    interleave=interleave,
+                    in_place_q=in_place_q,
+                    zero_copy_v=can_zero_copy_v,
+                )
+            else:
+                kv_b = self.kv_b_proj(kv_normed).view(
+                    batch_size, seq_length, -1, self.qk_nope_head_dim + self.v_head_dim
+                )
+                # Direct FlashAttention reads 16B-aligned strided V views natively without copying V.
+                query_states, key_states, value_states = mla_qkv_rope_scale_expand(
+                    q_states,
+                    kv_b,
+                    k_rot,
+                    cos,
+                    sin,
+                    position_ids,
+                    d_nope=self.qk_nope_head_dim,
+                    d_rope=self.qk_rope_head_dim,
+                    d_v=self.v_head_dim,
+                    beta=beta,
+                    orig_max_pe=orig_max_pe,
+                    interleave=interleave,
+                    in_place_q=in_place_q,
+                    zero_copy_v=can_zero_copy_v and kv_b.is_contiguous(),
+                )
+            query_states = query_states.view(batch_size, seq_length, -1, self.qk_head_dim)
+            if (
+                slot is not None
+                and not scope.is_recompute
+                and not torch.is_grad_enabled()
+                and _can_replay_mla_pre_attn(self, q_proj_mod, q_in, kv_normed)
+            ):
+                qkv_bytes = query_states.nbytes + key_states.nbytes + value_states.nbytes
+                qkv_lease = reserve_recompute_replay_bytes(
+                    query_states.device,
+                    qkv_bytes,
+                    reserve_margin_bytes=_MLA_QKV_REPLAY_RESERVE_MARGIN_BYTES,
+                )
+                if qkv_lease is not None:
+                    v_saved = value_states.detach()
+                    if v_saved._base is not None:
+                        v_saved = v_saved.contiguous()
+                    slot["mla_qkv"] = (query_states.detach(), key_states.detach(), v_saved, qkv_lease)
+
         if direct_flash is not None:
-            flash_fn, call_kwargs = direct_flash
-            attn_output = run_replayed_direct_flash(
-                self,
-                self.config._attn_implementation,
-                flash_fn,
-                query_states,
-                key_states,
-                value_states,
-                call_kwargs,
-            )
+            flash_fn, call_kwargs, is_varlen = direct_flash
+            if is_varlen:
+                q_fa = query_states.view(batch_size * seq_length, -1, self.qk_head_dim)
+                k_fa = key_states.view(batch_size * seq_length, -1, self.qk_head_dim)
+                v_fa = (
+                    value_states.squeeze(0)
+                    if batch_size == 1
+                    else value_states.reshape(batch_size * seq_length, -1, self.v_head_dim)
+                )
+                attn_output = run_replayed_direct_flash(
+                    self,
+                    self.config._attn_implementation,
+                    flash_fn,
+                    q_fa,
+                    k_fa,
+                    v_fa,
+                    call_kwargs,
+                )
+            else:
+                attn_output = run_replayed_direct_flash(
+                    self,
+                    self.config._attn_implementation,
+                    flash_fn,
+                    query_states,
+                    key_states,
+                    value_states,
+                    call_kwargs,
+                )
             attn_weights = None
             attn_output = (
                 attn_output.view(batch_size, seq_length, -1)
@@ -481,7 +727,29 @@ def _build_forward(original):
                 **kwargs,
             )
             attn_output = attn_output.reshape(batch_size, seq_length, -1).contiguous()
-        attn_output = self.o_proj(attn_output)
+
+        o_proj_replayed = False
+        can_replay_o = slot is not None and _is_plain_replay_linear(self.o_proj, attn_output)
+        if can_replay_o and scope.is_recompute and torch.is_grad_enabled():
+            saved_o_entry = slot.pop("o_proj_out", None)
+            if saved_o_entry is not None:
+                saved_o, o_lease = saved_o_entry
+                if o_lease is not None:
+                    o_lease.release()
+                if (
+                    saved_o.shape == (batch_size, seq_length, self.o_proj.weight.shape[0])
+                    and saved_o.dtype == attn_output.dtype
+                    and saved_o.device == attn_output.device
+                    and (attn_output.requires_grad or self.o_proj.weight.requires_grad)
+                ):
+                    attn_output = _ReplayLinear.apply(attn_output, self.o_proj.weight, saved_o)
+                    o_proj_replayed = True
+        if not o_proj_replayed:
+            attn_output = self.o_proj(attn_output)
+            if can_replay_o and not scope.is_recompute and not torch.is_grad_enabled():
+                o_lease = reserve_recompute_replay_bytes(attn_output.device, attn_output.nbytes)
+                if o_lease is not None:
+                    slot["o_proj_out"] = (attn_output.detach(), o_lease)
         return attn_output, attn_weights
 
     setattr(forward, _FORWARD_ATTR, True)
@@ -529,7 +797,6 @@ def _mla_layouts(model: nn.Module) -> set[tuple]:
             impl in _DIRECT_FLASH_IMPLS
             and float(getattr(module, "attention_dropout", 0.0) or 0.0) == 0.0
             and mistral4_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(impl, None) is flash_attention_forward
-            and _direct_flash_backend(impl) is not None
             and module.qk_head_dim == module.v_head_dim
             and module.qk_nope_head_dim % 8 == 0
             and module.v_head_dim % 8 == 0
@@ -587,7 +854,7 @@ def warm_mistral4_mla(model: nn.Module) -> None:
                 batch_sizes=batch_sizes,
                 zero_copy_v_choices=(True,) if (always_zero_copy_v and not scope.warm_varlen) else (False, True),
                 warm_unfused=scope_unfused or not can_fuse_kv_b,
-                warm_fused=scope_fused and can_fuse_kv_b,
+                warm_fused=(scope_fused or uses_direct_flash_replay()) and can_fuse_kv_b,
                 seq_len_is_pow2=scope.seq_len_is_pow2,
             )
 

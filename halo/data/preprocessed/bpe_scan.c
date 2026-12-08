@@ -3,10 +3,6 @@
  */
 #include "bpe_utf8.h"
 
-#if defined(HALO_BPE_AVX2)
-typedef unsigned char bpe_v32u __attribute__((vector_size(32)));
-#endif
-
 static __attribute__((noinline)) int match_added_at(
     const BpeModel *m, const uint8_t *s, size_t i, size_t len, size_t *out_len, int32_t *out_id
 ) {

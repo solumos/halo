@@ -46,9 +46,17 @@ static inline unsigned bpe_v16_movemask(bpe_v16c v) {
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__AVX2__)
 #define HALO_BPE_AVX2 1
 typedef char bpe_v32c __attribute__((vector_size(32)));
+typedef signed char bpe_v32s __attribute__((vector_size(32)));
+typedef unsigned char bpe_v32u __attribute__((vector_size(32)));
 
 static inline bpe_v32c bpe_v32_loadu(const void *p) {
     bpe_v32c v;
+    memcpy(&v, p, 32);
+    return v;
+}
+
+static inline bpe_v32u bpe_v32u_loadu(const void *p) {
+    bpe_v32u v;
     memcpy(&v, p, 32);
     return v;
 }
@@ -60,8 +68,58 @@ static inline bpe_v32c bpe_v32_splat(char c) {
     };
 }
 
+static inline bpe_v32s bpe_v32s_splat(signed char c) {
+    return (bpe_v32s){
+        c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c,
+        c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c
+    };
+}
+
+static inline bpe_v32u bpe_v32u_splat(unsigned char c) {
+    return (bpe_v32u){
+        c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c,
+        c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c
+    };
+}
+
 static inline unsigned bpe_v32_movemask(bpe_v32c v) {
     return (unsigned)__builtin_ia32_pmovmskb256(v);
+}
+
+static inline uint64_t bpe_v32_movemask64(bpe_v32c lo, bpe_v32c hi) {
+    return ((uint64_t)(uint32_t)__builtin_ia32_pmovmskb256(lo)) |
+           (((uint64_t)(uint32_t)__builtin_ia32_pmovmskb256(hi)) << 32);
+}
+#endif
+
+#if defined(__GNUC__) && !defined(__clang__) && defined(__AVX512BW__)
+#define HALO_BPE_AVX512BW 1
+typedef char bpe_v64c __attribute__((vector_size(64)));
+typedef signed char bpe_v64s __attribute__((vector_size(64)));
+typedef unsigned char bpe_v64u __attribute__((vector_size(64)));
+
+static inline bpe_v64u bpe_v64u_loadu(const void *p) {
+    bpe_v64u v;
+    memcpy(&v, p, 64);
+    return v;
+}
+
+static inline bpe_v64c bpe_v64c_splat(char c) {
+    bpe_v64c v;
+    memset(&v, (unsigned char)c, 64);
+    return v;
+}
+
+static inline bpe_v64s bpe_v64s_splat(signed char c) {
+    bpe_v64s v;
+    memset(&v, (unsigned char)c, 64);
+    return v;
+}
+
+static inline bpe_v64u bpe_v64u_splat(unsigned char c) {
+    bpe_v64u v;
+    memset(&v, c, 64);
+    return v;
 }
 #endif
 
@@ -550,6 +608,14 @@ static const uint64_t FAST_LEN_MASK[9] = {
     0x00FFFFFFFFFFFFFFULL,
     0xFFFFFFFFFFFFFFFFULL,
 };
+
+static inline uint64_t bpe_mask_low_bytes(uint64_t v, size_t wlen) {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__BMI2__)
+    return __builtin_ia32_bzhi_di(v, (unsigned)(wlen << 3));
+#else
+    return v & FAST_LEN_MASK[wlen];
+#endif
+}
 
 static inline uint32_t fast_cache_index(uint64_t w0, size_t wlen) {
     uint64_t mixed = (w0 + (uint64_t)wlen) * 0x9e3779b97f4a7c15ULL;

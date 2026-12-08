@@ -945,10 +945,49 @@ def _extract_varlen_bounds(kwargs: dict) -> tuple[torch.Tensor, torch.Tensor, in
 
 _FA_REPLAY_MIN_FREE_BYTES = 16 * 1024**3
 _FA_REPLAY_DEFAULT_MIN_SEQ_LEN = 1024
+_REPLAY_BUDGET_MIN_FREE_BYTES = 20 * 1024**3
+_REPLAY_STEP2_MARGIN_BYTES = 16 * 1024**3
 _FA_REPLAY_ALLOWED_KWARGS = frozenset({"causal", "softmax_scale", "deterministic", "dropout_p", "window_size"})
 _FA_REPLAY_VARLEN_ALLOWED_KWARGS = _FA_REPLAY_ALLOWED_KWARGS | frozenset(
     {"cu_seqlens_q", "cu_seqlens_k", "max_seqlen_q", "max_seqlen_k"}
 )
+_replay_budget_lock = threading.Lock()
+_replay_live_bytes: dict[int, int] = {}
+_replay_current_peak_bytes: dict[int, int] = {}
+_replay_completed_peak_bytes: dict[int, int] = {}
+
+
+class _ReplayByteLease:
+    """Tracks live Pass-1 replay bytes on ``dev_idx`` and latches completed step peak when live bytes drain to zero."""
+
+    __slots__ = ("_dev_idx", "_nbytes")
+
+    def __init__(self, dev_idx: int, nbytes: int):
+        self._dev_idx = dev_idx
+        self._nbytes = nbytes
+
+    def release(self) -> None:
+        lock = _replay_budget_lock
+        if lock is None:
+            self._nbytes = 0
+            return
+        with lock:
+            nbytes = self._nbytes
+            if nbytes <= 0:
+                return
+            self._nbytes = 0
+            dev_idx = self._dev_idx
+            cur = _replay_live_bytes.get(dev_idx, 0) - nbytes
+            if cur <= 0:
+                _replay_live_bytes[dev_idx] = 0
+                cur_peak = _replay_current_peak_bytes.pop(dev_idx, 0)
+                if cur_peak > _replay_completed_peak_bytes.get(dev_idx, 0):
+                    _replay_completed_peak_bytes[dev_idx] = cur_peak
+            else:
+                _replay_live_bytes[dev_idx] = cur
+
+    def __del__(self) -> None:
+        self.release()
 
 
 @functools.cache
@@ -960,13 +999,49 @@ def has_attention_replay_headroom(device: torch.device, extra_bytes: int) -> boo
     """True when stashing one layer's Pass-1 ``(out, lse)`` keeps at least 16 GiB above allocated CUDA memory."""
     if extra_bytes <= 0 or device.type != "cuda":
         return False
-    dev_idx = device.index or 0
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     try:
         total_mem = _device_total_memory(dev_idx)
         allocated = torch.cuda.memory_allocated(dev_idx)
     except RuntimeError:
         return False
     return (total_mem - allocated - _FA_REPLAY_MIN_FREE_BYTES) >= extra_bytes
+
+
+def reserve_recompute_replay_bytes(
+    device: torch.device,
+    extra_bytes: int,
+    *,
+    reserve_margin_bytes: int = 0,
+) -> _ReplayByteLease | None:
+    """Reserve ``extra_bytes`` from a step-wide Pass-1 replay cap that accounts for backward transient peaks (Step-1
+    capped at 1/10 VRAM; Step-2+ credits frozen completed-step peak against ``memory_reserved``), or return ``None``."""
+    if extra_bytes <= 0 or device.type != "cuda":
+        return None
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    try:
+        total_mem = _device_total_memory(dev_idx)
+        allocated = torch.cuda.memory_allocated(dev_idx)
+        reserved = torch.cuda.memory_reserved(dev_idx)
+    except RuntimeError:
+        return None
+    if (total_mem - allocated - _REPLAY_BUDGET_MIN_FREE_BYTES) < extra_bytes:
+        return None
+    with _replay_budget_lock:
+        live = _replay_live_bytes.get(dev_idx, 0)
+        completed_peak = _replay_completed_peak_bytes.get(dev_idx)
+        if completed_peak is None or reserved < (total_mem * 3) // 5:
+            cap = total_mem // 10
+        else:
+            unreserved_budget = completed_peak + (total_mem - reserved) - _REPLAY_STEP2_MARGIN_BYTES
+            cap = min(total_mem // 4, max(0, unreserved_budget))
+        if live + extra_bytes + reserve_margin_bytes > cap:
+            return None
+        new_live = live + extra_bytes
+        _replay_live_bytes[dev_idx] = new_live
+        if new_live > _replay_current_peak_bytes.get(dev_idx, 0):
+            _replay_current_peak_bytes[dev_idx] = new_live
+        return _ReplayByteLease(dev_idx, extra_bytes)
 
 
 @functools.cache

@@ -142,6 +142,75 @@ int bpe_encode_segment_o200k(
         if (__builtin_expect(stop_at_len < 0, 1)) {
             if (idvec_reserve(out, (int64_t)(end - start)) != 0) return -1;
             int32_t *wp = out->data + out->len;
+#ifdef HALO_BPE_BLOCK64
+            while (p + 64u <= end) {
+                size_t blk = p;
+                uint64_t upper_m, lower_m, space_m, non_ascii_m;
+                bpe_block64_case_space_masks(s + blk, &upper_m, &lower_m, &space_m, &non_ascii_m);
+                unsigned safe_end = (non_ascii_m == 0ULL) ? 64u : (unsigned)__builtin_ctzll(non_ascii_m);
+                size_t blk_safe = blk + (size_t)safe_end;
+                while (p < blk_safe) {
+                    unsigned off = (unsigned)(p - blk);
+                    size_t q;
+                    if ((space_m >> off) & 1ULL) {
+                        if (off + 1u < safe_end && ((lower_m >> (off + 1u)) & 1ULL)) {
+                            unsigned q_off = off + 1u + (unsigned)__builtin_ctzll(~(lower_m >> (off + 1u)));
+                            if (q_off < safe_end) {
+                                q = blk + (size_t)q_off;
+                                if (s[q] == '\'') q += match_contraction(s, q, end);
+                            } else {
+                                break;
+                            }
+                        } else if (off + 2u < safe_end && ((upper_m >> (off + 1u)) & 1ULL) &&
+                                   !((upper_m >> (off + 2u)) & 1ULL)) {
+                            unsigned q_off = off + 2u + (unsigned)__builtin_ctzll(~(lower_m >> (off + 2u)));
+                            if (q_off < safe_end) {
+                                q = blk + (size_t)q_off;
+                                if (s[q] == '\'') q += match_contraction(s, q, end);
+                            } else {
+                                break;
+                            }
+                        } else {
+                            q = next_pretoken_o200k(s, p, end, has_nfc);
+                        }
+                    } else if ((lower_m >> off) & 1ULL) {
+                        uint64_t shifted = lower_m >> off;
+                        if (shifted != ~0ULL) {
+                            unsigned q_off = off + (unsigned)__builtin_ctzll(~shifted);
+                            if (q_off < safe_end) {
+                                q = blk + (size_t)q_off;
+                                if (s[q] == '\'') q += match_contraction(s, q, end);
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    } else if ((upper_m >> off) & 1ULL) {
+                        if (off + 1u < safe_end && !((upper_m >> (off + 1u)) & 1ULL)) {
+                            unsigned q_off = off + 1u + (unsigned)__builtin_ctzll(~(lower_m >> (off + 1u)));
+                            if (q_off < safe_end) {
+                                q = blk + (size_t)q_off;
+                                if (s[q] == '\'') q += match_contraction(s, q, end);
+                            } else {
+                                break;
+                            }
+                        } else {
+                            q = next_pretoken_o200k(s, p, end, has_nfc);
+                        }
+                    } else {
+                        q = next_pretoken_o200k(s, p, end, has_nfc);
+                    }
+                    if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
+                    p = q;
+                }
+                if (p < end) {
+                    size_t q = next_pretoken_o200k(s, p, end, has_nfc);
+                    if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
+                    p = q;
+                }
+            }
+#endif
             while (p < end) {
                 size_t q = next_pretoken_o200k(s, p, end, has_nfc);
                 if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;

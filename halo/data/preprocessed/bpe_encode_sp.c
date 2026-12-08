@@ -46,6 +46,70 @@ int bpe_encode_segment_sp(
             /* SentencePiece-BPE with byte fallback emits at most 1 token per input byte. */
             if (idvec_reserve(out, (int64_t)(end - start)) != 0) return -1;
             int32_t *wp = out->data + out->len;
+#ifdef HALO_BPE_BLOCK64
+            while (p + 64u <= end) {
+                size_t blk = p;
+                uint64_t alpha_m, space_m, non_ascii_m;
+                bpe_block64_alpha_space_masks(s + blk, &alpha_m, &space_m, &non_ascii_m);
+                unsigned safe_end = (non_ascii_m == 0ULL) ? 64u : (unsigned)__builtin_ctzll(non_ascii_m);
+                size_t blk_safe = blk + (size_t)safe_end;
+                while (p < blk_safe) {
+                    unsigned off = (unsigned)(p - blk);
+                    size_t q;
+                    if ((space_m >> off) & 1ULL) {
+                        if (off + 1u < safe_end && ((alpha_m >> (off + 1u)) & 1ULL) &&
+                            (m->sp_cross[' '][s[p + 1u] >> 6] & (1ULL << (s[p + 1u] & 63u)))) {
+                            unsigned q_off = off + 1u + (unsigned)__builtin_ctzll(~(alpha_m >> (off + 1u)));
+                            if (q_off - off > 16u) q_off = off + 16u;
+                            if (q_off < safe_end) {
+                                if (((space_m >> q_off) & 1ULL) && !m->sp_u_left_ok[s[blk + q_off - 1u]]) {
+                                    q = blk + (size_t)q_off;
+                                } else {
+                                    q = next_pretoken_sp(m, s, p, end);
+                                }
+                            } else {
+                                break;
+                            }
+                        } else {
+                            q = next_pretoken_sp(m, s, p, end);
+                        }
+                    } else if ((alpha_m >> off) & 1ULL) {
+                        uint64_t shifted = alpha_m >> off;
+                        unsigned run = (shifted == ~0ULL) ? 16u : (unsigned)__builtin_ctzll(~shifted);
+                        if (run > 16u) run = 16u;
+                        unsigned q_off = off + run;
+                        if (q_off < safe_end) {
+                            if (((space_m >> q_off) & 1ULL) && !m->sp_u_left_ok[s[blk + q_off - 1u]]) {
+                                q = blk + (size_t)q_off;
+                            } else {
+                                q = next_pretoken_sp(m, s, p, end);
+                            }
+                        } else {
+                            break;
+                        }
+                    } else {
+                        q = next_pretoken_sp(m, s, p, end);
+                    }
+                    if (q - p == 1u) {
+                        uint8_t c = s[p];
+                        *wp++ = (c < 0x80u) ? m->sp_ascii_to_id[c] : m->sp_byte_to_id[c];
+                    } else if (emit_pretoken_fast_cached(m, cache, s, p, q, end, out, &wp) != 0) {
+                        return -1;
+                    }
+                    p = q;
+                }
+                if (p < end) {
+                    size_t q = next_pretoken_sp(m, s, p, end);
+                    if (q - p == 1u) {
+                        uint8_t c = s[p];
+                        *wp++ = (c < 0x80u) ? m->sp_ascii_to_id[c] : m->sp_byte_to_id[c];
+                    } else if (emit_pretoken_fast_cached(m, cache, s, p, q, end, out, &wp) != 0) {
+                        return -1;
+                    }
+                    p = q;
+                }
+            }
+#endif
             while (p < end) {
                 size_t q = next_pretoken_sp(m, s, p, end);
                 if (q - p == 1u) {

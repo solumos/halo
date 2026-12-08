@@ -1662,6 +1662,214 @@ def mla_qkv_rope_scale_expand(
     )
 
 
+def _mla_kv_proj_bwd_core(
+    kv_normed: torch.Tensor,
+    w_kv_b: torch.Tensor,
+    cos_t: torch.Tensor,
+    sin_t: torch.Tensor,
+    pos_t: torch.Tensor,
+    strides: tuple[int, ...],
+    dims: tuple[int, int, int, float, float, bool],
+    k_rot_shape: tuple[int, ...],
+    grad_q: torch.Tensor | None,
+    grad_k: torch.Tensor | None,
+    grad_v: torch.Tensor | None,
+    *,
+    need_q: bool,
+    need_kv_in: bool,
+    need_w_kv: bool,
+    need_k_rot: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Shared backward for ``_MlaKvProjQkvRopeScaleExpand`` and ``_ReplayMlaPreAttn``."""
+    d_nope, d_rope, d_v, beta, orig_max_pe, interleave = dims
+    need_kv = (grad_k is not None or grad_v is not None) and (need_kv_in or need_w_kv or need_k_rot)
+    work_dtype = w_kv_b.dtype
+    if grad_q is not None and grad_q.dtype != work_dtype:
+        grad_q = grad_q.to(work_dtype)
+    if grad_k is not None and grad_k.dtype != work_dtype:
+        grad_k = grad_k.to(work_dtype)
+    if grad_v is not None and grad_v.dtype != work_dtype:
+        grad_v = grad_v.to(work_dtype)
+
+    if need_q and need_kv:
+        d_q = d_nope + d_rope
+        dy_c = grad_q if grad_q.is_contiguous() else grad_q.contiguous()
+        if dy_c.ndim == 3:
+            batch_size, seq_len, flat_q = dy_c.shape
+            num_heads = flat_q // d_q
+            dy = dy_c.view(batch_size, seq_len, num_heads, d_q)
+        else:
+            batch_size, seq_len, num_heads, _ = dy_c.shape
+            dy = dy_c
+        n_tokens = batch_size * seq_len
+        kv_rank = kv_normed.shape[-1]
+        dk = (
+            (grad_k if grad_k.is_contiguous() else grad_k.contiguous())
+            if grad_k is not None
+            else dy.new_zeros(batch_size, seq_len, num_heads, d_q)
+        )
+        dq, dk_nope, dk_rot = _launch_mla_qkv_bwd_fused(
+            dy,
+            dk,
+            dy,
+            cos_t,
+            sin_t,
+            pos_t,
+            strides,
+            d_nope,
+            d_rope,
+            d_v,
+            beta,
+            orig_max_pe,
+            interleave,
+            k_rot_shape,
+            skip_dv_copy=True,
+        )
+        d_kv_normed = None
+        d_w_kv_b = None
+        if need_kv_in or need_w_kv:
+            dk_nope_2d = dk_nope.view(n_tokens, num_heads * d_nope)
+            dv_2d = (
+                (grad_v if grad_v.is_contiguous() else grad_v.contiguous()).view(n_tokens, num_heads * d_v)
+                if grad_v is not None
+                else None
+            )
+            # Consume freshly written dk_nope first while hot in L2, then pair both dv GEMMs together.
+            w_3d = w_kv_b.view(num_heads, d_nope + d_v, kv_rank) if need_kv_in else None
+            kv_2d = kv_normed.reshape(n_tokens, kv_rank) if need_w_kv else None
+            d_kv_2d = (
+                torch.mm(dk_nope_2d, w_3d[:, :d_nope, :].reshape(num_heads * d_nope, kv_rank))
+                if need_kv_in
+                else None
+            )
+            dw_k = torch.mm(dk_nope_2d.t(), kv_2d).view(num_heads, d_nope, kv_rank) if need_w_kv else None
+            if dv_2d is not None:
+                if need_kv_in:
+                    torch.addmm(d_kv_2d, dv_2d, w_3d[:, d_nope:, :].reshape(num_heads * d_v, kv_rank), out=d_kv_2d)
+                if need_w_kv:
+                    dw_v = torch.mm(dv_2d.t(), kv_2d).view(num_heads, d_v, kv_rank)
+            elif need_w_kv:
+                dw_v = w_kv_b.new_zeros(num_heads, d_v, kv_rank)
+            if need_kv_in:
+                d_kv_normed = d_kv_2d.view(batch_size, seq_len, kv_rank)
+            if need_w_kv:
+                d_w_kv_b = torch.cat((dw_k, dw_v), dim=1).view_as(w_kv_b)
+        return dq, d_kv_normed, d_w_kv_b, (dk_rot if need_k_rot else None)
+
+    batch_size, seq_len, kv_rank = kv_normed.shape
+    num_heads = w_kv_b.shape[0] // (d_nope + d_v)
+    n_tokens = batch_size * seq_len
+    dq = None
+    if need_q:
+        cos_b_s, cos_s_s, sin_b_s, sin_s_s, pos_b_s, pos_s_s = strides
+        block_nope = max(16, triton.next_power_of_2(d_nope))
+        block_rope_half = max(16, triton.next_power_of_2(d_rope // 2))
+        dy_c = grad_q.contiguous()
+        dy = dy_c.view(batch_size, seq_len, num_heads, d_nope + d_rope) if dy_c.ndim == 3 else dy_c
+        dq = torch.empty_like(dy)
+        _mla_q_rope_scale_bwd_kernel[(n_tokens, triton.cdiv(num_heads, _Q_HEAD_TILE))](
+            dy,
+            cos_t,
+            sin_t,
+            pos_t,
+            dq,
+            n_tokens,
+            seq_len,
+            num_heads,
+            cos_b_s,
+            cos_s_s,
+            sin_b_s,
+            sin_s_s,
+            pos_b_s,
+            pos_s_s,
+            d_nope,
+            d_rope,
+            beta,
+            orig_max_pe,
+            INTERLEAVE=interleave,
+            HEAD_TILE=_Q_HEAD_TILE,
+            BLOCK_NOPE=block_nope,
+            BLOCK_ROPE_HALF=block_rope_half,
+            num_warps=4,
+        )
+    d_kv_normed = None
+    d_w_kv_b = None
+    dk_rot = None
+    if need_kv:
+        cos_b_s, cos_s_s, sin_b_s, sin_s_s, _, _ = strides
+        ref_t = grad_k if grad_k is not None else grad_v
+        dk_nope_2d = (
+            grad_k[..., :d_nope].contiguous().view(n_tokens, num_heads * d_nope) if grad_k is not None else None
+        )
+        dv_2d = (
+            (grad_v if grad_v.is_contiguous() else grad_v.contiguous()).view(n_tokens, num_heads * d_v)
+            if grad_v is not None
+            else None
+        )
+        if need_kv_in:
+            w_3d = w_kv_b.view(num_heads, d_nope + d_v, kv_rank)
+            d_kv_2d = None
+            if dv_2d is not None:
+                d_kv_2d = torch.mm(dv_2d, w_3d[:, d_nope:, :].reshape(num_heads * d_v, kv_rank))
+            if dk_nope_2d is not None:
+                w_k = w_3d[:, :d_nope, :].reshape(num_heads * d_nope, kv_rank)
+                if d_kv_2d is None:
+                    d_kv_2d = torch.mm(dk_nope_2d, w_k)
+                else:
+                    torch.addmm(d_kv_2d, dk_nope_2d, w_k, out=d_kv_2d)
+            d_kv_normed = (
+                d_kv_2d.view(batch_size, seq_len, kv_rank) if d_kv_2d is not None else torch.zeros_like(kv_normed)
+            )
+        if need_w_kv:
+            kv_2d = kv_normed.reshape(n_tokens, kv_rank)
+            dw_k = (
+                torch.mm(dk_nope_2d.t(), kv_2d).view(num_heads, d_nope, kv_rank)
+                if dk_nope_2d is not None
+                else w_kv_b.new_zeros(num_heads, d_nope, kv_rank)
+            )
+            dw_v = (
+                torch.mm(dv_2d.t(), kv_2d).view(num_heads, d_v, kv_rank)
+                if dv_2d is not None
+                else w_kv_b.new_zeros(num_heads, d_v, kv_rank)
+            )
+            d_w_kv_b = torch.cat((dw_k, dw_v), dim=1).view_as(w_kv_b)
+        if need_k_rot:
+            if grad_k is not None:
+                dk_c = grad_k if grad_k.is_contiguous() else grad_k.contiguous()
+                dv_tmp = dk_c.new_zeros(batch_size, seq_len, num_heads, d_v)
+                dkv_b_tmp = dk_c.new_empty(batch_size, seq_len, num_heads, d_nope + d_v)
+                dk_rot_flat = dk_c.new_empty(n_tokens, d_rope)
+                block_rope_half = max(16, triton.next_power_of_2(d_rope // 2))
+                _mla_kv_rope_expand_bwd_kernel[(n_tokens,)](
+                    dk_c,
+                    dv_tmp,
+                    cos_t,
+                    sin_t,
+                    dkv_b_tmp,
+                    dk_rot_flat,
+                    n_tokens,
+                    seq_len,
+                    num_heads,
+                    cos_b_s,
+                    cos_s_s,
+                    sin_b_s,
+                    sin_s_s,
+                    d_nope,
+                    d_rope,
+                    d_v,
+                    INTERLEAVE=interleave,
+                    HEAD_TILE=_KV_HEAD_TILE,
+                    BLOCK_NOPE=max(16, triton.next_power_of_2(d_nope)),
+                    BLOCK_ROPE_HALF=block_rope_half,
+                    BLOCK_V=max(16, triton.next_power_of_2(d_v)),
+                    num_warps=4,
+                )
+                dk_rot = dk_rot_flat.view(k_rot_shape)
+            else:
+                dk_rot = ref_t.new_zeros(k_rot_shape)
+    return dq, d_kv_normed, d_w_kv_b, dk_rot
+
+
 class _MlaKvProjQkvRopeScaleExpand(torch.autograd.Function):
     """Fuses bias-free ``kv_b_proj`` with ``mla_qkv_rope_scale_expand`` so backward computes ``d_kv_normed`` and
     ``d_w_kv_b`` directly from contiguous ``dv`` and ``dk_nope`` without allocating or copying ``dkv_b``."""
@@ -1721,206 +1929,23 @@ class _MlaKvProjQkvRopeScaleExpand(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
         kv_normed, w_kv_b, cos_t, sin_t, pos_t = ctx.saved_tensors
-        d_nope, d_rope, d_v, beta, orig_max_pe, interleave = ctx.dims
-        need_q = grad_q is not None and ctx.needs_input_grad[0]
-        need_kv_in = ctx.needs_input_grad[1]
-        need_w = ctx.needs_input_grad[2]
-        need_k_rot = ctx.needs_input_grad[3]
-        need_kv = (grad_k is not None or grad_v is not None) and (need_kv_in or need_w or need_k_rot)
-
-        if need_q and need_kv:
-            d_q = d_nope + d_rope
-            dy_c = grad_q if grad_q.is_contiguous() else grad_q.contiguous()
-            if dy_c.ndim == 3:
-                batch_size, seq_len, flat_q = dy_c.shape
-                num_heads = flat_q // d_q
-                dy = dy_c.view(batch_size, seq_len, num_heads, d_q)
-            else:
-                batch_size, seq_len, num_heads, _ = dy_c.shape
-                dy = dy_c
-            n_tokens = batch_size * seq_len
-            kv_rank = kv_normed.shape[-1]
-            dk = (
-                (grad_k if grad_k.is_contiguous() else grad_k.contiguous())
-                if grad_k is not None
-                else dy.new_zeros(batch_size, seq_len, num_heads, d_q)
-            )
-            dq, dk_nope, dk_rot = _launch_mla_qkv_bwd_fused(
-                dy,
-                dk,
-                dy,
-                cos_t,
-                sin_t,
-                pos_t,
-                ctx.strides,
-                d_nope,
-                d_rope,
-                d_v,
-                beta,
-                orig_max_pe,
-                interleave,
-                ctx.k_rot_shape,
-                skip_dv_copy=True,
-            )
-            d_kv_normed = None
-            d_w_kv_b = None
-            if need_kv_in or need_w:
-                dk_nope_2d = dk_nope.view(n_tokens, num_heads * d_nope)
-                dv_2d = (
-                    (grad_v if grad_v.is_contiguous() else grad_v.contiguous()).view(n_tokens, num_heads * d_v)
-                    if grad_v is not None
-                    else None
-                )
-                # Consume freshly written dk_nope first while hot in L2, then pair both dv GEMMs together.
-                w_3d = w_kv_b.view(num_heads, d_nope + d_v, kv_rank) if need_kv_in else None
-                kv_2d = kv_normed.view(n_tokens, kv_rank) if need_w else None
-                d_kv_2d = (
-                    torch.mm(dk_nope_2d, w_3d[:, :d_nope, :].reshape(num_heads * d_nope, kv_rank))
-                    if need_kv_in
-                    else None
-                )
-                dw_k = torch.mm(dk_nope_2d.t(), kv_2d).view(num_heads, d_nope, kv_rank) if need_w else None
-                if dv_2d is not None:
-                    if need_kv_in:
-                        torch.addmm(d_kv_2d, dv_2d, w_3d[:, d_nope:, :].reshape(num_heads * d_v, kv_rank), out=d_kv_2d)
-                    if need_w:
-                        dw_v = torch.mm(dv_2d.t(), kv_2d).view(num_heads, d_v, kv_rank)
-                elif need_w:
-                    dw_v = w_kv_b.new_zeros(num_heads, d_v, kv_rank)
-                if need_kv_in:
-                    d_kv_normed = d_kv_2d.view(batch_size, seq_len, kv_rank)
-                if need_w:
-                    d_w_kv_b = torch.cat((dw_k, dw_v), dim=1).view_as(w_kv_b)
-            return (
-                dq.view(ctx.q_shape),
-                d_kv_normed,
-                d_w_kv_b,
-                dk_rot if need_k_rot else None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-
-        # Fallback for partial-output gradchecks (e.g. only grad_q or only grad_k/grad_v).
-        batch_size, seq_len, kv_rank = kv_normed.shape
-        num_heads = w_kv_b.shape[0] // (d_nope + d_v)
-        n_tokens = batch_size * seq_len
-        dq = None
-        if need_q:
-            cos_b_s, cos_s_s, sin_b_s, sin_s_s, pos_b_s, pos_s_s = ctx.strides
-            block_nope = max(16, triton.next_power_of_2(d_nope))
-            block_rope_half = max(16, triton.next_power_of_2(d_rope // 2))
-            dy_c = grad_q.contiguous()
-            dy = dy_c.view(batch_size, seq_len, num_heads, d_nope + d_rope) if dy_c.ndim == 3 else dy_c
-            dq = torch.empty_like(dy)
-            _mla_q_rope_scale_bwd_kernel[(n_tokens, triton.cdiv(num_heads, _Q_HEAD_TILE))](
-                dy,
-                cos_t,
-                sin_t,
-                pos_t,
-                dq,
-                n_tokens,
-                seq_len,
-                num_heads,
-                cos_b_s,
-                cos_s_s,
-                sin_b_s,
-                sin_s_s,
-                pos_b_s,
-                pos_s_s,
-                d_nope,
-                d_rope,
-                beta,
-                orig_max_pe,
-                INTERLEAVE=interleave,
-                HEAD_TILE=_Q_HEAD_TILE,
-                BLOCK_NOPE=block_nope,
-                BLOCK_ROPE_HALF=block_rope_half,
-                num_warps=4,
-            )
-        d_kv_normed = None
-        d_w_kv_b = None
-        dk_rot = None
-        if need_kv:
-            cos_b_s, cos_s_s, sin_b_s, sin_s_s, _, _ = ctx.strides
-            ref_t = grad_k if grad_k is not None else grad_v
-            dk_nope_2d = (
-                grad_k[..., :d_nope].contiguous().view(n_tokens, num_heads * d_nope) if grad_k is not None else None
-            )
-            dv_2d = (
-                (grad_v if grad_v.is_contiguous() else grad_v.contiguous()).view(n_tokens, num_heads * d_v)
-                if grad_v is not None
-                else None
-            )
-            if need_kv_in:
-                w_3d = w_kv_b.view(num_heads, d_nope + d_v, kv_rank)
-                d_kv_2d = None
-                if dv_2d is not None:
-                    d_kv_2d = torch.mm(dv_2d, w_3d[:, d_nope:, :].reshape(num_heads * d_v, kv_rank))
-                if dk_nope_2d is not None:
-                    w_k = w_3d[:, :d_nope, :].reshape(num_heads * d_nope, kv_rank)
-                    if d_kv_2d is None:
-                        d_kv_2d = torch.mm(dk_nope_2d, w_k)
-                    else:
-                        torch.addmm(d_kv_2d, dk_nope_2d, w_k, out=d_kv_2d)
-                d_kv_normed = (
-                    d_kv_2d.view(batch_size, seq_len, kv_rank) if d_kv_2d is not None else torch.zeros_like(kv_normed)
-                )
-            if need_w:
-                kv_2d = kv_normed.view(n_tokens, kv_rank)
-                dw_k = (
-                    torch.mm(dk_nope_2d.t(), kv_2d).view(num_heads, d_nope, kv_rank)
-                    if dk_nope_2d is not None
-                    else w_kv_b.new_zeros(num_heads, d_nope, kv_rank)
-                )
-                dw_v = (
-                    torch.mm(dv_2d.t(), kv_2d).view(num_heads, d_v, kv_rank)
-                    if dv_2d is not None
-                    else w_kv_b.new_zeros(num_heads, d_v, kv_rank)
-                )
-                d_w_kv_b = torch.cat((dw_k, dw_v), dim=1).view_as(w_kv_b)
-            if need_k_rot:
-                if grad_k is not None:
-                    dk_c = grad_k if grad_k.is_contiguous() else grad_k.contiguous()
-                    dv_tmp = dk_c.new_zeros(batch_size, seq_len, num_heads, d_v)
-                    dkv_b_tmp = dk_c.new_empty(batch_size, seq_len, num_heads, d_nope + d_v)
-                    dk_rot_flat = dk_c.new_empty(n_tokens, d_rope)
-                    block_rope_half = max(16, triton.next_power_of_2(d_rope // 2))
-                    _mla_kv_rope_expand_bwd_kernel[(n_tokens,)](
-                        dk_c,
-                        dv_tmp,
-                        cos_t,
-                        sin_t,
-                        dkv_b_tmp,
-                        dk_rot_flat,
-                        n_tokens,
-                        seq_len,
-                        num_heads,
-                        cos_b_s,
-                        cos_s_s,
-                        sin_b_s,
-                        sin_s_s,
-                        d_nope,
-                        d_rope,
-                        d_v,
-                        INTERLEAVE=interleave,
-                        HEAD_TILE=_KV_HEAD_TILE,
-                        BLOCK_NOPE=max(16, triton.next_power_of_2(d_nope)),
-                        BLOCK_ROPE_HALF=block_rope_half,
-                        BLOCK_V=max(16, triton.next_power_of_2(d_v)),
-                        num_warps=4,
-                    )
-                    dk_rot = dk_rot_flat.view(ctx.k_rot_shape)
-                else:
-                    dk_rot = ref_t.new_zeros(ctx.k_rot_shape)
+        dq, d_kv_normed, d_w_kv_b, dk_rot = _mla_kv_proj_bwd_core(
+            kv_normed,
+            w_kv_b,
+            cos_t,
+            sin_t,
+            pos_t,
+            ctx.strides,
+            ctx.dims,
+            ctx.k_rot_shape,
+            grad_q,
+            grad_k,
+            grad_v,
+            need_q=grad_q is not None and ctx.needs_input_grad[0],
+            need_kv_in=ctx.needs_input_grad[1],
+            need_w_kv=ctx.needs_input_grad[2],
+            need_k_rot=ctx.needs_input_grad[3],
+        )
         return (
             dq.view(ctx.q_shape) if dq is not None else None,
             d_kv_normed,
@@ -1938,6 +1963,142 @@ class _MlaKvProjQkvRopeScaleExpand(torch.autograd.Function):
             None,
             None,
         )
+
+
+class _ReplayMlaPreAttn(torch.autograd.Function):
+    """Replay Pass-1 MLA ``(Q, K, V)`` during Pass-2 recompute, skipping ``q_b_proj`` + ``kv_b_proj`` + MLA RoPE
+    forward while running the exact fused backward against Pass-2's live unsharded FSDP2 weights."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        q_in: torch.Tensor,
+        w_q: torch.Tensor,
+        kv_normed: torch.Tensor,
+        w_kv_b: torch.Tensor,
+        k_rot: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        position_ids: torch.Tensor,
+        saved_q: torch.Tensor,
+        saved_k: torch.Tensor,
+        saved_v: torch.Tensor,
+        d_nope: int,
+        d_rope: int,
+        d_v: int,
+        beta: float,
+        orig_max_pe: int,
+        interleave: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        cos_t, cos_b_s, cos_s_s = _prepare_bs_strides(cos, has_feature_dim=True)
+        sin_t, sin_b_s, sin_s_s = _prepare_bs_strides(sin, has_feature_dim=True)
+        pos_t, pos_b_s, pos_s_s = _prepare_bs_strides(position_ids)
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(q_in, w_q, kv_normed, w_kv_b, cos_t, sin_t, pos_t)
+        ctx.strides = (cos_b_s, cos_s_s, sin_b_s, sin_s_s, pos_b_s, pos_s_s)
+        ctx.dims = (d_nope, d_rope, d_v, float(beta), float(orig_max_pe), interleave)
+        ctx.k_rot_shape = k_rot.shape
+        q_out = saved_q.detach()
+        k_out = saved_k.detach()
+        v_out = saved_v.detach()
+        return q_out.view_as(q_out), k_out.view_as(k_out), v_out.view_as(v_out)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
+        q_in, w_q, kv_normed, w_kv_b, cos_t, sin_t, pos_t = ctx.saved_tensors
+        need_q_in = ctx.needs_input_grad[0]
+        need_w_q = ctx.needs_input_grad[1]
+        need_q_proj = grad_q is not None and (need_q_in or need_w_q)
+        dq_raw, d_kv_normed, d_w_kv_b, dk_rot = _mla_kv_proj_bwd_core(
+            kv_normed,
+            w_kv_b,
+            cos_t,
+            sin_t,
+            pos_t,
+            ctx.strides,
+            ctx.dims,
+            ctx.k_rot_shape,
+            grad_q,
+            grad_k,
+            grad_v,
+            need_q=need_q_proj,
+            need_kv_in=ctx.needs_input_grad[2],
+            need_w_kv=ctx.needs_input_grad[3],
+            need_k_rot=ctx.needs_input_grad[4],
+        )
+        d_q_in = None
+        d_w_q = None
+        if dq_raw is not None:
+            n_tokens = q_in.shape[0] * q_in.shape[1]
+            dq_2d = dq_raw.reshape(n_tokens, -1)
+            if dq_2d.dtype != q_in.dtype:
+                dq_2d = dq_2d.to(q_in.dtype)
+            if need_q_in:
+                d_q_in = torch.mm(dq_2d, w_q).view_as(q_in)
+            if need_w_q:
+                d_w_q = torch.mm(dq_2d.t(), q_in.reshape(n_tokens, -1))
+        return (
+            d_q_in,
+            d_w_q,
+            d_kv_normed,
+            d_w_kv_b,
+            dk_rot,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def mla_pre_attn_replay(
+    q_in: torch.Tensor,
+    w_q: torch.Tensor,
+    kv_normed: torch.Tensor,
+    w_kv_b: torch.Tensor,
+    k_rot: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    position_ids: torch.Tensor,
+    saved_q: torch.Tensor,
+    saved_k: torch.Tensor,
+    saved_v: torch.Tensor,
+    *,
+    d_nope: int,
+    d_rope: int,
+    d_v: int,
+    beta: float,
+    orig_max_pe: int,
+    interleave: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pass-2 recompute replay for ``q_proj/q_b_proj`` + ``kv_b_proj`` + MLA RoPE+scale+expand."""
+    return _ReplayMlaPreAttn.apply(
+        q_in,
+        w_q,
+        kv_normed,
+        w_kv_b,
+        k_rot,
+        cos,
+        sin,
+        position_ids,
+        saved_q,
+        saved_k,
+        saved_v,
+        d_nope,
+        d_rope,
+        d_v,
+        beta,
+        orig_max_pe,
+        interleave,
+    )
 
 
 def mla_kv_proj_qkv_rope_scale_expand(

@@ -599,5 +599,102 @@ def test_mistral4_recompute_terminal_skips_shared_down_proj_and_matches_grads(mo
     assert _SubclassMLP.forward is orig_subclass_fwd
 
 
+def test_reserve_recompute_replay_bytes_caps_step1_and_step2_and_releases(monkeypatch):
+    """Step-1 stays capped at 1/10 VRAM even if ``reserved`` crosses 60% mid-Step-1, Step-2+ uses frozen completed
+    step peak (never ratchets live), ``reserve_margin_bytes`` preserves priority slots, and leases auto-release."""
+    gib = 1024**3
+    total = 140 * gib
+    state = {"alloc": 50 * gib, "resv": 95 * gib}
+    fake_dev = SimpleNamespace(type="cuda", index=7)
+    monkeypatch.setattr(backend_setup, "_device_total_memory", lambda _idx: total)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _idx: state["alloc"])
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _idx: state["resv"])
+    backend_setup._replay_live_bytes.pop(7, None)
+    backend_setup._replay_current_peak_bytes.pop(7, None)
+    backend_setup._replay_completed_peak_bytes.pop(7, None)
+
+    try:
+        # Step 1 (no completed peak yet): even with reserved > 60%, cap stays 14 GiB (140 // 10).
+        leases = [backend_setup.reserve_recompute_replay_bytes(fake_dev, 3 * gib) for _ in range(4)]
+        assert all(lease is not None for lease in leases)
+        assert backend_setup.reserve_recompute_replay_bytes(fake_dev, 3 * gib) is None
+        # Priority reserve_margin_bytes=4 GiB refuses a 1 GiB low-priority request when only 2 GiB remain.
+        assert backend_setup.reserve_recompute_replay_bytes(fake_dev, 1 * gib, reserve_margin_bytes=4 * gib) is None
+        # High-priority (margin=0) 2 GiB request fits cleanly.
+        hi = backend_setup.reserve_recompute_replay_bytes(fake_dev, 2 * gib)
+        assert hi is not None
+        assert backend_setup._replay_live_bytes[7] == 14 * gib
+        hi.release()
+        for lease in leases:
+            lease.release()
+        assert backend_setup._replay_live_bytes[7] == 0
+        assert backend_setup._replay_completed_peak_bytes[7] == 14 * gib
+
+        # Step 2+ anti-ratchet check: reserved=122 GiB (18 GiB unreserved), completed_peak=14 GiB -> cap pinned at
+        # 14 + 18 - 16 = 16 GiB. Crossing 14 GiB live must NOT ratchet cap upward.
+        state["resv"] = 122 * gib
+        s2_leases = [backend_setup.reserve_recompute_replay_bytes(fake_dev, 2 * gib) for _ in range(8)]
+        assert all(lease is not None for lease in s2_leases)
+        assert backend_setup._replay_live_bytes[7] == 16 * gib
+        assert backend_setup.reserve_recompute_replay_bytes(fake_dev, 2 * gib) is None
+        del s2_leases
+        assert backend_setup._replay_live_bytes[7] == 0
+        assert backend_setup._replay_completed_peak_bytes[7] == 16 * gib
+    finally:
+        backend_setup._replay_live_bytes.pop(7, None)
+        backend_setup._replay_current_peak_bytes.pop(7, None)
+        backend_setup._replay_completed_peak_bytes.pop(7, None)
+
+
+def test_mistral4_fused_and_replay_linear_grad_parity():
+    """Verify ``_FusedStackedLinear``, ``_ReplayStackedLinear``, and ``_ReplayLinear`` match ``F.linear`` forward
+    and backward exactly (including zero-copy alias under ``no_grad``)."""
+    torch.manual_seed(0)
+    x_ref = torch.randn(2, 5, 16, requires_grad=True)
+    w_buf = torch.randn(14, 16)
+    w1_ref = w_buf[:6].clone().detach().requires_grad_(True)
+    w2_ref = w_buf[6:].clone().detach().requires_grad_(True)
+    wo_ref = torch.randn(16, 14, requires_grad=True)
+
+    qkv_ref = torch.nn.functional.linear(x_ref, torch.cat((w1_ref, w2_ref), dim=0))
+    out_ref = torch.nn.functional.linear(qkv_ref, wo_ref)
+    g_out = torch.randn_like(out_ref)
+    out_ref.backward(g_out)
+
+    # Zero-copy alias under no_grad on adjacent storage slices.
+    with torch.no_grad():
+        alias = mistral4_family._try_alias_cat2_dim0_no_grad(w_buf[:6], w_buf[6:])
+        assert alias is not None and alias.data_ptr() == w_buf.data_ptr()
+
+    # _FusedStackedLinear parity.
+    x_f = x_ref.detach().clone().requires_grad_(True)
+    w1_f = w1_ref.detach().clone().requires_grad_(True)
+    w2_f = w2_ref.detach().clone().requires_grad_(True)
+    wo_f = wo_ref.detach().clone().requires_grad_(True)
+    qkv_f = mistral4_family._FusedStackedLinear.apply(x_f, w1_f, w2_f)
+    out_f = torch.nn.functional.linear(qkv_f, wo_f)
+    out_f.backward(g_out)
+    assert torch.allclose(out_f, out_ref, atol=1e-6)
+    for got, exp in ((x_f.grad, x_ref.grad), (w1_f.grad, w1_ref.grad), (w2_f.grad, w2_ref.grad)):
+        assert torch.allclose(got, exp, atol=1e-5, rtol=1e-5)
+
+    # _ReplayStackedLinear + _ReplayLinear parity (replaying Pass-1 detached outputs).
+    x_r = x_ref.detach().clone().requires_grad_(True)
+    w1_r = w1_ref.detach().clone().requires_grad_(True)
+    w2_r = w2_ref.detach().clone().requires_grad_(True)
+    wo_r = wo_ref.detach().clone().requires_grad_(True)
+    qkv_r = mistral4_family._ReplayStackedLinear.apply(x_r, qkv_ref.detach(), w1_r, w2_r)
+    out_r = mistral4_family._ReplayLinear.apply(qkv_r, wo_r, out_ref.detach())
+    out_r.backward(g_out)
+    assert torch.equal(out_r, out_ref)
+    for got, exp in (
+        (x_r.grad, x_ref.grad),
+        (w1_r.grad, w1_ref.grad),
+        (w2_r.grad, w2_ref.grad),
+        (wo_r.grad, wo_ref.grad),
+    ):
+        assert torch.allclose(got, exp, atol=1e-5, rtol=1e-5)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
