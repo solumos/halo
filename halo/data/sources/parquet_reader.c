@@ -397,7 +397,7 @@ ParquetReadResult *pq_read_string_columns(
     if (fd < 0) { res->error_code = PQ_ERR_IO; return res; }
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size <= 0) {
-        munmap(mapped, file_size);
+        close(fd);
         res->error_code = PQ_ERR_IO;
         return res;
     }
