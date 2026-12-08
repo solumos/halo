@@ -95,6 +95,7 @@ UPSTREAM_MODEL_FORWARD = modeling_muse_spark.MuseSparkTextModel.forward
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_QK_HALF_DIM = 1024
+_MIN_PLAIN_ATTN_REPLAY_TOKENS = 2048
 _FLASH_EXPLICIT_KEYS = frozenset(("is_causal", "sliding_window", "dropout", "softmax_scale", "layer_idx", "head_mask"))
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _PATCHED_ATTR = "_halo_muse_spark_patched"
@@ -1085,6 +1086,7 @@ def _project_o_norm_gate_lora(
         return _FusedSingleProjLoRA.apply(gated, base_w, base_b, a_w, b_w, scale)
     if (
         replay_slot is not None
+        and attn_output.shape[0] * attn_output.shape[1] >= _MIN_PLAIN_ATTN_REPLAY_TOKENS
         and not torch.compiler.is_compiling()
         and not (attn_output.is_cuda and torch.cuda.is_current_stream_capturing())
         and is_plain_replay_linear(o_proj, attn_output)
@@ -1593,7 +1595,7 @@ def _attention_forward(
                         )
                         value_states = v_raw.view(hidden_shape)
                         qkv_replayed = True
-        else:
+        elif hidden_states.shape[0] * hidden_states.shape[1] >= _MIN_PLAIN_ATTN_REPLAY_TOKENS:
             plain_ws = _extract_attn_qkv_gate_plain_weights(self, hidden_states)
             if plain_ws is not None:
                 if not scope.is_recompute and not torch.is_grad_enabled():
