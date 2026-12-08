@@ -59,7 +59,13 @@ from halo.models.attention.sdpa_flex_sliding import (
 )
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
-from halo.models.recompute_terminal import has_only_chaining_safe_hooks, install_rng_free_ckpt
+from halo.models.recompute_terminal import (
+    ReplayDualLinear,
+    ReplayLinear,
+    has_only_chaining_safe_hooks,
+    install_rng_free_ckpt,
+    is_plain_replay_linear,
+)
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 UPSTREAM_ATTENTION_FORWARD = modeling_gemma4.Gemma4TextAttention.forward
@@ -70,11 +76,22 @@ UPSTREAM_MODEL_FORWARD = modeling_gemma4.Gemma4Model.forward
 # Measured faster on 4xH200 FSDP2 from N>=4,096 (below 4k, double-concatenating 23.8 MiB weights in fwd+bwd
 # exceeds the saved activation read on Gemma 4's H=2816, M=2112 dense MLP).
 _FUSED_GATE_UP_MIN_ROWS = 4096
-# Safety margin above the Step 3+ replay cap for MoE grouped_mm output replay under skewed EP routing.
-_MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES = 4 * 1024**3
-_reserve_gemma4_gmm_replay_bytes = functools.partial(
-    reserve_recompute_replay_bytes, reserve_margin_bytes=_MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES
-)
+# Strictly descending FLOPs/byte ROI margins across Gemma 4 Pass-1/Pass-2 replay tiers:
+#   Tier 1 (0 GiB):   o_proj (4096-8192 FLOP/B)
+#   Tier 2 (1.5 GiB): dense MLP gate_up (2816 FLOP/B) & MoE gate_up (call_idx==0, 2816 FLOP/B)
+#   Tier 3 (4 GiB):   qkv/qk_packed (2816 FLOP/B) & dense MLP down_proj (2112 FLOP/B)
+#   Tier 4 (8 GiB):   MoE down_proj (call_idx>=1, 704 FLOP/B — sheds first under VRAM pressure)
+_GEMMA4_TIER2_REPLAY_MARGIN_BYTES = (3 << 30) // 2
+_GEMMA4_TIER3_REPLAY_MARGIN_BYTES = 4 << 30
+_GEMMA4_MOE_DOWN_REPLAY_MARGIN_BYTES = 8 << 30
+
+
+def _reserve_gemma4_gmm_replay_call(call_idx: int, device: torch.device, nbytes: int):
+    """ROI-ordered MoE ``grouped_mm`` replay reservation keeping 4x-higher-ROI ``gate_up`` ahead of ``down_proj``."""
+    margin = _GEMMA4_TIER2_REPLAY_MARGIN_BYTES if call_idx == 0 else _GEMMA4_MOE_DOWN_REPLAY_MARGIN_BYTES
+    return reserve_recompute_replay_bytes(device, nbytes, reserve_margin_bytes=margin)
+
+
 _GLU_MUL_ATTR = "_halo_glu_mul"
 _PATCHED_ATTR = "_halo_gemma4_patched"
 _ROTARY_CACHE_ATTR = "_halo_gemma4_rotary_cache"
@@ -159,6 +176,37 @@ def _try_alias_cat_dim0_no_grad(*weights: torch.Tensor) -> torch.Tensor | None:
     return out
 
 
+def _stacked_linear_backward(ctx, grad_out: torch.Tensor, needs_w: tuple[bool, ...]):
+    saved = ctx.saved_tensors
+    x, weights = saved[0], saved[1:]
+    if grad_out.dtype != x.dtype:
+        grad_out = grad_out.to(x.dtype)
+    dx: torch.Tensor | None = None
+    go_2d = grad_out.reshape(-1, grad_out.shape[-1])
+    if ctx.needs_input_grad[0]:
+        w_cat = _try_alias_cat_dim0_no_grad(*weights)
+        if w_cat is not None:
+            dx = torch.matmul(grad_out, w_cat)
+            del w_cat
+        else:
+            go_parts = go_2d.split(ctx.out_sizes, dim=-1)
+            dx_2d = torch.mm(go_parts[0], weights[0])
+            for part, w in zip(go_parts[1:], weights[1:], strict=True):
+                torch.addmm(dx_2d, part, w, out=dx_2d)
+            dx = dx_2d.view_as(x)
+    if all(needs_w):
+        x_2d = x.reshape(-1, x.shape[-1])
+        dw_cat = torch.mm(go_2d.T, x_2d)
+        d_weights = dw_cat.split(ctx.out_sizes, dim=0)
+    elif any(needs_w):
+        x_2d = x.reshape(-1, x.shape[-1])
+        go_parts = go_2d.split(ctx.out_sizes, dim=-1)
+        d_weights = tuple(torch.mm(part.T, x_2d) if req else None for part, req in zip(go_parts, needs_w, strict=True))
+    else:
+        d_weights = (None,) * len(weights)
+    return dx, d_weights
+
+
 class _FusedStackedLinear(torch.autograd.Function):
     """Fused multi-output linear saving original weights rather than the concatenated buffer (FSDP2-reshard safe)."""
 
@@ -176,37 +224,112 @@ class _FusedStackedLinear(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        saved = ctx.saved_tensors
-        x, weights = saved[0], saved[1:]
-        if grad_out.dtype != x.dtype:
-            grad_out = grad_out.to(x.dtype)
-        dx: torch.Tensor | None = None
-        go_2d = grad_out.reshape(-1, grad_out.shape[-1])
-        if ctx.needs_input_grad[0]:
-            w_cat = _try_alias_cat_dim0_no_grad(*weights)
-            if w_cat is not None:
-                dx = torch.matmul(grad_out, w_cat)
-                del w_cat
-            else:
-                go_parts = go_2d.split(ctx.out_sizes, dim=-1)
-                dx_2d = torch.mm(go_parts[0], weights[0])
-                for part, w in zip(go_parts[1:], weights[1:], strict=True):
-                    torch.addmm(dx_2d, part, w, out=dx_2d)
-                dx = dx_2d.view_as(x)
-        needs_w = ctx.needs_input_grad[1:]
-        if all(needs_w):
-            x_2d = x.reshape(-1, x.shape[-1])
-            dw_cat = torch.mm(go_2d.T, x_2d)
-            d_weights = dw_cat.split(ctx.out_sizes, dim=0)
-        elif any(needs_w):
-            x_2d = x.reshape(-1, x.shape[-1])
-            go_parts = go_2d.split(ctx.out_sizes, dim=-1)
-            d_weights = tuple(
-                torch.mm(part.T, x_2d) if req else None for part, req in zip(go_parts, needs_w, strict=True)
-            )
-        else:
-            d_weights = (None,) * len(weights)
+        dx, d_weights = _stacked_linear_backward(ctx, grad_out, ctx.needs_input_grad[1:])
         return (dx, *d_weights)
+
+
+class _ReplayStackedLinear(_FusedStackedLinear):
+    """Pass-2 recompute replay for ``_FusedStackedLinear``: skips the forward GEMM while saving live FSDP2 weights."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, saved_out: torch.Tensor, *weights: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(x, *weights)
+        ctx.out_sizes = tuple(w.shape[0] for w in weights)
+        out = saved_out.detach()
+        if out.is_cuda:
+            out.record_stream(torch.cuda.current_stream(out.device))
+        return out.view_as(out)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        dx, d_weights = _stacked_linear_backward(ctx, grad_out, ctx.needs_input_grad[2:])
+        return (dx, None, *d_weights)
+
+
+def _stacked_linear_with_replay(
+    owner: nn.Module,
+    slot_name: str,
+    x: torch.Tensor,
+    weights: tuple[torch.Tensor, ...],
+    *,
+    scope,
+    margin_bytes: int,
+) -> torch.Tensor:
+    """Run ``_FusedStackedLinear`` with budgeted Pass-1->Pass-2 replay under reentrant gradient checkpointing."""
+    if (
+        scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and uses_direct_flash_replay()
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and not (x.is_cuda and torch.cuda.is_current_stream_capturing())
+    ):
+        slot = scope.slot(owner, slot_name)
+        total_out = sum(w.shape[0] for w in weights)
+        if not scope.is_recompute:
+            out = _FusedStackedLinear.apply(x, *weights)
+            if not torch.is_grad_enabled() and out.shape == (*x.shape[:-1], total_out):
+                lease = reserve_recompute_replay_bytes(x.device, out.nbytes, reserve_margin_bytes=margin_bytes)
+                if lease is not None:
+                    slot["out"] = (out.detach(), lease)
+            return out
+        entry = slot.pop("out", None)
+        if entry is not None:
+            saved_out, lease = entry
+            lease.release()
+            if (
+                torch.is_grad_enabled()
+                and (x.requires_grad or any(w.requires_grad for w in weights))
+                and saved_out.shape == (*x.shape[:-1], total_out)
+                and saved_out.dtype == x.dtype
+                and saved_out.device == x.device
+            ):
+                return _ReplayStackedLinear.apply(x, saved_out, *weights)
+    return _FusedStackedLinear.apply(x, *weights)
+
+
+def _plain_linear_with_replay(
+    owner: nn.Module,
+    slot_name: str,
+    linear: nn.Module,
+    x: torch.Tensor,
+    *,
+    scope,
+    margin_bytes: int,
+) -> torch.Tensor:
+    """Run a bias-free plain ``nn.Linear`` with budgeted Pass-1->Pass-2 replay under reentrant checkpointing."""
+    if (
+        scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and uses_direct_flash_replay()
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and is_plain_replay_linear(linear, x)
+    ):
+        slot = scope.slot(owner, slot_name)
+        if not scope.is_recompute:
+            out = linear(x)
+            if not torch.is_grad_enabled() and out.shape == (*x.shape[:-1], linear.weight.shape[0]):
+                lease = reserve_recompute_replay_bytes(x.device, out.nbytes, reserve_margin_bytes=margin_bytes)
+                if lease is not None:
+                    slot["out"] = (out.detach(), lease)
+            return out
+        entry = slot.pop("out", None)
+        if entry is not None:
+            saved_out, lease = entry
+            lease.release()
+            if (
+                torch.is_grad_enabled()
+                and (x.requires_grad or linear.weight.requires_grad)
+                and saved_out.shape == (*x.shape[:-1], linear.weight.shape[0])
+                and saved_out.dtype == x.dtype
+                and saved_out.device == x.device
+            ):
+                return ReplayLinear.apply(x, linear.weight, saved_out)
+    return linear(x)
 
 
 class _FusedMultiProjLinear(torch.autograd.Function):
@@ -521,8 +644,13 @@ def _gemma4_attention_forward(
                     dropout,
                     kwargs,
                 )
-                qkv_packed = _FusedStackedLinear.apply(
-                    hidden_states, self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
+                qkv_packed = _stacked_linear_with_replay(
+                    self,
+                    "gemma4_qkv_replay",
+                    hidden_states,
+                    (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight),
+                    scope=active_recompute_scope(),
+                    margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
                 )
                 query_states, key_states, value_states = fused_qkv_rmsnorm_rotary(
                     qkv_packed,
@@ -603,7 +731,14 @@ def _gemma4_attention_forward(
                     dropout,
                     kwargs,
                 )
-                qk_packed = _FusedStackedLinear.apply(hidden_states, self.q_proj.weight, self.k_proj.weight)
+                qk_packed = _stacked_linear_with_replay(
+                    self,
+                    "gemma4_qk_replay",
+                    hidden_states,
+                    (self.q_proj.weight, self.k_proj.weight),
+                    scope=active_recompute_scope(),
+                    margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
+                )
                 query_states, key_states, value_states = fused_qk_shared_rmsnorm_rotary(
                     qk_packed,
                     q_weight,
@@ -710,12 +845,15 @@ def _gemma4_attention_forward(
         **kwargs,
     )
     attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-    attn_output = self.o_proj(attn_output)
+    attn_output = _plain_linear_with_replay(
+        self, "gemma4_o_proj_replay", self.o_proj, attn_output, scope=active_recompute_scope(), margin_bytes=0
+    )
     return attn_output, attn_weights
 
 
 def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor, *, fused_layer: bool) -> torch.Tensor:
-    """Run ``Gemma4TextMLP`` with direct C-launched bit-exact GeGLU (and fused ``[gate_proj; up_proj]`` at >=4k rows)."""
+    """Run ``Gemma4TextMLP`` with direct C-launched bit-exact GeGLU, ROI-ordered Pass-2 replay, and fused
+    ``[gate_proj; up_proj]`` at >=4k rows."""
     if x.is_cuda and fused_layer and fused_glu_enabled() and "forward" not in vars(mlp):
         gate = getattr(mlp, "gate_proj", None)
         up = getattr(mlp, "up_proj", None)
@@ -734,6 +872,7 @@ def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor, *, fused_layer: bool) -> to
             and not _has_module_hooks(gate)
             and not _has_module_hooks(up)
         ):
+            scope = active_recompute_scope()
             if (
                 uses_gemma4_fused_gate_up()
                 and not (
@@ -748,11 +887,80 @@ def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor, *, fused_layer: bool) -> to
                     or (x.numel() // x.shape[-1]) >= _FUSED_GATE_UP_MIN_ROWS
                 )
             ):
-                return mlp.down_proj(fused_geglu_packed(_FusedStackedLinear.apply(x, gate.weight, up.weight)))
+                gu_packed = _stacked_linear_with_replay(
+                    mlp,
+                    "gemma4_mlp_gu_replay",
+                    x,
+                    (gate.weight, up.weight),
+                    scope=scope,
+                    margin_bytes=_GEMMA4_TIER2_REPLAY_MARGIN_BYTES,
+                )
+                act = fused_geglu_packed(gu_packed)
+                return _plain_linear_with_replay(
+                    mlp,
+                    "gemma4_mlp_down_replay",
+                    mlp.down_proj,
+                    act,
+                    scope=scope,
+                    margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
+                )
             if _can_use_fused_projs(x, gate, up):
-                g_out, u_out = _FusedMultiProjLinear.apply(x, gate.weight, up.weight)
-                return mlp.down_proj(fused_geglu(g_out, u_out))
-            return mlp.down_proj(fused_geglu(gate(x), up(x)))
+                can_dual_rep = (
+                    scope is not None
+                    and scope.is_reentrant
+                    and scope.grad_enabled
+                    and uses_direct_flash_replay()
+                    and not torch.compiler.is_compiling()
+                    and not torch.is_inference_mode_enabled()
+                    and not torch.cuda.is_current_stream_capturing()
+                )
+                g_out = u_out = None
+                if can_dual_rep:
+                    slot = scope.slot(mlp, "gemma4_mlp_dual_replay")
+                    if not scope.is_recompute:
+                        g_out, u_out = _FusedMultiProjLinear.apply(x, gate.weight, up.weight)
+                        if not torch.is_grad_enabled():
+                            lease = reserve_recompute_replay_bytes(
+                                x.device,
+                                g_out.nbytes + u_out.nbytes,
+                                reserve_margin_bytes=_GEMMA4_TIER2_REPLAY_MARGIN_BYTES,
+                            )
+                            if lease is not None:
+                                slot["gu"] = (g_out.detach(), u_out.detach(), lease)
+                    else:
+                        entry = slot.pop("gu", None)
+                        if entry is not None:
+                            sg, su, lease = entry
+                            lease.release()
+                            if (
+                                torch.is_grad_enabled()
+                                and (x.requires_grad or gate.weight.requires_grad or up.weight.requires_grad)
+                                and sg.shape == (*x.shape[:-1], gate.weight.shape[0])
+                                and su.shape == (*x.shape[:-1], up.weight.shape[0])
+                                and sg.dtype == x.dtype
+                                and sg.device == x.device
+                            ):
+                                g_out, u_out = ReplayDualLinear.apply(x, gate.weight, up.weight, sg, su)
+                if g_out is None or u_out is None:
+                    g_out, u_out = _FusedMultiProjLinear.apply(x, gate.weight, up.weight)
+                act = fused_geglu(g_out, u_out)
+                return _plain_linear_with_replay(
+                    mlp,
+                    "gemma4_mlp_down_replay",
+                    mlp.down_proj,
+                    act,
+                    scope=scope,
+                    margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
+                )
+            act = fused_geglu(gate(x), up(x))
+            return _plain_linear_with_replay(
+                mlp,
+                "gemma4_mlp_down_replay",
+                mlp.down_proj,
+                act,
+                scope=scope,
+                margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
+            )
     return mlp(x)
 
 
@@ -824,7 +1032,7 @@ def _run_gemma4_experts(
         with grouped_mm_output_replay(
             scope.slot(layer, "gmm_replay"),
             is_recompute=scope.is_recompute,
-            reserve_fn=_reserve_gemma4_gmm_replay_bytes,
+            call_reserve_fn=_reserve_gemma4_gmm_replay_call,
         ):
             return experts(moe_in, top_k_index, top_k_weights)
     return experts(moe_in, top_k_index, top_k_weights)
@@ -920,7 +1128,7 @@ def _gemma4_decoder_layer_forward(
             and not torch.is_anomaly_enabled()
             and has_only_chaining_safe_hooks(self)
         )
-    post_ffn_eps = None if skip_terminal else _resolve_post_ffn_fusion_eps(self, residual, fused_layer=fused_layer)
+    post_ffn_eps = _resolve_post_ffn_fusion_eps(self, residual, fused_layer=fused_layer)
     if _can_fuse_triple_rmsnorm(self, residual, fused_layer=fused_layer):
         mlp_in, moe_in, router_scaled, residual = triple_rmsnorm(
             residual,
@@ -958,6 +1166,7 @@ def _gemma4_decoder_layer_forward(
                 post_ffn_eps[0],
                 post_ffn_eps[1],
                 post_ffn_eps[2],
+                skip_terminal=skip_terminal,
             )
         hidden_states = self.post_feedforward_layernorm_1(mlp_out) + self.post_feedforward_layernorm_2(moe_out)
     else:
@@ -1004,6 +1213,7 @@ def _gemma4_decoder_layer_forward(
                     post_ffn_eps[0],
                     post_ffn_eps[1],
                     post_ffn_eps[2],
+                    skip_terminal=skip_terminal,
                 )
             hidden_states = self.post_feedforward_layernorm_1(mlp_out) + self.post_feedforward_layernorm_2(moe_out)
 

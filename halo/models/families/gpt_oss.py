@@ -1,5 +1,6 @@
-"""Toolkit patches for upstream GptOss modeling: neutralized-sink FA3/FA4 fast path, fused residual-add + Gemma
-RMSNorm in ``GptOssDecoderLayer``, 1-warp fused ``GptOssTopKRouter``, and 1-pass multi-layer aux load-balancing loss."""
+"""Toolkit patches for upstream GptOss modeling: neutralized and frozen live-sink FA3/FA4 fast path with Pass-2
+replay, fused residual-add + Gemma RMSNorm in ``GptOssDecoderLayer``, 1-warp fused ``GptOssTopKRouter``, and 1-pass
+multi-layer aux load-balancing loss."""
 
 from __future__ import annotations
 
@@ -16,7 +17,13 @@ from torch.autograd.function import once_differentiable
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations.flash_attention import flash_attention_forward
 
-from halo.env import uses_gptoss_fused_aux_loss, uses_gptoss_fused_router, uses_gptoss_residual_norm
+from halo.env import (
+    uses_direct_flash_replay,
+    uses_gptoss_fused_aux_loss,
+    uses_gptoss_fused_router,
+    uses_gptoss_residual_norm,
+)
+from halo.kernels.grouped_mm import grouped_mm_output_replay
 from halo.kernels.histogram import sync_free_bincount, sync_free_masked_bincount
 from halo.kernels.moe_routing import (
     fused_load_balancing_loss,
@@ -34,6 +41,7 @@ from halo.kernels.rotary import (
 from halo.models.attention.backend_setup import (
     is_memoized_all_ones_mask,
     mark_unpacked_position_ids,
+    reserve_recompute_replay_bytes,
     run_replayed_direct_flash,
 )
 from halo.models.attention.gpt_oss_sinks import FLASH_SINK_ATTN_IMPLEMENTATIONS, SKIP_FLASH_SINKS_ATTR
@@ -41,9 +49,11 @@ from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.recompute_terminal import (
+    ReplayBiasedLinear,
     add_or_skip_recompute,
     has_only_chaining_safe_hooks,
     install_rng_free_ckpt,
+    is_plain_replay_biased_linear,
 )
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
@@ -131,6 +141,8 @@ def _direct_flash_backend(impl: str):
         bool(supports.get("dropout_p")),
         bool(supports.get("deterministic")),
         bool(supports.get("window_size")),
+        bool(supports.get("s_aux")),
+        bool(supports.get("learnable_sink")),
     )
 
 
@@ -163,9 +175,11 @@ def _resolve_direct_flash(
     seq_length: int,
     query_states: torch.Tensor,
     kwargs: dict,
+    *,
+    skip_sinks: bool = True,
 ):
-    """Return ``(flash_fn, call_kwargs)`` to call dense BSHD FlashAttention directly when sinks are neutralized,
-    skipping transformers' per-layer wrapper chain and double V transposes, or ``None`` on any fallback condition."""
+    """Return ``(flash_fn, call_kwargs)`` to call dense BSHD FlashAttention directly when sinks are neutralized or
+    frozen live (skipping transformers' per-layer wrapper chain and double V transposes), or ``None`` on fallback."""
     if (
         attention_mask is not None
         or not query_states.is_cuda
@@ -193,11 +207,37 @@ def _resolve_direct_flash(
     backend = _direct_flash_backend(attn_impl)
     if backend is None:
         return None
-    flash_fn, supports_dropout, supports_deterministic, supports_window_size = backend
+    (
+        flash_fn,
+        supports_dropout,
+        supports_deterministic,
+        supports_window_size,
+        supports_s_aux,
+        supports_learnable_sink,
+    ) = backend
     call_kwargs: dict = {
         "causal": getattr(module, "is_causal", True) and seq_length > 1,
         "softmax_scale": module.scaling,
     }
+    if not skip_sinks:
+        sinks = getattr(module, "sinks", None)
+        if (
+            sinks is None
+            or type(sinks) not in (torch.Tensor, nn.Parameter)
+            or hasattr(sinks, "_local_tensor")
+            or type(sinks.data) is not torch.Tensor
+            or sinks.requires_grad
+            or not sinks.is_cuda
+            or sinks.device != query_states.device
+        ):
+            return None
+        sink_t = sinks if sinks.dtype == query_states.dtype else sinks.to(query_states.dtype)
+        if attn_impl == "flash_attention_3" and supports_s_aux:
+            call_kwargs["s_aux"] = sink_t
+        elif attn_impl == "flash_attention_4" and supports_learnable_sink:
+            call_kwargs["learnable_sink"] = sink_t
+        else:
+            return None
     sliding_window = module.sliding_window
     if sliding_window is not None and seq_length > sliding_window:
         if not supports_window_size:
@@ -360,6 +400,39 @@ class _FusedStackedQKVLinear(torch.autograd.Function):
         return _qkv_backward_core(x, (wq, wk, wv), (grad_q, grad_k, grad_v), ctx.needs_input_grad)
 
 
+class _ReplayStackedQKVLinear(_FusedStackedQKVLinear):
+    """Pass-2 recompute replay for ``_FusedStackedQKVLinear``: skips the weight-concat copy and forward QKV GEMM."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        wq: torch.Tensor,
+        wk: torch.Tensor,
+        wv: torch.Tensor,
+        bq: torch.Tensor | None,
+        bk: torch.Tensor | None,
+        bv: torch.Tensor | None,
+        saved_q: torch.Tensor,
+        saved_k: torch.Tensor,
+        saved_v: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        del bq, bk, bv
+        ctx.save_for_backward(x, wq, wk, wv)
+        q_d, k_d, v_d = saved_q.detach(), saved_k.detach(), saved_v.detach()
+        if q_d.is_cuda:
+            stream = torch.cuda.current_stream(q_d.device)
+            q_d.record_stream(stream)
+            k_d.record_stream(stream)
+            v_d.record_stream(stream)
+        return q_d.view_as(q_d), k_d.view_as(k_d), v_d.view_as(v_d)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
+        return (*_FusedStackedQKVLinear.backward(ctx, grad_q, grad_k, grad_v), None, None, None)
+
+
 class _FusedQKVLinearAndHalfRoPE(torch.autograd.Function):
     """Single-node short-row (``T < _FUSED_QKV_MIN_ROWS``) QKV projection + half-cos BSHD RoPE + fused ``d_bias``
     backward: avoids the 28 MiB ``w_cat`` copy via 3 forward linears and zero-copy strided ``mm``/``addmm`` backward
@@ -446,6 +519,95 @@ class _FusedQKVLinearAndHalfRoPE(torch.autograd.Function):
         return dx, dwq, dwk, dwv, db_q, db_k, db_v, None, None, None
 
 
+class _ReplayQKVLinearAndHalfRoPE(_FusedQKVLinearAndHalfRoPE):
+    """Pass-2 recompute replay for ``_FusedQKVLinearAndHalfRoPE``: skips all 3 QKV GEMMs and half-RoPE forward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        wq: torch.Tensor,
+        wk: torch.Tensor,
+        wv: torch.Tensor,
+        bq: torch.Tensor | None,
+        bk: torch.Tensor | None,
+        bv: torch.Tensor | None,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        head_dim: int,
+        saved_q: torch.Tensor,
+        saved_k: torch.Tensor,
+        saved_v: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        del bk, bv
+        ctx.save_for_backward(x, wq, wk, wv, cos, sin)
+        ctx.head_dim = head_dim
+        ctx.bias_dtype = bq.dtype if bq is not None else None
+        q_d, k_d, v_d = saved_q.detach(), saved_k.detach(), saved_v.detach()
+        if q_d.is_cuda:
+            stream = torch.cuda.current_stream(q_d.device)
+            q_d.record_stream(stream)
+            k_d.record_stream(stream)
+            v_d.record_stream(stream)
+        return q_d.view_as(q_d), k_d.view_as(k_d), v_d.view_as(v_d)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
+        return (*_FusedQKVLinearAndHalfRoPE.backward(ctx, grad_q, grad_k, grad_v), None, None, None)
+
+
+_GPT_OSS_QKV_REPLAY_MARGIN_BYTES = 1 << 30
+_GPT_OSS_GMM_DOWN_REPLAY_MARGIN_BYTES = 3 << 30
+_GPT_OSS_GMM_GATE_UP_REPLAY_MARGIN_BYTES = 4 << 30
+
+
+def _reserve_gpt_oss_gmm_replay(call_idx: int, device: torch.device, nbytes: int):
+    """ROI-ordered Pass-1 MoE ``grouped_mm`` replay reservation protecting Tier-1 ``o_proj`` and Tier-2 QKV."""
+    margin = _GPT_OSS_GMM_DOWN_REPLAY_MARGIN_BYTES if call_idx == 1 else _GPT_OSS_GMM_GATE_UP_REPLAY_MARGIN_BYTES
+    return reserve_recompute_replay_bytes(device, nbytes, reserve_margin_bytes=margin)
+
+
+def _o_proj_with_replay(module: nn.Module, attn_output: torch.Tensor, scope) -> torch.Tensor:
+    """Run ``module.o_proj(attn_output)`` with Tier-1 (0 GiB margin) Pass-1->Pass-2 biased-linear replay."""
+    o_proj = module.o_proj
+    if (
+        scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and uses_direct_flash_replay()
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and is_plain_replay_biased_linear(o_proj, attn_output)
+    ):
+        slot = scope.slot(module, "gpt_oss_o_proj_replay")
+        if not scope.is_recompute:
+            out = o_proj(attn_output)
+            if not torch.is_grad_enabled() and out.shape == (*attn_output.shape[:-1], o_proj.weight.shape[0]):
+                lease = reserve_recompute_replay_bytes(attn_output.device, out.nbytes, reserve_margin_bytes=0)
+                if lease is not None:
+                    slot["o_proj"] = (out.detach(), lease)
+            return out
+        entry = slot.pop("o_proj", None)
+        if entry is not None:
+            saved_out, lease = entry
+            lease.release()
+            needs_grad = (
+                attn_output.requires_grad
+                or o_proj.weight.requires_grad
+                or (o_proj.bias is not None and o_proj.bias.requires_grad)
+            )
+            if (
+                torch.is_grad_enabled()
+                and needs_grad
+                and saved_out.shape == (*attn_output.shape[:-1], o_proj.weight.shape[0])
+                and saved_out.dtype == attn_output.dtype
+                and saved_out.device == attn_output.device
+            ):
+                return ReplayBiasedLinear.apply(attn_output, o_proj.weight, o_proj.bias, saved_out)
+    return o_proj(attn_output)
+
+
 def _can_use_fused_qkv_weights(module: nn.Module, hidden_states: torch.Tensor) -> bool:
     if not hidden_states.is_cuda or hidden_states.numel() == 0:
         return False
@@ -505,12 +667,31 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
         cos, sin = position_embeddings
         attn_impl = self.config._attn_implementation
         skip_sinks = getattr(self, SKIP_FLASH_SINKS_ATTR, False) and attn_impl in FLASH_SINK_ATTN_IMPLEMENTATIONS
+        sinks_param = getattr(self, "sinks", None)
+        can_direct_sinks = skip_sinks or (
+            attn_impl in FLASH_SINK_ATTN_IMPLEMENTATIONS
+            and type(sinks_param) in (torch.Tensor, nn.Parameter)
+            and not hasattr(sinks_param, "_local_tensor")
+            and type(sinks_param.data) is torch.Tensor
+            and not sinks_param.requires_grad
+            and sinks_param.is_cuda
+        )
+        scope = active_recompute_scope()
+        can_replay = (
+            scope is not None
+            and scope.is_reentrant
+            and scope.grad_enabled
+            and uses_direct_flash_replay()
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+            and not torch.cuda.is_current_stream_capturing()
+        )
 
         # Short-row fast path (T < 8192): collapse 3 nn.Linears + half-cos RoPE into 1 autograd node with fused d_bias
         # backward (proven +19% @1k / +4% @4k on H200); >=8k stays on _FusedStackedQKVLinear + 16-head/CTA RoPE.
         if (
             cache is None
-            and skip_sinks
+            and can_direct_sinks
             and len(input_shape) == 2
             and input_shape[0] * input_shape[1] < _FUSED_QKV_MIN_ROWS
             and _can_use_fused_qkv_weights(self, hidden_states)
@@ -525,21 +706,63 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                 and supports_packed_qkv_half_rope(hidden_states, cos, sin, q_heads, kv_heads, self.head_dim)
             ):
                 direct = _resolve_direct_flash(
-                    self, attn_impl, attention_mask, input_shape[0], input_shape[1], hidden_states, kwargs
+                    self,
+                    attn_impl,
+                    attention_mask,
+                    input_shape[0],
+                    input_shape[1],
+                    hidden_states,
+                    kwargs,
+                    skip_sinks=skip_sinks,
                 )
                 if direct is not None:
                     flash_fn, call_kwargs = direct
                     bq, bk, bv = self.q_proj.bias, self.k_proj.bias, self.v_proj.bias
+                    qkv_slot = scope.slot(self, "gpt_oss_qkv_rope_replay") if can_replay else None
+                    replayed_qkv = False
                     if torch.is_grad_enabled():
-                        query_states, key_states, value_states = _FusedQKVLinearAndHalfRoPE.apply(
-                            hidden_states, wq, wk, wv, bq, bk, bv, cos, sin, self.head_dim
-                        )
+                        if qkv_slot is not None and scope.is_recompute:
+                            entry = qkv_slot.pop("qkv", None)
+                            if entry is not None:
+                                sq, sk, sv, saved_hd, lease = entry
+                                lease.release()
+                                if (
+                                    saved_hd == self.head_dim
+                                    and sq.shape == (*input_shape, q_heads, self.head_dim)
+                                    and sk.shape == (*input_shape, kv_heads, self.head_dim)
+                                    and sv.shape == (*input_shape, kv_heads, self.head_dim)
+                                    and sq.dtype == hidden_states.dtype
+                                    and sq.device == hidden_states.device
+                                ):
+                                    query_states, key_states, value_states = _ReplayQKVLinearAndHalfRoPE.apply(
+                                        hidden_states, wq, wk, wv, bq, bk, bv, cos, sin, self.head_dim, sq, sk, sv
+                                    )
+                                    replayed_qkv = True
+                        if not replayed_qkv:
+                            query_states, key_states, value_states = _FusedQKVLinearAndHalfRoPE.apply(
+                                hidden_states, wq, wk, wv, bq, bk, bv, cos, sin, self.head_dim
+                            )
                     else:
                         q_bshd = F.linear(hidden_states, wq, bq).view(hidden_shape)
                         k_bshd = F.linear(hidden_states, wk, bk).view(hidden_shape)
                         value_states = F.linear(hidden_states, wv, bv).view(hidden_shape)
                         query_states, key_states = fused_rotary_pos_emb_half(q_bshd, k_bshd, cos, sin, unsqueeze_dim=2)
-                    if active_recompute_scope() is None:
+                        if qkv_slot is not None and not scope.is_recompute:
+                            stash_bytes = query_states.nbytes + key_states.nbytes + value_states.nbytes
+                            lease = reserve_recompute_replay_bytes(
+                                hidden_states.device,
+                                stash_bytes,
+                                reserve_margin_bytes=_GPT_OSS_QKV_REPLAY_MARGIN_BYTES,
+                            )
+                            if lease is not None:
+                                qkv_slot["qkv"] = (
+                                    query_states.detach(),
+                                    key_states.detach(),
+                                    value_states.detach(),
+                                    self.head_dim,
+                                    lease,
+                                )
+                    if scope is None:
                         attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
                         if isinstance(attn_output, tuple):
                             attn_output = attn_output[0]
@@ -550,19 +773,48 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                     attn_output = attn_output.reshape(*input_shape, -1)
                     if not attn_output.is_contiguous():
                         attn_output = attn_output.contiguous()
-                    return self.o_proj(attn_output), None
+                    return _o_proj_with_replay(self, attn_output, scope), None
 
         if _can_use_fused_qkv(self, hidden_states):
             wq, wk, wv = self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
             bq, bk, bv = self.q_proj.bias, self.k_proj.bias, self.v_proj.bias
+            stacked_slot = scope.slot(self, "gpt_oss_qkv_stacked_replay") if can_replay else None
             if torch.is_grad_enabled():
-                q_raw, k_raw, v_raw = _FusedStackedQKVLinear.apply(hidden_states, wq, wk, wv, bq, bk, bv)
+                replayed_stacked = False
+                if stacked_slot is not None and scope.is_recompute:
+                    entry = stacked_slot.pop("qkv", None)
+                    if entry is not None:
+                        saved_qkv, lease = entry
+                        lease.release()
+                        dq, dk, dv = wq.shape[0], wk.shape[0], wv.shape[0]
+                        if (
+                            saved_qkv.shape == (*input_shape, dq + dk + dv)
+                            and saved_qkv.dtype == hidden_states.dtype
+                            and saved_qkv.device == hidden_states.device
+                        ):
+                            sq = saved_qkv[..., :dq]
+                            sk = saved_qkv[..., dq : dq + dk]
+                            sv = saved_qkv[..., dq + dk :].contiguous()
+                            q_raw, k_raw, v_raw = _ReplayStackedQKVLinear.apply(
+                                hidden_states, wq, wk, wv, bq, bk, bv, sq, sk, sv
+                            )
+                            replayed_stacked = True
+                if not replayed_stacked:
+                    q_raw, k_raw, v_raw = _FusedStackedQKVLinear.apply(hidden_states, wq, wk, wv, bq, bk, bv)
             else:
                 w_cat = torch.cat((wq, wk, wv), dim=0)
                 b_cat = torch.cat((bq, bk, bv), dim=0) if bq is not None else None
                 qkv = F.linear(hidden_states, w_cat, b_cat)
                 dq, dk = wq.shape[0], wk.shape[0]
                 q_raw, k_raw, v_raw = qkv[..., :dq], qkv[..., dq : dq + dk], qkv[..., dq + dk :].contiguous()
+                if stacked_slot is not None and not scope.is_recompute:
+                    lease = reserve_recompute_replay_bytes(
+                        hidden_states.device,
+                        qkv.nbytes,
+                        reserve_margin_bytes=_GPT_OSS_QKV_REPLAY_MARGIN_BYTES,
+                    )
+                    if lease is not None:
+                        stacked_slot["qkv"] = (qkv.detach(), lease)
         else:
             q_raw = self.q_proj(hidden_states)
             k_raw = self.k_proj(hidden_states)
@@ -572,9 +824,16 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
         k_bshd = k_raw.view(hidden_shape)
         value_states = v_raw.view(hidden_shape)
 
-        if cache is None and skip_sinks and len(input_shape) == 2:
+        if cache is None and can_direct_sinks and len(input_shape) == 2:
             direct = _resolve_direct_flash(
-                self, attn_impl, attention_mask, input_shape[0], input_shape[1], q_bshd, kwargs
+                self,
+                attn_impl,
+                attention_mask,
+                input_shape[0],
+                input_shape[1],
+                q_bshd,
+                kwargs,
+                skip_sinks=skip_sinks,
             )
             if direct is not None:
                 flash_fn, call_kwargs = direct
@@ -586,7 +845,7 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                     )
                     query_states = query_states.transpose(1, 2)
                     key_states = key_states.transpose(1, 2)
-                if active_recompute_scope() is None:
+                if scope is None:
                     attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
                     if isinstance(attn_output, tuple):
                         attn_output = attn_output[0]
@@ -597,7 +856,7 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                 attn_output = attn_output.reshape(*input_shape, -1)
                 if not attn_output.is_contiguous():
                     attn_output = attn_output.contiguous()
-                return self.o_proj(attn_output), None
+                return _o_proj_with_replay(self, attn_output, scope), None
 
         q_bhsd = q_bshd.transpose(1, 2)
         k_bhsd = k_bshd.transpose(1, 2)
@@ -626,7 +885,7 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
         )
 
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-        attn_output = self.o_proj(attn_output)
+        attn_output = _o_proj_with_replay(self, attn_output, scope)
         return attn_output, attn_weights
 
     forward._halo_sinks_fast_path = True
@@ -780,12 +1039,31 @@ def patch_gpt_oss_decoder_layer() -> None:
             hidden_states = residual + hidden_states
             residual = hidden_states
             hidden_states = post_norm(hidden_states)
-        hidden_states, _ = self.mlp(hidden_states)
+        scope = active_recompute_scope()
+        if (
+            scope is not None
+            and scope.is_reentrant
+            and scope.grad_enabled
+            and uses_direct_flash_replay()
+            and getattr(self.mlp, "ep_size", 1) > 1
+            and getattr(self.mlp, "_use_grouped_mm", False)
+            and getattr(getattr(self.mlp, "expert_lora_dropout", None), "p", 0.0) == 0.0
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            with grouped_mm_output_replay(
+                scope.slot(self, "gpt_oss_gmm_replay"),
+                is_recompute=scope.is_recompute,
+                call_reserve_fn=_reserve_gpt_oss_gmm_replay,
+            ):
+                hidden_states, _ = self.mlp(hidden_states)
+        else:
+            hidden_states, _ = self.mlp(hidden_states)
         if defer_residual_add:
             return (residual, hidden_states)
         if not getattr(self, "gradient_checkpointing", False):
             return residual + hidden_states
-        scope = active_recompute_scope()
         skip_terminal = (
             scope is not None
             and scope.is_recompute

@@ -199,7 +199,9 @@ def test_direct_flash_resolution_and_sliding_window_guards(monkeypatch):
         "get_interface",
         lambda impl, default=None: flash_attention_forward if impl == "flash_attention_3" else default,
     )
-    monkeypatch.setattr(gpt_oss_family, "_direct_flash_backend", lambda impl: (fake_flash, True, True, True))
+    monkeypatch.setattr(
+        gpt_oss_family, "_direct_flash_backend", lambda impl: (fake_flash, True, True, True, True, True)
+    )
     monkeypatch.setattr(gpt_oss_family, "flash_attention_deterministic", lambda: False)
 
     q_cuda = torch.zeros((1, 4, 256, 8), dtype=torch.bfloat16).as_subclass(_FakeCudaBF16)

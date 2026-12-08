@@ -1131,9 +1131,11 @@ def _accumulate_kv_grad(
     use_tc_out_dtype: bool,
     wide: torch.dtype,
 ) -> None:
-    """Accumulate ``left_t @ right`` in fp32 directly into ``dst[b_start:b_end, :, :q_end]``."""
+    """Accumulate ``left_t @ right`` in fp32 directly into ``dst[b_start:b_end, :, :q_end]`` (pure write on tile 0)."""
     target = _kv_tile_flat(dst, tile)
-    if use_tc_out_dtype:
+    if tile.q_start == 0:
+        _bmm_into_fp32(left_t, right, target, use_tc_out_dtype=use_tc_out_dtype, wide=wide)
+    elif use_tc_out_dtype:
         torch.baddbmm(target, left_t, right, out_dtype=wide, out=target)
     else:
         target.add_(torch.bmm(left_t.to(wide), right.to(wide)))
@@ -1366,6 +1368,11 @@ class _TiledGQACausalAttention(torch.autograd.Function):
                 if saved_probs is not None:
                     probs: torch.Tensor | None = saved_probs[probs_off : probs_off + tile_elems].view(tile_shape)
                     probs_off += tile_slot
+                    # Run d_v before upstream/d_scores so probs & g_flat warm L2 and d_scores stays hot for d_q & d_k.
+                    if d_v is not None:
+                        _accumulate_kv_grad(
+                            d_v, probs.transpose(1, 2), g_flat, tile, use_tc_out_dtype=use_tc_out_dtype, wide=wide
+                        )
                     if needs_scores_grad:
                         assert upstream_buf is not None and d_scores_buf is not None and delta is not None
                         upstream: torch.Tensor | None = upstream_buf[:tile_elems].view(tile_shape)
@@ -1385,6 +1392,18 @@ class _TiledGQACausalAttention(torch.autograd.Function):
                         )
                     else:
                         d_scores = None
+                    if d_q_gh is not None:
+                        assert d_scores is not None
+                        dq_flat = _q_tile_flat(d_q_gh, tile)
+                        if q_gh.is_cuda:
+                            torch.bmm(d_scores, k_flat, out=dq_flat)
+                        else:
+                            dq_flat.copy_(bmm_fp32(d_scores, k_flat).to(q_gh.dtype))
+                    if d_k is not None:
+                        assert d_scores is not None
+                        _accumulate_kv_grad(
+                            d_k, d_scores.transpose(1, 2), q_flat, tile, use_tc_out_dtype=use_tc_out_dtype, wide=wide
+                        )
                 else:
                     assert scores_buf is not None
                     scores = scores_buf[:tile_elems].view(tile_shape)
@@ -1420,24 +1439,24 @@ class _TiledGQACausalAttention(torch.autograd.Function):
                         probs_out=probs_view,
                         d_scores_out=d_scores_view,
                     )
-
-                if d_v is not None:
-                    assert probs is not None
-                    _accumulate_kv_grad(
-                        d_v, probs.transpose(1, 2), g_flat, tile, use_tc_out_dtype=use_tc_out_dtype, wide=wide
-                    )
-                if d_q_gh is not None:
-                    assert d_scores is not None
-                    dq_flat = _q_tile_flat(d_q_gh, tile)
-                    if q_gh.is_cuda:
-                        torch.bmm(d_scores, k_flat, out=dq_flat)
-                    else:
-                        dq_flat.copy_(bmm_fp32(d_scores, k_flat).to(q_gh.dtype))
-                if d_k is not None:
-                    assert d_scores is not None
-                    _accumulate_kv_grad(
-                        d_k, d_scores.transpose(1, 2), q_flat, tile, use_tc_out_dtype=use_tc_out_dtype, wide=wide
-                    )
+                    # Consume d_scores immediately while warm in L2 before d_v streams probs & g_flat through L2.
+                    if d_q_gh is not None:
+                        assert d_scores is not None
+                        dq_flat = _q_tile_flat(d_q_gh, tile)
+                        if q_gh.is_cuda:
+                            torch.bmm(d_scores, k_flat, out=dq_flat)
+                        else:
+                            dq_flat.copy_(bmm_fp32(d_scores, k_flat).to(q_gh.dtype))
+                    if d_k is not None:
+                        assert d_scores is not None
+                        _accumulate_kv_grad(
+                            d_k, d_scores.transpose(1, 2), q_flat, tile, use_tc_out_dtype=use_tc_out_dtype, wide=wide
+                        )
+                    if d_v is not None:
+                        assert probs is not None
+                        _accumulate_kv_grad(
+                            d_v, probs.transpose(1, 2), g_flat, tile, use_tc_out_dtype=use_tc_out_dtype, wide=wide
+                        )
 
         del scores_buf, upstream_buf, probs_buf, d_scores_buf, grad_gh
         if d_q_gh is None:

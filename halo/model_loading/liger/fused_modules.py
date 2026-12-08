@@ -31,6 +31,7 @@ from halo.models.attention.backend_setup import reserve_recompute_replay_bytes
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.recompute_terminal import (
     ReplayDualLinear,
+    get_glu_replay_reserve_fn,
     is_plain_replay_linear,
     linear_or_skip_recompute,
 )
@@ -312,7 +313,8 @@ def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
         if w_gate_up is not None:
             gu_packed = F.linear(x, w_gate_up)
             if gu_slot is not None and scope is not None and not scope.is_recompute:
-                gu_lease = reserve_recompute_replay_bytes(gu_packed.device, gu_packed.nbytes)
+                reserve_fn = get_glu_replay_reserve_fn() or reserve_recompute_replay_bytes
+                gu_lease = reserve_fn(gu_packed.device, gu_packed.nbytes)
                 if gu_lease is not None:
                     g_s, u_s = gu_packed.detach().chunk(2, dim=-1)
                     gu_slot["gu"] = (g_s, u_s, gu_lease)
@@ -321,7 +323,8 @@ def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
         if not torch.is_grad_enabled() and not scope.is_recompute:
             g_out = self.gate_proj(x)
             u_out = self.up_proj(x)
-            gu_lease = reserve_recompute_replay_bytes(g_out.device, g_out.nbytes + u_out.nbytes)
+            reserve_fn = get_glu_replay_reserve_fn() or reserve_recompute_replay_bytes
+            gu_lease = reserve_fn(g_out.device, g_out.nbytes + u_out.nbytes)
             if gu_lease is not None:
                 gu_slot["gu"] = (g_out.detach(), u_out.detach(), gu_lease)
             return linear_or_skip_recompute(self.down_proj, glu(g_out, u_out))

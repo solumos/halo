@@ -43,8 +43,8 @@ def _tiny_config(*, num_hidden_layers: int = 3, attention_dropout: float = 0.0) 
 
 
 def test_inter_layer_chain_count_partial_step1_and_steady_step2_watermark(monkeypatch):
-    """Verify budgeted per-boundary chaining chains 29/35 boundaries on Step 1 at T=49k (not 0/35),
-    promotes to 35/35 on Step 2, and stays at 35/35 on Step 3+ without double-counting reserved bytes."""
+    """Verify budgeted per-boundary chaining enforces the 4 GiB interior cap (reinvesting freed VRAM into Tier-1
+    GEMM replay), preserves Step-2/Step-3 watermark tracking, and backs off smoothly under tight VRAM."""
     gib = 1024**3
     mib = 1024**2
     total_mem = 268 * gib
@@ -69,26 +69,25 @@ def test_inter_layer_chain_count_partial_step1_and_steady_step2_watermark(monkey
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda dev: mem_state["reserved"])
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda dev: mem_state["allocated"])
 
-    # Step 1 (reserved < total/2): cap = 268 GiB // 24 = 11.167 GiB -> 29/35 boundaries (10.875 GiB).
+    # Step 1 (reserved < total/2): capped at _INTER_LAYER_CHAIN_MAX_EXTRA_BYTES (4 GiB) -> 10/35 boundaries (3.75 GiB).
     n_step1 = mistral4_family._resolve_inter_layer_chain_count(model, layers, hidden)
-    assert n_step1 == 29
+    assert n_step1 == 10
 
-    # Step 2 (reserved = 238 GiB, 30 GiB unreserved): promotes to full 35/35 boundaries (13.125 GiB).
+    # Step 2 (reserved = 238 GiB, 30 GiB unreserved): stays capped at 4 GiB -> 10/35 boundaries.
     mem_state["reserved"] = 238 * gib
     mem_state["allocated"] = 190 * gib
     n_step2 = mistral4_family._resolve_inter_layer_chain_count(model, layers, hidden)
-    assert n_step2 == 35
+    assert n_step2 == 10
 
-    # Step 3+: caching allocator retains +2.25 GiB (or even +13.125 GiB -> 248.5 GiB reserved, only 19.5 GiB
-    # unreserved < 13.125 + 8 = 21.125 GiB). Crediting prev_peak keeps all 35/35 boundaries active!
-    mem_state["reserved"] = int(248.5 * gib)
+    # Step 3+: crediting prev_peak (3.75 GiB) keeps all 10 boundaries active even with 9 GiB unreserved.
+    mem_state["reserved"] = 259 * gib
     n_step3 = mistral4_family._resolve_inter_layer_chain_count(model, layers, hidden)
-    assert n_step3 == 35
+    assert n_step3 == 10
 
-    # Ultra-tight Step 4 (only 5 GiB unreserved < 8 GiB safety margin): smoothly backs off without OOM.
+    # Ultra-tight Step 4 (only 5 GiB unreserved < 8 GiB safety margin): smoothly backs off (3.75 + 5 - 8 = 0.75 GiB -> 2).
     mem_state["reserved"] = 263 * gib
     n_step4 = mistral4_family._resolve_inter_layer_chain_count(model, layers, hidden)
-    assert n_step4 == int((13.125 - 3.0) * gib) // layer_bytes == 27
+    assert n_step4 == 2
 
     # Non-checkpointed layers chain all 35 boundaries regardless of CUDA memory.
     for layer in layers:

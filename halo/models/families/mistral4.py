@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import threading
 
 import torch
 import torch.nn.functional as F
@@ -52,6 +53,7 @@ from halo.models.recompute_terminal import (
     is_plain_replay_linear,
     is_recompute_skip_target,
     linear_or_skip_recompute,
+    scoped_glu_replay_reserve,
     set_recompute_skip_target_id,
 )
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -64,9 +66,13 @@ _MIN_FUSED_QKV_A_TOKENS = 1024
 _MIN_FUSED_KV_B_TOKENS = 12288
 _MIN_MLA_REPLAY_TOKENS = 2048
 _MIN_SHARED_MLP_REPLAY_TOKENS = 2048
-_MLA_QKV_REPLAY_RESERVE_MARGIN_BYTES = 4 * 1024**3
-_GMM_GATE_UP_REPLAY_MARGIN_BYTES = 2 * 1024**3
-_GMM_DOWN_REPLAY_MARGIN_BYTES = 6 * 1024**3
+# Fallback margins when Mistral4Attention / Mistral4DecoderLayer runs standalone outside Mistral4Model.forward:
+# strictly descending ROI: Tier 1 (qkv_a/o_proj/shared_gu/gmm_gate_up, 4096 FLOP/B -> 0 GiB) > Tier 2 (gmm_down,
+# 2048 FLOP/B -> 2 GiB) > Tier 3 (mla_qkv, 469 FLOP/B -> 6 GiB).
+_MLA_QKV_FALLBACK_MARGIN_BYTES = 6 * 1024**3
+_GMM_DOWN_FALLBACK_MARGIN_BYTES = 2 * 1024**3
+_MISTRAL4_REPLAY_CAP_RATIO = (3, 8)
+_mistral4_replay_tls = threading.local()
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _UPSTREAM_MISTRAL4_MLP_CLS = mistral4_modeling.Mistral4MLP
 _FORWARD_ATTR = "_halo_mistral4_mla_kernels"
@@ -76,10 +82,11 @@ _MODEL_FORWARD_ATTR = "_halo_mistral4_model_forward"
 _NO_RNG_CKPT_ATTR = "_halo_mistral4_no_rng_ckpt"
 _CHAIN_PEAK_BYTES_ATTR = "_halo_mistral4_chain_peak_bytes"
 _ROTARY_CACHE_ATTR = "_halo_mistral4_rotary_cache"
-# Keep >=8 GiB unreserved margin above Step-1 peak (and >=16 GiB free headroom) before holding 2x checkpointed
-# inter-layer residual tensors; Boundary 36 (last layer -> model.norm) adds 0 VRAM and always fuses.
+# Keep >=8 GiB unreserved margin above Step-1 peak (and >=16 GiB free headroom) and cap interior chaining at 4 GiB
+# so freed VRAM at T=49k reinvests into 6-12x higher-ROI Tier-1 GEMM replay; Boundary 36 stays free at 0 VRAM.
 _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES = 8 * 1024**3
 _INTER_LAYER_CHAIN_MIN_FREE_BYTES = 16 * 1024**3
+_INTER_LAYER_CHAIN_MAX_EXTRA_BYTES = 4 * 1024**3
 _EXPECTED_FALLBACK = "off CUDA, empty input, or active KV cache"
 _warned_fallbacks: set[str] = set()
 
@@ -482,7 +489,9 @@ def _build_forward(original):
                     w_qkv_a = torch.cat((w_q_a, w_kv_a), dim=0)
                     qkv_a = F.linear(hidden_states, w_qkv_a)
                 if can_use_stacked and slot is not None and not scope.is_recompute and not torch.is_grad_enabled():
-                    qkv_a_lease = reserve_recompute_replay_bytes(qkv_a.device, qkv_a.nbytes)
+                    qkv_a_lease = reserve_recompute_replay_bytes(
+                        qkv_a.device, qkv_a.nbytes, max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO
+                    )
                     if qkv_a_lease is not None:
                         slot["qkv_a"] = (qkv_a.detach(), qkv_a_lease)
             if _can_fuse_qkv_a_norms(self, qkv_a):
@@ -595,10 +604,13 @@ def _build_forward(original):
                     * (2 * self.qk_head_dim + self.v_head_dim)
                     * q_in.element_size()
                 )
+                margins = getattr(_mistral4_replay_tls, "margins", None)
+                mla_margin = _MLA_QKV_FALLBACK_MARGIN_BYTES if margins is None else margins[1]
                 qkv_lease = reserve_recompute_replay_bytes(
                     q_in.device,
                     qkv_bytes,
-                    reserve_margin_bytes=_MLA_QKV_REPLAY_RESERVE_MARGIN_BYTES,
+                    reserve_margin_bytes=mla_margin,
+                    max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO,
                 )
             # When stashing V for Pass-2 replay, emit contiguous V directly inside the Triton kernel to avoid a
             # redundant post-kernel v_saved.contiguous() copy while still keeping kv_b L2-hot.
@@ -727,7 +739,9 @@ def _build_forward(original):
         if not o_proj_replayed:
             attn_output = self.o_proj(attn_output)
             if can_replay_o and not scope.is_recompute and not torch.is_grad_enabled():
-                o_lease = reserve_recompute_replay_bytes(attn_output.device, attn_output.nbytes)
+                o_lease = reserve_recompute_replay_bytes(
+                    attn_output.device, attn_output.nbytes, max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO
+                )
                 if o_lease is not None:
                     slot["o_proj_out"] = (attn_output.detach(), o_lease)
         return attn_output, attn_weights
@@ -939,7 +953,7 @@ def _resolve_inter_layer_chain_count(model: nn.Module, layers: nn.ModuleList, hi
     else:
         unreserved_budget = prev_peak + (total_mem - reserved) - _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES
         cap = min(total_mem // 16, max(0, unreserved_budget))
-    safe_budget = min(alloc_budget, cap)
+    safe_budget = min(alloc_budget, cap, _INTER_LAYER_CHAIN_MAX_EXTRA_BYTES)
     n_chain = min(n_ckpt, safe_budget // layer_bytes)
     chosen_bytes = n_chain * layer_bytes
     if chosen_bytes > prev_peak:
@@ -1141,15 +1155,16 @@ def _build_decoder_forward(original):
             else None
         )
         try:
-            if gmm_replay_slot is not None and scope is not None:
-                with grouped_mm_output_replay(
-                    gmm_replay_slot,
-                    is_recompute=scope.is_recompute,
-                    call_reserve_fn=_reserve_mistral4_gmm_replay_bytes,
-                ):
+            with scoped_glu_replay_reserve(_reserve_mistral4_tier1_replay_bytes):
+                if gmm_replay_slot is not None and scope is not None:
+                    with grouped_mm_output_replay(
+                        gmm_replay_slot,
+                        is_recompute=scope.is_recompute,
+                        call_reserve_fn=_reserve_mistral4_gmm_replay_bytes,
+                    ):
+                        hidden_states = self.mlp(hidden_states)
+                else:
                     hidden_states = self.mlp(hidden_states)
-            else:
-                hidden_states = self.mlp(hidden_states)
         finally:
             if skip_linear_id:
                 set_recompute_skip_target_id(prev_skip_id)
@@ -1161,11 +1176,23 @@ def _build_decoder_forward(original):
     return forward
 
 
+def _reserve_mistral4_tier1_replay_bytes(device: torch.device, nbytes: int):
+    return reserve_recompute_replay_bytes(
+        device, nbytes, reserve_margin_bytes=0, max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO
+    )
+
+
 def _reserve_mistral4_gmm_replay_bytes(call_idx: int, device: torch.device, nbytes: int):
-    # Prioritize higher FLOPs/byte gate_up_proj (idx=0, K=4096) over down_proj (idx>=1, K=2048) and keep headroom
-    # for mla_qkv (4 GiB margin) so lower-ROI down_proj stashes never evict attention replay.
-    margin = _GMM_GATE_UP_REPLAY_MARGIN_BYTES if call_idx == 0 else _GMM_DOWN_REPLAY_MARGIN_BYTES
-    return reserve_recompute_replay_bytes(device, nbytes, reserve_margin_bytes=margin)
+    # Tier 1: gate_up_proj (idx=0, K=4096, 4096 FLOP/B -> 0 GiB margin).
+    # Tier 2: down_proj (idx>=1, K=2048, 2048 FLOP/B -> suffix margin protecting all remaining Tier-1 ops).
+    if call_idx == 0:
+        margin = 0
+    else:
+        margins = getattr(_mistral4_replay_tls, "margins", None)
+        margin = _GMM_DOWN_FALLBACK_MARGIN_BYTES if margins is None else margins[0]
+    return reserve_recompute_replay_bytes(
+        device, nbytes, reserve_margin_bytes=margin, max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO
+    )
 
 
 def patch_mistral4_mlp() -> None:
@@ -1198,7 +1225,9 @@ def patch_mistral4_mlp() -> None:
             if not torch.is_grad_enabled() and not scope.is_recompute:
                 g_out = self.gate_proj(x)
                 u_out = self.up_proj(x)
-                gu_lease = reserve_recompute_replay_bytes(g_out.device, g_out.nbytes + u_out.nbytes)
+                gu_lease = reserve_recompute_replay_bytes(
+                    g_out.device, g_out.nbytes + u_out.nbytes, max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO
+                )
                 if gu_lease is not None:
                     gu_slot["gu"] = (g_out.detach(), u_out.detach(), gu_lease)
                 return linear_or_skip_recompute(self.down_proj, self.act_fn(g_out) * u_out)
@@ -1328,59 +1357,105 @@ def _build_model_forward(original):
 
         prev_mlp_out: torch.Tensor | None = None
         ckpt_chained = 0
-        for layer_idx, decoder_layer in enumerate(layers):
-            if grad_enabled and getattr(decoder_layer, "gradient_checkpointing", False):
-                _install_rng_free_ckpt(decoder_layer)
-            is_last = layer_idx == n_layers - 1
-            if is_last:
-                return_pair = chain_final
-            elif can_chain:
-                next_is_ckpt = grad_enabled and getattr(layers[layer_idx + 1], "gradient_checkpointing", False)
-                return_pair = (not next_is_ckpt) or (ckpt_chained < max_ckpt_chains)
-                if return_pair and next_is_ckpt:
-                    ckpt_chained += 1
-            else:
-                return_pair = False
-            if prev_mlp_out is not None:
-                # Pass prev_mlp_out as a top-level positional tensor so reentrant CheckpointFunction saves both
-                # residual inputs and propagates gradients through both branches.
-                out = decoder_layer(
-                    hidden_states,
-                    causal_mask,
-                    position_ids,
-                    cache,
-                    use_cache,
-                    position_embeddings,
-                    prev_mlp_out,
-                    _return_residual_pair=return_pair,
-                    **kwargs,
-                )
-            elif return_pair:
-                out = decoder_layer(
-                    hidden_states,
-                    position_embeddings=position_embeddings,
-                    attention_mask=causal_mask,
-                    position_ids=position_ids,
-                    cache=cache,
-                    use_cache=use_cache,
-                    _return_residual_pair=True,
-                    **kwargs,
-                )
-            else:
-                out = decoder_layer(
-                    hidden_states,
-                    position_embeddings=position_embeddings,
-                    attention_mask=causal_mask,
-                    position_ids=position_ids,
-                    cache=cache,
-                    use_cache=use_cache,
-                    **kwargs,
-                )
-            if return_pair:
-                hidden_states, prev_mlp_out = out
-            else:
-                hidden_states = out
-                prev_mlp_out = None
+        # Precompute per-layer byte footprints for exact suffix ROI margins (Tier 1 4096 FLOP/B > Tier 2 gmm_down
+        # 2048 FLOP/B > Tier 3 mla_qkv 469 FLOP/B).
+        n_tokens_model = hidden_states.numel() // hidden_states.shape[-1] if hidden_states.shape[-1] > 0 else 0
+        elem_b = hidden_states.element_size()
+        cfg = self.config
+        h_dim = int(getattr(cfg, "hidden_size", hidden_states.shape[-1]))
+        q_lora = int(getattr(cfg, "q_lora_rank", 0) or 0)
+        kv_lora = int(getattr(cfg, "kv_lora_rank", 0) or 0)
+        d_rope = int(getattr(cfg, "qk_rope_head_dim", 0) or 0)
+        qkv_a_b = n_tokens_model * elem_b * (q_lora + kv_lora + d_rope) if q_lora > 0 else 0
+        o_b = n_tokens_model * elem_b * h_dim
+        moe_inter = int(getattr(cfg, "moe_intermediate_size", 0) or 0)
+        shared_inter = int(getattr(cfg, "shared_expert_intermediate_size", moe_inter) or moe_inter)
+        top_k = int(getattr(cfg, "num_experts_per_tok", 1) or 1)
+        shared_b_full = n_tokens_model * elem_b * 2 * shared_inter
+        shared_b_per_layer: list[int] = []
+        gmm_gu_b_per_layer: list[int] = []
+        gmm_dn_b_per_layer: list[int] = []
+        for dec in layers:
+            mlp_mod = getattr(dec, "mlp", None)
+            has_shared = getattr(mlp_mod, "shared_experts", None) is not None or hasattr(mlp_mod, "gate_proj")
+            shared_b_per_layer.append(shared_b_full if has_shared else 0)
+            has_gmm = bool(getattr(mlp_mod, "ep_size", 1) > 1 and getattr(mlp_mod, "_use_grouped_mm", False))
+            etp = max(1, int(getattr(mlp_mod, "expert_tp_size", 1) or 1)) if has_gmm else 1
+            gmm_gu_b_per_layer.append(n_tokens_model * elem_b * top_k * ((2 * moe_inter) // etp) if has_gmm else 0)
+            gmm_dn_b_per_layer.append(n_tokens_model * elem_b * top_k * h_dim if has_gmm else 0)
+        t1_suffix = [0] * (n_layers + 1)
+        t2_suffix = [0] * (n_layers + 1)
+        for idx in range(n_layers - 1, -1, -1):
+            t1_i = qkv_a_b + o_b + shared_b_per_layer[idx] + gmm_gu_b_per_layer[idx]
+            t1_suffix[idx] = t1_suffix[idx + 1] + t1_i
+            t2_suffix[idx] = t2_suffix[idx + 1] + gmm_dn_b_per_layer[idx]
+        prev_replay_margins = getattr(_mistral4_replay_tls, "margins", None)
+        try:
+            for layer_idx, decoder_layer in enumerate(layers):
+                if grad_enabled and getattr(decoder_layer, "gradient_checkpointing", False):
+                    _install_rng_free_ckpt(decoder_layer)
+                rem_t1 = t1_suffix[layer_idx + 1]
+                rem_t2 = t2_suffix[layer_idx + 1]
+                cur_shared = shared_b_per_layer[layer_idx]
+                cur_gu = gmm_gu_b_per_layer[layer_idx]
+                cur_dn = gmm_dn_b_per_layer[layer_idx]
+                # Tier 2 (gmm_down) protects remaining layers' Tier 1 + current layer's shared_gu (runs after/beside).
+                gmm_down_margin = rem_t1 + cur_shared
+                # Tier 3 (mla_qkv) protects remaining layers' Tier 1+2 + current layer's o_proj + shared_gu + MoE.
+                mla_qkv_margin = rem_t1 + rem_t2 + o_b + cur_shared + cur_gu + cur_dn
+                _mistral4_replay_tls.margins = (gmm_down_margin, mla_qkv_margin)
+                is_last = layer_idx == n_layers - 1
+                if is_last:
+                    return_pair = chain_final
+                elif can_chain:
+                    next_is_ckpt = grad_enabled and getattr(layers[layer_idx + 1], "gradient_checkpointing", False)
+                    return_pair = (not next_is_ckpt) or (ckpt_chained < max_ckpt_chains)
+                    if return_pair and next_is_ckpt:
+                        ckpt_chained += 1
+                else:
+                    return_pair = False
+                if prev_mlp_out is not None:
+                    # Pass prev_mlp_out as a top-level positional tensor so reentrant CheckpointFunction saves both
+                    # residual inputs and propagates gradients through both branches.
+                    out = decoder_layer(
+                        hidden_states,
+                        causal_mask,
+                        position_ids,
+                        cache,
+                        use_cache,
+                        position_embeddings,
+                        prev_mlp_out,
+                        _return_residual_pair=return_pair,
+                        **kwargs,
+                    )
+                elif return_pair:
+                    out = decoder_layer(
+                        hidden_states,
+                        position_embeddings=position_embeddings,
+                        attention_mask=causal_mask,
+                        position_ids=position_ids,
+                        cache=cache,
+                        use_cache=use_cache,
+                        _return_residual_pair=True,
+                        **kwargs,
+                    )
+                else:
+                    out = decoder_layer(
+                        hidden_states,
+                        position_embeddings=position_embeddings,
+                        attention_mask=causal_mask,
+                        position_ids=position_ids,
+                        cache=cache,
+                        use_cache=use_cache,
+                        **kwargs,
+                    )
+                if return_pair:
+                    hidden_states, prev_mlp_out = out
+                else:
+                    hidden_states = out
+                    prev_mlp_out = None
+        finally:
+            _mistral4_replay_tls.margins = prev_replay_margins
 
         if prev_mlp_out is not None:
             if _can_fuse_residual_norm(self.norm, hidden_states, prev_mlp_out):

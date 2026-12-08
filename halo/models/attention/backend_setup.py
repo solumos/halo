@@ -952,7 +952,9 @@ _FA_REPLAY_MIN_FREE_BYTES = 16 * 1024**3
 _FA_REPLAY_DEFAULT_MIN_SEQ_LEN = 1024
 _REPLAY_BUDGET_MIN_FREE_BYTES = 20 * 1024**3
 _REPLAY_STEP2_MARGIN_BYTES = 20 * 1024**3
-_FA_REPLAY_ALLOWED_KWARGS = frozenset({"causal", "softmax_scale", "deterministic", "dropout_p", "window_size"})
+_FA_REPLAY_ALLOWED_KWARGS = frozenset(
+    {"causal", "softmax_scale", "deterministic", "dropout_p", "window_size", "s_aux", "learnable_sink"}
+)
 _FA_REPLAY_VARLEN_ALLOWED_KWARGS = _FA_REPLAY_ALLOWED_KWARGS | frozenset(
     {"cu_seqlens_q", "cu_seqlens_k", "max_seqlen_q", "max_seqlen_k"}
 )
@@ -1339,6 +1341,30 @@ def _can_replay_direct_flash(
         and call_kwargs.get("dropout_p", 0.0) == 0.0
     ):
         return None
+    if "s_aux" in call_kwargs:
+        s_aux = call_kwargs["s_aux"]
+        if impl != "flash_attention_3" or (
+            s_aux is not None
+            and (
+                type(s_aux) not in (torch.Tensor, nn.Parameter)
+                or hasattr(s_aux, "_local_tensor")
+                or type(s_aux.data) is not torch.Tensor
+                or s_aux.requires_grad
+            )
+        ):
+            return None
+    if "learnable_sink" in call_kwargs:
+        sink = call_kwargs["learnable_sink"]
+        if impl != "flash_attention_4" or (
+            sink is not None
+            and (
+                type(sink) not in (torch.Tensor, nn.Parameter)
+                or hasattr(sink, "_local_tensor")
+                or type(sink.data) is not torch.Tensor
+                or sink.requires_grad
+            )
+        ):
+            return None
     varlen_info = _extract_replay_varlen(impl, query_states, key_states, value_states, call_kwargs)
     if varlen_info is None:
         return None
@@ -1376,6 +1402,10 @@ def run_replayed_direct_flash(
             slot = scope.slot(module, "fa_replay")
             lse_key = "return_attn_probs" if impl == "flash_attention_3" else "return_lse"
             replay_cls = _ReplayFA3Func if impl == "flash_attention_3" else _ReplayFA4Func
+            sink_tensor = (
+                call_kwargs.get("s_aux") if impl == "flash_attention_3" else call_kwargs.get("learnable_sink")
+            )
+            sink_meta = None if sink_tensor is None else tuple(sink_tensor.shape)
             if scope.is_reentrant:
                 if not scope.is_recompute:
                     lse_bytes = (
@@ -1405,6 +1435,7 @@ def run_replayed_direct_flash(
                                 cu_k.shape if cu_k is not None else None,
                                 max_q,
                                 max_k,
+                                sink_meta,
                             )
                             return attn_output
                         return res[0] if isinstance(res, tuple) else res
@@ -1425,6 +1456,7 @@ def run_replayed_direct_flash(
                             saved_cuk_shape,
                             saved_max_q,
                             saved_max_k,
+                            saved_sink_meta,
                         ) = entry
                         if (
                             saved_impl == impl
@@ -1434,6 +1466,7 @@ def run_replayed_direct_flash(
                             and saved_cuk_shape == (cu_k.shape if cu_k is not None else None)
                             and saved_max_q == max_q
                             and saved_max_k == max_k
+                            and saved_sink_meta == sink_meta
                             and saved_out.shape == query_states.shape
                             and saved_out.dtype == query_states.dtype
                             and saved_out.device == query_states.device
@@ -1489,6 +1522,7 @@ def run_replayed_direct_flash(
                                 cuk_shape,
                                 max_q,
                                 max_k,
+                                sink_meta,
                                 lease,
                             )
                         else:
@@ -1525,6 +1559,7 @@ def run_replayed_direct_flash(
                             saved_cuk_shape,
                             saved_max_q,
                             saved_max_k,
+                            saved_sink_meta,
                             lease,
                         ) = entry
                         lease.release()
@@ -1536,6 +1571,7 @@ def run_replayed_direct_flash(
                             and saved_cuk_shape == cuk_shape
                             and saved_max_q == max_q
                             and saved_max_k == max_k
+                            and saved_sink_meta == sink_meta
                             and cand_out.shape == query_states.shape
                             and cand_out.dtype == query_states.dtype
                             and cand_out.device == query_states.device

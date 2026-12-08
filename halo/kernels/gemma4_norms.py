@@ -3188,6 +3188,7 @@ def _post_ffn_norm_res_scale_fwd_kernel(
     eps2,
     eps3,
     SAVE_RSTD: tl.constexpr,
+    SKIP_TERMINAL: tl.constexpr,
     ALIGNED_H: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
@@ -3214,15 +3215,15 @@ def _post_ffn_norm_res_scale_fwd_kernel(
     h2 = (m2 * rstd2 * w2).to(out_ty)
 
     s12 = (h1.to(tl.float32) + h2.to(tl.float32)).to(out_ty).to(tl.float32)
-    w3 = tl.load(w3_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     rstd3 = tl.math.rsqrt(tl.sum(s12 * s12, axis=0) * inv_h + eps3)
-    y3 = (s12 * rstd3 * w3).to(out_ty)
-
-    res = tl.load(res_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-    scale = tl.load(scale_ptr).to(tl.float32)
-    summed = (res + y3.to(tl.float32)).to(out_ty)
-    out = (summed.to(tl.float32) * scale).to(out_ty)
-    tl.store(out_ptr + base + cols, out, mask=mask, eviction_policy="evict_first")
+    if not SKIP_TERMINAL:
+        w3 = tl.load(w3_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        y3 = (s12 * rstd3 * w3).to(out_ty)
+        res = tl.load(res_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        scale = tl.load(scale_ptr).to(tl.float32)
+        summed = (res + y3.to(tl.float32)).to(out_ty)
+        out = (summed.to(tl.float32) * scale).to(out_ty)
+        tl.store(out_ptr + base + cols, out, mask=mask, eviction_policy="evict_first")
     if SAVE_RSTD:
         tl.store(rstd1_ptr + row, rstd1)
         tl.store(rstd2_ptr + row, rstd2)
@@ -3355,77 +3356,90 @@ class _FusedPostFfnNormResScale(torch.autograd.Function):
         eps1: float,
         eps2: float,
         eps3: float,
+        skip_terminal: bool = False,
     ):
         orig_shape = residual.shape
         hidden = orig_shape[-1]
         n_rows = residual.numel() // hidden
         m1_2d = m1.contiguous().view(n_rows, hidden)
         m2_2d = m2.contiguous().view(n_rows, hidden)
-        res_2d = residual.contiguous().view(n_rows, hidden)
+        res_2d = m1_2d if skip_terminal else residual.contiguous().view(n_rows, hidden)
         w1_c = w1.contiguous()
         w2_c = w2.contiguous()
         w3_c = w3.contiguous()
         scale_c = scale.contiguous()
-        out_2d = torch.empty_like(res_2d)
         save_rstd = any(ctx.needs_input_grad[i] for i in (0, 1, 3, 4, 5))
+        if skip_terminal:
+            out_ret = torch.empty((1,), dtype=m1_2d.dtype, device=m1_2d.device).expand(orig_shape)
+            out_2d = m1_2d
+        else:
+            out_2d = torch.empty_like(res_2d)
+            out_ret = out_2d.view(orig_shape)
         if save_rstd:
             rstd_stride = (n_rows + 3) & ~3
-            rstd_all = torch.empty((3, rstd_stride), dtype=torch.float32, device=res_2d.device)
+            rstd_all = torch.empty((3, rstd_stride), dtype=torch.float32, device=m1_2d.device)
             rstd1, rstd2, rstd3 = rstd_all[0, :n_rows], rstd_all[1, :n_rows], rstd_all[2, :n_rows]
         else:
             rstd1 = rstd2 = rstd3 = out_2d
-        block_h = triton.next_power_of_2(hidden)
-        aligned_h = (hidden & 7) == 0
-        dev_idx = res_2d.device.index
-        key = ("g4_pffn_norm_res_scale_fwd", dev_idx, res_2d.dtype, save_rstd, aligned_h, block_h)
-        align = (
-            m1_2d.data_ptr()
-            | m2_2d.data_ptr()
-            | res_2d.data_ptr()
-            | w1_c.data_ptr()
-            | w2_c.data_ptr()
-            | w3_c.data_ptr()
-            | scale_c.data_ptr()
-            | out_2d.data_ptr()
-            | rstd1.data_ptr()
-            | rstd2.data_ptr()
-            | rstd3.data_ptr()
-        ) & 15
-        args = (
-            m1_2d,
-            m2_2d,
-            res_2d,
-            w1_c,
-            w2_c,
-            w3_c,
-            scale_c,
-            out_2d,
-            rstd1,
-            rstd2,
-            rstd3,
-            n_rows,
-            hidden,
-            float(eps1),
-            float(eps2),
-            float(eps3),
-        )
-        if not try_direct_launch(_post_ffn_norm_res_scale_fwd_kernel, n_rows, 1, 1, key, dev_idx, align, args):
-            launch_triton_kernel(
-                _post_ffn_norm_res_scale_fwd_kernel,
-                (n_rows,),
-                key,
-                dev_idx,
-                align,
-                args,
-                {"SAVE_RSTD": save_rstd, "ALIGNED_H": aligned_h, "BLOCK_H": block_h, "num_warps": _NORM_WARPS},
+        if not skip_terminal or save_rstd:
+            block_h = triton.next_power_of_2(hidden)
+            aligned_h = (hidden & 7) == 0
+            dev_idx = m1_2d.device.index
+            key = ("g4_pffn_norm_res_scale_fwd", dev_idx, m1_2d.dtype, save_rstd, skip_terminal, aligned_h, block_h)
+            align = (
+                m1_2d.data_ptr()
+                | m2_2d.data_ptr()
+                | res_2d.data_ptr()
+                | w1_c.data_ptr()
+                | w2_c.data_ptr()
+                | w3_c.data_ptr()
+                | scale_c.data_ptr()
+                | out_2d.data_ptr()
+                | rstd1.data_ptr()
+                | rstd2.data_ptr()
+                | rstd3.data_ptr()
+            ) & 15
+            args = (
+                m1_2d,
+                m2_2d,
+                res_2d,
+                w1_c,
+                w2_c,
+                w3_c,
+                scale_c,
+                out_2d,
+                rstd1,
+                rstd2,
+                rstd3,
+                n_rows,
+                hidden,
+                float(eps1),
+                float(eps2),
+                float(eps3),
             )
+            if not try_direct_launch(_post_ffn_norm_res_scale_fwd_kernel, n_rows, 1, 1, key, dev_idx, align, args):
+                launch_triton_kernel(
+                    _post_ffn_norm_res_scale_fwd_kernel,
+                    (n_rows,),
+                    key,
+                    dev_idx,
+                    align,
+                    args,
+                    {
+                        "SAVE_RSTD": save_rstd,
+                        "SKIP_TERMINAL": skip_terminal,
+                        "ALIGNED_H": aligned_h,
+                        "BLOCK_H": block_h,
+                        "num_warps": _NORM_WARPS,
+                    },
+                )
         if save_rstd:
             ctx.save_for_backward(m1_2d, m2_2d, w1_c, w2_c, w3_c, scale_c, rstd1, rstd2, rstd3)
         else:
             ctx.save_for_backward(scale_c)
         ctx.orig_shape = orig_shape
         ctx.weight_dtype = w1_c.dtype
-        return out_2d.view(orig_shape)
+        return out_ret
 
     @staticmethod
     @once_differentiable
@@ -3434,7 +3448,7 @@ class _FusedPostFfnNormResScale(torch.autograd.Function):
         if not (needs_m1 or needs_m2 or needs_w1 or needs_w2 or needs_w3):
             scale_c = ctx.saved_tensors[-1] if len(ctx.saved_tensors) == 1 else ctx.saved_tensors[5]
             d_res = _launch_scale_bwd(grad_out, scale_c) if needs_res else None
-            return None, None, d_res, None, None, None, None, None, None, None
+            return None, None, d_res, None, None, None, None, None, None, None, None
         m1_2d, m2_2d, w1_c, w2_c, w3_c, scale_c, rstd1, rstd2, rstd3 = ctx.saved_tensors
         n_rows, hidden = m1_2d.shape
         dout_cast = grad_out if grad_out.dtype == m1_2d.dtype else grad_out.to(m1_2d.dtype)
@@ -3578,6 +3592,7 @@ class _FusedPostFfnNormResScale(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -3592,17 +3607,19 @@ def fused_post_ffn_norm_res_scale(
     eps1: float,
     eps2: float,
     eps3: float,
+    *,
+    skip_terminal: bool = False,
 ) -> torch.Tensor:
     """Compute ``(residual + RMSNorm(RMSNorm(m1, w1) + RMSNorm(m2, w2), w3)) * scale`` in one forward launch and one
-    backward launch plus one 3-way partial reduction."""
+    backward launch plus one 3-way partial reduction (when ``skip_terminal=True``, omits the discarded Pass-2 output)."""
     if supports_fused_post_ffn_norm_res_scale(m1, m2, residual, w1, w2, w3, scale):
         return _FusedPostFfnNormResScale.apply(
-            m1, m2, residual, w1, w2, w3, scale, float(eps1), float(eps2), float(eps3)
+            m1, m2, residual, w1, w2, w3, scale, float(eps1), float(eps2), float(eps3), skip_terminal
         )
     h1 = torch.nn.functional.rms_norm(m1, (m1.shape[-1],), w1, float(eps1))
     h2 = torch.nn.functional.rms_norm(m2, (m2.shape[-1],), w2, float(eps2))
     y3 = torch.nn.functional.rms_norm(h1 + h2, (m1.shape[-1],), w3, float(eps3))
-    return fused_residual_add_scale(residual, y3, scale)
+    return fused_residual_add_scale(residual, y3, scale, skip_terminal=skip_terminal)
 
 
 def warm_gemma4_norm_kernels(
@@ -3645,8 +3662,9 @@ def warm_gemma4_norm_kernels(
         m2_w = torch.zeros((4, hidden_size), dtype=dtype, device=device, requires_grad=True)
         w3_w = torch.ones((hidden_size,), dtype=dtype, device=device, requires_grad=True)
         with torch.no_grad():
-            _FusedPostFfnNormResScale.apply(m1_w, m2_w, r, w1, w2, w3_w, rr, 1e-6, 1e-6, 1e-6)
-        _FusedPostFfnNormResScale.apply(m1_w, m2_w, r, w1, w2, w3_w, rr, 1e-6, 1e-6, 1e-6).sum().backward()
+            _FusedPostFfnNormResScale.apply(m1_w, m2_w, r, w1, w2, w3_w, rr, 1e-6, 1e-6, 1e-6, False)
+        _FusedPostFfnNormResScale.apply(m1_w, m2_w, r, w1, w2, w3_w, rr, 1e-6, 1e-6, 1e-6, False).sum().backward()
+        _FusedPostFfnNormResScale.apply(m1_w, m2_w, r, w1, w2, w3_w, rr, 1e-6, 1e-6, 1e-6, True).sum().backward()
     else:
         fused_residual_add_scale(r, h, rr).sum().backward()
     if mlp_width is not None and mlp_width > 0:

@@ -3,8 +3,10 @@ checks shared across model families."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import threading
+from collections.abc import Callable
 
 import torch
 import torch.utils.checkpoint as torch_checkpoint
@@ -16,6 +18,24 @@ _SAFE_HOOKS_CACHE_ATTR = "_halo_chaining_safe_hooks_cache"
 
 # Per-thread target id of the terminal nn.Linear skipping its forward GEMM in reentrant checkpoint recompute.
 _skip_terminal_tls = threading.local()
+# Per-thread override for ``_FusedGluMLP`` Pass-1 replay reservation (e.g. Mistral 4 ``(3, 8)`` cap ratio).
+_glu_replay_reserve_tls = threading.local()
+
+
+def get_glu_replay_reserve_fn() -> Callable | None:
+    """Return the active thread-local Pass-1 GLU replay reservation callable, or ``None`` for default budgeting."""
+    return getattr(_glu_replay_reserve_tls, "reserve_fn", None)
+
+
+@contextlib.contextmanager
+def scoped_glu_replay_reserve(reserve_fn: Callable | None):
+    """Temporarily override the Pass-1 replay reservation callable used by Liger ``_FusedGluMLP``."""
+    prev = getattr(_glu_replay_reserve_tls, "reserve_fn", None)
+    _glu_replay_reserve_tls.reserve_fn = reserve_fn
+    try:
+        yield
+    finally:
+        _glu_replay_reserve_tls.reserve_fn = prev
 
 
 class SkipFwdLinear(torch.autograd.Function):
@@ -143,6 +163,83 @@ class ReplayLinear(torch.autograd.Function):
         return dx, None, None
 
 
+class ReplayBiasedLinear(torch.autograd.Function):
+    """Pass-2 recompute replay for a plain ``nn.Linear`` with optional bias: skips the forward GEMM and executes the
+    exact ``torch.mm`` + bias-sum backward against live FSDP2 weights, dropping ``x`` when weights are frozen."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        saved_out: torch.Tensor,
+    ) -> torch.Tensor:
+        save_x = ctx.needs_input_grad[1]
+        if save_x:
+            ctx.save_for_backward(x, weight)
+        else:
+            ctx.save_for_backward(weight)
+        ctx.saved_x = save_x
+        ctx.x_shape = x.shape
+        ctx.x_numel = x.numel()
+        ctx.x_dtype = x.dtype
+        ctx.x_device = x.device
+        ctx.bias_dtype = bias.dtype if bias is not None else None
+        out = saved_out.detach()
+        if out.is_cuda:
+            out.record_stream(torch.cuda.current_stream(out.device))
+        return out.view_as(out)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        needs_x, needs_w, needs_b = ctx.needs_input_grad[:3]
+        if ctx.saved_x:
+            x, weight = ctx.saved_tensors
+        else:
+            x = None
+            (weight,) = ctx.saved_tensors
+        if not (needs_x or needs_w or (needs_b and ctx.bias_dtype is not None)):
+            return None, None, None, None
+        if ctx.x_numel == 0:
+            dx = torch.empty(ctx.x_shape, dtype=ctx.x_dtype, device=ctx.x_device) if needs_x else None
+            dw = torch.zeros_like(weight) if needs_w else None
+            if needs_b and ctx.bias_dtype is not None:
+                if grad_out.numel() > 0:
+                    db = grad_out.reshape(-1, weight.shape[0]).sum(dim=0).to(ctx.bias_dtype)
+                else:
+                    db = torch.zeros(weight.shape[0], dtype=ctx.bias_dtype, device=weight.device)
+            else:
+                db = None
+            return dx, dw, db, None
+        with torch.amp.autocast(weight.device.type, enabled=False):
+            g2d = grad_out.reshape(-1, weight.shape[0])
+            if 0 in g2d.stride():
+                g2d = g2d.contiguous()
+            if g2d.dtype != weight.dtype:
+                g2d = g2d.to(weight.dtype)
+            dx: torch.Tensor | None = None
+            if needs_x:
+                dx = torch.mm(g2d, weight).view(ctx.x_shape)
+                if dx.dtype != ctx.x_dtype:
+                    dx = dx.to(ctx.x_dtype)
+            dw: torch.Tensor | None = None
+            if needs_w and x is not None:
+                x2d = x.reshape(-1, x.shape[-1])
+                if 0 in x2d.stride():
+                    x2d = x2d.contiguous()
+                if x2d.dtype != weight.dtype:
+                    x2d = x2d.to(weight.dtype)
+                dw = torch.mm(g2d.t(), x2d)
+            db: torch.Tensor | None = None
+            if needs_b and ctx.bias_dtype is not None:
+                db = g2d.sum(dim=0)
+                if db.dtype != ctx.bias_dtype:
+                    db = db.to(ctx.bias_dtype)
+        return dx, dw, db, None
+
+
 class ReplayDualLinear(torch.autograd.Function):
     """Pass-2 recompute replay for two bias-free linears sharing ``x`` (zero fwd GEMMs, fused ``mm`` + ``addmm``
     ``dx`` and L2-hot back-to-back ``dW`` on live FSDP2 weights)."""
@@ -268,10 +365,15 @@ class ReplayTripleLinear(torch.autograd.Function):
 
 def is_plain_replay_linear(linear: nn.Module, x: torch.Tensor) -> bool:
     """True when ``linear`` is a hook-free, bias-free plain CUDA ``nn.Linear`` eligible for Pass-2 weight replay."""
+    return type(linear) is nn.Linear and linear.bias is None and is_plain_replay_biased_linear(linear, x)
+
+
+def is_plain_replay_biased_linear(linear: nn.Module, x: torch.Tensor) -> bool:
+    """True when ``linear`` is a hook-free plain CUDA ``nn.Linear`` (with optional plain bias) eligible for Pass-2
+    replay via :class:`ReplayBiasedLinear`."""
     if (
         type(linear) is not nn.Linear
         or type(x) is not torch.Tensor
-        or linear.bias is not None
         or "forward" in vars(linear)
         or linear._forward_hooks
         or linear._forward_pre_hooks
@@ -295,6 +397,16 @@ def is_plain_replay_linear(linear: nn.Module, x: torch.Tensor) -> bool:
         or w.dtype != x.dtype
         or w.dtype not in (torch.bfloat16, torch.float16, torch.float32)
         or torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    b = linear.bias
+    if b is not None and (
+        type(b) not in (torch.Tensor, nn.Parameter)
+        or hasattr(b, "_local_tensor")
+        or type(b.data) is not torch.Tensor
+        or not b.is_cuda
+        or b.device != x.device
+        or b.dtype not in (torch.bfloat16, torch.float16, torch.float32)
     ):
         return False
     return not (torch.is_autocast_enabled("cuda") and w.dtype != torch.get_autocast_dtype("cuda"))
