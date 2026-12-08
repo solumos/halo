@@ -1152,12 +1152,8 @@ def _warm_gpt_oss_kernels(model: nn.Module) -> None:
         x_probe = torch.zeros((1, 16, 1), device=device, dtype=dtype)
         if supports_packed_qkv_half_rope(x_probe, cos, sin, n_q, n_kv, hd):
             v = torch.zeros((1, 16, n_kv, hd), device=device, dtype=dtype)
-            packed_qkv_half_rope_bwd(
-                q, k, v, cos, sin, n_q, n_kv, hd, out_dtype=dtype, need_dqkv=True, need_db=True
-            )
-            packed_qkv_half_rope_bwd(
-                q, k, v, cos, sin, n_q, n_kv, hd, out_dtype=dtype, need_dqkv=True, need_db=False
-            )
+            packed_qkv_half_rope_bwd(q, k, v, cos, sin, n_q, n_kv, hd, out_dtype=dtype, need_dqkv=True, need_db=True)
+            packed_qkv_half_rope_bwd(q, k, v, cos, sin, n_q, n_kv, hd, out_dtype=dtype, need_dqkv=True, need_db=False)
 
 
 def apply_gpt_oss_patches() -> None:
