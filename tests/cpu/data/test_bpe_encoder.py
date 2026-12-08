@@ -2694,5 +2694,108 @@ def test_split_builder_runtime_so_specialized_families_and_failure_eviction(
         assert bpe_encoder_mod._active_split_handles == set()
 
 
+@pytest.mark.parametrize("family", ["o200k", "tekken"])
+@pytest.mark.parametrize("ignore_merges", [False, True])
+def test_o200k_and_tekken_inline_chunks_and_block64_boundaries(family: str, ignore_merges: bool) -> None:
+    """Exercise every inline chunk branch (digits, punct+word/punct/nl, space+punct/upper, bare upper, indent)
+    across 64-byte block boundaries and UTF-8 transitions against the Rust backend."""
+    tok = _build_real_bpe_backend(_REGEX_BY_NAME[family], ignore_merges=ignore_merges, nfc=False)
+    enc = build_native_bpe_encoder(tok, num_threads=2)
+    assert enc is not None
+    atoms = [
+        # O200K 1..3 ASCII digits vs Tekken 1-digit + multi-digit runs
+        "1",
+        "12",
+        "123",
+        "1234",
+        "1234567",
+        " 123",
+        "+123",
+        "007\n",
+        # punct + lower+, punct + upper+ + lower*
+        ".foo",
+        ",bar",
+        "(baz",
+        '"hello',
+        "$var",
+        "/path",
+        ".Foo",
+        '"Hello',
+        "(ABCdef",
+        "!WORLD",
+        "'s",
+        "'re",
+        "'T",
+        # punct + punct+ + [\r\n/]* and punct + [\r\n]+
+        "...\n",
+        ":::\r\n",
+        "---///",
+        "!?\r",
+        ");\n",
+        ".\n",
+        ",\r\n",
+        ":\n\n",
+        ";\r",
+        "!/\n",
+        # ' ' + punct+ + [\r\n]* and ' ' + upper+ + lower*
+        " ...\n",
+        " == ",
+        " ->\r\n",
+        " (\n",
+        " ///",
+        " Hello",
+        " ABC",
+        " PyTorch",
+        " A",
+        # bare upper+ + lower*
+        "Hello",
+        "ABC",
+        "HTMLParser",
+        "X",
+        # multi-space indent \s+(?!\S) including >64B runs crossing BLOCK64 boundaries
+        "  ",
+        "    x",
+        "        \n",
+        "   \t  y",
+        " " * 20 + "the",
+        " " * 70 + "the",
+        " " * 64 + "\n",
+        " " * 65 + "ABCdef",
+        # UTF-8 neighbors right after inline branches
+        ".fooé",
+        " ABC€",
+        "123é",
+        "   \u00a0x",
+        "...\u00a0",
+        "Hello🚀",
+    ]
+    # Place every atom at varying offsets around the 64-byte and 128-byte block boundaries.
+    docs = list(atoms)
+    for pad_len in (0, 1, 58, 59, 60, 61, 62, 63, 64, 65, 126, 127, 128):
+        prefix = "a" * pad_len
+        docs.extend(prefix + atom + " tail" for atom in atoms[:24])
+    docs.append(" ".join(atoms) * 3)
+    try:
+        table, kept = enc.encode_column_batches_mt(
+            pa.array(docs, type=pa.string()),
+            tok,
+            batch_size=32,
+            eos_id=None,
+            append_eos=False,
+            truncate=False,
+            max_length=4096,
+            packing_strategy=None,
+            include_attention_mask=False,
+            num_threads=2,
+        )
+        assert kept == len(docs)
+        got = table["input_ids"].to_pylist()
+        for doc, actual in zip(docs, got, strict=True):
+            expected = tok.encode(doc, add_special_tokens=False).ids
+            assert actual == expected, f"Mismatch on family={family} ignore_merges={ignore_merges} doc={doc!r}"
+    finally:
+        enc.close()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
