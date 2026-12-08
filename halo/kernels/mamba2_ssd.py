@@ -3013,7 +3013,8 @@ def warm_mamba2_ssd_kernels(
     length = 2 * chunk_size
     options = {"device": device, "requires_grad": True}
     # Warm both block_h=4 (small-batch S1/B6 occupancy) and block_h=8 (8k+ S1/B6) variants.
-    warm_shapes = ((1, length), (16, chunk_size)) if nheads >= 8 else ((1, length),)
+    warm_b8 = max(16, triton.cdiv(128, triton.cdiv(nheads, 8))) if nheads >= 8 else 1
+    warm_shapes = ((1, length), (warm_b8, chunk_size)) if nheads >= 8 else ((1, length),)
     for param_dtype in dict.fromkeys((torch.float32, dtype)):
         for with_seq_idx in (False, True):
             for warm_b, warm_len in warm_shapes:

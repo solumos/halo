@@ -154,20 +154,30 @@ class TestSliceGroupedMM(unittest.TestCase):
             self.assertFalse(
                 _can_use_slice_mm(_FakeCudaTensor((16384, 2880)), _FakeCudaTensor((8, 2880, 2880)), (2048,) * 8)
             )
-            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((16384, wide)), mat_b, (1024,) * _SLICE_MM_MAX_EXPERTS))
+            self.assertFalse(
+                _can_use_slice_mm(_FakeCudaTensor((32768, wide)), mat_b, (1024,) * _SLICE_MM_MAX_EXPERTS)
+            )
             # Narrow E=16 experts (e.g. Gemma 4 H=2816, M=704 gate_up=(2816, 1408) / down=(704, 2816)) stay on
-            # F.grouped_mm, while wide E=16 experts (e.g. Nemotron-H H=4096, M=1856) use slice_mm.
+            # F.grouped_mm, while wide E=16 and E=32 experts (e.g. Nemotron-H H=4096, M=1856) use slice_mm.
+            rows_e16 = max(_SLICE_MM_MIN_ROWS, _SLICE_MM_MIN_ROWS_PER_EXPERT * 16)
+            counts_e16 = (rows_e16 // 16,) * 16
             self.assertFalse(
-                _can_use_slice_mm(_FakeCudaTensor((rows_e8, 2816)), _FakeCudaTensor((16, 2816, 1408)), counts)
+                _can_use_slice_mm(_FakeCudaTensor((rows_e16, 2816)), _FakeCudaTensor((16, 2816, 1408)), counts_e16)
             )
             self.assertFalse(
-                _can_use_slice_mm(_FakeCudaTensor((rows_e8, 704)), _FakeCudaTensor((16, 704, 2816)), counts)
+                _can_use_slice_mm(_FakeCudaTensor((rows_e16, 704)), _FakeCudaTensor((16, 704, 2816)), counts_e16)
             )
             self.assertTrue(
-                _can_use_slice_mm(_FakeCudaTensor((rows_e8, 4096)), _FakeCudaTensor((16, 4096, 3712)), counts)
+                _can_use_slice_mm(_FakeCudaTensor((rows_e16, 4096)), _FakeCudaTensor((16, 4096, 3712)), counts_e16)
             )
             self.assertTrue(
-                _can_use_slice_mm(_FakeCudaTensor((rows_e8, 1856)), _FakeCudaTensor((16, 1856, 4096)), counts)
+                _can_use_slice_mm(_FakeCudaTensor((rows_e16, 1856)), _FakeCudaTensor((16, 1856, 4096)), counts_e16)
+            )
+            self.assertTrue(
+                _can_use_slice_mm(_FakeCudaTensor((rows_e8, 2688)), _FakeCudaTensor((32, 2688, 1856)), counts)
+            )
+            self.assertFalse(
+                _can_use_slice_mm(_FakeCudaTensor((rows_e8, 704)), _FakeCudaTensor((32, 704, 2816)), counts)
             )
             # Exact boundary checks: E=8 allows narrow dims; E=9 enforces min(K, N) >= _SLICE_MM_WIDE_EXPERT_MIN_DIM.
             e_below = _HYBRID_SLICE_MM_MIN_EXPERTS - 1

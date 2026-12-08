@@ -2164,26 +2164,51 @@ def _patch_block_and_model() -> None:
             )
             chain_final = can_chain and _can_fuse_residual_norm(self.norm_f, hidden_states, hidden_states)
 
+            mixer_sig = tuple(id(getattr(blk, "mixer", None)) for blk in layers)
             cached_suffix = getattr(self, _NEMOTRON_SUFFIX_COUNTS_ATTR, None)
-            if cached_suffix is None or cached_suffix[0] != n_layers:
+            if cached_suffix is None or cached_suffix[0] != mixer_sig:
                 rem_mamba = [0] * (n_layers + 1)
-                rem_moe = [0] * (n_layers + 1)
+                rem_ep_moe = [0] * (n_layers + 1)
+                rem_shared_up = [0] * (n_layers + 1)
                 mamba_sample = None
-                moe_sample = None
+                ep_moe_sample = None
+                shared_up_sample = None
                 for idx in range(n_layers - 1, -1, -1):
                     blk = layers[idx]
                     bt = getattr(blk, "block_type", None)
+                    mixer = getattr(blk, "mixer", None)
                     is_mamba = bt == "linear_attention"
-                    is_moe = bt not in ("linear_attention", "full_attention")
+                    is_ep_moe = (
+                        bt not in ("linear_attention", "full_attention")
+                        and getattr(mixer, "ep_size", 1) > 1
+                        and getattr(mixer, "_use_grouped_mm", False)
+                    )
+                    shared_mod = getattr(mixer, "shared_experts", None)
+                    up_mod = (
+                        shared_mod
+                        if isinstance(shared_mod, nemotron_modeling.NemotronHMLP)
+                        else (mixer if isinstance(mixer, nemotron_modeling.NemotronHMLP) else None)
+                    )
                     if is_mamba and mamba_sample is None:
-                        mamba_sample = getattr(blk, "mixer", None)
-                    elif is_moe and moe_sample is None:
-                        moe_sample = getattr(blk, "mixer", None)
+                        mamba_sample = mixer
+                    if is_ep_moe and ep_moe_sample is None:
+                        ep_moe_sample = mixer
+                    if up_mod is not None and shared_up_sample is None:
+                        shared_up_sample = up_mod
                     rem_mamba[idx] = rem_mamba[idx + 1] + (1 if is_mamba else 0)
-                    rem_moe[idx] = rem_moe[idx + 1] + (1 if is_moe else 0)
-                cached_suffix = (n_layers, rem_mamba, rem_moe, mamba_sample, moe_sample)
+                    rem_ep_moe[idx] = rem_ep_moe[idx + 1] + (1 if is_ep_moe else 0)
+                    rem_shared_up[idx] = rem_shared_up[idx + 1] + (1 if up_mod is not None else 0)
+                cached_suffix = (
+                    mixer_sig,
+                    rem_mamba,
+                    rem_ep_moe,
+                    rem_shared_up,
+                    mamba_sample,
+                    ep_moe_sample,
+                    shared_up_sample,
+                )
                 setattr(self, _NEMOTRON_SUFFIX_COUNTS_ATTR, cached_suffix)
-            _, rem_mamba, rem_moe, mamba_sample, moe_sample = cached_suffix
+            _, rem_mamba, rem_ep_moe, rem_shared_up, mamba_sample, ep_moe_sample, shared_up_sample = cached_suffix
 
             lean_b = 0
             gmm_up_b = 0
@@ -2201,13 +2226,23 @@ def _patch_block_and_model() -> None:
                         mamba_sample.chunk_size,
                         hidden_states.dtype,
                     )
-                top_k = int(getattr(moe_sample, "top_k", 0) or getattr(self.config, "num_experts_per_tok", 0) or 0)
-                moe_inter = int(getattr(self.config, "moe_intermediate_size", 0) or 0)
-                if top_k > 0 and moe_inter > 0:
-                    gmm_up_b = bsz * slen * top_k * moe_inter * elem
-                shared_inter = int(getattr(self.config, "moe_shared_expert_intermediate_size", 0) or 0)
-                if shared_inter > 0:
-                    shared_up_b = bsz * slen * shared_inter * elem
+                if ep_moe_sample is not None:
+                    top_k = int(
+                        getattr(ep_moe_sample, "top_k", 0) or getattr(self.config, "num_experts_per_tok", 0) or 0
+                    )
+                    moe_inter = int(getattr(self.config, "moe_intermediate_size", 0) or 0)
+                    etp = max(1, int(getattr(ep_moe_sample, "expert_tp_size", 1) or 1))
+                    if top_k > 0 and moe_inter > 0:
+                        gmm_up_b = bsz * slen * top_k * (moe_inter // etp) * elem
+                if shared_up_sample is not None:
+                    up_proj = getattr(shared_up_sample, "up_proj", None)
+                    shared_inter = int(
+                        getattr(up_proj, "out_features", 0)
+                        or getattr(self.config, "moe_shared_expert_intermediate_size", 0)
+                        or 0
+                    )
+                    if shared_inter > 0:
+                        shared_up_b = bsz * slen * shared_inter * elem
 
             step_margins = {"tier2": 0, "tier3": 0, "tier4": 0}
             prev_margins = getattr(_nemotron_replay_tls, "margins", None)
@@ -2217,13 +2252,14 @@ def _patch_block_and_model() -> None:
                 for layer_idx, mixer_block in enumerate(layers):
                     if grad_enabled and getattr(mixer_block, "gradient_checkpointing", False):
                         _install_rng_free_ckpt(mixer_block)
-                    rm_after = rem_mamba[layer_idx + 1]
-                    re_after = rem_moe[layer_idx + 1]
-                    t1_rem = rm_after * lean_b
-                    t12_rem = t1_rem + re_after * gmm_up_b
+                    t1_rem = rem_mamba[layer_idx + 1] * lean_b
+                    # Include layer_idx's own gmm_up_b in tier3 (overlap runs shared_experts before routed gmm_up),
+                    # and layer_idx's own shared_up_b in tier4 (non-overlap runs down_proj before shared_experts).
                     step_margins["tier2"] = t1_rem
-                    step_margins["tier3"] = t12_rem
-                    step_margins["tier4"] = t12_rem + re_after * shared_up_b
+                    step_margins["tier3"] = t1_rem + rem_ep_moe[layer_idx] * gmm_up_b
+                    step_margins["tier4"] = (
+                        t1_rem + rem_ep_moe[layer_idx + 1] * gmm_up_b + rem_shared_up[layer_idx] * shared_up_b
+                    )
                     is_last = layer_idx == n_layers - 1
                     return_pair = chain_final if is_last else chain_interior
                     layer_mask = causal_mask_mapping.get(mixer_block.block_type)

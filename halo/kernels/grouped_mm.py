@@ -18,11 +18,11 @@ GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
 # torch's bf16 grouped GEMM (GroupMM.cu, SM 9.x and 10.x) takes a small CUTLASS tile where the rows per group (for the
 # weight gradient, the weight's input width) or the output width is at most this, else a large one: two per layout.
 GROUPED_MM_SMALL_TILE_DIM = 128
-# Contiguous per-expert ``torch.mm`` beats CUTLASS grouped GEMM when few local experts each receive large slices
-# (e.g. wide EP8 E=4 at >=4k sorted rows, EP4 E=8 at >=24k, wide EP8 E=16 at >=49k), where cuBLASLt picks faster tiles.
-# For 8 < E <= 16 below 131072 rows (8k-16k seq), F.grouped_mm wins forward while slice torch.mm wins backward,
-# provided expert GEMMs are wide enough (min(K, N) >= 1536, e.g. Nemotron-H M=1856); narrow E=16 experts (e.g.
-# Gemma 4 M=704) regress under 16 sequential launches vs F.grouped_mm.
+# Contiguous per-expert ``torch.mm`` beats CUTLASS grouped GEMM when local experts each receive large slices
+# (e.g. wide EP8 E=4 at >=4k sorted rows, EP4 E=8 at >=24k, wide EP8 E=16 at >=49k, wide EP4 E=32 at >=98k), where
+# cuBLASLt picks faster tiles. For 8 < E <= 32 below 131072 rows, F.grouped_mm wins forward while slice torch.mm wins
+# backward, provided expert GEMMs are wide enough (min(K, N) >= 1536, e.g. Nemotron-H M=1856); narrow experts (e.g.
+# Gemma 4 M=704) regress under sequential launches vs F.grouped_mm.
 _SLICE_MM_MAX_EXPERTS = 32
 _SLICE_MM_MIN_ROWS = 16384
 _SLICE_MM_MIN_ROWS_PER_EXPERT = 3072
@@ -144,7 +144,7 @@ class _SliceGroupedMMFunction(Function):
 
 
 class _HybridSliceGroupedMMFunction(Function):
-    """Uses ``F.grouped_mm`` for forward (faster at 8 < E <= 16 and M < 131072) and per-expert ``torch.mm`` slices
+    """Uses ``F.grouped_mm`` for forward (faster at 8 < E <= 32 and M < 131072) and per-expert ``torch.mm`` slices
     for backward dX/dW, keeping no-grad and grad forwards bit-identical."""
 
     @staticmethod
