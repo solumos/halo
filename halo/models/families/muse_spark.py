@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 import torch.utils.checkpoint as torch_checkpoint
 from torch import nn
+from torch.autograd.function import once_differentiable
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations import flash_attention
 from transformers.modeling_outputs import MoeModelOutputWithPast
@@ -37,6 +38,8 @@ from halo.kernels.muse_spark import (
     input_scaled_rms_norm_residual_gate,
     qk_rms_norm_rope_bthd,
     replay_input_scaled_rms_norm_residual_gate,
+    replay_qk_rms_norm_rope_bthd,
+    replay_rms_norm_sigmoid_gate_lora_a,
     residual_gate_mix,
     rms_norm_residual_gate,
     rms_norm_residual_gate_centered_norm,
@@ -58,6 +61,7 @@ from halo.models.attention.backend_setup import (
     is_unpad_subtree_hooks_verified,
     mark_unpacked_position_ids,
     record_unpad_result,
+    reserve_recompute_replay_bytes,
     resolve_direct_flash_call,
     resolve_unpad_stats,
     run_replayed_direct_flash,
@@ -356,6 +360,69 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
         )
 
 
+class _ReplayAttnProjLoRA(torch.autograd.Function):
+    """Pass-2 zero-GEMM replay for :class:`_FusedAttnProjLoRA` paired with :func:`replay_qk_rms_norm_rope_bthd`
+    (2-byte expanded Q/K stubs + Pass-1 ``(h_all, v_raw, gate_logits)``; exact backward on live weights)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        wq: torch.Tensor,
+        wk: torch.Tensor,
+        wv: torch.Tensor,
+        wg: torch.Tensor,
+        bq: torch.Tensor | None,
+        bk: torch.Tensor | None,
+        bv: torch.Tensor | None,
+        bg: torch.Tensor | None,
+        qa: torch.Tensor,
+        ka: torch.Tensor,
+        va: torch.Tensor,
+        ga: torch.Tensor,
+        qb: torch.Tensor,
+        kb: torch.Tensor,
+        vb: torch.Tensor,
+        gb: torch.Tensor,
+        scales: tuple[float, float, float, float],
+        saved_h_all: torch.Tensor,
+        saved_v: torch.Tensor,
+        saved_g: torch.Tensor,
+        q_stub_shape: tuple[int, ...],
+        k_stub_shape: tuple[int, ...],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        x_shape = x.shape
+        x_2d = x.reshape(-1, x_shape[-1])
+        a_param_dtype = qa.dtype
+        compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
+        x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
+        ranks = (qa.shape[0], ka.shape[0], va.shape[0], ga.shape[0])
+        if a_param_dtype != compute_dtype:
+            a_cat = torch.empty((sum(ranks), qa.shape[1]), device=qa.device, dtype=compute_dtype)
+            torch.cat((qa, ka, va, ga), dim=0, out=a_cat)
+        else:
+            a_cat = torch.cat((qa, ka, va, ga), dim=0)
+        b_cast = tuple(b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype) for b_w in (qb, kb, vb, gb))
+        ctx.save_for_backward(x_lora, saved_h_all.detach(), a_cat, wq, wk, wv, wg, *b_cast)
+        ctx.x_shape = x_shape
+        ctx.x_dtype = x.dtype
+        ctx.a_param_dtype = a_param_dtype
+        ctx.compute_dtype = compute_dtype
+        ctx.ranks = ranks
+        ctx.scales = scales
+        zero = _cached_zero_1(x.device, x.dtype).view(1)
+        q_stub = zero.expand(q_stub_shape)
+        k_stub = zero.expand(k_stub_shape)
+        v_out = saved_v.detach()
+        g_out = saved_g.detach()
+        return q_stub, k_stub, v_out.view_as(v_out), g_out.view_as(g_out)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_q, grad_k, grad_v, grad_g):
+        return (*_FusedAttnProjLoRA.backward(ctx, grad_q, grad_k, grad_v, grad_g), None, None, None, None, None)
+
+
 def _fused_single_proj_lora_fwd_impl(
     x: torch.Tensor,
     w_base: torch.Tensor,
@@ -484,6 +551,48 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
             d_x = d_x.view(ctx.x_shape)
 
         return d_x, None, None, d_a, d_b, None, None, None
+
+
+class _ReplaySingleProjLoRA(torch.autograd.Function):
+    """Pass-2 zero-GEMM replay for :class:`_FusedSingleProjLoRA` reusing Pass-1 ``(h, out)`` against live weights."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_base: torch.Tensor,
+        b_base: torch.Tensor | None,
+        a_w: torch.Tensor,
+        b_w: torch.Tensor,
+        scale: float,
+        precomputed_h: torch.Tensor,
+        precomputed_a_c: torch.Tensor | None,
+        saved_out: torch.Tensor,
+    ) -> torch.Tensor:
+        x_shape = x.shape
+        x_2d = x.reshape(-1, x_shape[-1])
+        a_param_dtype = a_w.dtype
+        compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
+        x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
+        a_c = (
+            precomputed_a_c
+            if precomputed_a_c is not None
+            else (a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype))
+        )
+        b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
+        ctx.save_for_backward(x_lora, precomputed_h.detach(), w_base, a_c, b_c)
+        ctx.x_shape = x_shape
+        ctx.x_dtype = x.dtype
+        ctx.a_param_dtype = a_param_dtype
+        ctx.compute_dtype = compute_dtype
+        ctx.scale = scale
+        out = saved_out.detach()
+        return out.view_as(out)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        return (*_FusedSingleProjLoRA.backward(ctx, grad_out), None)
 
 
 def uses_muse_spark_kernels() -> bool:
@@ -694,9 +803,7 @@ def _extract_fusable_lora_proj(
     return base_w, base_b, a_w, b_w, float(scaling_map[adapter])
 
 
-def _project_qkv_gate(
-    module: nn.Module, hidden_states: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+def _extract_attn_qkv_gate_lora_args(module: nn.Module, hidden_states: torch.Tensor) -> tuple | None:
     parts = tuple(
         _extract_fusable_lora_proj(p) for p in (module.q_proj, module.k_proj, module.v_proj, module.gate_proj)
     )
@@ -706,7 +813,7 @@ def _project_qkv_gate(
             q_p[2].dtype == k_p[2].dtype == v_p[2].dtype == g_p[2].dtype
             and hidden_states.dtype == q_p[0].dtype == k_p[0].dtype == v_p[0].dtype == g_p[0].dtype
         ):
-            args = (
+            return (
                 hidden_states,
                 q_p[0],
                 k_p[0],
@@ -726,9 +833,17 @@ def _project_qkv_gate(
                 g_p[3],
                 (q_p[4], k_p[4], v_p[4], g_p[4]),
             )
-            if not torch.is_grad_enabled():
-                return _fused_attn_proj_lora_fwd_impl(*args)[0]
-            return _FusedAttnProjLoRA.apply(*args)
+    return None
+
+
+def _project_qkv_gate(
+    module: nn.Module, hidden_states: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    args = _extract_attn_qkv_gate_lora_args(module, hidden_states)
+    if args is not None:
+        if not torch.is_grad_enabled():
+            return _fused_attn_proj_lora_fwd_impl(*args)[0]
+        return _FusedAttnProjLoRA.apply(*args)
     return (
         module.q_proj(hidden_states),
         module.k_proj(hidden_states),
@@ -745,7 +860,14 @@ def _project_single_lora(proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
 
 
 def _project_o_norm_gate_lora(
-    o_proj: nn.Module, attn_output: torch.Tensor, gate_logits: torch.Tensor, eps: float, input_shape: tuple[int, ...]
+    o_proj: nn.Module,
+    attn_output: torch.Tensor,
+    gate_logits: torch.Tensor,
+    eps: float,
+    input_shape: tuple[int, ...],
+    *,
+    replay_slot: dict | None = None,
+    is_recompute: bool = False,
 ) -> torch.Tensor:
     parts = _extract_fusable_lora_proj(o_proj)
     if parts is not None and attn_output.dtype == parts[0].dtype:
@@ -764,10 +886,72 @@ def _project_o_norm_gate_lora(
             and n_heads * head_dim == a_w.shape[1]
         ):
             a_c = a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)
+            if replay_slot is not None and is_recompute and torch.is_grad_enabled():
+                o_entry = replay_slot.pop("o_proj", None)
+                if o_entry is not None:
+                    saved_gated, saved_h_o, saved_rstd, saved_o_out, o_lease = o_entry
+                    o_lease.release()
+                    if (
+                        saved_gated.shape == attn_output.shape
+                        and saved_gated.dtype == attn_output.dtype
+                        and saved_gated.device == attn_output.device
+                        and saved_o_out.shape == (*input_shape, base_w.shape[0])
+                        and saved_o_out.dtype == attn_output.dtype
+                        and saved_h_o.shape[-1] == rank
+                        and (
+                            attn_output.requires_grad
+                            or gate_logits.requires_grad
+                            or a_w.requires_grad
+                            or b_w.requires_grad
+                        )
+                    ):
+                        gated, h_o = replay_rms_norm_sigmoid_gate_lora_a(
+                            attn_output, gate_logits, saved_gated, saved_h_o, saved_rstd
+                        )
+                        return _ReplaySingleProjLoRA.apply(
+                            gated.reshape(*input_shape, -1),
+                            base_w,
+                            base_b,
+                            a_w,
+                            b_w,
+                            scale,
+                            h_o,
+                            a_c,
+                            saved_o_out,
+                        )
+            if not torch.is_grad_enabled():
+                o_lease = None
+                o_rstd_box: dict[str, torch.Tensor] | None = None
+                if replay_slot is not None and not is_recompute:
+                    n_tokens = attn_output.numel() // (n_heads * head_dim)
+                    o_bytes = (
+                        attn_output.nbytes
+                        + n_tokens * base_w.shape[0] * attn_output.element_size()
+                        + n_tokens * rank * attn_output.element_size()
+                        + n_tokens * n_heads * 4
+                    )
+                    o_lease = reserve_recompute_replay_bytes(attn_output.device, o_bytes)
+                    if o_lease is not None:
+                        o_rstd_box = {}
+                gated, h_o = rms_norm_sigmoid_gate_lora_a(
+                    attn_output, gate_logits, a_c, eps, rstd_slot=o_rstd_box
+                )
+                gated_view = gated.reshape(*input_shape, -1)
+                o_out = _fused_single_proj_lora_fwd_impl(gated_view, base_w, base_b, a_w, b_w, scale, h_o, a_c)[0]
+                if o_lease is not None:
+                    if o_rstd_box is not None and "rstd" in o_rstd_box:
+                        replay_slot["o_proj"] = (
+                            gated.detach(),
+                            h_o.detach(),
+                            o_rstd_box["rstd"].detach(),
+                            o_out.detach(),
+                            o_lease,
+                        )
+                    else:
+                        o_lease.release()
+                return o_out
             gated, h_o = rms_norm_sigmoid_gate_lora_a(attn_output, gate_logits, a_c, eps)
             gated_view = gated.reshape(*input_shape, -1)
-            if not torch.is_grad_enabled():
-                return _fused_single_proj_lora_fwd_impl(gated_view, base_w, base_b, a_w, b_w, scale, h_o, a_c)[0]
             return _FusedSingleProjLoRA.apply(gated_view, base_w, base_b, a_w, b_w, scale, h_o, a_c)
         gated = rms_norm_sigmoid_gate(attn_output, gate_logits, eps).reshape(*input_shape, -1)
         if not torch.is_grad_enabled():
@@ -1120,20 +1304,116 @@ def _attention_forward(
         )
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
-
-    q_raw, k_raw, v_raw, gate_logits = _project_qkv_gate(self, hidden_states)
     cos, sin = position_embeddings if position_embeddings is not None else (None, None)
-    query_states, key_states = qk_rms_norm_rope_bthd(
-        q_raw.view(hidden_shape),
-        k_raw.view(hidden_shape),
-        cos,
-        sin,
-        self.qk_norm.eps,
-        float(self.qk_scale_factor),
-        orthogonal_rope=True,
-    )
-    del q_raw, k_raw
-    value_states = v_raw.view(hidden_shape)
+    q_scale = float(self.qk_scale_factor)
+
+    scope = active_recompute_scope()
+    attn_replay_slot: dict | None = None
+    if (
+        scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and cache is None
+        and q_scale != 0.0
+        and not (self.training and getattr(self, "attention_dropout", 0.0) != 0.0)
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        attn_replay_slot = scope.slot(self, "attn_proj_replay")
+
+    qkv_replayed = False
+    if attn_replay_slot is not None and scope is not None:
+        lora_args = _extract_attn_qkv_gate_lora_args(self, hidden_states)
+        if lora_args is not None:
+            if not scope.is_recompute and not torch.is_grad_enabled():
+                (q_raw, k_raw, v_raw, gate_logits), _, h_all, *_ = _fused_attn_proj_lora_fwd_impl(*lora_args)
+                q_4d = q_raw.view(hidden_shape)
+                k_4d = k_raw.view(hidden_shape)
+                n_tok = hidden_states.shape[0] * hidden_states.shape[1]
+                qkv_bytes = (
+                    q_4d.nbytes
+                    + k_4d.nbytes
+                    + v_raw.nbytes
+                    + gate_logits.nbytes
+                    + h_all.nbytes
+                    + n_tok * (q_4d.shape[2] + k_4d.shape[2]) * 4
+                )
+                qkv_lease = reserve_recompute_replay_bytes(hidden_states.device, qkv_bytes)
+                rstd_box: dict[str, torch.Tensor] | None = {} if qkv_lease is not None else None
+                query_states, key_states = qk_rms_norm_rope_bthd(
+                    q_4d,
+                    k_4d,
+                    cos,
+                    sin,
+                    self.qk_norm.eps,
+                    q_scale,
+                    orthogonal_rope=True,
+                    rstd_slot=rstd_box,
+                )
+                del q_raw, k_raw, q_4d, k_4d
+                if qkv_lease is not None:
+                    if rstd_box is not None and "rstd" in rstd_box:
+                        attn_replay_slot["qkv"] = (
+                            query_states.detach(),
+                            key_states.detach(),
+                            v_raw.detach(),
+                            gate_logits.detach(),
+                            rstd_box["rstd"].detach(),
+                            h_all.detach(),
+                            qkv_lease,
+                        )
+                    else:
+                        qkv_lease.release()
+                value_states = v_raw.view(hidden_shape)
+                qkv_replayed = True
+            elif scope.is_recompute and torch.is_grad_enabled():
+                qkv_entry = attn_replay_slot.pop("qkv", None)
+                if qkv_entry is not None:
+                    saved_q_out, saved_k_out, saved_v, saved_g, saved_rstd, saved_h_all, qkv_lease = qkv_entry
+                    qkv_lease.release()
+                    if (
+                        saved_q_out.shape[:2] == input_shape
+                        and saved_q_out.shape[-1] == self.head_dim
+                        and saved_q_out.dtype == hidden_states.dtype
+                        and saved_q_out.device == hidden_states.device
+                        and saved_v.shape[:2] == input_shape
+                        and saved_g.shape[:2] == input_shape
+                    ):
+                        q_stub, k_stub, v_raw, gate_logits = _ReplayAttnProjLoRA.apply(
+                            *lora_args,
+                            saved_h_all,
+                            saved_v,
+                            saved_g,
+                            saved_q_out.shape,
+                            saved_k_out.shape,
+                        )
+                        query_states, key_states = replay_qk_rms_norm_rope_bthd(
+                            q_stub,
+                            k_stub,
+                            saved_q_out,
+                            saved_k_out,
+                            saved_rstd,
+                            cos,
+                            sin,
+                            q_scale,
+                        )
+                        value_states = v_raw.view(hidden_shape)
+                        qkv_replayed = True
+
+    if not qkv_replayed:
+        q_raw, k_raw, v_raw, gate_logits = _project_qkv_gate(self, hidden_states)
+        query_states, key_states = qk_rms_norm_rope_bthd(
+            q_raw.view(hidden_shape),
+            k_raw.view(hidden_shape),
+            cos,
+            sin,
+            self.qk_norm.eps,
+            q_scale,
+            orthogonal_rope=True,
+        )
+        del q_raw, k_raw
+        value_states = v_raw.view(hidden_shape)
 
     attention_interface = modeling_muse_spark.ALL_ATTENTION_FUNCTIONS.get_interface(
         self.config._attn_implementation, modeling_muse_spark.eager_attention_forward
@@ -1220,7 +1500,15 @@ def _attention_forward(
             **kwargs,
         )
 
-    attn_output = _project_o_norm_gate_lora(self.o_proj, attn_output, gate_logits, self.o_norm.eps, input_shape)
+    attn_output = _project_o_norm_gate_lora(
+        self.o_proj,
+        attn_output,
+        gate_logits,
+        self.o_norm.eps,
+        input_shape,
+        replay_slot=attn_replay_slot,
+        is_recompute=bool(scope is not None and scope.is_recompute),
+    )
     return attn_output, attn_weights
 
 

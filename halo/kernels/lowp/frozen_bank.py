@@ -19,7 +19,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.autograd import Function
 
-from halo.env import env_flag
+from halo.env import env_flag, env_str, parse_flag
 from halo.kernels.grouped_mm import grouped_mm_grads
 from halo.kernels.lowp.dequant_triton import (
     FUSED_DEQUANT_BLOCK,
@@ -84,8 +84,40 @@ _CHUNKED_RESCUE_HEADROOM_FLOOR_BYTES = 512 * 1024 * 1024
 _CHUNKED_RESCUE_CHUNK_FLOOR_BYTES = 256 * 1024 * 1024
 # Minimum free VRAM reserved above Pass-1 stashed frozen-bank outputs (skipped cleanly when VRAM is tight).
 _OUTPUT_REPLAY_MIN_FREE_BYTES = 24 << 30
+# Extra cushion above the persistent bank headroom floor in auto post-budget replay so Pass-1 stashing never evicts.
+_OUTPUT_REPLAY_POST_PERSIST_CUSHION_BYTES = 2 << 30
 
 _output_replay_tls = threading.local()
+_auto_replay_warned: set[str] = set()
+_auto_replay_live_bytes: dict[int, int] = {}
+
+
+class _AutoReplayLease:
+    """Tracks live post-budget auto-stashed frozen-bank bytes per device so stashes stay strictly inside spare budget."""
+
+    __slots__ = ("_dev", "_nbytes")
+
+    def __init__(self, dev: int, nbytes: int):
+        self._dev = dev
+        self._nbytes = nbytes
+
+    def release(self) -> None:
+        nbytes = self._nbytes
+        if nbytes <= 0:
+            return
+        self._nbytes = 0
+        lock = _persistent_cache_lock
+        if lock is None:
+            return
+        with lock:
+            cur = _auto_replay_live_bytes.get(self._dev, 0) - nbytes
+            if cur <= 0:
+                _auto_replay_live_bytes.pop(self._dev, None)
+            else:
+                _auto_replay_live_bytes[self._dev] = cur
+
+    def __del__(self) -> None:
+        self.release()
 
 # (format, K) of the CUDA banks already reported on the eager path.
 _eager_cuda_banks_warned: set[tuple[QuantFormat, int]] = set()
@@ -1625,10 +1657,56 @@ class _ReplayFrozenBankGroupedMM(Function):
         return grad_a, None, None, None
 
 
+def _frozen_bank_replay_mode() -> str:
+    """Resolve ``HALO_FROZEN_BANK_REPLAY``: ``'on'`` (forced), ``'off'`` (disabled), or ``'auto'`` (unset: post-budget
+    CUDA replay using only leftover VRAM above the persistent bank cache headroom floor)."""
+    raw = env_str("HALO_FROZEN_BANK_REPLAY")
+    if raw is None or not raw.strip():
+        return "auto"
+    norm = raw.strip().lower()
+    if norm == "auto":
+        return "auto"
+    parsed = parse_flag(norm)
+    if parsed is True:
+        return "on"
+    if parsed is False:
+        return "off"
+    warn_once(
+        logger,
+        _auto_replay_warned,
+        norm,
+        "Ignoring invalid HALO_FROZEN_BANK_REPLAY=%r (expected 1/0/auto); using 'auto'.",
+        raw,
+    )
+    return "auto"
+
+
 def uses_frozen_bank_output_replay() -> bool:
-    """Whether Pass-1 frozen-bank GEMM outputs may be stashed and replayed during Pass-2 checkpoint recompute
-    (opt-in: default off so Pass-1 stashing does not shrink the persistent bf16 bank cache)."""
-    return env_flag("HALO_FROZEN_BANK_REPLAY", default=False)
+    """Whether Pass-1 frozen-bank GEMM outputs may be stashed and replayed during Pass-2 checkpoint recompute.
+    Unset activates post-budget CUDA auto-mode (zero persistent-bank shrinkage); ``0`` disables; ``1`` forces eager."""
+    return _frozen_bank_replay_mode() != "off"
+
+
+def _reserve_post_budget_auto_replay(device: torch.device, extra_bytes: int) -> _AutoReplayLease | None:
+    """Reserve ``extra_bytes`` strictly from leftover post-Step-5 persistent bank budget on CUDA (returns ``None`` when
+    ``budget == 0``, any allowed persistent bank is unpinned, or live stashes would exceed ``budget - cached - 2 GiB``)."""
+    if device.type != "cuda" or extra_bytes <= 0:
+        return None
+    dev = _device_key(device)
+    with _persistent_cache_lock:
+        budget = _persistent_device_budget.get(dev, 0)
+        allowed = _persistent_allowed_keys.get(dev)
+        if budget <= 0 or not allowed or not all(key in _persistent_cache for key in allowed):
+            return None
+        spare = budget - _persistent_cache_bytes.get(dev, 0) - _OUTPUT_REPLAY_POST_PERSIST_CUSHION_BYTES
+        live = _auto_replay_live_bytes.get(dev, 0)
+        if spare <= 0 or live + extra_bytes > spare:
+            return None
+        _auto_replay_live_bytes[dev] = live + extra_bytes
+    if not _has_output_replay_headroom(device, extra_bytes, post_persist=True):
+        _AutoReplayLease(dev, extra_bytes).release()
+        return None
+    return _AutoReplayLease(dev, extra_bytes)
 
 
 def has_all_replayed_frozen_banks(
@@ -1658,12 +1736,18 @@ def _has_recompute_weight(bank: FrozenExpertBank) -> bool:
     return entry is not None and entry[0]() is bank.data
 
 
-def _has_output_replay_headroom(device: torch.device, extra_bytes: int) -> bool:
+def _has_output_replay_headroom(device: torch.device, extra_bytes: int, *, post_persist: bool = False) -> bool:
     if extra_bytes <= 0:
         return False
     if device.type != "cuda":
-        return True
+        return not post_persist
     dev = _device_key(device)
+    if post_persist:
+        floor = max(
+            _persistent_device_headroom.get(dev, _PERSISTENT_CACHE_MAX_HEADROOM_BYTES),
+            _PERSISTENT_CACHE_MIN_HEADROOM_BYTES,
+        )
+        return _has_cuda_headroom(device, extra_bytes + floor + _OUTPUT_REPLAY_POST_PERSIST_CUSHION_BYTES)
     if _persistent_cache_bytes.get(dev, 0) == 0:
         return _has_cuda_headroom(device, extra_bytes + _OUTPUT_REPLAY_MIN_FREE_BYTES)
     # Once the persistent bank cache has budgeted spare VRAM around steady-state Pass-1 replay peaks, check against
@@ -1681,26 +1765,34 @@ def frozen_bank_grouped_mm(mat_a: torch.Tensor, bank: FrozenExpertBank, *, offs:
         if (
             replay_state is not None
             and not replay_state[1]
-            and uses_frozen_bank_output_replay()
             and not torch.compiler.is_compiling()
             and not torch.is_inference_mode_enabled()
             and (not bank.data.is_cuda or not torch.cuda.is_current_stream_capturing())
-            and _has_output_replay_headroom(bank.data.device, out.nbytes)
         ):
-            key = _persistent_cache_key(bank, mat_a.dtype)
-            global_ver = 0 if bank.global_scale is None else bank.global_scale._version
-            replay_state[0].setdefault(key, []).append(
-                (
-                    id(bank.data),
-                    bank.data._version,
-                    bank.scales._version,
-                    global_ver,
-                    out.shape,
-                    out.dtype,
-                    out.device,
-                    out.detach(),
+            mode = _frozen_bank_replay_mode()
+            auto_lease: _AutoReplayLease | None = None
+            can_stash = False
+            if mode == "on":
+                can_stash = _has_output_replay_headroom(bank.data.device, out.nbytes)
+            elif mode == "auto":
+                auto_lease = _reserve_post_budget_auto_replay(bank.data.device, out.nbytes)
+                can_stash = auto_lease is not None
+            if can_stash:
+                key = _persistent_cache_key(bank, mat_a.dtype)
+                global_ver = 0 if bank.global_scale is None else bank.global_scale._version
+                replay_state[0].setdefault(key, []).append(
+                    (
+                        id(bank.data),
+                        bank.data._version,
+                        bank.scales._version,
+                        global_ver,
+                        out.shape,
+                        out.dtype,
+                        out.device,
+                        out.detach(),
+                        auto_lease,
+                    )
                 )
-            )
         return out
     if (
         replay_state is not None
@@ -1720,7 +1812,10 @@ def frozen_bank_grouped_mm(mat_a: torch.Tensor, bank: FrozenExpertBank, *, offs:
                 saved_dtype,
                 saved_device,
                 saved_out,
+                auto_lease,
             ) = entries.pop(0)
+            if auto_lease is not None:
+                auto_lease.release()
             cur_global_ver = 0 if bank.global_scale is None else bank.global_scale._version
             if (
                 bank_id == id(bank.data)

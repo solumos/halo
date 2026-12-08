@@ -960,6 +960,7 @@ _replay_budget_lock = threading.Lock()
 _replay_live_bytes: dict[int, int] = {}
 _replay_current_peak_bytes: dict[int, int] = {}
 _replay_completed_peak_bytes: dict[int, int] = {}
+_replay_completed_steps: dict[int, int] = {}
 
 
 class _ReplayByteLease:
@@ -986,8 +987,9 @@ class _ReplayByteLease:
             if cur <= 0:
                 _replay_live_bytes[dev_idx] = 0
                 cur_peak = _replay_current_peak_bytes.pop(dev_idx, 0)
-                if cur_peak > _replay_completed_peak_bytes.get(dev_idx, 0):
+                if cur_peak > 0:
                     _replay_completed_peak_bytes[dev_idx] = cur_peak
+                    _replay_completed_steps[dev_idx] = _replay_completed_steps.get(dev_idx, 0) + 1
             else:
                 _replay_live_bytes[dev_idx] = cur
 
@@ -1019,9 +1021,10 @@ def reserve_recompute_replay_bytes(
     *,
     reserve_margin_bytes: int = 0,
 ) -> _ReplayByteLease | None:
-    """Reserve ``extra_bytes`` from a step-wide Pass-1 replay cap that accounts for backward transient peaks (Step-1
-    rejects single-layer stashes above 1/128 VRAM and caps total replay at 1/12 VRAM; Step-2+ credits frozen
-    completed-step peak against ``memory_reserved``), or return ``None``."""
+    """Reserve ``extra_bytes`` from a step-wide Pass-1 replay cap that accounts for backward transient peaks and
+    Step-1 lazy AdamW optimizer-state creation (Steps 1–2 reject single-layer stashes above 1/128 VRAM and cap total
+    replay at 1/16 VRAM until Step 2 finishes with live optimizer states; Step 3+ credits the prior completed-step
+    replay peak against ``max(memory_reserved, max_memory_allocated)``), or return ``None``."""
     if extra_bytes <= 0 or device.type != "cuda":
         return None
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
@@ -1029,19 +1032,22 @@ def reserve_recompute_replay_bytes(
         total_mem = _device_total_memory(dev_idx)
         allocated = torch.cuda.memory_allocated(dev_idx)
         reserved = torch.cuda.memory_reserved(dev_idx)
+        peak_alloc = torch.cuda.max_memory_allocated(dev_idx)
     except RuntimeError:
         return None
     if (total_mem - allocated - _REPLAY_BUDGET_MIN_FREE_BYTES) < extra_bytes:
         return None
     with _replay_budget_lock:
         live = _replay_live_bytes.get(dev_idx, 0)
-        completed_peak = _replay_completed_peak_bytes.get(dev_idx)
-        if completed_peak is None or reserved < (total_mem * 3) // 5:
+        completed_steps = _replay_completed_steps.get(dev_idx, 0)
+        completed_peak = _replay_completed_peak_bytes.get(dev_idx, 0)
+        if completed_steps < 2 or reserved < (total_mem * 3) // 5:
             if extra_bytes > total_mem // 128:
                 return None
-            cap = total_mem // 12
+            cap = total_mem // 16
         else:
-            unreserved_budget = completed_peak + (total_mem - reserved) - _REPLAY_STEP2_MARGIN_BYTES
+            effective_used = max(reserved, peak_alloc)
+            unreserved_budget = completed_peak + (total_mem - effective_used) - _REPLAY_STEP2_MARGIN_BYTES
             cap = min(total_mem // 4, max(0, unreserved_budget))
         if live + extra_bytes + reserve_margin_bytes > cap:
             return None
@@ -1327,12 +1333,13 @@ def run_replayed_direct_flash(
     *,
     min_seq_len: int = _FA_REPLAY_DEFAULT_MIN_SEQ_LEN,
 ) -> torch.Tensor:
-    """Run direct dense 4D BSHD or varlen 3D FlashAttention, caching Pass-1 ``(out, lse)`` inside reentrant
-    checkpoint scopes when ``seq >= min_seq_len`` and VRAM headroom permits so Pass-2 skips attention forward."""
+    """Run direct dense 4D BSHD or varlen 3D FlashAttention, caching Pass-1 ``(out, lse)`` inside reentrant and
+    non-reentrant checkpoint scopes when ``seq >= min_seq_len`` and VRAM headroom permits so Pass-2 skips attention
+    forward."""
     scope = active_recompute_scope()
     varlen_info = (
         _can_replay_direct_flash(impl, query_states, key_states, value_states, call_kwargs, min_seq_len)
-        if (scope is not None and scope.is_reentrant and scope.grad_enabled)
+        if (scope is not None and scope.grad_enabled)
         else None
     )
     if varlen_info is not None and scope is not None:
@@ -1340,17 +1347,100 @@ def run_replayed_direct_flash(
         window = _parse_replay_window(impl, call_kwargs.get("window_size"))
         if window is not None:
             slot = scope.slot(module, "fa_replay")
-            if not scope.is_recompute:
-                lse_bytes = (
-                    query_states.shape[0] * query_states.shape[1] * 4
-                    if is_varlen
-                    else query_states.shape[0] * query_states.shape[1] * query_states.shape[2] * 4
-                )
-                extra_bytes = query_states.numel() * query_states.element_size() + lse_bytes
-                if not torch.is_grad_enabled() and has_attention_replay_headroom(query_states.device, extra_bytes):
+            lse_key = "return_attn_probs" if impl == "flash_attention_3" else "return_lse"
+            replay_cls = _ReplayFA3Func if impl == "flash_attention_3" else _ReplayFA4Func
+            if scope.is_reentrant:
+                if not scope.is_recompute:
+                    lse_bytes = (
+                        query_states.shape[0] * query_states.shape[1] * 4
+                        if is_varlen
+                        else query_states.shape[0] * query_states.shape[1] * query_states.shape[2] * 4
+                    )
+                    extra_bytes = query_states.numel() * query_states.element_size() + lse_bytes
+                    if not torch.is_grad_enabled() and has_attention_replay_headroom(query_states.device, extra_bytes):
+                        lse_kwargs = dict(call_kwargs)
+                        lse_kwargs[lse_key] = True
+                        res = flash_fn(query_states, key_states, value_states, **lse_kwargs)
+                        if (
+                            isinstance(res, tuple)
+                            and len(res) >= 2
+                            and isinstance(res[0], torch.Tensor)
+                            and isinstance(res[1], torch.Tensor)
+                        ):
+                            attn_output, softmax_lse = res[0], res[1]
+                            slot["replay"] = (
+                                impl,
+                                attn_output.detach(),
+                                softmax_lse.detach(),
+                                window,
+                                is_varlen,
+                                cu_q.shape if cu_q is not None else None,
+                                cu_k.shape if cu_k is not None else None,
+                                max_q,
+                                max_k,
+                            )
+                            return attn_output
+                        return res[0] if isinstance(res, tuple) else res
+                else:
+                    entry = slot.pop("replay", None)
+                    if (
+                        entry is not None
+                        and torch.is_grad_enabled()
+                        and (query_states.requires_grad or key_states.requires_grad or value_states.requires_grad)
+                    ):
+                        (
+                            saved_impl,
+                            saved_out,
+                            saved_lse,
+                            saved_window,
+                            saved_varlen,
+                            saved_cuq_shape,
+                            saved_cuk_shape,
+                            saved_max_q,
+                            saved_max_k,
+                        ) = entry
+                        if (
+                            saved_impl == impl
+                            and saved_window == window
+                            and saved_varlen == is_varlen
+                            and saved_cuq_shape == (cu_q.shape if cu_q is not None else None)
+                            and saved_cuk_shape == (cu_k.shape if cu_k is not None else None)
+                            and saved_max_q == max_q
+                            and saved_max_k == max_k
+                            and saved_out.shape == query_states.shape
+                            and saved_out.dtype == query_states.dtype
+                            and saved_out.device == query_states.device
+                        ):
+                            return replay_cls.apply(
+                                query_states,
+                                key_states,
+                                value_states,
+                                saved_out,
+                                saved_lse,
+                                float(call_kwargs["softmax_scale"]),
+                                bool(call_kwargs["causal"]),
+                                window[0],
+                                window[1],
+                                bool(call_kwargs.get("deterministic", False)),
+                                cu_q,
+                                cu_k,
+                                max_q,
+                                max_k,
+                            )
+            elif (
+                torch.is_grad_enabled()
+                and not torch.cuda.is_current_stream_capturing()
+                and (query_states.requires_grad or key_states.requires_grad or value_states.requires_grad)
+            ):
+                # Non-reentrant checkpointing runs both passes with grad enabled and requires matching save_for_backward
+                # arity/metadata: run flash_fn under no_grad and attach _ReplayFA{3,4}Func (7 saved tensors).
+                cuq_shape = cu_q.shape if cu_q is not None else None
+                cuk_shape = cu_k.shape if cu_k is not None else None
+                if not scope.is_recompute:
                     lse_kwargs = dict(call_kwargs)
-                    lse_kwargs["return_attn_probs" if impl == "flash_attention_3" else "return_lse"] = True
-                    res = flash_fn(query_states, key_states, value_states, **lse_kwargs)
+                    lse_kwargs[lse_key] = True
+                    with torch.no_grad():
+                        res = flash_fn(query_states, key_states, value_states, **lse_kwargs)
                     if (
                         isinstance(res, tuple)
                         and len(res) >= 2
@@ -1358,56 +1448,30 @@ def run_replayed_direct_flash(
                         and isinstance(res[1], torch.Tensor)
                     ):
                         attn_output, softmax_lse = res[0], res[1]
-                        slot["replay"] = (
-                            impl,
-                            attn_output.detach(),
-                            softmax_lse.detach(),
-                            window,
-                            is_varlen,
-                            cu_q.shape if cu_q is not None else None,
-                            cu_k.shape if cu_k is not None else None,
-                            max_q,
-                            max_k,
-                        )
-                        return attn_output
-                    return res[0] if isinstance(res, tuple) else res
-            else:
-                entry = slot.pop("replay", None)
-                if (
-                    entry is not None
-                    and torch.is_grad_enabled()
-                    and (query_states.requires_grad or key_states.requires_grad or value_states.requires_grad)
-                ):
-                    (
-                        saved_impl,
-                        saved_out,
-                        saved_lse,
-                        saved_window,
-                        saved_varlen,
-                        saved_cuq_shape,
-                        saved_cuk_shape,
-                        saved_max_q,
-                        saved_max_k,
-                    ) = entry
-                    if (
-                        saved_impl == impl
-                        and saved_window == window
-                        and saved_varlen == is_varlen
-                        and saved_cuq_shape == (cu_q.shape if cu_q is not None else None)
-                        and saved_cuk_shape == (cu_k.shape if cu_k is not None else None)
-                        and saved_max_q == max_q
-                        and saved_max_k == max_k
-                        and saved_out.shape == query_states.shape
-                        and saved_out.dtype == query_states.dtype
-                        and saved_out.device == query_states.device
-                    ):
-                        replay_cls = _ReplayFA3Func if impl == "flash_attention_3" else _ReplayFA4Func
+                        lse_bytes = softmax_lse.numel() * softmax_lse.element_size()
+                        extra_bytes = attn_output.numel() * attn_output.element_size() + lse_bytes
+                        lease = reserve_recompute_replay_bytes(query_states.device, extra_bytes)
+                        if lease is not None:
+                            slot["nr_replay"] = (
+                                impl,
+                                attn_output.detach(),
+                                softmax_lse.detach(),
+                                window,
+                                is_varlen,
+                                cuq_shape,
+                                cuk_shape,
+                                max_q,
+                                max_k,
+                                lease,
+                            )
+                        else:
+                            slot["nr_replay"] = None
                         return replay_cls.apply(
                             query_states,
                             key_states,
                             value_states,
-                            saved_out,
-                            saved_lse,
+                            attn_output,
+                            softmax_lse,
                             float(call_kwargs["softmax_scale"]),
                             bool(call_kwargs["causal"]),
                             window[0],
@@ -1418,6 +1482,60 @@ def run_replayed_direct_flash(
                             max_q,
                             max_k,
                         )
+                elif "nr_replay" in slot:
+                    entry = slot["nr_replay"]
+                    slot["nr_replay"] = None
+                    saved_out: torch.Tensor | None = None
+                    saved_lse: torch.Tensor | None = None
+                    if entry is not None:
+                        (
+                            saved_impl,
+                            cand_out,
+                            cand_lse,
+                            saved_window,
+                            saved_varlen,
+                            saved_cuq_shape,
+                            saved_cuk_shape,
+                            saved_max_q,
+                            saved_max_k,
+                            lease,
+                        ) = entry
+                        lease.release()
+                        if (
+                            saved_impl == impl
+                            and saved_window == window
+                            and saved_varlen == is_varlen
+                            and saved_cuq_shape == cuq_shape
+                            and saved_cuk_shape == cuk_shape
+                            and saved_max_q == max_q
+                            and saved_max_k == max_k
+                            and cand_out.shape == query_states.shape
+                            and cand_out.dtype == query_states.dtype
+                            and cand_out.device == query_states.device
+                        ):
+                            saved_out, saved_lse = cand_out, cand_lse
+                    if saved_out is None or saved_lse is None:
+                        lse_kwargs = dict(call_kwargs)
+                        lse_kwargs[lse_key] = True
+                        with torch.no_grad():
+                            res = flash_fn(query_states, key_states, value_states, **lse_kwargs)
+                        saved_out, saved_lse = res[0], res[1]
+                    return replay_cls.apply(
+                        query_states,
+                        key_states,
+                        value_states,
+                        saved_out,
+                        saved_lse,
+                        float(call_kwargs["softmax_scale"]),
+                        bool(call_kwargs["causal"]),
+                        window[0],
+                        window[1],
+                        bool(call_kwargs.get("deterministic", False)),
+                        cu_q,
+                        cu_k,
+                        max_q,
+                        max_k,
+                    )
     attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
     return attn_output[0] if isinstance(attn_output, tuple) else attn_output
 

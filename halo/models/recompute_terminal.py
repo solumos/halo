@@ -39,11 +39,38 @@ class SkipFwdLinear(torch.autograd.Function):
             return dx, dw
         with torch.amp.autocast(weight.device.type, enabled=False):
             g2d = grad_output.reshape(-1, out_features)
+            if 0 in g2d.stride():
+                g2d = g2d.contiguous()
             if g2d.dtype != weight.dtype:
                 g2d = g2d.to(weight.dtype)
             dx = torch.mm(g2d, weight).view_as(x) if ctx.needs_input_grad[0] else None
-            dw = torch.mm(g2d.t(), x.reshape(-1, in_features)) if ctx.needs_input_grad[1] else None
+            if ctx.needs_input_grad[1]:
+                x2d = x.reshape(-1, in_features)
+                if 0 in x2d.stride():
+                    x2d = x2d.contiguous()
+                dw = torch.mm(g2d.t(), x2d)
+            else:
+                dw = None
         return dx, dw
+
+
+class NonReentrantSkipFwdLinear(torch.autograd.Function):
+    """Same-arity terminal bias-free linear for non-reentrant checkpoint recompute: Pass 1 runs ``F.linear`` while
+    Pass 2 skips the discarded forward GEMM, saving the identical ``(x, weight)`` pair in both passes."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, skip_fwd: bool) -> torch.Tensor:
+        ctx.save_for_backward(x, weight)
+        if skip_fwd:
+            return torch.empty((*x.shape[:-1], weight.shape[0]), dtype=x.dtype, device=x.device)
+        with torch.amp.autocast(weight.device.type, enabled=False):
+            return torch.nn.functional.linear(x, weight)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        dx, dw = SkipFwdLinear.backward(ctx, grad_output)
+        return dx, dw, None
 
 
 class ReplayLinear(torch.autograd.Function):
@@ -300,20 +327,44 @@ def set_recompute_skip_target_id(target_id: int) -> int:
     return prev
 
 
-def linear_or_skip_recompute(proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
-    """Skip ``proj``'s discarded forward GEMM when targeted by an active reentrant recompute block."""
-    if (
-        getattr(_skip_terminal_tls, "target_id", 0) == id(proj)
-        and type(proj) is nn.Linear
+def _is_plain_skip_linear(proj: nn.Module, x: torch.Tensor) -> bool:
+    return (
+        type(proj) is nn.Linear
         and "forward" not in proj.__dict__
         and proj.bias is None
+        and not (
+            proj._forward_hooks
+            or proj._forward_pre_hooks
+            or proj._backward_hooks
+            or proj._backward_pre_hooks
+            or nn.modules.module._global_forward_hooks
+            or nn.modules.module._global_forward_pre_hooks
+            or nn.modules.module._global_backward_hooks
+            or nn.modules.module._global_backward_pre_hooks
+        )
         and type(x) is torch.Tensor
-        and x.dtype == proj.weight.dtype
+        and type(proj.weight) in (torch.Tensor, nn.Parameter)
+        and not hasattr(proj.weight, "_local_tensor")
         and type(proj.weight.data) is torch.Tensor
+        and x.device == proj.weight.device
+        and x.dtype == proj.weight.dtype
         and not (torch.is_autocast_enabled(x.device.type) and x.dtype != torch.get_autocast_dtype(x.device.type))
         and (x.requires_grad or proj.weight.requires_grad)
-    ):
+    )
+
+
+def linear_or_skip_recompute(proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """Skip ``proj``'s discarded forward GEMM when targeted by an active reentrant recompute block."""
+    if getattr(_skip_terminal_tls, "target_id", 0) == id(proj) and _is_plain_skip_linear(proj, x):
         return SkipFwdLinear.apply(x, proj.weight)
+    return proj(x)
+
+
+def linear_or_skip_non_reentrant(proj: nn.Module, x: torch.Tensor, *, skip_fwd: bool) -> torch.Tensor:
+    """Same-arity terminal linear for non-reentrant checkpointing: computes ``F.linear`` in Pass 1 and skips it in
+    Pass 2 when ``proj`` is a hook-free, bias-free plain ``nn.Linear``."""
+    if torch.is_grad_enabled() and _is_plain_skip_linear(proj, x):
+        return NonReentrantSkipFwdLinear.apply(x, proj.weight, skip_fwd)
     return proj(x)
 
 

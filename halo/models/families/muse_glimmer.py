@@ -8,6 +8,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import threading
 import weakref
 from collections.abc import Callable
 
@@ -58,13 +59,18 @@ from halo.models.attention.backend_setup import (
     scatter_unpad_hidden,
 )
 from halo.models.attention.layout import TP_OUTPUT_SHARD_SIZE_ATTR
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward, scoped_checkpoint_func
 from halo.models.kernel_warmups import (
     current_warmup_hints,
     register_kernel_warmup_units,
     rotate_units_for_local_rank,
 )
-from halo.models.recompute_terminal import has_only_chaining_safe_hooks
+from halo.models.recompute_terminal import (
+    has_only_chaining_safe_hooks,
+    linear_or_skip_non_reentrant,
+    linear_or_skip_recompute,
+    set_recompute_skip_target_id,
+)
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 logger = logging.getLogger(__name__)
@@ -97,6 +103,8 @@ _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES = 8 * 1024**3
 _INTER_LAYER_CHAIN_MIN_FREE_BYTES = 16 * 1024**3
 
 _zero_1_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+# Per-thread (down_proj_id, is_reentrant, skip_fwd) for chained terminal MLP down_proj Pass-2 skip.
+_terminal_mlp_tls = threading.local()
 
 
 def uses_muse_glimmer_kernels() -> bool:
@@ -616,7 +624,9 @@ class _FusedMultiProjLoRA(torch.autograd.Function):
 
 
 class _FusedSingleProjLoRA(torch.autograd.Function):
-    """Fused single-projection linear + LoRA (``o_proj``, ``down_proj``) with in-place ``addmm_`` and FP32 grad out."""
+    """Fused single-projection linear + LoRA (``o_proj``, ``down_proj``) with in-place ``addmm_``, FP32 grad out, and
+    optional ``skip_fwd`` to drop the discarded terminal forward GEMM during checkpoint recompute while keeping the
+    exact same 5-tensor ``save_for_backward`` signature."""
 
     @staticmethod
     def forward(
@@ -626,6 +636,7 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
         w_a: torch.Tensor,
         w_b: torch.Tensor,
         scale: float,
+        skip_fwd: bool = False,
     ) -> torch.Tensor:
         x_shape = x.shape
         x_2d = x.reshape(-1, x_shape[-1])
@@ -635,6 +646,19 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
         a_c = w_a if w_a.dtype == compute_dtype else w_a.to(compute_dtype)
         b_c = w_b if w_b.dtype == compute_dtype else w_b.to(compute_dtype)
         h = F.linear(x_lora, a_c)
+        ctx.save_for_backward(x_lora, h, a_c, w_base, b_c)
+        ctx.x_shape = x_shape
+        ctx.x_dtype = x.dtype
+        ctx.a_param_dtype = a_param_dtype
+        ctx.compute_dtype = compute_dtype
+        ctx.scale = scale
+        if skip_fwd:
+            out_dtype = (
+                torch.get_autocast_dtype(x.device.type)
+                if (x.is_cuda and torch.is_autocast_enabled(x.device.type))
+                else x.dtype
+            )
+            return torch.empty((*x_shape[:-1], w_base.shape[0]), dtype=out_dtype, device=x.device)
         if x_2d.shape[0] >= _LORA_FIRST_MIN_ROWS and b_c.dtype == x_2d.dtype == w_base.dtype:
             zero_1 = _cached_zero_1(x_2d.device, x_2d.dtype)
             out = torch.mm(h, b_c.t()) if scale == 1.0 else torch.addmm(zero_1, h, b_c.t(), beta=0.0, alpha=scale)
@@ -645,12 +669,6 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
                 out.addmm_(h, b_c.t(), beta=1.0, alpha=scale)
             else:
                 out = out + (F.linear(h, b_c) * scale).to(out.dtype)
-        ctx.save_for_backward(x_lora, h, a_c, w_base, b_c)
-        ctx.x_shape = x_shape
-        ctx.x_dtype = x.dtype
-        ctx.a_param_dtype = a_param_dtype
-        ctx.compute_dtype = compute_dtype
-        ctx.scale = scale
         return out.view(*x_shape[:-1], w_base.shape[0])
 
     @staticmethod
@@ -665,7 +683,7 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
             g_2d = g_2d.contiguous()
         g_lora = g_2d if g_2d.dtype == compute_dtype else g_2d.to(compute_dtype)
 
-        need_x, _, need_a, need_b, _ = ctx.needs_input_grad
+        need_x, _, need_a, need_b, _, _ = ctx.needs_input_grad
         fp32_out = _supports_fp32_out_mm(x_lora.device, compute_dtype, a_param_dtype)
         zero_1 = _cached_zero_1(x_lora.device, x_lora.dtype) if scale != 1.0 else None
         zero_fp32 = _cached_zero_1(x_lora.device, torch.float32) if (scale != 1.0 and fp32_out) else None
@@ -716,7 +734,7 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
             if dx_2d.dtype != ctx.x_dtype:
                 dx_2d = dx_2d.to(ctx.x_dtype)
             dx = dx_2d.view(ctx.x_shape)
-        return dx, None, d_a, d_b, None
+        return dx, None, d_a, d_b, None, None
 
 
 class _FusedSwiGLUDownProjLoRA(torch.autograd.Function):
@@ -835,7 +853,7 @@ class _FusedSwiGLUDownProjLoRA(torch.autograd.Function):
         return dg, du, None, d_a, d_b, None
 
 
-def _project_single_lora(proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
+def _project_single_lora(proj: nn.Module, x: torch.Tensor, *, skip_fwd: bool = False) -> torch.Tensor:
     if not x.is_cuda or x.numel() == 0:
         return proj(x)
     info = _extract_fusable_lora_proj(proj)
@@ -856,7 +874,19 @@ def _project_single_lora(proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
         else:
             out = out + (F.linear(h, b_c) * scale).to(out.dtype)
         return out.view(*x_shape[:-1], w_base.shape[0])
-    return _FusedSingleProjLoRA.apply(x, w_base, w_a, w_b, scale)
+    return _FusedSingleProjLoRA.apply(x, w_base, w_a, w_b, scale, skip_fwd)
+
+
+def _apply_terminal_down_proj(proj: nn.Module, act: torch.Tensor) -> torch.Tensor:
+    """Dispatch ``mlp.down_proj`` honoring any active chained terminal checkpoint-recompute skip."""
+    term = getattr(_terminal_mlp_tls, "state", None)
+    if term is not None and term[0] == id(proj):
+        _, is_reentrant, skip_fwd = term
+        if not is_reentrant:
+            return linear_or_skip_non_reentrant(proj, act, skip_fwd=skip_fwd)
+        if skip_fwd:
+            return linear_or_skip_recompute(proj, act)
+    return proj(act)
 
 
 def _extract_fusable_frozen_linear(proj: nn.Module) -> torch.Tensor | None:
@@ -1053,15 +1083,17 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
 
     lora_outs = _project_multi_lora((self.gate_proj, self.up_proj), x)
     if lora_outs is not None:
-        return _project_single_lora(self.down_proj, _SILU_MUL(lora_outs[0], lora_outs[1]))
+        term = getattr(_terminal_mlp_tls, "state", None)
+        skip_lora_fwd = term is not None and term[0] == id(self.down_proj) and term[2]
+        return _project_single_lora(self.down_proj, _SILU_MUL(lora_outs[0], lora_outs[1]), skip_fwd=skip_lora_fwd)
     if _can_stack_linears(x, (self.gate_proj, self.up_proj), min_rows=1):
         w_gate, w_up = self.gate_proj.weight, self.up_proj.weight
         n_rows = x.numel() // x.shape[-1]
         if w_gate.shape == w_up.shape and (_can_alias_cat_dim0(w_gate, w_up) or n_rows >= _FUSED_MLP_STACK_MIN_ROWS):
             packed = _FusedStackedLinear.apply(x, w_gate, w_up)
-            return self.down_proj(_SILU_MUL.packed(packed))
+            return _apply_terminal_down_proj(self.down_proj, _SILU_MUL.packed(packed))
         gate, up = _FusedMultiProjLinear.apply(x, w_gate, w_up)
-        return self.down_proj(_SILU_MUL(gate, up))
+        return _apply_terminal_down_proj(self.down_proj, _SILU_MUL(gate, up))
     tp_mlp = _extract_tp_colwise_group(x, (self.gate_proj, self.up_proj))
     if tp_mlp is not None:
         sum_grad_cls, tp_group, (lw_gate, lw_up) = tp_mlp
@@ -1077,8 +1109,8 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
     gate = self.gate_proj(x)
     up = self.up_proj(x)
     if gate.dtype in _SUPPORTED_DTYPES and up.dtype == gate.dtype:
-        return self.down_proj(_SILU_MUL(gate, up))
-    return self.down_proj(self.act_fn(gate) * up)
+        return _apply_terminal_down_proj(self.down_proj, _SILU_MUL(gate, up))
+    return _apply_terminal_down_proj(self.down_proj, self.act_fn(gate) * up)
 
 
 def _can_fuse_attention(
@@ -1333,9 +1365,19 @@ def _is_rng_free_decoder_layer(layer: nn.Module) -> bool:
     return True
 
 
+def _ensure_layer_recompute_scope(layer: nn.Module) -> None:
+    """Wrap ``layer._gradient_checkpointing_func`` with :class:`RecomputeScope` when unscoped (e.g. 1-GPU LoRA)."""
+    if torch.compiler.is_compiling() or not getattr(layer, "gradient_checkpointing", False):
+        return
+    ckpt = getattr(layer, "_gradient_checkpointing_func", None)
+    if callable(ckpt) and not getattr(ckpt, "_ep_scoped", False):
+        layer._gradient_checkpointing_func = scoped_checkpoint_func(ckpt)
+
+
 def _install_rng_free_ckpt(layer: nn.Module) -> None:
     """Wrap an RNG-free decoder layer's default checkpoint callable with ``preserve_rng_state=False`` so GC skips
     per-layer CPU/CUDA RNG state save/restore without overriding explicit caller kwargs."""
+    _ensure_layer_recompute_scope(layer)
     if torch.compiler.is_compiling() or not getattr(layer, "gradient_checkpointing", False):
         return
     ckpt = getattr(layer, "_gradient_checkpointing_func", None)
@@ -1680,6 +1722,29 @@ def _decoder_layer_forward(
         residual = residual + hidden_states
         hidden_states = pre_ffn(residual)
 
+    scope = active_recompute_scope() if return_residual_pair else None
+    down_proj = getattr(self.mlp, "down_proj", None) if return_residual_pair else None
+    if (
+        return_residual_pair
+        and scope is not None
+        and scope.grad_enabled
+        and down_proj is not None
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and has_only_chaining_safe_hooks(self)
+        and has_only_chaining_safe_hooks(self.mlp)
+    ):
+        skip_fwd = scope.is_recompute and torch.is_grad_enabled() and not torch.is_anomaly_enabled()
+        prev_term = getattr(_terminal_mlp_tls, "state", None)
+        _terminal_mlp_tls.state = (id(down_proj), scope.is_reentrant, skip_fwd)
+        prev_skip = set_recompute_skip_target_id(id(down_proj)) if (scope.is_reentrant and skip_fwd) else None
+        try:
+            hidden_states = self.mlp(hidden_states)
+        finally:
+            _terminal_mlp_tls.state = prev_term
+            if prev_skip is not None:
+                set_recompute_skip_target_id(prev_skip)
+        return residual, hidden_states
     hidden_states = self.mlp(hidden_states)
     if return_residual_pair:
         return residual, hidden_states

@@ -1749,5 +1749,52 @@ def test_frozen_bank_output_replay_skips_pass2_and_matches_exact_grads(monkeypat
     assert torch.equal(x_ref.grad, x_rep.grad)
 
 
+def test_frozen_bank_auto_replay_guards_budget_and_releases_lease(monkeypatch):
+    """Auto post-budget replay refuses when budget==0, when any allowed bank is unpinned, or when spare budget above
+    the 2 GiB cushion is exhausted; when spare budget exists, leases track live bytes and release cleanly."""
+    monkeypatch.delenv("HALO_FROZEN_BANK_REPLAY", raising=False)
+    assert frozen_bank._frozen_bank_replay_mode() == "auto"
+    assert frozen_bank.uses_frozen_bank_output_replay() is True
+    monkeypatch.setenv("HALO_FROZEN_BANK_REPLAY", "0")
+    assert frozen_bank.uses_frozen_bank_output_replay() is False
+    monkeypatch.delenv("HALO_FROZEN_BANK_REPLAY", raising=False)
+
+    fake_dev = SimpleNamespace(type="cuda", index=0)
+    k1 = (0, 1, 2, 0, "nvfp4", (2, 4, 4), torch.bfloat16)
+    monkeypatch.setattr(frozen_bank, "_has_output_replay_headroom", lambda *_a, **_kw: True)
+
+    clear_persistent_bank_cache()
+    frozen_bank._auto_replay_live_bytes.clear()
+    try:
+        # 1. Unbudgeted or budget==0 -> refused (zero OOM risk).
+        assert frozen_bank._reserve_post_budget_auto_replay(fake_dev, 1 << 20) is None
+        frozen_bank._persistent_device_budget[0] = 0
+        frozen_bank._persistent_allowed_keys[0] = set()
+        assert frozen_bank._reserve_post_budget_auto_replay(fake_dev, 1 << 20) is None
+
+        # 2. Allowed bank not yet pinned -> refused (zero persistent-bank shrinkage).
+        frozen_bank._persistent_device_budget[0] = 10 << 30
+        frozen_bank._persistent_allowed_keys[0] = {k1}
+        frozen_bank._persistent_cache_bytes[0] = 0
+        assert frozen_bank._reserve_post_budget_auto_replay(fake_dev, 1 << 30) is None
+
+        # 3. Allowed bank pinned, leaving 10 - 5 - 2 = 3 GiB spare -> admits 2 GiB, rejects +2 GiB, then admits after release.
+        frozen_bank._persistent_cache[k1] = SimpleNamespace(device_index=0, nbytes=5 << 30)  # type: ignore[assignment]
+        frozen_bank._persistent_cache_bytes[0] = 5 << 30
+        lease1 = frozen_bank._reserve_post_budget_auto_replay(fake_dev, 2 << 30)
+        assert lease1 is not None
+        assert frozen_bank._auto_replay_live_bytes.get(0) == (2 << 30)
+        assert frozen_bank._reserve_post_budget_auto_replay(fake_dev, 2 << 30) is None
+        lease1.release()
+        assert frozen_bank._auto_replay_live_bytes.get(0, 0) == 0
+        lease2 = frozen_bank._reserve_post_budget_auto_replay(fake_dev, 2 << 30)
+        assert lease2 is not None
+        lease2.release()
+    finally:
+        frozen_bank._persistent_cache.pop(k1, None)
+        frozen_bank._auto_replay_live_bytes.clear()
+        clear_persistent_bank_cache()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

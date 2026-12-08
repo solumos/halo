@@ -3278,6 +3278,80 @@ def _qk_rms_norm_rope_bthd_fwd_impl(
     return q_4d, k_4d, q_out, k_out, rstd, cos_3d, sin_3d, apply_rope, use_nope_fast
 
 
+class _ReplayRMSNormSigmoidGateWithLoRAA(torch.autograd.Function):
+    """Zero-launch Pass-2 replay for :class:`_RMSNormSigmoidGateWithLoRAA` reusing Pass-1 ``(out, h_out, rstd)``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        gate_logits: torch.Tensor,
+        saved_out: torch.Tensor,
+        saved_h_out: torch.Tensor,
+        saved_rstd: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        n_heads = x.shape[-2]
+        head_dim = x.shape[-1]
+        n_tokens = x.numel() // (n_heads * head_dim)
+        x_2d = x.reshape(n_tokens * n_heads, head_dim).contiguous()
+        g_2d = gate_logits.reshape(n_tokens * n_heads, head_dim).contiguous()
+        h_out = saved_h_out.detach()
+        ctx.mark_non_differentiable(h_out)
+        ctx.save_for_backward(x_2d, g_2d, saved_rstd.detach())
+        ctx.orig_shape = x.shape
+        ctx.gate_shape = gate_logits.shape
+        out = saved_out.detach()
+        return out.view_as(out), h_out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor, _grad_h: torch.Tensor | None):
+        d_x, d_gate, _ = _RMSNormSigmoidGate.backward(ctx, grad_out)
+        return d_x, d_gate, None, None, None
+
+
+class _ReplayQKRMSNormRopeBTHD(torch.autograd.Function):
+    """Zero-launch Pass-2 replay for orthogonal-RoPE/NoPE :class:`_QKRMSNormRopeBTHD` reusing Pass-1
+    ``(q_out, k_out, rstd)``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        q_stub: torch.Tensor,
+        k_stub: torch.Tensor,
+        saved_q_out: torch.Tensor,
+        saved_k_out: torch.Tensor,
+        saved_rstd: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        q_scale: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if q_scale == 0.0:
+            raise ValueError("replay_qk_rms_norm_rope_bthd requires non-zero q_scale")
+        q_out = saved_q_out.detach().contiguous()
+        k_out = saved_k_out.detach().contiguous()
+        rstd = saved_rstd.detach().contiguous()
+        apply_rope = cos is not None and sin is not None
+        use_nope_fast = (not apply_rope) and q_out.shape[-1] <= 256
+        if apply_rope and not use_nope_fast:
+            cos_3d = (cos.unsqueeze(0) if cos.ndim == 2 else cos).contiguous()
+            sin_3d = (sin.unsqueeze(0) if sin.ndim == 2 else sin).contiguous()
+            ctx.save_for_backward(q_out, k_out, rstd, cos_3d, sin_3d)
+        else:
+            ctx.save_for_backward(q_out, k_out, rstd)
+        ctx.apply_rope = apply_rope
+        ctx.use_nope_fast = use_nope_fast
+        ctx.use_out = True
+        ctx.q_scale = q_scale
+        return q_out.view_as(q_out), k_out.view_as(k_out)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_q: torch.Tensor, grad_k: torch.Tensor):
+        dq, dk, *_ = _QKRMSNormRopeBTHD.backward(ctx, grad_q, grad_k)
+        return dq, dk, None, None, None, None, None, None
+
+
 class _QKRMSNormRopeBTHD(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -4057,15 +4131,35 @@ def rms_norm_sigmoid_gate(x: torch.Tensor, gate_logits: torch.Tensor, eps: float
 
 @torch.compiler.disable
 def rms_norm_sigmoid_gate_lora_a(
-    x: torch.Tensor, gate_logits: torch.Tensor, a_c: torch.Tensor, eps: float, *, split_h: int | None = None
+    x: torch.Tensor,
+    gate_logits: torch.Tensor,
+    a_c: torch.Tensor,
+    eps: float,
+    *,
+    split_h: int | None = None,
+    rstd_slot: dict | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused weightless per-head RMSNorm + sigmoid gate + detached ``h = out @ a_c.t()`` for ``o_proj`` LoRA."""
     if not torch.is_grad_enabled():
-        _, _, out, h_out, _, _, _, _ = _rms_norm_sigmoid_gate_lora_a_fwd_impl(
-            x, gate_logits, a_c, eps, write_rstd=False, split_h=split_h
+        _, _, out, h_out, rstd, _, _, _ = _rms_norm_sigmoid_gate_lora_a_fwd_impl(
+            x, gate_logits, a_c, eps, write_rstd=rstd_slot is not None, split_h=split_h
         )
+        if rstd_slot is not None and rstd is not None:
+            rstd_slot["rstd"] = rstd
         return out.view(x.shape), h_out
     return _RMSNormSigmoidGateWithLoRAA.apply(x, gate_logits, a_c, eps, split_h)
+
+
+@torch.compiler.disable
+def replay_rms_norm_sigmoid_gate_lora_a(
+    x: torch.Tensor,
+    gate_logits: torch.Tensor,
+    saved_out: torch.Tensor,
+    saved_h_out: torch.Tensor,
+    saved_rstd: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero-launch Pass-2 replay for ``rms_norm_sigmoid_gate_lora_a``."""
+    return _ReplayRMSNormSigmoidGateWithLoRAA.apply(x, gate_logits, saved_out, saved_h_out, saved_rstd)
 
 
 @torch.compiler.disable
@@ -4078,16 +4172,34 @@ def qk_rms_norm_rope_bthd(
     q_scale: float = 1.0,
     *,
     orthogonal_rope: bool = False,
+    rstd_slot: dict | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused Q+K weightless RMSNorm, ``q_scale`` multiply on Q, and optional concatenated-halves RoPE in contiguous
     ``[B, T, H, D]`` layout. When ``orthogonal_rope=True`` (standard duplicated-halves RoPE), saves ``(q_out, k_out)``
     already held by FlashAttention instead of ``(q, k)``, cutting Pass-2 activation memory."""
     if not torch.is_grad_enabled():
-        _, _, q_out, k_out, _, _, _, _, _ = _qk_rms_norm_rope_bthd_fwd_impl(
-            q, k, cos, sin, eps, q_scale, write_rstd=False
+        _, _, q_out, k_out, rstd, _, _, _, _ = _qk_rms_norm_rope_bthd_fwd_impl(
+            q, k, cos, sin, eps, q_scale, write_rstd=rstd_slot is not None
         )
+        if rstd_slot is not None and rstd is not None:
+            rstd_slot["rstd"] = rstd
         return q_out, k_out
     return _QKRMSNormRopeBTHD.apply(q, k, cos, sin, eps, q_scale, orthogonal_rope)
+
+
+@torch.compiler.disable
+def replay_qk_rms_norm_rope_bthd(
+    q_stub: torch.Tensor,
+    k_stub: torch.Tensor,
+    saved_q_out: torch.Tensor,
+    saved_k_out: torch.Tensor,
+    saved_rstd: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    q_scale: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero-launch Pass-2 replay for orthogonal-RoPE/NoPE ``qk_rms_norm_rope_bthd``."""
+    return _ReplayQKRMSNormRopeBTHD.apply(q_stub, k_stub, saved_q_out, saved_k_out, saved_rstd, cos, sin, q_scale)
 
 
 @torch.compiler.disable
