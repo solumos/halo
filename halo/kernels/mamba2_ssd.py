@@ -1532,6 +1532,75 @@ def _chunk_cumsum_bwd_kernel(
         tl.store(dD_part_ptr + part_ptrs, dD_acc, mask=mask_h)
 
 
+@triton.jit(do_not_specialize=["n_rows", "nheads"])
+def _reduce_ssd_grad_parts_kernel(
+    grad_parts_ptr,
+    out0_ptr,
+    out1_ptr,
+    out2_ptr,
+    n_rows,
+    nheads,
+    N_PARTS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    part = tl.program_id(0)
+    offs_h = tl.arange(0, BLOCK_H)
+    mask_h = offs_h < nheads
+    base = part.to(tl.int64) * n_rows * nheads
+    acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for r in range(0, n_rows):
+        acc += tl.load(grad_parts_ptr + base + r * nheads + offs_h, mask=mask_h, other=0.0)
+    if part == 0:
+        tl.store(out0_ptr + offs_h, acc.to(out0_ptr.dtype.element_ty), mask=mask_h)
+    elif part == 1:
+        if N_PARTS >= 2:
+            tl.store(out1_ptr + offs_h, acc.to(out1_ptr.dtype.element_ty), mask=mask_h)
+    else:
+        if N_PARTS >= 3:
+            tl.store(out2_ptr + offs_h, acc.to(out2_ptr.dtype.element_ty), mask=mask_h)
+
+
+def mamba2_ssd_cb_forward(C: torch.Tensor, B: torch.Tensor, chunk_size: int) -> torch.Tensor:
+    """Compute Stage-4 lower-triangular grouped ``CB = C @ B^T`` in fp32 (shared by forward and lean replay bwd)."""
+    batch, seqlen, ngroups, dstate = B.shape
+    nchunks = triton.cdiv(seqlen, chunk_size)
+    device = B.device
+    dev_idx = device.index if device.type == "cuda" and device.index is not None else -1
+    is_fp32 = B.dtype == torch.float32
+    stages = 2 if is_fp32 else 3
+    B_t, B_sl = _ensure_token_strided(B)
+    C_t, C_sl = _ensure_token_strided(C)
+    CB = torch.empty((batch, nchunks, ngroups, chunk_size, chunk_size), device=device, dtype=torch.float32)
+    bm4, bn4, bk4 = _tile_dim(chunk_size), _tile_dim(chunk_size), _tile_dim(dstate)
+    n_blocks4 = triton.cdiv(chunk_size, bm4)
+    n_tri4 = n_blocks4 * (n_blocks4 + 1) // 2
+    g4 = (n_tri4, nchunks, batch * ngroups)
+    k4 = ("mamba2_ssd_s4", dev_idx, C_t.dtype, B_t.dtype, CB.dtype, chunk_size, bm4, bn4, bk4, is_fp32, stages)
+    a4 = ((C_t.data_ptr() | B_t.data_ptr() | CB.data_ptr()) & 15) | (
+        (seqlen | nchunks | ngroups | dstate | C_sl | B_sl) >> 31
+    )
+    r4 = (C_t, B_t, CB, seqlen, nchunks, ngroups, dstate, C_sl, B_sl)
+    if not try_direct_launch(_bmm_chunk_fwd_kernel, *g4, k4, dev_idx, a4, r4):
+        launch_triton_kernel(
+            _bmm_chunk_fwd_kernel,
+            g4,
+            k4,
+            dev_idx,
+            a4,
+            r4,
+            {
+                "CHUNK_SIZE": chunk_size,
+                "BLOCK_M": bm4,
+                "BLOCK_N": bn4,
+                "BLOCK_K": bk4,
+                "IS_FP32": is_fp32,
+                "num_warps": 4,
+                "num_stages": stages,
+            },
+        )
+    return CB
+
+
 def mamba2_ssd_forward(
     x: torch.Tensor,
     dt_raw: torch.Tensor,
@@ -1583,7 +1652,11 @@ def mamba2_ssd_forward(
         (batch, nheads, nchunks, chunk_size), device=device, dtype=torch.float64 if is_fp32 else torch.float32
     )
     q_pad = triton.next_power_of_2(chunk_size)
-    block_h = min(8, triton.next_power_of_2(nheads))
+    block_h = (
+        4
+        if (nheads >= 8 and batch * nchunks * triton.cdiv(nheads, 8) < 128)
+        else min(8, triton.next_power_of_2(nheads))
+    )
     has_bias = dt_bias_c is not None
     g1 = (batch, nchunks, triton.cdiv(nheads, block_h))
     k1 = (
@@ -1771,32 +1844,7 @@ def mamba2_ssd_forward(
     del chunk_states
 
     # Stage 4: grouped CB = C @ B^T (lower-triangular tiles packed tightly; fp32 preserves scan/gradient precision)
-    CB = torch.empty((batch, nchunks, ngroups, chunk_size, chunk_size), device=device, dtype=torch.float32)
-    bm4, bn4, bk4 = _tile_dim(chunk_size), _tile_dim(chunk_size), _tile_dim(dstate)
-    n_blocks4 = triton.cdiv(chunk_size, bm4)
-    n_tri4 = n_blocks4 * (n_blocks4 + 1) // 2
-    g4 = (n_tri4, nchunks, batch * ngroups)
-    k4 = ("mamba2_ssd_s4", dev_idx, C.dtype, B.dtype, CB.dtype, chunk_size, bm4, bn4, bk4, is_fp32, stages)
-    a4 = (C.data_ptr() | B.data_ptr() | CB.data_ptr()) & 15
-    r4 = (C, B, CB, seqlen, nchunks, ngroups, dstate, C_sl, B_sl)
-    if not try_direct_launch(_bmm_chunk_fwd_kernel, *g4, k4, dev_idx, a4, r4):
-        launch_triton_kernel(
-            _bmm_chunk_fwd_kernel,
-            g4,
-            k4,
-            dev_idx,
-            a4,
-            r4,
-            {
-                "CHUNK_SIZE": chunk_size,
-                "BLOCK_M": bm4,
-                "BLOCK_N": bn4,
-                "BLOCK_K": bk4,
-                "IS_FP32": is_fp32,
-                "num_warps": 4,
-                "num_stages": stages,
-            },
-        )
+    CB = mamba2_ssd_cb_forward(C, B, chunk_size)
 
     # Stage 5: fused intra-chunk + off-diagonal + skip scan output (BLOCK_M=64 skips upper-triangular half).
     out = torch.empty((batch, seqlen, nheads, headdim), device=device, dtype=x.dtype)
@@ -1914,9 +1962,12 @@ def mamba2_ssd_backward(
     dt_raw, dt_sl = _ensure_token_strided(dt_raw)
     B, B_sl = _ensure_token_strided(B)
     C, C_sl = _ensure_token_strided(C)
-    A_c = A_c.contiguous()
-    D_c = D_c.contiguous() if D_c is not None else None
-    dt_bias_c = dt_bias_c.contiguous() if dt_bias_c is not None else None
+    if not A_c.is_contiguous():
+        A_c = A_c.contiguous()
+    if D_c is not None and not D_c.is_contiguous():
+        D_c = D_c.contiguous()
+    if dt_bias_c is not None and not dt_bias_c.is_contiguous():
+        dt_bias_c = dt_bias_c.contiguous()
 
     batch, seqlen, nheads, headdim = x.shape
     ngroups, dstate = B.shape[2], B.shape[3]
@@ -1930,8 +1981,15 @@ def mamba2_ssd_backward(
     dt_min_f = float(dt_limit[0])
     dt_max_f = float(dt_limit[1])
 
-    dout = dout.to(x.dtype).contiguous()
-    dfin_c = dfinal_states.contiguous() if dfinal_states is not None else None
+    if dout.dtype != x.dtype:
+        dout = dout.to(x.dtype)
+    if not dout.is_contiguous():
+        dout = dout.contiguous()
+    dfin_c = (
+        (dfinal_states if dfinal_states.is_contiguous() else dfinal_states.contiguous())
+        if dfinal_states is not None
+        else None
+    )
     has_seq = seq_c is not None
     seq_arg = seq_c if has_seq else x
 
@@ -2479,7 +2537,11 @@ def mamba2_ssd_backward(
     dD_out_arg = dD_out_part if has_d_fold else dA_part
     n_d_tiles_b6 = n_d_tiles if has_d_fold else 1
     q_pad = triton.next_power_of_2(chunk_size)
-    block_h = min(8, triton.next_power_of_2(nheads))
+    block_h = (
+        4
+        if (nheads >= 8 and batch * nchunks * triton.cdiv(nheads, 8) < 128)
+        else min(8, triton.next_power_of_2(nheads))
+    )
     has_dt_limit = not (dt_softplus and dt_min_f <= 0.0 and math.isinf(dt_max_f) and dt_max_f > 0.0)
     gb6 = (batch, nchunks, triton.cdiv(nheads, block_h))
     kb6 = (
@@ -2581,15 +2643,63 @@ def mamba2_ssd_backward(
         )
     del ddA_cs_parts, ddA_last_parts, ddt_parts, dD_tile_part
 
-    reduced = grad_parts.sum(dim=(1, 2))
-    dA = reduced[0].to(A_dtype)
-    idx = 1
-    if has_bias:
-        ddt_bias = reduced[idx].to(dt_bias_dtype) if dt_bias_dtype is not None else None
-        idx += 1
+    if (
+        nheads <= 256
+        and device.type == "cuda"
+        and (not has_bias or dt_bias_dtype is not None)
+        and (not has_D or D_dtype is not None)
+    ):
+        n_rows_gp = batch * nchunks
+        block_gp = triton.next_power_of_2(nheads)
+        dA = torch.empty((nheads,), device=device, dtype=A_dtype)
+        ddt_bias = (
+            torch.empty((nheads,), device=device, dtype=dt_bias_dtype)
+            if (has_bias and dt_bias_dtype is not None)
+            else None
+        )
+        dD = torch.empty((nheads,), device=device, dtype=D_dtype) if (has_D and D_dtype is not None) else None
+        outs_list = [dA]
+        if has_bias:
+            outs_list.append(ddt_bias if ddt_bias is not None else dA)
+        if has_D:
+            outs_list.append(dD if dD is not None else dA)
+        out0 = outs_list[0]
+        out1 = outs_list[1] if len(outs_list) > 1 else out0
+        out2 = outs_list[2] if len(outs_list) > 2 else out0
+        kgp = (
+            "mamba2_ssd_reduce_gp",
+            dev_idx,
+            grad_parts.dtype,
+            out0.dtype,
+            out1.dtype,
+            out2.dtype,
+            n_grad_parts,
+            block_gp,
+        )
+        agp = ((grad_parts.data_ptr() | out0.data_ptr() | out1.data_ptr() | out2.data_ptr()) & 15) | (
+            (n_rows_gp | nheads) >> 31
+        )
+        rgp = (grad_parts, out0, out1, out2, n_rows_gp, nheads)
+        if not try_direct_launch(_reduce_ssd_grad_parts_kernel, n_grad_parts, 1, 1, kgp, dev_idx, agp, rgp):
+            launch_triton_kernel(
+                _reduce_ssd_grad_parts_kernel,
+                (n_grad_parts,),
+                kgp,
+                dev_idx,
+                agp,
+                rgp,
+                {"N_PARTS": n_grad_parts, "BLOCK_H": block_gp, "num_warps": 2},
+            )
     else:
-        ddt_bias = None
-    dD = reduced[idx].to(D_dtype) if has_D and D_dtype is not None else None
+        reduced = grad_parts.sum(dim=(1, 2))
+        dA = reduced[0].to(A_dtype)
+        idx = 1
+        if has_bias:
+            ddt_bias = reduced[idx].to(dt_bias_dtype) if dt_bias_dtype is not None else None
+            idx += 1
+        else:
+            ddt_bias = None
+        dD = reduced[idx].to(D_dtype) if has_D and D_dtype is not None else None
     if packed_dxbc:
         return dxbc, ddt_raw, dA, dD, ddt_bias, dinit
     return dx, ddt_raw, dA, dB, dC, dD, ddt_bias, dinit
@@ -2902,29 +3012,32 @@ def warm_mamba2_ssd_kernels(
     both fp32 and model-dtype ``A``/``D``/``dt_bias`` so no training step compiles mid-run. Rank-local."""
     length = 2 * chunk_size
     options = {"device": device, "requires_grad": True}
+    # Warm both block_h=4 (small-batch S1/B6 occupancy) and block_h=8 (8k+ S1/B6) variants.
+    warm_shapes = ((1, length), (16, chunk_size)) if nheads >= 8 else ((1, length),)
     for param_dtype in dict.fromkeys((torch.float32, dtype)):
         for with_seq_idx in (False, True):
-            x = torch.zeros((1, length, nheads, headdim), dtype=dtype, **options)
-            dt = torch.zeros((1, length, nheads), dtype=dtype, **options)
-            A = torch.full((nheads,), -1.0, device=device, dtype=param_dtype, requires_grad=True)
-            B = torch.zeros((1, length, ngroups, dstate), dtype=dtype, **options)
-            C = torch.zeros((1, length, ngroups, dstate), dtype=dtype, **options)
-            D = torch.ones((nheads,), device=device, dtype=param_dtype, requires_grad=True)
-            dt_bias = torch.zeros((nheads,), device=device, dtype=param_dtype, requires_grad=True)
-            seq_idx = torch.zeros((1, length), device=device, dtype=torch.int32) if with_seq_idx else None
-            out = mamba2_chunk_scan_ssd(
-                x,
-                dt,
-                A,
-                B,
-                C,
-                chunk_size=chunk_size,
-                D=D,
-                dt_bias=dt_bias,
-                initial_states=None,
-                dt_softplus=True,
-                dt_limit=(0.0, float("inf")),
-                return_final_states=False,
-                seq_idx=seq_idx,
-            )
-            torch.autograd.grad(out, (x, dt, A, B, C, D, dt_bias), torch.ones_like(out))
+            for warm_b, warm_len in warm_shapes:
+                x = torch.zeros((warm_b, warm_len, nheads, headdim), dtype=dtype, **options)
+                dt = torch.zeros((warm_b, warm_len, nheads), dtype=dtype, **options)
+                A = torch.full((nheads,), -1.0, device=device, dtype=param_dtype, requires_grad=True)
+                B = torch.zeros((warm_b, warm_len, ngroups, dstate), dtype=dtype, **options)
+                C = torch.zeros((warm_b, warm_len, ngroups, dstate), dtype=dtype, **options)
+                D = torch.ones((nheads,), device=device, dtype=param_dtype, requires_grad=True)
+                dt_bias = torch.zeros((nheads,), device=device, dtype=param_dtype, requires_grad=True)
+                seq_idx = torch.zeros((warm_b, warm_len), device=device, dtype=torch.int32) if with_seq_idx else None
+                out = mamba2_chunk_scan_ssd(
+                    x,
+                    dt,
+                    A,
+                    B,
+                    C,
+                    chunk_size=chunk_size,
+                    D=D,
+                    dt_bias=dt_bias,
+                    initial_states=None,
+                    dt_softplus=True,
+                    dt_limit=(0.0, float("inf")),
+                    return_final_states=False,
+                    seq_idx=seq_idx,
+                )
+                torch.autograd.grad(out, (x, dt, A, B, C, D, dt_bias), torch.ones_like(out))

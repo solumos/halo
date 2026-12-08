@@ -23,7 +23,7 @@ GROUPED_MM_SMALL_TILE_DIM = 128
 # For 8 < E <= 16 below 131072 rows (8k-16k seq), F.grouped_mm wins forward while slice torch.mm wins backward,
 # provided expert GEMMs are wide enough (min(K, N) >= 1536, e.g. Nemotron-H M=1856); narrow E=16 experts (e.g.
 # Gemma 4 M=704) regress under 16 sequential launches vs F.grouped_mm.
-_SLICE_MM_MAX_EXPERTS = 16
+_SLICE_MM_MAX_EXPERTS = 32
 _SLICE_MM_MIN_ROWS = 16384
 _SLICE_MM_MIN_ROWS_PER_EXPERT = 3072
 _SLICE_MM_FEW_EXPERTS_MAX = 4

@@ -4,6 +4,7 @@ the way upstream's trainer does. Idempotent; a moved upstream signature fails lo
 
 import functools
 import logging
+import threading
 from types import ModuleType
 from typing import NamedTuple
 
@@ -43,6 +44,7 @@ from halo.kernels.mamba2_ssd import (
     mamba2_chunk_scan_ssd,
     mamba2_chunk_scan_ssd_packed,
     mamba2_ssd_backward,
+    mamba2_ssd_cb_forward,
     mamba2_ssd_forward,
     uses_mamba2_ssd_kernel,
     warm_mamba2_ssd_kernels,
@@ -92,8 +94,15 @@ _IS_RELU2_ATTR = "_halo_nemotron_h_is_relu2"
 _INTER_LAYER_CHAIN_STEP1_MIN_FREE_BYTES = 24 * 1024**3
 _INTER_LAYER_CHAIN_MIN_FREE_BYTES = 16 * 1024**3
 _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES = 12 * 1024**3
+# Interior chaining saves only ~9 ms on 8192x6 while consuming 12.55 GiB (~0.72 ms/GiB); cap at 4 GiB so the freed
+# VRAM is reinvested into higher-ROI Mamba-2 lean SSD (7.2 ms/GiB) and MoE up_proj (5.8 ms/GiB) Pass-2 replay.
+_INTER_LAYER_CHAIN_MAX_EXTRA_BYTES = 4 * 1024**3
 _NEMOTRON_LINEAR_REPLAY_MIN_TOKENS = 2048
+_NEMOTRON_REPLAY_CAP_RATIO = (3, 8)
+_MAMBA2_FULL_REPLAY_MAX_BYTES = 512 * 1024**2
 _MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES = 4 * 1024**3
+_NEMOTRON_SUFFIX_COUNTS_ATTR = "_halo_nemotron_suffix_counts"
+_nemotron_replay_tls = threading.local()
 _WARM_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _INERT_DIRECT_FLASH_KWARGS = frozenset(
@@ -577,7 +586,221 @@ class _CausalConv1dMamba2CoreReplay(_CausalConv1dMamba2Core):
         return (*grads, None, None, None, None, None, None, None, None)
 
 
+class _CausalConv1dMamba2CoreLeanReplay(torch.autograd.Function):
+    """Lean Pass-2 Mamba-2 replay (-59% stash VRAM vs full): stashes only ``(dt_out, dA_cs, prev_states, scan_out_2d)``,
+    recomputing cheap ``grouped_gated_rmsnorm_fwd`` in Pass-2 and ``causal_conv1d_fwd + CB`` in backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        projected_states: torch.Tensor,
+        conv_weight: torch.Tensor,
+        conv_bias: torch.Tensor | None,
+        A_log: torch.Tensor,
+        D: torch.Tensor | None,
+        dt_bias: torch.Tensor | None,
+        norm_weight: torch.Tensor,
+        seq_idx: torch.Tensor | None,
+        gate_dim: int,
+        conv_dim: int,
+        nheads: int,
+        headdim: int,
+        ngroups: int,
+        dstate: int,
+        chunk_size: int,
+        dt_limit: tuple[float, float],
+        group_size: int,
+        norm_eps: float,
+        activation: str | None,
+        saved_dt_out: torch.Tensor,
+        saved_dA_cs: torch.Tensor,
+        saved_prev_states: torch.Tensor,
+        saved_scan_out_2d: torch.Tensor,
+    ) -> torch.Tensor:
+        if projected_states.stride(-1) != 1:
+            projected_states = projected_states.contiguous()
+        batch, seqlen, proj_dim = projected_states.shape
+        gate = projected_states[:, :, :gate_dim]
+        xbc_in = projected_states[:, :, gate_dim : gate_dim + conv_dim]
+        dt_in = projected_states[:, :, gate_dim + conv_dim :]
+        norm_out, scan_out_2d, gate_s, norm_w_c, rstd = grouped_gated_rmsnorm_fwd(
+            saved_scan_out_2d.view(batch, seqlen, gate_dim),
+            gate,
+            norm_weight,
+            group_size,
+            norm_eps,
+            save_rstd=True,
+        )
+        A_c = A_log if A_log.is_contiguous() else A_log.contiguous()
+        D_c = (D if D.is_contiguous() else D.contiguous()) if D is not None else None
+        dt_bias_c = (dt_bias if dt_bias.is_contiguous() else dt_bias.contiguous()) if dt_bias is not None else None
+        seq_c = (
+            seq_idx.to(device=projected_states.device, dtype=torch.int32).contiguous() if seq_idx is not None else None
+        )
+        ctx.save_for_backward(
+            gate_s,
+            xbc_in,
+            scan_out_2d,
+            rstd,
+            conv_weight,
+            conv_bias,
+            norm_w_c,
+            dt_in,
+            A_c,
+            D_c,
+            dt_bias_c,
+            seq_c,
+            saved_dt_out,
+            saved_dA_cs,
+            saved_prev_states,
+        )
+        ctx.gate_dim = gate_dim
+        ctx.conv_dim = conv_dim
+        ctx.proj_dim = proj_dim
+        ctx.proj_dtype = projected_states.dtype
+        ctx.chunk_size = chunk_size
+        ctx.dt_limit = dt_limit
+        ctx.group_size = group_size
+        ctx.activation = activation
+        ctx.nheads = nheads
+        ctx.headdim = headdim
+        ctx.ngroups = ngroups
+        ctx.dstate = dstate
+        ctx.A_log_dtype = A_log.dtype
+        ctx.D_dtype = D.dtype if D is not None else None
+        ctx.dt_bias_dtype = dt_bias.dtype if dt_bias is not None else None
+        return norm_out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        (
+            gate_s,
+            xbc_in,
+            scan_out_2d,
+            rstd,
+            conv_weight,
+            conv_bias,
+            norm_w_c,
+            dt_in,
+            A_c,
+            D_c,
+            dt_bias_c,
+            seq_c,
+            saved_dt_out,
+            saved_dA_cs,
+            saved_prev_states,
+        ) = ctx.saved_tensors
+        batch, seqlen = grad_output.shape[0], grad_output.shape[1]
+        gate_dim, conv_dim, proj_dim = ctx.gate_dim, ctx.conv_dim, ctx.proj_dim
+
+        d_proj = torch.empty((batch, seqlen, proj_dim), device=scan_out_2d.device, dtype=ctx.proj_dtype)
+        dgate_view = d_proj[:, :, :gate_dim]
+        dxbc_in_view = d_proj[:, :, gate_dim : gate_dim + conv_dim]
+        ddt_view = d_proj[:, :, gate_dim + conv_dim :]
+
+        dscan_flat, _, dnorm_w = grouped_gated_rmsnorm_bwd(
+            grad_output,
+            scan_out_2d,
+            gate_s,
+            norm_w_c,
+            rstd,
+            ctx.group_size,
+            needs_dw=ctx.needs_input_grad[6],
+            dgate_out=dgate_view,
+        )
+        conv_w2d = conv_weight.squeeze(1)
+        xbc_post = causal_conv1d_fwd(xbc_in, conv_w2d, conv_bias, seq_c, activation=ctx.activation)
+        hp = ctx.nheads * ctx.headdim
+        gn = ctx.ngroups * ctx.dstate
+        x = xbc_post[:, :, :hp].view(batch, seqlen, ctx.nheads, ctx.headdim)
+        B = xbc_post[:, :, hp : hp + gn].view(batch, seqlen, ctx.ngroups, ctx.dstate)
+        C = xbc_post[:, :, hp + gn :].view(batch, seqlen, ctx.ngroups, ctx.dstate)
+        CB = mamba2_ssd_cb_forward(C, B, ctx.chunk_size)
+        ssd_saved = (x, dt_in, A_c, B, C, D_c, dt_bias_c, seq_c, saved_dt_out, saved_dA_cs, saved_prev_states, CB)
+        dxbc_post, _, dA_log, dD, ddt_bias, _ = mamba2_ssd_backward(
+            dscan_flat.view(batch, seqlen, ctx.nheads, ctx.headdim),
+            None,
+            ssd_saved,
+            ctx.chunk_size,
+            True,
+            ctx.dt_limit,
+            False,
+            None,
+            ctx.A_log_dtype,
+            ctx.D_dtype,
+            ctx.dt_bias_dtype,
+            packed_dxbc=True,
+            ddt_out=ddt_view,
+            a_is_log=True,
+        )
+        del dscan_flat, ssd_saved, CB, x, B, C, xbc_post
+        _, dconv_w2d, dconv_b = causal_conv1d_bwd(
+            dxbc_post,
+            xbc_in,
+            conv_w2d,
+            conv_bias,
+            seq_c,
+            activation=ctx.activation,
+            needs_dw=ctx.needs_input_grad[1],
+            needs_db=conv_bias is not None and ctx.needs_input_grad[2],
+            dx_out=dxbc_in_view,
+        )
+        dconv_w = dconv_w2d.unsqueeze(1) if dconv_w2d is not None else None
+        return (
+            d_proj if ctx.needs_input_grad[0] else None,
+            dconv_w,
+            dconv_b,
+            dA_log if ctx.needs_input_grad[3] else None,
+            dD if ctx.needs_input_grad[4] else None,
+            ddt_bias if ctx.needs_input_grad[5] else None,
+            dnorm_w,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
 _MAMBA2_REPLAY_MIN_TOKENS = 2048
+
+
+def _reserve_nemotron_replay_bytes(device: torch.device, extra_bytes: int, *, reserve_margin_bytes: int = 0):
+    return reserve_recompute_replay_bytes(
+        device,
+        extra_bytes,
+        reserve_margin_bytes=reserve_margin_bytes,
+        max_cap_ratio=_NEMOTRON_REPLAY_CAP_RATIO,
+    )
+
+
+def _mamba2_core_lean_replay_bytes(
+    batch: int,
+    seqlen: int,
+    nheads: int,
+    headdim: int,
+    dstate: int,
+    chunk_size: int,
+    dtype: torch.dtype,
+) -> int:
+    elem = dtype.itemsize
+    nchunks = (seqlen + chunk_size - 1) // chunk_size
+    dt_da_b = 2 * batch * nheads * nchunks * chunk_size * (8 if dtype == torch.float32 else 4)
+    prev_b = batch * nchunks * nheads * headdim * dstate * elem
+    scan_b = batch * seqlen * (nheads * headdim) * elem
+    return dt_da_b + prev_b + scan_b
 
 
 def _mamba2_core_replay_bytes(
@@ -671,18 +894,18 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
         hidden_states = nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask)
     scope = active_recompute_scope()
     n_tokens = hidden_states.numel() // hidden_states.shape[-1] if hidden_states.ndim >= 2 else 0
+    replay_env_ok = (
+        scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and n_tokens >= _NEMOTRON_LINEAR_REPLAY_MIN_TOKENS
+        and uses_mamba2_replay()
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+    )
     in_proj_replay_slot = (
         scope.slot(self, "in_proj_replay")
-        if (
-            scope is not None
-            and scope.is_reentrant
-            and scope.grad_enabled
-            and n_tokens >= _NEMOTRON_LINEAR_REPLAY_MIN_TOKENS
-            and uses_mamba2_replay()
-            and is_plain_replay_linear(self.in_proj, hidden_states)
-            and not torch.compiler.is_compiling()
-            and not torch.is_inference_mode_enabled()
-        )
+        if (replay_env_ok and is_plain_replay_linear(self.in_proj, hidden_states))
         else None
     )
     projected_states: torch.Tensor | None = None
@@ -706,17 +929,8 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
     if _can_use_fused_mamba_core(self, projected_states, attention_mask, seq_idx):
         gate_dim = self.intermediate_size
         conv_dim = self.conv_dim
-        can_replay = (
-            scope is not None
-            and scope.is_reentrant
-            and scope.grad_enabled
-            and uses_mamba2_replay()
-            and projected_states.is_cuda
-            and batch_size * seq_len >= _MAMBA2_REPLAY_MIN_TOKENS
-            and not torch.compiler.is_compiling()
-            and not torch.is_inference_mode_enabled()
-        )
-        replay_slot = scope.slot(self, "mamba2_core_replay") if can_replay else None
+        can_replay = replay_env_ok and projected_states.is_cuda and batch_size * seq_len >= _MAMBA2_REPLAY_MIN_TOKENS
+        replay_slot = scope.slot(self, "mamba2_core_replay") if (can_replay and scope is not None) else None
         with torch.autocast(projected_states.device.type, enabled=False):
             if not torch.is_grad_enabled():
                 if projected_states.stride(-1) != 1:
@@ -749,8 +963,9 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
                     a_is_log=True,
                 )
                 replay_lease = None
-                if replay_slot is not None and not scope.is_recompute:
-                    extra_b = _mamba2_core_replay_bytes(
+                use_lean_replay = False
+                if replay_slot is not None and scope is not None and not scope.is_recompute:
+                    full_b = _mamba2_core_replay_bytes(
                         batch_size,
                         seq_len,
                         conv_dim,
@@ -762,36 +977,65 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
                         self.norm.group_size,
                         projected_states.dtype,
                     )
-                    replay_lease = reserve_recompute_replay_bytes(projected_states.device, extra_b)
-                stash_replay = replay_lease is not None
+                    lean_b = _mamba2_core_lean_replay_bytes(
+                        batch_size,
+                        seq_len,
+                        self.num_heads,
+                        self.head_dim,
+                        self.ssm_state_size,
+                        self.chunk_size,
+                        projected_states.dtype,
+                    )
+                    if full_b <= _MAMBA2_FULL_REPLAY_MAX_BYTES:
+                        replay_lease = _reserve_nemotron_replay_bytes(projected_states.device, full_b)
+                    if replay_lease is None:
+                        replay_lease = _reserve_nemotron_replay_bytes(projected_states.device, lean_b)
+                        use_lean_replay = replay_lease is not None
+                stash_full = replay_lease is not None and not use_lean_replay
                 norm_out, scan_out_2d, _, _, rstd = grouped_gated_rmsnorm_fwd(
                     scan_out.view(batch_size, seq_len, gate_dim),
                     gate,
                     self.norm.weight,
                     self.norm.group_size,
                     self.norm.variance_epsilon,
-                    save_rstd=stash_replay,
+                    save_rstd=stash_full,
                 )
-                if stash_replay and replay_slot is not None and rstd is not None:
-                    # Stash only detached pure activations (never FSDP2 weights A_log/D/dt_bias).
+                if replay_lease is not None and replay_slot is not None:
                     dt_out_s, dA_cs_s, prev_states_s, CB_s = ssd_saved[8], ssd_saved[9], ssd_saved[10], ssd_saved[11]
-                    replay_slot["core"] = (
-                        xbc_post.detach(),
-                        dt_out_s.detach(),
-                        dA_cs_s.detach(),
-                        prev_states_s.detach(),
-                        CB_s.detach(),
-                        scan_out_2d.detach(),
-                        rstd.detach(),
-                        norm_out.detach(),
-                        seq_idx is not None,
-                        replay_lease,
-                    )
+                    if use_lean_replay:
+                        replay_slot["core_lean"] = (
+                            dt_out_s.detach(),
+                            dA_cs_s.detach(),
+                            prev_states_s.detach(),
+                            scan_out_2d.detach(),
+                            seq_idx is not None,
+                            replay_lease,
+                        )
+                    elif rstd is not None:
+                        # Stash only detached pure activations (never FSDP2 weights A_log/D/dt_bias).
+                        replay_slot["core"] = (
+                            xbc_post.detach(),
+                            dt_out_s.detach(),
+                            dA_cs_s.detach(),
+                            prev_states_s.detach(),
+                            CB_s.detach(),
+                            scan_out_2d.detach(),
+                            rstd.detach(),
+                            norm_out.detach(),
+                            seq_idx is not None,
+                            replay_lease,
+                        )
+                    else:
+                        replay_lease.release()
                 elif replay_lease is not None:
                     replay_lease.release()
-                # Reserve in_proj replay AFTER mamba2_core_replay so higher-value SSD core gets first VRAM priority.
+                # Reserve in_proj replay AFTER mamba2_core_replay with remaining Tier 1-3 margin.
                 if in_proj_replay_slot is not None and scope is not None and not scope.is_recompute:
-                    in_proj_lease = reserve_recompute_replay_bytes(projected_states.device, projected_states.nbytes)
+                    margins = getattr(_nemotron_replay_tls, "margins", None)
+                    in_proj_margin = margins["tier4"] if margins is not None else 0
+                    in_proj_lease = _reserve_nemotron_replay_bytes(
+                        projected_states.device, projected_states.nbytes, reserve_margin_bytes=in_proj_margin
+                    )
                     if in_proj_lease is not None:
                         in_proj_replay_slot["out"] = (projected_states.detach(), in_proj_lease)
             else:
@@ -851,6 +1095,43 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
                                 s_rstd,
                                 s_norm_out,
                             )
+                    else:
+                        lean_entry = replay_slot.pop("core_lean", None)
+                        if lean_entry is not None:
+                            s_dt_out, s_dA_cs, s_prev, s_scan_2d, s_has_seq, s_lease = lean_entry
+                            if s_lease is not None:
+                                s_lease.release()
+                            if (
+                                s_has_seq == (seq_idx is not None)
+                                and s_scan_2d.shape == (batch_size * seq_len, gate_dim)
+                                and s_scan_2d.dtype == projected_states.dtype
+                                and s_scan_2d.device == projected_states.device
+                            ):
+                                replayed_out = _CausalConv1dMamba2CoreLeanReplay.apply(
+                                    projected_states,
+                                    self.conv1d.weight,
+                                    self.conv1d.bias,
+                                    self.A_log,
+                                    self.D,
+                                    self.dt_bias,
+                                    self.norm.weight,
+                                    seq_idx,
+                                    gate_dim,
+                                    conv_dim,
+                                    self.num_heads,
+                                    self.head_dim,
+                                    self.n_groups,
+                                    self.ssm_state_size,
+                                    self.chunk_size,
+                                    self.time_step_limit,
+                                    self.norm.group_size,
+                                    self.norm.variance_epsilon,
+                                    self.activation,
+                                    s_dt_out,
+                                    s_dA_cs,
+                                    s_prev,
+                                    s_scan_2d,
+                                )
                 if replayed_out is not None:
                     norm_out = replayed_out
                 else:
@@ -875,7 +1156,7 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
                         self.norm.variance_epsilon,
                         self.activation,
                     )
-        return linear_or_skip_recompute(self.out_proj, norm_out.to(dtype))
+        return linear_or_skip_recompute(self.out_proj, norm_out if norm_out.dtype == dtype else norm_out.to(dtype))
 
     A = -torch.exp(self.A_log.float())
     gate, hidden_states_B_C, dt = projected_states.split(
@@ -1070,7 +1351,11 @@ def _patch_mlp_relu2() -> None:
                 up_slot = scope.slot(self, "up_proj_replay")
                 if not torch.is_grad_enabled() and not scope.is_recompute:
                     up_out = self.up_proj(x)
-                    up_lease = reserve_recompute_replay_bytes(up_out.device, up_out.nbytes)
+                    margins = getattr(_nemotron_replay_tls, "margins", None)
+                    up_margin = margins["tier3"] if margins is not None else 0
+                    up_lease = _reserve_nemotron_replay_bytes(
+                        up_out.device, up_out.nbytes, reserve_margin_bytes=up_margin
+                    )
                     if up_lease is not None:
                         up_slot["out"] = (up_out.detach(), up_lease)
                 elif scope.is_recompute and torch.is_grad_enabled():
@@ -1384,7 +1669,11 @@ def _patch_attention_direct_flash() -> None:
                             )
                         if qkv_slot is not None and scope is not None and not scope.is_recompute:
                             qkv_bytes = q_raw.nbytes + k_raw.nbytes + v_raw.nbytes
-                            qkv_lease = reserve_recompute_replay_bytes(hidden_states.device, qkv_bytes)
+                            margins = getattr(_nemotron_replay_tls, "margins", None)
+                            qkv_margin = margins["tier4"] if margins is not None else 0
+                            qkv_lease = _reserve_nemotron_replay_bytes(
+                                hidden_states.device, qkv_bytes, reserve_margin_bytes=qkv_margin
+                            )
                             if qkv_lease is not None:
                                 qkv_slot["qkv"] = (q_raw.detach(), k_raw.detach(), v_raw.detach(), qkv_lease)
                     else:
@@ -1588,17 +1877,20 @@ def _can_chain_inter_layer_residuals(layers: nn.ModuleList, hidden_states: torch
         return False
     if total_mem - allocated < extra_bytes + _INTER_LAYER_CHAIN_MIN_FREE_BYTES:
         return False
-    if extra_bytes > total_mem // 10:
+    if extra_bytes > min(total_mem // 10, _INTER_LAYER_CHAIN_MAX_EXTRA_BYTES):
         return False
     if reserved < total_mem // 2:
         return (total_mem - allocated) >= extra_bytes + _INTER_LAYER_CHAIN_STEP1_MIN_FREE_BYTES
     return (total_mem - reserved) >= extra_bytes + _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES
 
 
-def _can_skip_recompute_terminal(block: nn.Module, cache, use_cache: bool, kwargs: dict) -> tuple[bool, int]:
+def _can_skip_recompute_terminal(
+    block: nn.Module, cache, use_cache: bool, kwargs: dict, *, scope=None
+) -> tuple[bool, int]:
     """Whether ``block`` is in a scoped reentrant checkpoint recompute whose output tensor is discarded by autograd,
     paired with the ``id()`` of the terminal ``nn.Linear`` eligible to skip its forward GEMM (or ``0``)."""
-    scope = active_recompute_scope()
+    if scope is None:
+        scope = active_recompute_scope()
     if (
         scope is None
         or not scope.is_recompute
@@ -1694,7 +1986,12 @@ def _patch_block_and_model() -> None:
                     hidden_states if hidden_states.dtype == norm_dtype else hidden_states.to(dtype=norm_dtype)
                 )
 
-            skip_terminal, skip_linear_id = _can_skip_recompute_terminal(self, cache, use_cache, kwargs)
+            scope = active_recompute_scope()
+            skip_terminal, skip_linear_id = (
+                _can_skip_recompute_terminal(self, cache, use_cache, kwargs, scope=scope)
+                if (scope is not None and scope.is_recompute)
+                else (False, 0)
+            )
             prev_skip_id = set_recompute_skip_target_id(skip_linear_id) if skip_linear_id else 0
             try:
                 if self.block_type == "linear_attention":
@@ -1714,7 +2011,6 @@ def _patch_block_and_model() -> None:
                         **kwargs,
                     )
                 else:
-                    scope = active_recompute_scope()
                     gmm_slot = (
                         scope.slot(self, "gmm_replay")
                         if (
@@ -1733,13 +2029,25 @@ def _patch_block_and_model() -> None:
                         else None
                     )
                     if gmm_slot is not None and scope is not None:
+                        margins = getattr(_nemotron_replay_tls, "margins", None)
+                        up_margin = margins["tier2"] if margins is not None else _MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES
+                        down_margin = margins["tier4"] if margins is not None else _MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES
+
+                        def _reserve_gmm(
+                            dev: torch.device,
+                            nbytes: int,
+                            call_idx: int,
+                            _up: int = up_margin,
+                            _down: int = down_margin,
+                        ):
+                            return _reserve_nemotron_replay_bytes(
+                                dev, nbytes, reserve_margin_bytes=_up if call_idx == 0 else _down
+                            )
+
                         with grouped_mm_output_replay(
                             gmm_slot,
                             is_recompute=scope.is_recompute,
-                            reserve_fn=functools.partial(
-                                reserve_recompute_replay_bytes,
-                                reserve_margin_bytes=_MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES,
-                            ),
+                            call_reserve_fn=_reserve_gmm,
                         ):
                             hidden_states = self.mixer(hidden_states)
                     else:
@@ -1856,48 +2164,106 @@ def _patch_block_and_model() -> None:
             )
             chain_final = can_chain and _can_fuse_residual_norm(self.norm_f, hidden_states, hidden_states)
 
+            cached_suffix = getattr(self, _NEMOTRON_SUFFIX_COUNTS_ATTR, None)
+            if cached_suffix is None or cached_suffix[0] != n_layers:
+                rem_mamba = [0] * (n_layers + 1)
+                rem_moe = [0] * (n_layers + 1)
+                mamba_sample = None
+                moe_sample = None
+                for idx in range(n_layers - 1, -1, -1):
+                    blk = layers[idx]
+                    bt = getattr(blk, "block_type", None)
+                    is_mamba = bt == "linear_attention"
+                    is_moe = bt not in ("linear_attention", "full_attention")
+                    if is_mamba and mamba_sample is None:
+                        mamba_sample = getattr(blk, "mixer", None)
+                    elif is_moe and moe_sample is None:
+                        moe_sample = getattr(blk, "mixer", None)
+                    rem_mamba[idx] = rem_mamba[idx + 1] + (1 if is_mamba else 0)
+                    rem_moe[idx] = rem_moe[idx + 1] + (1 if is_moe else 0)
+                cached_suffix = (n_layers, rem_mamba, rem_moe, mamba_sample, moe_sample)
+                setattr(self, _NEMOTRON_SUFFIX_COUNTS_ATTR, cached_suffix)
+            _, rem_mamba, rem_moe, mamba_sample, moe_sample = cached_suffix
+
+            lean_b = 0
+            gmm_up_b = 0
+            shared_up_b = 0
+            if grad_enabled and hidden_states.is_cuda and hidden_states.ndim == 3 and hidden_states.numel() > 0:
+                bsz, slen, _ = hidden_states.shape
+                elem = hidden_states.element_size()
+                if mamba_sample is not None and hasattr(mamba_sample, "num_heads"):
+                    lean_b = _mamba2_core_lean_replay_bytes(
+                        bsz,
+                        slen,
+                        mamba_sample.num_heads,
+                        mamba_sample.head_dim,
+                        mamba_sample.ssm_state_size,
+                        mamba_sample.chunk_size,
+                        hidden_states.dtype,
+                    )
+                top_k = int(getattr(moe_sample, "top_k", 0) or getattr(self.config, "num_experts_per_tok", 0) or 0)
+                moe_inter = int(getattr(self.config, "moe_intermediate_size", 0) or 0)
+                if top_k > 0 and moe_inter > 0:
+                    gmm_up_b = bsz * slen * top_k * moe_inter * elem
+                shared_inter = int(getattr(self.config, "moe_shared_expert_intermediate_size", 0) or 0)
+                if shared_inter > 0:
+                    shared_up_b = bsz * slen * shared_inter * elem
+
+            step_margins = {"tier2": 0, "tier3": 0, "tier4": 0}
+            prev_margins = getattr(_nemotron_replay_tls, "margins", None)
+            _nemotron_replay_tls.margins = step_margins
             prev_mixer_out: torch.Tensor | None = None
-            for layer_idx, mixer_block in enumerate(layers):
-                if grad_enabled and getattr(mixer_block, "gradient_checkpointing", False):
-                    _install_rng_free_ckpt(mixer_block)
-                is_last = layer_idx == n_layers - 1
-                return_pair = chain_final if is_last else chain_interior
-                layer_mask = causal_mask_mapping.get(mixer_block.block_type)
-                if prev_mixer_out is not None:
-                    # Pass prev_mixer_out positionally so reentrant CheckpointFunction saves and differentiates both.
-                    out = mixer_block(
-                        hidden_states,
-                        cache,
-                        layer_mask,
-                        position_ids,
-                        False,
-                        prev_mixer_out,
-                        _return_residual_pair=return_pair,
-                        **kwargs,
-                    )
-                elif return_pair:
-                    out = mixer_block(
-                        hidden_states,
-                        attention_mask=layer_mask,
-                        position_ids=position_ids,
-                        cache=cache,
-                        use_cache=False,
-                        _return_residual_pair=True,
-                        **kwargs,
-                    )
-                else:
-                    out = mixer_block(
-                        hidden_states,
-                        attention_mask=layer_mask,
-                        position_ids=position_ids,
-                        cache=cache,
-                        use_cache=False,
-                        **kwargs,
-                    )
-                if return_pair:
-                    hidden_states, prev_mixer_out = out
-                else:
-                    hidden_states, prev_mixer_out = out, None
+            try:
+                for layer_idx, mixer_block in enumerate(layers):
+                    if grad_enabled and getattr(mixer_block, "gradient_checkpointing", False):
+                        _install_rng_free_ckpt(mixer_block)
+                    rm_after = rem_mamba[layer_idx + 1]
+                    re_after = rem_moe[layer_idx + 1]
+                    t1_rem = rm_after * lean_b
+                    t12_rem = t1_rem + re_after * gmm_up_b
+                    step_margins["tier2"] = t1_rem
+                    step_margins["tier3"] = t12_rem
+                    step_margins["tier4"] = t12_rem + re_after * shared_up_b
+                    is_last = layer_idx == n_layers - 1
+                    return_pair = chain_final if is_last else chain_interior
+                    layer_mask = causal_mask_mapping.get(mixer_block.block_type)
+                    if prev_mixer_out is not None:
+                        # Pass prev_mixer_out positionally so reentrant checkpoint saves and differentiates both.
+                        out = mixer_block(
+                            hidden_states,
+                            cache,
+                            layer_mask,
+                            position_ids,
+                            False,
+                            prev_mixer_out,
+                            _return_residual_pair=return_pair,
+                            **kwargs,
+                        )
+                    elif return_pair:
+                        out = mixer_block(
+                            hidden_states,
+                            attention_mask=layer_mask,
+                            position_ids=position_ids,
+                            cache=cache,
+                            use_cache=False,
+                            _return_residual_pair=True,
+                            **kwargs,
+                        )
+                    else:
+                        out = mixer_block(
+                            hidden_states,
+                            attention_mask=layer_mask,
+                            position_ids=position_ids,
+                            cache=cache,
+                            use_cache=False,
+                            **kwargs,
+                        )
+                    if return_pair:
+                        hidden_states, prev_mixer_out = out
+                    else:
+                        hidden_states, prev_mixer_out = out, None
+            finally:
+                _nemotron_replay_tls.margins = prev_margins
 
             if prev_mixer_out is not None:
                 if _can_fuse_residual_norm(self.norm_f, hidden_states, prev_mixer_out):

@@ -1033,6 +1033,7 @@ def reserve_recompute_replay_bytes(
     extra_bytes: int,
     *,
     reserve_margin_bytes: int = 0,
+    max_cap_ratio: tuple[int, int] = (1, 4),
 ) -> _ReplayByteLease | None:
     """Reserve ``extra_bytes`` from a step-wide Pass-1 replay cap that accounts for backward transient peaks and
     Step-1 lazy AdamW optimizer-state creation (Steps 1–2 reject single-layer stashes above 1/128 VRAM and cap total
@@ -1050,6 +1051,7 @@ def reserve_recompute_replay_bytes(
         return None
     if (total_mem - allocated - _REPLAY_BUDGET_MIN_FREE_BYTES) < extra_bytes:
         return None
+    max_cap = (total_mem * max_cap_ratio[0]) // max_cap_ratio[1]
     with _replay_budget_lock:
         live = _replay_live_bytes.get(dev_idx, 0)
         completed_steps = _replay_completed_steps.get(dev_idx, 0)
@@ -1063,13 +1065,13 @@ def reserve_recompute_replay_bytes(
             effective_used = max(reserved, peak_alloc)
             if opt_steps >= 2 or reserved >= (total_mem * 3) // 5:
                 unreserved_budget = completed_peak + (total_mem - effective_used) - _REPLAY_STEP2_MARGIN_BYTES
-                cap = min(total_mem // 4, max(0, unreserved_budget))
+                cap = min(max_cap, max(0, unreserved_budget))
             else:
                 # Before the first optimizer step (or with plain PyTorch AdamW on low-VRAM runs), keep an extra
                 # ``effective_used`` buffer for lazy AdamW states while still unlocking replay when >60% VRAM is idle.
                 safe_unopt_budget = completed_peak + total_mem - 2 * effective_used - _REPLAY_STEP2_MARGIN_BYTES
                 if safe_unopt_budget > total_mem // 16:
-                    cap = min(total_mem // 4, safe_unopt_budget)
+                    cap = min(max_cap, safe_unopt_budget)
                 else:
                     if extra_bytes > total_mem // 128:
                         return None

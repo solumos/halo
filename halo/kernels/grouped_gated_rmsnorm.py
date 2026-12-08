@@ -68,7 +68,7 @@ def _require_row_strided_out(tensor: torch.Tensor, n_rows: int, hidden: int) -> 
     return row_stride
 
 
-@triton.jit(do_not_specialize=["n_rows", "n_groups", "group_size", "gate_stride_row", "eps"])
+@triton.jit(do_not_specialize=["n_rows", "n_groups", "group_size", "gate_stride_row", "rows_per_cta", "eps"])
 def _grouped_gated_rmsnorm_fwd_kernel(
     x_ptr,
     gate_ptr,
@@ -79,6 +79,7 @@ def _grouped_gated_rmsnorm_fwd_kernel(
     n_groups,
     group_size,
     gate_stride_row,
+    rows_per_cta,
     eps,
     HAS_GATE: tl.constexpr,
     SINGLE_TILE: tl.constexpr,
@@ -87,68 +88,78 @@ def _grouped_gated_rmsnorm_fwd_kernel(
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
-    row = pid // n_groups
+    row_blk = pid // n_groups
     group = pid % n_groups
-    base = (row * n_groups + group) * group_size
+    row_start = row_blk * rows_per_cta
+    row_end = tl.minimum(row_start + rows_per_cta, n_rows)
     w_base = group * group_size
-    g_base = row * gate_stride_row + w_base
+    row_stride_x = n_groups * group_size
     inv_group_size = (1.0 / BLOCK) if EVEN_G else (1.0 / group_size)
 
     if SINGLE_TILE:
         cols = tl.arange(0, BLOCK)
         if EVEN_G:
-            x = tl.load(x_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
-            if HAS_GATE:
-                g = tl.load(gate_ptr + g_base + cols, eviction_policy="evict_first").to(tl.float32)
-                u = x * (g * tl.sigmoid(g))
-            else:
-                u = x
-            rstd = tl.rsqrt(tl.sum(u * u, axis=0) * inv_group_size + eps)
-            if SAVE_RSTD:
-                tl.store(rstd_ptr + pid, rstd)
             w = tl.load(weight_ptr + w_base + cols).to(tl.float32)
-            tl.store(out_ptr + base + cols, (u * rstd * w).to(out_ptr.dtype.element_ty))
+            for row in range(row_start, row_end):
+                base = row * row_stride_x + w_base
+                g_base = row * gate_stride_row + w_base
+                x = tl.load(x_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+                if HAS_GATE:
+                    g = tl.load(gate_ptr + g_base + cols, eviction_policy="evict_first").to(tl.float32)
+                    u = x * (g * tl.sigmoid(g))
+                else:
+                    u = x
+                rstd = tl.rsqrt(tl.sum(u * u, axis=0) * inv_group_size + eps)
+                if SAVE_RSTD:
+                    tl.store(rstd_ptr + row * n_groups + group, rstd)
+                tl.store(out_ptr + base + cols, (u * rstd * w).to(out_ptr.dtype.element_ty))
         else:
             mask = cols < group_size
-            x = tl.load(x_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            if HAS_GATE:
-                g = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
-                    tl.float32
-                )
-                u = x * (g * tl.sigmoid(g))
-            else:
-                u = x
-            rstd = tl.rsqrt(tl.sum(u * u, axis=0) * inv_group_size + eps)
-            if SAVE_RSTD:
-                tl.store(rstd_ptr + pid, rstd)
             w = tl.load(weight_ptr + w_base + cols, mask=mask, other=0.0).to(tl.float32)
-            tl.store(out_ptr + base + cols, (u * rstd * w).to(out_ptr.dtype.element_ty), mask=mask)
+            for row in range(row_start, row_end):
+                base = row * row_stride_x + w_base
+                g_base = row * gate_stride_row + w_base
+                x = tl.load(x_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                if HAS_GATE:
+                    g = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+                    u = x * (g * tl.sigmoid(g))
+                else:
+                    u = x
+                rstd = tl.rsqrt(tl.sum(u * u, axis=0) * inv_group_size + eps)
+                if SAVE_RSTD:
+                    tl.store(rstd_ptr + row * n_groups + group, rstd)
+                tl.store(out_ptr + base + cols, (u * rstd * w).to(out_ptr.dtype.element_ty), mask=mask)
     else:
-        squares = tl.zeros((BLOCK,), dtype=tl.float32)
-        for start in range(0, group_size, BLOCK):
-            cols = start + tl.arange(0, BLOCK)
-            mask = cols < group_size
-            x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
-            if HAS_GATE:
-                g = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0).to(tl.float32)
-                u = x * (g * tl.sigmoid(g))
-            else:
-                u = x
-            squares += u * u
-        rstd = tl.rsqrt(tl.sum(squares, axis=0) * inv_group_size + eps)
-        if SAVE_RSTD:
-            tl.store(rstd_ptr + pid, rstd)
-        for start in range(0, group_size, BLOCK):
-            cols = start + tl.arange(0, BLOCK)
-            mask = cols < group_size
-            x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
-            if HAS_GATE:
-                g = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0).to(tl.float32)
-                u = x * (g * tl.sigmoid(g))
-            else:
-                u = x
-            w = tl.load(weight_ptr + w_base + cols, mask=mask, other=0.0).to(tl.float32)
-            tl.store(out_ptr + base + cols, (u * rstd * w).to(out_ptr.dtype.element_ty), mask=mask)
+        for row in range(row_start, row_end):
+            base = row * row_stride_x + w_base
+            g_base = row * gate_stride_row + w_base
+            squares = tl.zeros((BLOCK,), dtype=tl.float32)
+            for start in range(0, group_size, BLOCK):
+                cols = start + tl.arange(0, BLOCK)
+                mask = cols < group_size
+                x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+                if HAS_GATE:
+                    g = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0).to(tl.float32)
+                    u = x * (g * tl.sigmoid(g))
+                else:
+                    u = x
+                squares += u * u
+            rstd = tl.rsqrt(tl.sum(squares, axis=0) * inv_group_size + eps)
+            if SAVE_RSTD:
+                tl.store(rstd_ptr + row * n_groups + group, rstd)
+            for start in range(0, group_size, BLOCK):
+                cols = start + tl.arange(0, BLOCK)
+                mask = cols < group_size
+                x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+                if HAS_GATE:
+                    g = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0).to(tl.float32)
+                    u = x * (g * tl.sigmoid(g))
+                else:
+                    u = x
+                w = tl.load(weight_ptr + w_base + cols, mask=mask, other=0.0).to(tl.float32)
+                tl.store(out_ptr + base + cols, (u * rstd * w).to(out_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit(
@@ -347,13 +358,19 @@ def grouped_gated_rmsnorm_fwd(
         single_tile = group_size <= block
         even_g = single_tile and group_size == block
         fwd_warps = 1 if (single_tile and block <= 512) else 4
+        if single_tile and n_rows >= 4096:
+            rows_per_cta = 8
+        elif single_tile and n_rows >= 1024:
+            rows_per_cta = 4
+        else:
+            rows_per_cta = 1
         gate_arg = gate_strided if has_gate else x_2d
         rstd_arg = rstd if rstd is not None else out
         dev_idx = x_2d.device.index if x_2d.is_cuda else -1
         align_or = (
             (x_2d.data_ptr() | gate_arg.data_ptr() | weight_c.data_ptr() | out.data_ptr() | rstd_arg.data_ptr()) & 15
-        ) | ((n_rows | n_groups | group_size | gate_stride_row) >> 31)
-        gx = n_rows * n_groups
+        ) | ((n_rows | n_groups | group_size | gate_stride_row | rows_per_cta) >> 31)
+        gx = triton.cdiv(n_rows, rows_per_cta) * n_groups
         key = (
             _grouped_gated_rmsnorm_fwd_kernel,
             dev_idx,
@@ -368,7 +385,19 @@ def grouped_gated_rmsnorm_fwd(
             block,
             fwd_warps,
         )
-        args = (x_2d, gate_arg, weight_c, out, rstd_arg, n_rows, n_groups, group_size, gate_stride_row, float(eps))
+        args = (
+            x_2d,
+            gate_arg,
+            weight_c,
+            out,
+            rstd_arg,
+            n_rows,
+            n_groups,
+            group_size,
+            gate_stride_row,
+            rows_per_cta,
+            float(eps),
+        )
         if not try_direct_launch(_grouped_gated_rmsnorm_fwd_kernel, gx, 1, 1, key, dev_idx, align_or, args):
             launch_triton_kernel(
                 _grouped_gated_rmsnorm_fwd_kernel,
