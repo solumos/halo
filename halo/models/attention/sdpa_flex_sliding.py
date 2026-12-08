@@ -249,6 +249,11 @@ def _normalize_device(device: torch.device) -> torch.device:
     return device
 
 
+def cached_sliding_block_mask(seq: int, window: int, device: torch.device) -> BlockMask:
+    """Return the cached analytic O(S) pure causal sliding-window ``BlockMask`` for ``(seq, window, device)``."""
+    return _cached_sliding_block_mask(seq, window, device)
+
+
 def _cached_sliding_block_mask(seq: int, window: int, device: torch.device) -> BlockMask:
     """Analytic O(S) pure causal sliding-window ``BlockMask`` cached by ``(seq, window, device)``."""
     device = _normalize_device(device)

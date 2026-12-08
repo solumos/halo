@@ -1020,7 +1020,7 @@ def reserve_recompute_replay_bytes(
     reserve_margin_bytes: int = 0,
 ) -> _ReplayByteLease | None:
     """Reserve ``extra_bytes`` from a step-wide Pass-1 replay cap that accounts for backward transient peaks (Step-1
-    rejects single-layer stashes above 1/64 VRAM and caps total replay at 1/12 VRAM; Step-2+ credits frozen
+    rejects single-layer stashes above 1/128 VRAM and caps total replay at 1/12 VRAM; Step-2+ credits frozen
     completed-step peak against ``memory_reserved``), or return ``None``."""
     if extra_bytes <= 0 or device.type != "cuda":
         return None
@@ -1037,7 +1037,7 @@ def reserve_recompute_replay_bytes(
         live = _replay_live_bytes.get(dev_idx, 0)
         completed_peak = _replay_completed_peak_bytes.get(dev_idx)
         if completed_peak is None or reserved < (total_mem * 3) // 5:
-            if extra_bytes > total_mem // 64:
+            if extra_bytes > total_mem // 128:
                 return None
             cap = total_mem // 12
         else:

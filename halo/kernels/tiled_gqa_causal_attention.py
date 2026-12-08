@@ -22,7 +22,7 @@ TILE_SCORE_ELEMENTS = _DEFAULT_TILE_SCORE_ELEMENTS
 _LARGE_VRAM_TILE_SCORE_ELEMENTS = 1 << 28
 _LARGE_VRAM_THRESHOLD_BYTES = 200 * 1024**3
 _LARGE_VRAM_MIN_FREE_BYTES = 16 * 1024**3
-_SAVE_PROBS_MIN_ELEMS = 16_000_000
+_SAVE_PROBS_MIN_ELEMS = 64_000_000
 _SAVE_PROBS_MAX_BYTES = 4608 * 1024 * 1024
 _SAVE_PROBS_MIN_HEADROOM_BYTES = 16 * 1024**3
 _MIN_TILE_Q = 128
@@ -48,11 +48,13 @@ def _has_cuda_headroom(device: torch.device, needed_bytes: int) -> bool:
         or torch.cuda.get_sync_debug_mode() != 0
     ):
         return False
-    cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
-    if cached_free >= needed_bytes:
-        return True
-    cuda_free, _ = torch.cuda.mem_get_info(device)
-    return (cached_free + cuda_free) >= needed_bytes
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    try:
+        total_mem = _device_total_memory(dev_idx)
+        allocated = torch.cuda.memory_allocated(dev_idx)
+    except RuntimeError:
+        return False
+    return (total_mem - allocated) >= needed_bytes
 
 
 def _resolve_tile_budget(device: torch.device, seq: int) -> int:

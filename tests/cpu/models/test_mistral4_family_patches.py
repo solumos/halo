@@ -600,7 +600,7 @@ def test_mistral4_recompute_terminal_skips_shared_down_proj_and_matches_grads(mo
 
 
 def test_reserve_recompute_replay_bytes_caps_step1_and_step2_and_releases(monkeypatch):
-    """Step-1 rejects oversized per-layer stashes (>1/64 VRAM) and stays capped at 1/12 VRAM even if ``reserved``
+    """Step-1 rejects oversized per-layer stashes (>1/128 VRAM) and stays capped at 1/12 VRAM even if ``reserved``
     crosses 60% mid-Step-1, Step-2+ uses frozen completed step peak (never ratchets live), ``reserve_margin_bytes``
     preserves priority slots, and leases auto-release."""
     gib = 1024**3
@@ -615,15 +615,15 @@ def test_reserve_recompute_replay_bytes_caps_step1_and_step2_and_releases(monkey
     backend_setup._replay_completed_peak_bytes.pop(7, None)
 
     try:
-        # Step 1 rejects giant single-layer stashes (> 144 // 64 = 2.25 GiB) before backward peak is measured.
-        assert backend_setup.reserve_recompute_replay_bytes(fake_dev, 3 * gib) is None
+        # Step 1 rejects giant single-layer stashes (> 144 // 128 = 1.125 GiB) before backward peak is measured.
+        assert backend_setup.reserve_recompute_replay_bytes(fake_dev, 2 * gib) is None
         # Step 1 (no completed peak yet): even with reserved > 60%, cap stays 12 GiB (144 // 12).
-        leases = [backend_setup.reserve_recompute_replay_bytes(fake_dev, 2 * gib) for _ in range(5)]
+        leases = [backend_setup.reserve_recompute_replay_bytes(fake_dev, 1 * gib) for _ in range(11)]
         assert all(lease is not None for lease in leases)
-        # Priority reserve_margin_bytes=4 GiB refuses a 1 GiB low-priority request when only 2 GiB remain.
+        # Priority reserve_margin_bytes=4 GiB refuses a 1 GiB low-priority request when only 1 GiB remains.
         assert backend_setup.reserve_recompute_replay_bytes(fake_dev, 1 * gib, reserve_margin_bytes=4 * gib) is None
-        # High-priority (margin=0) 2 GiB request fits cleanly; further requests exceed 12 GiB cap.
-        hi = backend_setup.reserve_recompute_replay_bytes(fake_dev, 2 * gib)
+        # High-priority (margin=0) 1 GiB request fits cleanly; further requests exceed 12 GiB cap.
+        hi = backend_setup.reserve_recompute_replay_bytes(fake_dev, 1 * gib)
         assert hi is not None
         assert backend_setup.reserve_recompute_replay_bytes(fake_dev, 1 * gib) is None
         assert backend_setup._replay_live_bytes[7] == 12 * gib

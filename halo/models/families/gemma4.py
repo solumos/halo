@@ -50,40 +50,53 @@ _GLU_MUL_ATTR = "_halo_glu_mul"
 _PATCHED_ATTR = "_halo_gemma4_patched"
 
 
-def _can_alias_cat2_dim0(w1: torch.Tensor, w2: torch.Tensor) -> bool:
-    """Whether two 2-D weights sit back-to-back in storage so dim-0 concatenation is a zero-copy view."""
+def _can_alias_cat_dim0(*weights: torch.Tensor) -> bool:
+    """Whether two or more 2-D weights sit back-to-back in storage so dim-0 concatenation is a zero-copy view."""
+    if len(weights) < 2 or torch.compiler.is_compiling():
+        return False
+    first = weights[0]
     if (
-        type(w1.data) is not torch.Tensor
-        or type(w2.data) is not torch.Tensor
-        or w1.numel() <= 0
-        or w2.numel() <= 0
-        or not (w1.is_contiguous() and w2.is_contiguous())
-        or w1.ndim != 2
-        or w2.ndim != 2
-        or w1.shape[1] != w2.shape[1]
-        or w1.dtype != w2.dtype
-        or w1.device != w2.device
+        type(first.data) is not torch.Tensor
+        or first.numel() <= 0
+        or not first.is_contiguous()
+        or first.ndim != 2
     ):
         return False
-    storage = w1.untyped_storage()
-    needed = (w1.storage_offset() + w1.numel() + w2.numel()) * w1.element_size()
-    return (
-        storage.data_ptr() == w2.untyped_storage().data_ptr()
-        and w1.data_ptr() + w1.nbytes == w2.data_ptr()
-        and storage.nbytes() >= needed
-    )
+    storage = first.untyped_storage()
+    storage_ptr = storage.data_ptr()
+    expected_ptr = first.data_ptr() + first.nbytes
+    total_numel = first.numel()
+    for w in weights[1:]:
+        if (
+            type(w.data) is not torch.Tensor
+            or w.numel() <= 0
+            or not w.is_contiguous()
+            or w.ndim != 2
+            or w.shape[1] != first.shape[1]
+            or w.dtype != first.dtype
+            or w.device != first.device
+            or w.untyped_storage().data_ptr() != storage_ptr
+            or w.data_ptr() != expected_ptr
+        ):
+            return False
+        expected_ptr += w.nbytes
+        total_numel += w.numel()
+    needed = (first.storage_offset() + total_numel) * first.element_size()
+    return storage.nbytes() >= needed
 
 
-def _try_alias_cat2_dim0_no_grad(w1: torch.Tensor, w2: torch.Tensor) -> torch.Tensor | None:
-    """Zero-copy dim-0 concatenation view under ``no_grad`` when two 2-D weights sit back-to-back in FSDP2 storage."""
-    if torch.is_grad_enabled() or not _can_alias_cat2_dim0(w1, w2):
+def _try_alias_cat_dim0_no_grad(*weights: torch.Tensor) -> torch.Tensor | None:
+    """Zero-copy dim-0 concatenation view under ``no_grad`` when 2-D weights sit back-to-back in FSDP2 storage."""
+    if torch.is_grad_enabled() or not _can_alias_cat_dim0(*weights):
         return None
-    out = torch.empty((0,), dtype=w1.dtype, device=w1.device)
+    first = weights[0]
+    total_rows = sum(w.shape[0] for w in weights)
+    out = torch.empty((0,), dtype=first.dtype, device=first.device)
     out.set_(
-        w1.untyped_storage(),
-        w1.storage_offset(),
-        (w1.shape[0] + w2.shape[0], w1.shape[1]),
-        (w1.shape[1], 1),
+        first.untyped_storage(),
+        first.storage_offset(),
+        (total_rows, first.shape[1]),
+        (first.shape[1], 1),
     )
     return out
 
@@ -93,7 +106,7 @@ class _FusedStackedLinear(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, *weights: torch.Tensor) -> torch.Tensor:
-        w_cat = _try_alias_cat2_dim0_no_grad(*weights) if len(weights) == 2 else None
+        w_cat = _try_alias_cat_dim0_no_grad(*weights)
         if w_cat is None:
             w_cat = torch.cat(weights, dim=0)
         ctx.save_for_backward(x, *weights)
@@ -112,7 +125,7 @@ class _FusedStackedLinear(torch.autograd.Function):
         dx: torch.Tensor | None = None
         go_2d = grad_out.reshape(-1, grad_out.shape[-1])
         if ctx.needs_input_grad[0]:
-            w_cat = _try_alias_cat2_dim0_no_grad(*weights) if len(weights) == 2 else None
+            w_cat = _try_alias_cat_dim0_no_grad(*weights)
             if w_cat is not None:
                 dx = torch.matmul(grad_out, w_cat)
                 del w_cat
@@ -359,17 +372,20 @@ def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor, *, fused_layer: bool) -> to
         ):
             if (
                 uses_gemma4_fused_gate_up()
-                and not torch.is_autocast_enabled(x.device.type)
+                and not (torch.is_autocast_enabled(x.device.type) and x.dtype != torch.get_autocast_dtype(x.device.type))
                 and "forward" not in vars(gate)
                 and "forward" not in vars(up)
                 and type(gate.weight.data) is torch.Tensor
                 and type(up.weight.data) is torch.Tensor
                 and (
-                    _can_alias_cat2_dim0(gate.weight, up.weight)
+                    _can_alias_cat_dim0(gate.weight, up.weight)
                     or (x.numel() // x.shape[-1]) >= _FUSED_GATE_UP_MIN_ROWS
                 )
             ):
                 return mlp.down_proj(fused_geglu_packed(_FusedStackedLinear.apply(x, gate.weight, up.weight)))
+            if _can_use_fused_projs(x, gate, up):
+                g_out, u_out = _FusedMultiProjLinear.apply(x, gate.weight, up.weight)
+                return mlp.down_proj(fused_geglu(g_out, u_out))
             return mlp.down_proj(fused_geglu(gate(x), up(x)))
     return mlp(x)
 

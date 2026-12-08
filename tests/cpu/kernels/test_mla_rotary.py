@@ -319,17 +319,12 @@ def test_resolve_direct_flash_accepts_inert_and_single_doc_varlen_kwargs(monkeyp
     )
     assert res is not None and res[0] is dummy_flash and res[2] is False and packed_checks == []
 
-    # Multi-doc packed cu_seq_lens resolves directly to the 3-D varlen FlashAttention backend.
+    # CPU multi-doc packed cu_seq_lens falls back safely; CUDA bounds resolve directly to 3-D varlen FlashAttention.
     cu_packed = torch.tensor([0, 8, 16], dtype=torch.int32)
-    res_varlen = mistral4_family._resolve_direct_flash(
-        mod,
-        None,
-        pos,
-        1,
-        16,
-        fake_q,
-        {"cu_seq_lens_q": cu_packed, "cu_seq_lens_k": cu_packed, "max_length_q": 8, "max_length_k": 8},
-    )
+    packed_kw = {"cu_seq_lens_q": cu_packed, "cu_seq_lens_k": cu_packed, "max_length_q": 8, "max_length_k": 8}
+    assert mistral4_family._resolve_direct_flash(mod, None, pos, 1, 16, fake_q, packed_kw) is None
+    monkeypatch.setattr(backend_setup_mod, "_extract_varlen_bounds", lambda _kw: (cu_packed, cu_packed, 8, 8))
+    res_varlen = mistral4_family._resolve_direct_flash(mod, None, pos, 1, 16, fake_q, packed_kw)
     assert res_varlen is not None and res_varlen[0] is dummy_varlen and res_varlen[2] is True
 
     # output_attentions=True or unsupported kwargs fall back safely to None.
