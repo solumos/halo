@@ -42,6 +42,7 @@ from halo.kernels.muse_spark import (
     input_scaled_rms_norm,
     input_scaled_rms_norm_residual_gate,
     qk_rms_norm_rope_bthd,
+    replay_centered_rms_norm,
     replay_input_scaled_rms_norm_residual_gate,
     replay_qk_rms_norm_rope_bthd,
     replay_rms_norm_residual_gate_centered_norm,
@@ -402,6 +403,8 @@ class _ReplayAttnProjLoRA(torch.autograd.Function):
         saved_g: torch.Tensor,
         q_stub_shape: tuple[int, ...],
         k_stub_shape: tuple[int, ...],
+        saved_a_cat: torch.Tensor | None = None,
+        saved_b_cast: tuple[torch.Tensor | None, ...] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         x_shape = x.shape
         x_2d = x.reshape(-1, x_shape[-1])
@@ -409,12 +412,29 @@ class _ReplayAttnProjLoRA(torch.autograd.Function):
         compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
         x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
         ranks = (qa.shape[0], ka.shape[0], va.shape[0], ga.shape[0])
-        if a_param_dtype != compute_dtype:
+        if saved_a_cat is not None:
+            a_cat = saved_a_cat
+            if x.is_cuda:
+                a_cat.record_stream(torch.cuda.current_stream(x.device))
+        elif a_param_dtype != compute_dtype:
             a_cat = torch.empty((sum(ranks), qa.shape[1]), device=qa.device, dtype=compute_dtype)
             torch.cat((qa, ka, va, ga), dim=0, out=a_cat)
         else:
             a_cat = torch.cat((qa, ka, va, ga), dim=0)
-        b_cast = tuple(b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype) for b_w in (qb, kb, vb, gb))
+        raw_bs = (qb, kb, vb, gb)
+        if saved_b_cast is not None:
+            cur_stream = torch.cuda.current_stream(x.device) if x.is_cuda else None
+            b_cast_list: list[torch.Tensor] = []
+            for b_w, b_s in zip(raw_bs, saved_b_cast, strict=True):
+                if b_s is not None:
+                    if cur_stream is not None:
+                        b_s.record_stream(cur_stream)
+                    b_cast_list.append(b_s)
+                else:
+                    b_cast_list.append(b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype))
+            b_cast = tuple(b_cast_list)
+        else:
+            b_cast = tuple(b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype) for b_w in raw_bs)
         ctx.save_for_backward(x_lora, saved_h_all.detach(), a_cat, wq, wk, wv, wg, *b_cast)
         ctx.x_shape = x_shape
         ctx.x_dtype = x.dtype
@@ -432,7 +452,16 @@ class _ReplayAttnProjLoRA(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_q, grad_k, grad_v, grad_g):
-        return (*_FusedAttnProjLoRA.backward(ctx, grad_q, grad_k, grad_v, grad_g), None, None, None, None, None)
+        return (
+            *_FusedAttnProjLoRA.backward(ctx, grad_q, grad_k, grad_v, grad_g),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 class _FusedAttnProjPlain(torch.autograd.Function):
@@ -672,6 +701,7 @@ class _ReplaySingleProjLoRA(torch.autograd.Function):
         precomputed_h: torch.Tensor,
         precomputed_a_c: torch.Tensor | None,
         saved_out: torch.Tensor,
+        precomputed_b_c: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x_shape = x.shape
         x_2d = x.reshape(-1, x_shape[-1])
@@ -683,7 +713,17 @@ class _ReplaySingleProjLoRA(torch.autograd.Function):
             if precomputed_a_c is not None
             else (a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype))
         )
-        b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
+        b_c = (
+            precomputed_b_c
+            if precomputed_b_c is not None
+            else (b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype))
+        )
+        if x.is_cuda:
+            cur_stream = torch.cuda.current_stream(x.device)
+            if precomputed_a_c is not None:
+                a_c.record_stream(cur_stream)
+            if precomputed_b_c is not None:
+                b_c.record_stream(cur_stream)
         ctx.save_for_backward(x_lora, precomputed_h.detach(), w_base, a_c, b_c)
         ctx.x_shape = x_shape
         ctx.x_dtype = x.dtype
@@ -696,7 +736,7 @@ class _ReplaySingleProjLoRA(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        return (*_FusedSingleProjLoRA.backward(ctx, grad_out), None)
+        return (*_FusedSingleProjLoRA.backward(ctx, grad_out), None, None)
 
 
 def uses_muse_spark_kernels() -> bool:
@@ -1115,11 +1155,15 @@ def _project_o_norm_gate_lora(
             and 1 <= rank <= 128
             and n_heads * head_dim == a_w.shape[1]
         ):
-            a_c = a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)
+            o_param_sig = (
+                compute_dtype,
+                (a_w.shape, a_w.dtype, a_w.device, a_w._version),
+                (b_w.shape, b_w.dtype, b_w.device, b_w._version),
+            )
             if replay_slot is not None and is_recompute and torch.is_grad_enabled():
                 o_entry = replay_slot.pop("o_proj", None)
                 if o_entry is not None:
-                    saved_gated, saved_h_o, saved_rstd, saved_o_out, o_lease = o_entry
+                    saved_gated, saved_h_o, saved_rstd, saved_o_out, saved_a_c, saved_b_c, saved_sig, o_lease = o_entry
                     o_lease.release()
                     if (
                         saved_gated.shape == attn_output.shape
@@ -1138,6 +1182,8 @@ def _project_o_norm_gate_lora(
                         gated, h_o = replay_rms_norm_sigmoid_gate_lora_a(
                             attn_output, gate_logits, saved_gated, saved_h_o, saved_rstd
                         )
+                        reused_a_c = saved_a_c if saved_sig == o_param_sig else None
+                        reused_b_c = saved_b_c if saved_sig == o_param_sig else None
                         return _ReplaySingleProjLoRA.apply(
                             gated.reshape(*input_shape, -1),
                             base_w,
@@ -1146,19 +1192,25 @@ def _project_o_norm_gate_lora(
                             b_w,
                             scale,
                             h_o,
-                            a_c,
+                            reused_a_c,
                             saved_o_out,
+                            reused_b_c,
                         )
+            a_c = a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)
             if not torch.is_grad_enabled():
                 o_lease = None
                 o_rstd_box: dict[str, torch.Tensor] | None = None
                 if replay_slot is not None and not is_recompute:
                     n_tokens = attn_output.numel() // (n_heads * head_dim)
+                    cast_bytes = (a_c.nbytes if a_w.dtype != compute_dtype else 0) + (
+                        b_w.numel() * a_c.element_size() if b_w.dtype != compute_dtype else 0
+                    )
                     o_bytes = (
                         attn_output.nbytes
                         + n_tokens * base_w.shape[0] * attn_output.element_size()
                         + n_tokens * rank * attn_output.element_size()
                         + n_tokens * n_heads * 4
+                        + cast_bytes
                     )
                     o_lease = _reserve_spark_attn_replay_bytes(
                         attn_output.device, o_bytes, reserve_margin_bytes=reserve_margin_bytes
@@ -1168,14 +1220,22 @@ def _project_o_norm_gate_lora(
                 try:
                     gated, h_o = rms_norm_sigmoid_gate_lora_a(attn_output, gate_logits, a_c, eps, rstd_slot=o_rstd_box)
                     gated_view = gated.reshape(*input_shape, -1)
-                    o_out = _fused_single_proj_lora_fwd_impl(gated_view, base_w, base_b, a_w, b_w, scale, h_o, a_c)[0]
+                    o_out, _, _, a_c_used, b_c_used, *_ = _fused_single_proj_lora_fwd_impl(
+                        gated_view, base_w, base_b, a_w, b_w, scale, h_o, a_c
+                    )
                     if o_lease is not None:
                         if o_rstd_box is not None and "rstd" in o_rstd_box:
+                            # Never stash views aliasing live FSDP2 weights when dtype == compute_dtype.
+                            stashed_a_c = a_c_used.detach() if a_w.dtype != compute_dtype else None
+                            stashed_b_c = b_c_used.detach() if b_w.dtype != compute_dtype else None
                             replay_slot["o_proj"] = (
                                 gated.detach(),
                                 h_o.detach(),
                                 o_rstd_box["rstd"].detach(),
                                 o_out.detach(),
+                                stashed_a_c,
+                                stashed_b_c,
+                                o_param_sig,
                                 o_lease,
                             )
                         else:
@@ -1507,7 +1567,60 @@ def _decoder_layer_forward(
                     )
                     prefetched = launched > 0
         residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
+        in_norm = self.input_layernorm
+        if (
+            scope is not None
+            and scope.is_reentrant
+            and scope.grad_enabled
+            and uses_direct_flash_replay()
+            and cache is None
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+            and not (hidden_states.is_cuda and torch.cuda.is_current_stream_capturing())
+            and isinstance(in_norm, modeling_muse_spark.MuseSparkTextCenteredRMSNorm)
+            and _is_norm_fusable(in_norm, hidden_states)
+        ):
+            in_width = in_norm.weight.numel()
+            in_2d = hidden_states.reshape(-1, in_width)
+            in_w = in_norm.weight
+            in_eps = float(in_norm.eps)
+            in_slot = scope.slot(self, "input_ln_replay")
+            in_sig = (in_2d.shape, in_2d.dtype, in_2d.device, in_w.shape, in_w.dtype, in_w._version, in_eps)
+            in_out: torch.Tensor | None = None
+            if not torch.is_grad_enabled() and not scope.is_recompute:
+                prev_in = in_slot.pop("entry", None)
+                if prev_in is not None and prev_in[-1] is not None:
+                    prev_in[-1].release()
+                if not torch.is_anomaly_enabled():
+                    in_rstd_box: dict[str, torch.Tensor] = {}
+                    in_out = centered_rms_norm(in_2d, in_w, in_eps, rstd_slot=in_rstd_box)
+                    in_rstd = in_rstd_box.get("rstd")
+                    if in_rstd is not None:
+                        in_lease = _reserve_spark_attn_replay_bytes(
+                            in_out.device, in_out.nbytes + in_rstd.nbytes, reserve_margin_bytes=tier2_margin
+                        )
+                        if in_lease is not None:
+                            in_slot["entry"] = (in_out.detach(), in_rstd, in_sig, in_lease)
+            elif torch.is_grad_enabled() and scope.is_recompute:
+                in_entry = in_slot.pop("entry", None)
+                if in_entry is not None:
+                    saved_in, saved_in_rstd, saved_in_sig, in_lease = in_entry
+                    if in_lease is not None:
+                        in_lease.release()
+                    if (
+                        not torch.is_anomaly_enabled()
+                        and saved_in_sig == in_sig
+                        and saved_in.device == in_2d.device
+                        and saved_in.dtype == in_2d.dtype
+                        and saved_in_rstd.device == in_2d.device
+                        and saved_in_rstd.dtype == torch.float32
+                    ):
+                        in_out = replay_centered_rms_norm(in_2d, in_w, saved_in, saved_in_rstd)
+            if in_out is None:
+                in_out = centered_rms_norm(in_2d, in_w, in_eps)
+            hidden_states = in_out.view(hidden_states.shape)
+        else:
+            hidden_states = in_norm(hidden_states)
         prev_o_margin = getattr(_latent_replay_tls, "o_proj_margin", 0)
         _latent_replay_tls.o_proj_margin = tier2_margin
         try:
@@ -1842,17 +1955,31 @@ def _attention_forward(
     if attn_replay_slot is not None and scope is not None:
         lora_args = _extract_attn_qkv_gate_lora_args(self, hidden_states)
         if lora_args is not None:
+            lora_compute_dtype = _resolve_lora_dtype(lora_args[0], lora_args[9].dtype)
+            lora_weight_sig = (
+                lora_compute_dtype,
+                tuple((p.shape, p.dtype, p.device, p._version) for p in lora_args[9:17]),
+            )
             if not scope.is_recompute and not torch.is_grad_enabled():
-                (q_raw, k_raw, v_raw, gate_logits), _, h_all, *_ = _fused_attn_proj_lora_fwd_impl(*lora_args)
+                (q_raw, k_raw, v_raw, gate_logits), _, h_all, a_cat, b_cast, *_ = _fused_attn_proj_lora_fwd_impl(
+                    *lora_args
+                )
                 q_4d = q_raw.view(hidden_shape)
                 k_4d = k_raw.view(hidden_shape)
                 n_tok = hidden_states.shape[0] * hidden_states.shape[1]
+                # Never stash views aliasing live FSDP2 b_w when b_w.dtype == compute_dtype.
+                stashed_b_cast = tuple(
+                    b_t.detach() if raw_b.dtype != lora_compute_dtype else None
+                    for raw_b, b_t in zip(lora_args[13:17], b_cast, strict=True)
+                )
                 qkv_bytes = (
                     q_4d.nbytes
                     + k_4d.nbytes
                     + v_raw.nbytes
                     + gate_logits.nbytes
                     + h_all.nbytes
+                    + a_cat.nbytes
+                    + sum(b_t.nbytes for b_t in stashed_b_cast if b_t is not None)
                     + n_tok * (q_4d.shape[2] + k_4d.shape[2]) * 4
                 )
                 qkv_lease = _reserve_spark_attn_replay_bytes(hidden_states.device, qkv_bytes)
@@ -1878,6 +2005,9 @@ def _attention_forward(
                                 gate_logits.detach(),
                                 rstd_box["rstd"].detach(),
                                 h_all.detach(),
+                                a_cat.detach(),
+                                stashed_b_cast,
+                                lora_weight_sig,
                                 qkv_lease,
                             )
                         else:
@@ -1891,7 +2021,18 @@ def _attention_forward(
             elif scope.is_recompute and torch.is_grad_enabled():
                 qkv_entry = attn_replay_slot.pop("qkv", None)
                 if qkv_entry is not None:
-                    saved_q_out, saved_k_out, saved_v, saved_g, saved_rstd, saved_h_all, qkv_lease = qkv_entry
+                    (
+                        saved_q_out,
+                        saved_k_out,
+                        saved_v,
+                        saved_g,
+                        saved_rstd,
+                        saved_h_all,
+                        saved_a_cat,
+                        saved_b_cast,
+                        saved_lora_sig,
+                        qkv_lease,
+                    ) = qkv_entry
                     qkv_lease.release()
                     if (
                         saved_q_out.shape[:2] == input_shape
@@ -1901,6 +2042,8 @@ def _attention_forward(
                         and saved_v.shape[:2] == input_shape
                         and saved_g.shape[:2] == input_shape
                     ):
+                        reused_a_cat = saved_a_cat if saved_lora_sig == lora_weight_sig else None
+                        reused_b_cast = saved_b_cast if saved_lora_sig == lora_weight_sig else None
                         q_stub, k_stub, v_raw, gate_logits = _ReplayAttnProjLoRA.apply(
                             *lora_args,
                             saved_h_all,
@@ -1908,6 +2051,8 @@ def _attention_forward(
                             saved_g,
                             saved_q_out.shape,
                             saved_k_out.shape,
+                            reused_a_cat,
+                            reused_b_cast,
                         )
                         query_states, key_states = replay_qk_rms_norm_rope_bthd(
                             q_stub,

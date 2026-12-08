@@ -41,6 +41,7 @@ from halo.kernels.inkling2_conv import (
 from halo.kernels.inkling2_glu import (
     SoftcappedSwiGLUCombine,
     fused_sigmoid_gate_mul,
+    scoped_skip_softcapped_swiglu_fwd,
     supports_fused_sigmoid_gate_mul,
 )
 from halo.kernels.inkling2_norm import (
@@ -65,6 +66,7 @@ from halo.kernels.lowp.frozen_bank import (
     evict_persistent_for_headroom,
     frozen_bank_output_replay,
     has_replayed_frozen_bank,
+    peek_replayed_frozen_bank_match,
     register_backward_prefetch_cleanup,
     reserve_post_budget_replay_bytes,
     resolve_post_budget_replay_spare_bytes,
@@ -2614,10 +2616,34 @@ def _decoder_layer_blocks_forward(
                 flags = _active_mlp_gu_replayed.get(self.mlp)
                 if flags:
                     flags.pop()
+            can_skip_glu = (
+                scope.is_recompute
+                and torch.is_grad_enabled()
+                and len(mlp_banks) >= 2
+                and type(self.mlp).__name__ == "EPInkling2MoELayer"
+                and not (
+                    getattr(self.mlp, "_expert_adapters_enabled", False)
+                    and "down_proj" in getattr(self.mlp, "_expert_lora_attrs", ())
+                )
+                and not any(_has_module_hooks(sub) for sub in self.mlp.modules())
+            )
             with frozen_bank_output_replay(
                 replay_slot, is_recompute=scope.is_recompute, reserve_margin_fn=reserve_margin_fn
             ):
-                hidden_states = self.mlp(mlp_in_ref.pop())
+                if can_skip_glu:
+                    down_bank = mlp_banks[1]
+
+                    def _down_bank_will_replay(gu: torch.Tensor, _slot=replay_slot, _bank=down_bank) -> bool:
+                        return (
+                            gu.ndim == 2
+                            and (gu.shape[1] // 2) == _bank.in_features
+                            and peek_replayed_frozen_bank_match(_slot, _bank, gu.shape[0], gu.dtype, gu.device)
+                        )
+
+                    with scoped_skip_softcapped_swiglu_fwd(_down_bank_will_replay):
+                        hidden_states = self.mlp(mlp_in_ref.pop())
+                else:
+                    hidden_states = self.mlp(mlp_in_ref.pop())
             if not scope.is_recompute and mlp_banks:
                 flags = _active_mlp_gu_replayed.setdefault(self.mlp, [])
                 flags.append(has_replayed_frozen_bank(replay_slot, mlp_banks[0], dtype))

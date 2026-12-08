@@ -30,6 +30,7 @@ from halo.model_loading.liger.family_specs import WRAPPER_CAUSAL_LM_HEADS, Liger
 from halo.models.attention.backend_setup import reserve_recompute_replay_bytes
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.recompute_terminal import (
+    FusedDualLinear,
     ReplayDualLinear,
     get_glu_replay_reserve_fn,
     is_plain_replay_linear,
@@ -343,6 +344,15 @@ def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
                 ):
                     g_out, u_out = ReplayDualLinear.apply(x, self.gate_proj.weight, self.up_proj.weight, g_s, u_s)
                     return linear_or_skip_recompute(self.down_proj, glu(g_out, u_out))
+    if (
+        torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and not torch.is_anomaly_enabled()
+        and is_plain_replay_linear(self.gate_proj, x)
+        and is_plain_replay_linear(self.up_proj, x)
+    ):
+        g_out, u_out = FusedDualLinear.apply(x, self.gate_proj.weight, self.up_proj.weight)
+        return linear_or_skip_recompute(self.down_proj, glu(g_out, u_out))
     return linear_or_skip_recompute(self.down_proj, glu(self.gate_proj(x), self.up_proj(x)))
 
 

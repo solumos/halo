@@ -494,9 +494,7 @@ def _build_forward(original):
                     w_qkv_a = torch.cat((w_q_a, w_kv_a), dim=0)
                     qkv_a = F.linear(hidden_states, w_qkv_a)
                 if can_use_stacked and slot is not None and not scope.is_recompute and not torch.is_grad_enabled():
-                    qkv_a_lease = reserve_recompute_replay_bytes(
-                        qkv_a.device, qkv_a.nbytes, max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO
-                    )
+                    qkv_a_lease = _reserve_mistral4_tier1_replay_bytes(qkv_a.device, qkv_a.nbytes)
                     if qkv_a_lease is not None:
                         slot["qkv_a"] = (qkv_a.detach(), qkv_a_lease)
             if _can_fuse_qkv_a_norms(self, qkv_a):
@@ -725,6 +723,8 @@ def _build_forward(original):
 
         if direct_flash is not None:
             flash_fn, call_kwargs, is_varlen = direct_flash
+            fa_margins = getattr(_mistral4_replay_tls, "margins", None)
+            fa_margin = None if fa_margins is None else fa_margins[3]
             if is_varlen:
                 q_fa = query_states.view(batch_size * seq_length, -1, self.qk_head_dim)
                 k_fa = key_states.view(batch_size * seq_length, -1, self.qk_head_dim)
@@ -741,6 +741,8 @@ def _build_forward(original):
                     k_fa,
                     v_fa,
                     call_kwargs,
+                    reserve_margin_bytes=fa_margin,
+                    max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO,
                 )
             else:
                 attn_output = run_replayed_direct_flash(
@@ -751,6 +753,8 @@ def _build_forward(original):
                     key_states,
                     value_states,
                     call_kwargs,
+                    reserve_margin_bytes=fa_margin,
+                    max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO,
                 )
             attn_weights = None
             attn_output = (
@@ -810,9 +814,7 @@ def _build_forward(original):
                 and not torch.is_grad_enabled()
                 and getattr(_mistral4_replay_tls, "skip_o_proj_stash_attn_id", 0) != id(self)
             ):
-                o_lease = reserve_recompute_replay_bytes(
-                    attn_output.device, attn_output.nbytes, max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO
-                )
+                o_lease = _reserve_mistral4_tier1_replay_bytes(attn_output.device, attn_output.nbytes)
                 if o_lease is not None:
                     slot["o_proj_out"] = (attn_output.detach(), o_lease)
         return attn_output, attn_weights
@@ -1266,12 +1268,7 @@ def _build_decoder_forward(original):
             )
         elif _can_fuse_residual_norm(post_norm, residual, hidden_states):
             post_lease = (
-                reserve_recompute_replay_bytes(
-                    residual.device,
-                    residual.nbytes + n_tokens_layer * 4,
-                    reserve_margin_bytes=0,
-                    max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO,
-                )
+                _reserve_mistral4_tier1_replay_bytes(residual.device, residual.nbytes + n_tokens_layer * 4)
                 if post_pass1
                 else None
             )
@@ -1333,18 +1330,20 @@ def _build_decoder_forward(original):
 
 
 def _reserve_mistral4_tier1_replay_bytes(device: torch.device, nbytes: int):
+    margins = getattr(_mistral4_replay_tls, "margins", None)
+    tier1_margin = 0 if margins is None else margins[4]
     return reserve_recompute_replay_bytes(
-        device, nbytes, reserve_margin_bytes=0, max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO
+        device, nbytes, reserve_margin_bytes=tier1_margin, max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO
     )
 
 
 def _reserve_mistral4_gmm_replay_bytes(call_idx: int, device: torch.device, nbytes: int):
-    # Tier 1: gate_up_proj (idx=0, K=4096, 4096 FLOP/B -> 0 GiB margin).
-    # Tier 2: down_proj (idx>=1, K=2048, 2048 FLOP/B -> suffix margin protecting all remaining Tier-1 ops).
+    # Tier 1: gate_up_proj (idx=0, K=4096, 4096 FLOP/B -> protects Tier-0 FA4 when S>=8k, else 0).
+    # Tier 2: down_proj (idx>=1, K=2048, 2048 FLOP/B -> suffix margin protecting all remaining Tier-0/1 ops).
+    margins = getattr(_mistral4_replay_tls, "margins", None)
     if call_idx == 0:
-        margin = 0
+        margin = 0 if margins is None else margins[4]
     else:
-        margins = getattr(_mistral4_replay_tls, "margins", None)
         margin = _GMM_DOWN_FALLBACK_MARGIN_BYTES if margins is None else margins[0]
     return reserve_recompute_replay_bytes(
         device, nbytes, reserve_margin_bytes=margin, max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO
@@ -1381,9 +1380,7 @@ def patch_mistral4_mlp() -> None:
             if not torch.is_grad_enabled() and not scope.is_recompute:
                 g_out = self.gate_proj(x)
                 u_out = self.up_proj(x)
-                gu_lease = reserve_recompute_replay_bytes(
-                    g_out.device, g_out.nbytes + u_out.nbytes, max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO
-                )
+                gu_lease = _reserve_mistral4_tier1_replay_bytes(g_out.device, g_out.nbytes + u_out.nbytes)
                 if gu_lease is not None:
                     gu_slot["gu"] = (g_out.detach(), u_out.detach(), gu_lease)
                 return linear_or_skip_recompute(self.down_proj, self.act_fn(g_out) * u_out)
@@ -1534,6 +1531,8 @@ def _build_model_forward(original):
         gmm_gu_b_per_layer: list[int] = []
         gmm_dn_b_per_layer: list[int] = []
         mla_q_b_per_layer: list[int] = []
+        fa_b_per_layer: list[int] = []
+        seq_len_eff = int(hidden_states.shape[1]) if hidden_states.ndim >= 2 else 0
         for dec in layers:
             mlp_mod = getattr(dec, "mlp", None)
             has_shared = getattr(mlp_mod, "shared_experts", None) is not None or hasattr(mlp_mod, "gate_proj")
@@ -1546,33 +1545,57 @@ def _build_model_forward(original):
             q_proj_m = getattr(attn_mod, "q_b_proj", None) or getattr(attn_mod, "q_proj", None)
             q_proj_w = getattr(q_proj_m, "weight", None)
             q_out_dim = int(q_proj_w.shape[0]) if q_proj_w is not None else num_heads_cfg * d_qk_cfg
-            mla_q_b_per_layer.append(n_tokens_model * elem_b * q_out_dim)
+            q_bytes = n_tokens_model * elem_b * q_out_dim
+            mla_q_b_per_layer.append(q_bytes)
+            local_heads = q_out_dim // max(1, d_qk_cfg) if d_qk_cfg > 0 else num_heads_cfg
+            fa_b_per_layer.append(q_bytes + n_tokens_model * 4 * local_heads if seq_len_eff >= 1024 else 0)
+        # Precompute per-layer byte footprints for exact suffix ROI margins, placing FlashAttention dynamically by
+        # sequence length (S>=8k -> Tier 0 8k..32k FLOP/B; 4k<=S<8k -> Tier 1 ~4k FLOP/B; 2k<=S<4k -> Tier 2 ~2k;
+        # S<2k -> Tier 3a ~1k FLOP/B).
+        fa_tier = 0 if seq_len_eff >= 8192 else (1 if seq_len_eff >= 4096 else (2 if seq_len_eff >= 2048 else 3))
+        shared_overlap = env_flag("HALO_EP_SHARED_OVERLAP")
+        t0_suffix = [0] * (n_layers + 1)
         t1_suffix = [0] * (n_layers + 1)
         t2_suffix = [0] * (n_layers + 1)
         t3a_suffix = [0] * (n_layers + 1)
         for idx in range(n_layers - 1, -1, -1):
-            t1_i = qkv_a_b + o_b + shared_b_per_layer[idx] + gmm_gu_b_per_layer[idx]
+            fa_i = fa_b_per_layer[idx]
+            t0_suffix[idx] = t0_suffix[idx + 1] + (fa_i if fa_tier == 0 else 0)
+            t1_i = qkv_a_b + o_b + shared_b_per_layer[idx] + gmm_gu_b_per_layer[idx] + (fa_i if fa_tier == 1 else 0)
             t1_suffix[idx] = t1_suffix[idx + 1] + t1_i
-            t2_suffix[idx] = t2_suffix[idx + 1] + gmm_dn_b_per_layer[idx]
-            t3a_suffix[idx] = t3a_suffix[idx + 1] + mla_q_b_per_layer[idx]
+            t2_suffix[idx] = t2_suffix[idx + 1] + gmm_dn_b_per_layer[idx] + (fa_i if fa_tier == 2 else 0)
+            t3a_suffix[idx] = t3a_suffix[idx + 1] + mla_q_b_per_layer[idx] + (fa_i if fa_tier == 3 else 0)
         prev_replay_margins = getattr(_mistral4_replay_tls, "margins", None)
         try:
             for layer_idx, decoder_layer in enumerate(layers):
                 if grad_enabled and getattr(decoder_layer, "gradient_checkpointing", False):
                     _install_rng_free_ckpt(decoder_layer)
+                rem_t0 = t0_suffix[layer_idx + 1]
                 rem_t1 = t1_suffix[layer_idx + 1]
                 rem_t2 = t2_suffix[layer_idx + 1]
                 rem_t3a = t3a_suffix[layer_idx + 1]
                 cur_shared = shared_b_per_layer[layer_idx]
                 cur_gu = gmm_gu_b_per_layer[layer_idx]
                 cur_dn = gmm_dn_b_per_layer[layer_idx]
-                # Tier 2 (gmm_down) protects remaining layers' Tier 1 + current layer's shared_gu (runs after/beside).
-                gmm_down_margin = rem_t1 + cur_shared
-                # Tier 3a (lean mla_q) protects remaining layers' Tier 1+2 + current layer's o_proj + shared_gu + MoE.
-                mla_q_margin = rem_t1 + rem_t2 + o_b + cur_shared + cur_gu + cur_dn
-                # Tier 3b (full mla_qkv) also protects remaining layers' Tier 3a lean mla_q.
-                mla_qkv_margin = mla_q_margin + rem_t3a
-                _mistral4_replay_tls.margins = (gmm_down_margin, mla_q_margin, mla_qkv_margin)
+                cur_fa = fa_b_per_layer[layer_idx]
+                # Tier 1 protects remaining layers' Tier-0 FA4 when S>=8k.
+                tier1_margin = rem_t0
+                # Under HALO_EP_SHARED_OVERLAP=1, shared_fn runs before routed grouped_mm so cur_shared is already live.
+                cur_shared_after_gmm = 0 if shared_overlap else cur_shared
+                # Tier 2 (gmm_down) protects remaining layers' Tier 0+1 + current layer's post-gmm shared_gu.
+                gmm_down_margin = rem_t0 + rem_t1 + cur_shared_after_gmm
+                # Tier 3a (lean mla_q) protects remaining layers' Tier 0+1+2 + current layer's FA/o_proj/shared/MoE.
+                cur_fa_higher = cur_fa if fa_tier <= 2 else 0
+                mla_q_margin = rem_t0 + rem_t1 + rem_t2 + cur_fa_higher + o_b + cur_shared + cur_gu + cur_dn
+                # Tier 3b (full mla_qkv) also protects remaining layers' Tier 3a (lean mla_q / short-seq FA).
+                mla_qkv_margin = mla_q_margin + rem_t3a + (cur_fa if fa_tier == 3 else 0)
+                if fa_tier <= 1:
+                    fa_margin = rem_t0 if fa_tier == 1 else 0
+                elif fa_tier == 2:
+                    fa_margin = rem_t0 + rem_t1 + o_b + cur_shared + cur_gu
+                else:
+                    fa_margin = rem_t0 + rem_t1 + rem_t2 + o_b + cur_shared + cur_gu + cur_dn
+                _mistral4_replay_tls.margins = (gmm_down_margin, mla_q_margin, mla_qkv_margin, fa_margin, tier1_margin)
                 is_last = layer_idx == n_layers - 1
                 if is_last:
                     return_pair = chain_final

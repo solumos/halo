@@ -65,20 +65,44 @@ static __attribute__((noinline)) size_t next_pretoken_qwen3_llama3(
 }
 
 static inline int encode_qwen_fast_loop(
-    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t end,
-    IdVec *out, int32_t **wp_ptr, int64_t stop_at_len, int has_nfc, int max_digits, int scan_mode
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t start, size_t end,
+    IdVec *out, int32_t **wp_ptr, int64_t stop_at_len, int has_nfc, int max_digits, int scan_mode,
+    size_t *out_resume_pos
 ) {
+    size_t p = start;
     int32_t *wp = *wp_ptr;
 #ifdef HALO_BPE_BLOCK64
     uint8_t a0 = (scan_mode >= 2) ? m->added_starts[0] : 0u;
     uint8_t a1 = (scan_mode >= 3) ? m->added_starts[1] : 0u;
+    int reject_non_ascii = (scan_mode >= 2) ? (int)m->added_has_non_ascii : 0;
+    size_t safe_p = start;
+    int64_t safe_len = (int64_t)(wp - out->data);
     while (p + 64u <= end && (int64_t)(wp - out->data) < stop_at_len) {
+        if (scan_mode > 0 && out_resume_pos != NULL && p > start && bpe_is_safe_boundary(s, p, end)) {
+            safe_p = p;
+            safe_len = (int64_t)(wp - out->data);
+        }
         size_t blk = p;
+        size_t checked_end = blk + 64u;
         uint64_t alpha_m, space_m, non_ascii_m, add_m;
         bpe_block64_alpha_space_masks_scan(s + blk, &alpha_m, &space_m, &non_ascii_m, &add_m, scan_mode, a0, a1);
         if (scan_mode > 0) {
-            if (__builtin_expect(non_ascii_m != 0ULL, 0)) return 1;
-            if (__builtin_expect(add_m != 0ULL, 0) && bpe_check_added_triggers_u64(m, s, blk, end, add_m)) return 1;
+            if (__builtin_expect(non_ascii_m != 0ULL, 0)) {
+                if (reject_non_ascii || !bpe_block64_check_non_ascii(s, blk, end, non_ascii_m, has_nfc, &checked_end)) {
+                    if (out_resume_pos != NULL && safe_p > start) {
+                        *out_resume_pos = safe_p;
+                        *wp_ptr = out->data + safe_len;
+                    }
+                    return 1;
+                }
+            }
+            if (__builtin_expect(add_m != 0ULL, 0) && bpe_check_added_triggers_u64(m, s, blk, end, add_m)) {
+                if (out_resume_pos != NULL && safe_p > start) {
+                    *out_resume_pos = safe_p;
+                    *wp_ptr = out->data + safe_len;
+                }
+                return 1;
+            }
         }
         unsigned safe_end = (non_ascii_m == 0ULL) ? 64u : (unsigned)__builtin_ctzll(non_ascii_m);
         size_t blk_safe = blk + (size_t)safe_end;
@@ -97,6 +121,8 @@ static inline int encode_qwen_fast_loop(
                     } else {
                         break;
                     }
+                } else if (off + 1u < safe_end && (unsigned)(s[p + 1u] - '0') <= 9u) {
+                    q = p + 1u;
                 } else {
                     q = next_pretoken_qwen3_llama3(s, p, end, max_digits, has_nfc);
                 }
@@ -116,6 +142,14 @@ static inline int encode_qwen_fast_loop(
                 uint8_t c0 = s[p];
                 if (max_digits == 1 && (unsigned)(c0 - '0') <= 9u) {
                     q = p + 1u;
+                } else if (c0 == '\n') {
+                    size_t nl = p + 1u;
+                    while (nl < blk_safe && s[nl] == '\n') nl++;
+                    if (nl < blk_safe && !(ASCII_CLASS[s[nl]] & CC_SPACE)) {
+                        q = nl;
+                    } else {
+                        q = next_pretoken_qwen3_llama3(s, p, end, max_digits, has_nfc);
+                    }
                 } else if (c0 != '\'' && ASCII_CLASS[c0] == CC_PUNCT && off + 1u < safe_end) {
                     if ((space_m >> (off + 1u)) & 1ULL) {
                         q = p + 1u;
@@ -136,8 +170,13 @@ static inline int encode_qwen_fast_loop(
             if (q > blk_safe) {
                 if (scan_mode > 0) {
                     if (p > blk) break;
-                    size_t chk_hi = (q + 2u <= end) ? (q + 2u) : end;
-                    if (chk_hi > blk + 64u && !bpe_span_is_clean(m, s, blk + 64u, chk_hi, end, scan_mode >= 2, 1)) {
+                    size_t chk_hi = (q + 5u <= end) ? (q + 5u) : end;
+                    if (chk_hi > checked_end &&
+                        !bpe_span_is_clean_utf8(m, s, checked_end, chk_hi, end, scan_mode >= 2, reject_non_ascii, has_nfc)) {
+                        if (out_resume_pos != NULL && safe_p > start) {
+                            *out_resume_pos = safe_p;
+                            *wp_ptr = out->data + safe_len;
+                        }
                         return 1;
                     }
                 }
@@ -155,8 +194,13 @@ static inline int encode_qwen_fast_loop(
         if (p == blk && (int64_t)(wp - out->data) < stop_at_len) {
             size_t q = next_pretoken_qwen3_llama3(s, p, end, max_digits, has_nfc);
             if (scan_mode > 0) {
-                size_t chk_hi = (q + 2u <= end) ? (q + 2u) : end;
-                if (chk_hi > blk + 64u && !bpe_span_is_clean(m, s, blk + 64u, chk_hi, end, scan_mode >= 2, 1)) {
+                size_t chk_hi = (q + 5u <= end) ? (q + 5u) : end;
+                if (chk_hi > checked_end &&
+                    !bpe_span_is_clean_utf8(m, s, checked_end, chk_hi, end, scan_mode >= 2, reject_non_ascii, has_nfc)) {
+                    if (out_resume_pos != NULL && safe_p > start) {
+                        *out_resume_pos = safe_p;
+                        *wp_ptr = out->data + safe_len;
+                    }
                     return 1;
                 }
             }
@@ -166,14 +210,27 @@ static inline int encode_qwen_fast_loop(
     }
     if (scan_mode > 0) {
         if ((int64_t)(wp - out->data) >= stop_at_len) {
-            size_t chk_hi = (p + 2u <= end) ? (p + 2u) : end;
-            if (p < end && !bpe_span_is_clean(m, s, p, chk_hi, end, scan_mode >= 2, 1)) return 1;
+            size_t chk_hi = (p + 5u <= end) ? (p + 5u) : end;
+            if (p < end && !bpe_span_is_clean_utf8(m, s, p, chk_hi, end, scan_mode >= 2, reject_non_ascii, has_nfc)) {
+                if (out_resume_pos != NULL && safe_p > start) {
+                    *out_resume_pos = safe_p;
+                    *wp_ptr = out->data + safe_len;
+                }
+                return 1;
+            }
             *wp_ptr = wp;
             return 0;
         }
-        if (p < end && !bpe_span_is_clean(m, s, p, end, end, scan_mode >= 2, 1)) return 1;
+        if (p < end && !bpe_span_is_clean_utf8(m, s, p, end, end, scan_mode >= 2, reject_non_ascii, has_nfc)) {
+            if (out_resume_pos != NULL && safe_p > start) {
+                *out_resume_pos = safe_p;
+                *wp_ptr = out->data + safe_len;
+            }
+            return 1;
+        }
     }
 #else
+    (void)out_resume_pos;
     if (scan_mode > 0) return 1;
 #endif
     while (p < end && (int64_t)(wp - out->data) < stop_at_len) {
@@ -187,8 +244,9 @@ static inline int encode_qwen_fast_loop(
 
 int bpe_encode_segment_qwen3_llama3(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t start, size_t end,
-    IdVec *out, int64_t stop_at_len, int has_nfc, int max_digits, int scan_mode
+    IdVec *out, int64_t stop_at_len, int has_nfc, int max_digits, int scan_mode, size_t *out_resume_pos
 ) {
+    if (out_resume_pos != NULL) *out_resume_pos = 0;
     size_t p = start;
     if (__builtin_expect(cache != NULL, 1)) {
         int64_t eff_stop;
@@ -205,8 +263,15 @@ int bpe_encode_segment_qwen3_llama3(
         }
         if (idvec_reserve(out, resv) != 0) return -1;
         int32_t *wp = out->data + out->len;
-        int rc = encode_qwen_fast_loop(m, cache, s, p, end, out, &wp, eff_stop, has_nfc, max_digits, scan_mode);
-        if (rc != 0) return rc;
+        int rc = encode_qwen_fast_loop(
+            m, cache, s, p, end, out, &wp, eff_stop, has_nfc, max_digits, scan_mode, out_resume_pos
+        );
+        if (rc != 0) {
+            if (rc > 0 && out_resume_pos != NULL && *out_resume_pos > start) {
+                out->len = (int64_t)(wp - out->data);
+            }
+            return rc;
+        }
         out->len = (int64_t)(wp - out->data);
         return 0;
     }

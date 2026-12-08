@@ -1385,6 +1385,8 @@ def run_replayed_direct_flash(
     call_kwargs: dict,
     *,
     min_seq_len: int = _FA_REPLAY_DEFAULT_MIN_SEQ_LEN,
+    reserve_margin_bytes: int | None = None,
+    max_cap_ratio: tuple[int, int] = (1, 4),
 ) -> torch.Tensor:
     """Run direct dense 4D BSHD or varlen 3D FlashAttention, caching Pass-1 ``(out, lse)`` inside reentrant and
     non-reentrant checkpoint scopes when ``seq >= min_seq_len`` and VRAM headroom permits so Pass-2 skips attention
@@ -1408,16 +1410,37 @@ def run_replayed_direct_flash(
             sink_meta = None if sink_tensor is None else tuple(sink_tensor.shape)
             if scope.is_reentrant:
                 if not scope.is_recompute:
+                    prev_entry = slot.pop("replay", None)
+                    if prev_entry is not None and len(prev_entry) >= 11 and prev_entry[10] is not None:
+                        prev_entry[10].release()
                     lse_bytes = (
                         query_states.shape[0] * query_states.shape[1] * 4
                         if is_varlen
                         else query_states.shape[0] * query_states.shape[1] * query_states.shape[2] * 4
                     )
                     extra_bytes = query_states.numel() * query_states.element_size() + lse_bytes
-                    if not torch.is_grad_enabled() and has_attention_replay_headroom(query_states.device, extra_bytes):
+                    fa_lease = None
+                    can_stash = False
+                    if not torch.is_grad_enabled():
+                        if reserve_margin_bytes is not None:
+                            fa_lease = reserve_recompute_replay_bytes(
+                                query_states.device,
+                                extra_bytes,
+                                reserve_margin_bytes=reserve_margin_bytes,
+                                max_cap_ratio=max_cap_ratio,
+                            )
+                            can_stash = fa_lease is not None
+                        else:
+                            can_stash = has_attention_replay_headroom(query_states.device, extra_bytes)
+                    if can_stash:
                         lse_kwargs = dict(call_kwargs)
                         lse_kwargs[lse_key] = True
-                        res = flash_fn(query_states, key_states, value_states, **lse_kwargs)
+                        try:
+                            res = flash_fn(query_states, key_states, value_states, **lse_kwargs)
+                        except BaseException:
+                            if fa_lease is not None:
+                                fa_lease.release()
+                            raise
                         if (
                             isinstance(res, tuple)
                             and len(res) >= 2
@@ -1436,11 +1459,16 @@ def run_replayed_direct_flash(
                                 max_q,
                                 max_k,
                                 sink_meta,
+                                fa_lease,
                             )
                             return attn_output
+                        if fa_lease is not None:
+                            fa_lease.release()
                         return res[0] if isinstance(res, tuple) else res
                 else:
                     entry = slot.pop("replay", None)
+                    if entry is not None and len(entry) >= 11 and entry[10] is not None:
+                        entry[10].release()
                     if (
                         entry is not None
                         and torch.is_grad_enabled()
@@ -1457,6 +1485,7 @@ def run_replayed_direct_flash(
                             saved_max_q,
                             saved_max_k,
                             saved_sink_meta,
+                            *_,
                         ) = entry
                         if (
                             saved_impl == impl
@@ -1508,9 +1537,17 @@ def run_replayed_direct_flash(
                         and isinstance(res[1], torch.Tensor)
                     ):
                         attn_output, softmax_lse = res[0], res[1]
+                        prev_nr = slot.pop("nr_replay", None)
+                        if prev_nr is not None and prev_nr[-1] is not None:
+                            prev_nr[-1].release()
                         lse_bytes = softmax_lse.numel() * softmax_lse.element_size()
                         extra_bytes = attn_output.numel() * attn_output.element_size() + lse_bytes
-                        lease = reserve_recompute_replay_bytes(query_states.device, extra_bytes)
+                        lease = reserve_recompute_replay_bytes(
+                            query_states.device,
+                            extra_bytes,
+                            reserve_margin_bytes=0 if reserve_margin_bytes is None else reserve_margin_bytes,
+                            max_cap_ratio=max_cap_ratio,
+                        )
                         if lease is not None:
                             slot["nr_replay"] = (
                                 impl,

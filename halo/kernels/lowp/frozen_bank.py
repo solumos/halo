@@ -1873,6 +1873,32 @@ def has_all_replayed_frozen_banks(
     return all(has_replayed_frozen_bank(slot, bank, out_dtype) for bank in banks)
 
 
+def peek_replayed_frozen_bank_match(
+    slot: dict | None,
+    bank: FrozenExpertBank,
+    expected_rows: int,
+    out_dtype: torch.dtype,
+    device: torch.device,
+) -> bool:
+    """True when the next Pass-2 entry in ``slot`` for ``bank`` will take :class:`_ReplayFrozenBankGroupedMM`."""
+    if not slot or torch.compiler.is_compiling() or torch.is_inference_mode_enabled():
+        return False
+    entries = slot.get(_persistent_cache_key(bank, out_dtype))
+    if not entries:
+        return False
+    bank_id, data_ver, scales_ver, global_ver, saved_shape, saved_dtype, saved_device, _, _ = entries[0]
+    cur_global_ver = 0 if bank.global_scale is None else bank.global_scale._version
+    return (
+        bank_id == id(bank.data)
+        and data_ver == bank.data._version
+        and scales_ver == bank.scales._version
+        and global_ver == cur_global_ver
+        and saved_shape == (expected_rows, bank.out_features)
+        and saved_dtype == out_dtype
+        and saved_device == device
+    )
+
+
 @contextlib.contextmanager
 def frozen_bank_output_replay(
     slot: dict,

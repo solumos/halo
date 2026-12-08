@@ -248,6 +248,7 @@ def _rms_norm_bwd_1d_kernel(
     rstd_ptr,
     dx_ptr,
     dw_part_ptr,
+    db_part_ptr,
     n_rows,
     dy_row_stride,
     dres_row_stride,
@@ -261,6 +262,7 @@ def _rms_norm_bwd_1d_kernel(
     HAS_D_RES: tl.constexpr,
     COMPUTE_DX: tl.constexpr,
     COMPUTE_DW: tl.constexpr,
+    COMPUTE_DB: tl.constexpr,
 ):
     """Persistent-CTA 1-D backward for hidden norms (``H > 512``) and fused residual-add RMSNorm."""
     pid = tl.program_id(0).to(tl.int64)
@@ -274,6 +276,8 @@ def _rms_norm_bwd_1d_kernel(
     if W_IS_FP32 and OFFSET_ONE:
         w_raw = w_raw + 1.0
     dw_acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+    if COMPUTE_DB:
+        db_acc = tl.zeros([BLOCK_H], dtype=tl.float32)
     inv_hidden = (1.0 / BLOCK_H) if EVEN_H else (1.0 / hidden)
     start_row = pid * rows_per_cta
     end_row = tl.minimum(start_row + rows_per_cta, n_rows)
@@ -310,6 +314,8 @@ def _rms_norm_bwd_1d_kernel(
             dx = (rstd * (m - x * (rstd * rstd * dot * inv_hidden))).to(x_raw.dtype)
             if HAS_D_RES:
                 dx = (dx.to(tl.float32) + dres_raw.to(tl.float32)).to(x_raw.dtype)
+            if COMPUTE_DB:
+                db_acc += dx.to(tl.float32)
             if EVEN_H:
                 tl.store(dx_ptr + row * hidden + cols, dx)
             else:
@@ -319,6 +325,11 @@ def _rms_norm_bwd_1d_kernel(
             tl.store(dw_part_ptr + pid * hidden + cols, dw_acc)
         else:
             tl.store(dw_part_ptr + pid * hidden + cols, dw_acc, mask=col_mask)
+    if COMPUTE_DB:
+        if EVEN_H:
+            tl.store(db_part_ptr + pid * hidden + cols, db_acc)
+        else:
+            tl.store(db_part_ptr + pid * hidden + cols, db_acc, mask=col_mask)
 
 
 @triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
@@ -942,6 +953,7 @@ class _FusedRMSNorm(torch.autograd.Function):
                 w.dtype,
                 dx.dtype,
                 dw_part.dtype,
+                x2d.dtype,
                 dy_row_stride,
                 dy_row_stride,
                 x_row_stride,
@@ -951,6 +963,7 @@ class _FusedRMSNorm(torch.autograd.Function):
                 False,
                 compute_dx,
                 compute_dw,
+                False,
                 num_warps,
             )
             runtime_args = (
@@ -961,6 +974,7 @@ class _FusedRMSNorm(torch.autograd.Function):
                 rstd,
                 dx,
                 dw_part,
+                x2d,
                 n_rows,
                 dy_row_stride,
                 dy_row_stride,
@@ -986,6 +1000,7 @@ class _FusedRMSNorm(torch.autograd.Function):
                         "HAS_D_RES": False,
                         "COMPUTE_DX": compute_dx,
                         "COMPUTE_DW": compute_dw,
+                        "COMPUTE_DB": False,
                         "num_warps": num_warps,
                     },
                 )
@@ -1168,26 +1183,32 @@ def _rms_norm_scale_with_rstd_fwd(
 
 
 def _residual_add_rms_norm_bwd_core(
-    ctx, grad_res: torch.Tensor | None, grad_norm: torch.Tensor | None
-) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    ctx, grad_res: torch.Tensor | None, grad_norm: torch.Tensor | None, *, has_bias: bool = False
+) -> tuple[torch.Tensor | None, ...]:
     res_out, w, rstd = ctx.saved_tensors
     compute_dx = ctx.needs_input_grad[0] or ctx.needs_input_grad[1]
     compute_dw = ctx.needs_input_grad[2]
+    compute_db = has_bias and ctx.needs_input_grad[3]
     if grad_norm is None:
         d_res = None
         d_delta = None
+        d_bias = None
         if grad_res is not None:
             if ctx.needs_input_grad[0]:
                 d_res = grad_res if grad_res.dtype == ctx.res_dtype else grad_res.to(ctx.res_dtype)
             if ctx.needs_input_grad[1]:
                 d_delta = grad_res if grad_res.dtype == ctx.delta_dtype else grad_res.to(ctx.delta_dtype)
-        return d_res, d_delta, None
+            if compute_db:
+                g_for_b = grad_res if grad_res.dtype == ctx.delta_dtype else grad_res.to(ctx.delta_dtype)
+                d_bias = g_for_b.reshape(-1, g_for_b.shape[-1]).sum(dim=0, dtype=torch.float32).to(ctx.bias_dtype)
+        return (d_res, d_delta, None, d_bias) if has_bias else (d_res, d_delta, None)
     hidden = res_out.shape[-1]
     n_rows = res_out.numel() // hidden if hidden > 0 else 0
-    if n_rows == 0 or hidden == 0 or not (compute_dx or compute_dw):
+    if n_rows == 0 or hidden == 0 or not (compute_dx or compute_dw or compute_db):
         d_total = torch.zeros_like(res_out) if compute_dx else None
         dw = torch.zeros_like(w) if compute_dw else None
-        return (
+        db = torch.zeros((hidden,), device=res_out.device, dtype=ctx.bias_dtype) if compute_db else None
+        base = (
             (d_total if d_total.dtype == ctx.res_dtype else d_total.to(ctx.res_dtype))
             if (d_total is not None and ctx.needs_input_grad[0])
             else None,
@@ -1196,6 +1217,7 @@ def _residual_add_rms_norm_bwd_core(
             else None,
             dw,
         )
+        return (*base, db) if has_bias else base
     dy2d, dy_row_stride = _as_strided_2d(grad_norm)
     if grad_res is not None:
         dres2d, dres_row_stride = _as_strided_2d(grad_res)
@@ -1207,9 +1229,12 @@ def _residual_add_rms_norm_bwd_core(
     # With HAS_D_RES=True at H=4096, 16 warps halves per-thread elements (16 -> 8), keeping regs/thread below
     # 128 so SM occupancy stays high alongside the hoisted dres load.
     bwd_warps = 16 if (has_d_res and block_h >= 4096) else base_warps
-    rows_per_cta, n_ctas = _bwd_grid(x2d.device, n_rows, 1, bwd_warps, compute_dw)
-    dx = torch.empty(res_out.shape, device=x2d.device, dtype=x2d.dtype) if compute_dx else x2d
+    fuse_db = compute_db and ctx.delta_dtype == res_out.dtype
+    need_dx_val = compute_dx or compute_db
+    rows_per_cta, n_ctas = _bwd_grid(x2d.device, n_rows, 1, bwd_warps, compute_dw or fuse_db)
+    dx = torch.empty(res_out.shape, device=x2d.device, dtype=x2d.dtype) if need_dx_val else x2d
     dw_part = torch.empty((n_ctas, hidden), device=x2d.device, dtype=torch.float32) if compute_dw else x2d
+    db_part = torch.empty((n_ctas, hidden), device=x2d.device, dtype=torch.float32) if fuse_db else x2d
     dev_idx = (x2d.device.index or 0) if x2d.device.type == "cuda" else -1
     align_or = (
         (
@@ -1220,6 +1245,7 @@ def _residual_add_rms_norm_bwd_core(
             | rstd.data_ptr()
             | dx.data_ptr()
             | dw_part.data_ptr()
+            | db_part.data_ptr()
         )
         & 15
     ) | ((n_rows | dy_row_stride | dres_row_stride | hidden | rows_per_cta) >> 31)
@@ -1232,6 +1258,7 @@ def _residual_add_rms_norm_bwd_core(
         w.dtype,
         dx.dtype,
         dw_part.dtype,
+        db_part.dtype,
         dy_row_stride,
         dres_row_stride,
         hidden,
@@ -1239,8 +1266,9 @@ def _residual_add_rms_norm_bwd_core(
         ctx.llama_cast,
         ctx.offset_one,
         has_d_res,
-        compute_dx,
+        need_dx_val,
         compute_dw,
+        fuse_db,
         bwd_warps,
     )
     runtime_args = (
@@ -1251,6 +1279,7 @@ def _residual_add_rms_norm_bwd_core(
         rstd,
         dx,
         dw_part,
+        db_part,
         n_rows,
         dy_row_stride,
         dres_row_stride,
@@ -1272,14 +1301,15 @@ def _residual_add_rms_norm_bwd_core(
                 "LLAMA_CAST": ctx.llama_cast,
                 "OFFSET_ONE": ctx.offset_one,
                 "HAS_D_RES": has_d_res,
-                "COMPUTE_DX": compute_dx,
+                "COMPUTE_DX": need_dx_val,
                 "COMPUTE_DW": compute_dw,
+                "COMPUTE_DB": fuse_db,
                 "num_warps": bwd_warps,
             },
         )
     d_total = dx if compute_dx else None
     out_dw = reduce_dw_part(dw_part, w.dtype) if compute_dw else None
-    return (
+    base = (
         (d_total if d_total.dtype == ctx.res_dtype else d_total.to(ctx.res_dtype))
         if (d_total is not None and ctx.needs_input_grad[0])
         else None,
@@ -1288,6 +1318,16 @@ def _residual_add_rms_norm_bwd_core(
         else None,
         out_dw,
     )
+    if not has_bias:
+        return base
+    if fuse_db:
+        out_db = reduce_dw_part(db_part, ctx.bias_dtype)
+    elif compute_db:
+        d_for_b = dx if dx.dtype == ctx.delta_dtype else dx.to(ctx.delta_dtype)
+        out_db = d_for_b.reshape(-1, hidden).sum(dim=0, dtype=torch.float32).to(ctx.bias_dtype)
+    else:
+        out_db = None
+    return (*base, out_db)
 
 
 class _ResidualAddRmsNorm(torch.autograd.Function):
@@ -1316,6 +1356,39 @@ class _ResidualAddRmsNorm(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_res: torch.Tensor | None, grad_norm: torch.Tensor | None):
         return (*_residual_add_rms_norm_bwd_core(ctx, grad_res, grad_norm), None, None, None)
+
+
+class _ResidualAddRmsNormWithBiasGrad(torch.autograd.Function):
+    """Fused residual-add + RMSNorm whose backward also reduces ``d_delta.sum(0)`` for an upstream linear bias
+    in registers without reading ``d_delta`` back from HBM."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        residual: torch.Tensor,
+        delta: torch.Tensor,
+        weight: torch.Tensor,
+        delta_bias: torch.Tensor,
+        eps: float,
+        llama_cast: bool,
+        offset_one: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        res_out, norm_out, w, rstd = _residual_add_rms_norm_fwd(
+            residual, delta, weight, eps, llama_cast, offset_one, save_rstd=True
+        )
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(res_out, w, rstd)
+        ctx.llama_cast = llama_cast
+        ctx.offset_one = offset_one
+        ctx.res_dtype = residual.dtype
+        ctx.delta_dtype = delta.dtype
+        ctx.bias_dtype = delta_bias.dtype
+        return res_out, norm_out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_res: torch.Tensor | None, grad_norm: torch.Tensor | None):
+        return (*_residual_add_rms_norm_bwd_core(ctx, grad_res, grad_norm, has_bias=True), None, None, None)
 
 
 class _ReplayResidualAddRmsNorm(torch.autograd.Function):
@@ -1355,6 +1428,46 @@ class _ReplayResidualAddRmsNorm(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_res: torch.Tensor | None, grad_norm: torch.Tensor | None):
         return (*_residual_add_rms_norm_bwd_core(ctx, grad_res, grad_norm), None, None, None, None)
+
+
+class _ReplayResidualAddRmsNormWithBiasGrad(torch.autograd.Function):
+    """Pass-2 recompute replay for residual-add + RMSNorm that also accumulates ``d_delta.sum(0)`` for a deferred
+    upstream linear bias in registers during backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        residual: torch.Tensor,
+        delta: torch.Tensor,
+        weight: torch.Tensor,
+        delta_bias: torch.Tensor,
+        saved_res_out: torch.Tensor,
+        saved_rstd: torch.Tensor,
+        llama_cast: bool,
+        offset_one: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        res_d = saved_res_out.detach()
+        rstd_d = saved_rstd.detach()
+        if res_d.is_cuda:
+            stream = torch.cuda.current_stream(res_d.device)
+            res_d.record_stream(stream)
+            rstd_d.record_stream(stream)
+        res_c = res_d if res_d.is_contiguous() else res_d.contiguous()
+        rstd_c = rstd_d if rstd_d.is_contiguous() else rstd_d.contiguous()
+        norm_out, w = _rms_norm_scale_with_rstd_fwd(res_c, weight, rstd_c, llama_cast, offset_one)
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(res_c, w, rstd_c)
+        ctx.llama_cast = llama_cast
+        ctx.offset_one = offset_one
+        ctx.res_dtype = residual.dtype
+        ctx.delta_dtype = delta.dtype
+        ctx.bias_dtype = delta_bias.dtype
+        return res_c.view_as(res_c), norm_out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_res: torch.Tensor | None, grad_norm: torch.Tensor | None):
+        return (*_residual_add_rms_norm_bwd_core(ctx, grad_res, grad_norm, has_bias=True), None, None, None, None)
 
 
 @functools.cache
@@ -1760,10 +1873,23 @@ def residual_add_rms_norm(
     *,
     casting_mode: str = "gemma",
     offset: float = 0.0,
+    delta_bias: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused ``res = residual + delta`` and llama/gemma-mode RMSNorm of ``res`` in one pass; returns ``(res, norm)``."""
+    """Fused ``res = residual + delta`` and llama/gemma-mode RMSNorm of ``res`` in one pass; returns ``(res, norm)``.
+
+    When ``delta_bias`` is passed, forward assumes the bias was already folded into ``delta`` (e.g. via cuBLAS linear
+    epilogue) and accumulates ``d_delta.sum(0)`` for ``delta_bias`` inside the RMSNorm backward kernel."""
     llama_cast = casting_mode == "llama"
     offset_one = offset == 1.0
+    if delta_bias is not None:
+        if not torch.is_grad_enabled() or not (
+            residual.requires_grad or delta.requires_grad or weight.requires_grad or delta_bias.requires_grad
+        ):
+            res_out, norm_out, *_ = _residual_add_rms_norm_fwd(
+                residual, delta, weight, eps, llama_cast, offset_one, save_rstd=False
+            )
+            return res_out, norm_out
+        return _ResidualAddRmsNormWithBiasGrad.apply(residual, delta, weight, delta_bias, eps, llama_cast, offset_one)
     if not torch.is_grad_enabled() or not (residual.requires_grad or delta.requires_grad or weight.requires_grad):
         res_out, norm_out, *_ = _residual_add_rms_norm_fwd(
             residual, delta, weight, eps, llama_cast, offset_one, save_rstd=False
@@ -1779,19 +1905,53 @@ def residual_add_llama_rms_norm(
     return residual_add_rms_norm(residual, delta, weight, eps, casting_mode="llama")
 
 
+def residual_add_rms_norm_with_rstd(
+    residual: torch.Tensor,
+    delta: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    casting_mode: str = "gemma",
+    offset: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pass-1 no-grad helper: fused ``res = residual + delta`` and RMSNorm returning ``(res, norm, rstd)``."""
+    if torch.is_grad_enabled() and (residual.requires_grad or delta.requires_grad or weight.requires_grad):
+        raise RuntimeError(
+            "residual_add_rms_norm_with_rstd is a Pass-1 no-grad helper; use residual_add_rms_norm under grad"
+        )
+    res_out, norm_out, _, rstd = _residual_add_rms_norm_fwd(
+        residual, delta, weight, eps, llama_cast=casting_mode == "llama", offset_one=offset == 1.0, save_rstd=True
+    )
+    assert rstd is not None
+    return res_out, norm_out, rstd
+
+
 def residual_add_llama_rms_norm_with_rstd(
     residual: torch.Tensor, delta: torch.Tensor, weight: torch.Tensor, eps: float
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pass-1 no-grad helper: fused ``res = residual + delta`` and Llama-mode RMSNorm returning ``(res, norm, rstd)``."""
-    if torch.is_grad_enabled() and (residual.requires_grad or delta.requires_grad or weight.requires_grad):
-        raise RuntimeError(
-            "residual_add_llama_rms_norm_with_rstd is a Pass-1 no-grad helper; use residual_add_llama_rms_norm under grad"
+    return residual_add_rms_norm_with_rstd(residual, delta, weight, eps, casting_mode="llama")
+
+
+def replay_residual_add_rms_norm(
+    residual: torch.Tensor,
+    delta: torch.Tensor,
+    weight: torch.Tensor,
+    saved_res_out: torch.Tensor,
+    saved_rstd: torch.Tensor,
+    *,
+    casting_mode: str = "gemma",
+    offset: float = 0.0,
+    delta_bias: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pass-2 recompute replay for residual-add RMSNorm using Pass-1 ``(saved_res_out, saved_rstd)``."""
+    llama_cast = casting_mode == "llama"
+    offset_one = offset == 1.0
+    if delta_bias is not None:
+        return _ReplayResidualAddRmsNormWithBiasGrad.apply(
+            residual, delta, weight, delta_bias, saved_res_out, saved_rstd, llama_cast, offset_one
         )
-    res_out, norm_out, _, rstd = _residual_add_rms_norm_fwd(
-        residual, delta, weight, eps, llama_cast=True, offset_one=False, save_rstd=True
-    )
-    assert rstd is not None
-    return res_out, norm_out, rstd
+    return _ReplayResidualAddRmsNorm.apply(residual, delta, weight, saved_res_out, saved_rstd, llama_cast, offset_one)
 
 
 def replay_residual_add_llama_rms_norm(
@@ -1802,7 +1962,7 @@ def replay_residual_add_llama_rms_norm(
     saved_rstd: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pass-2 recompute replay for Llama-mode residual-add RMSNorm using Pass-1 ``(saved_res_out, saved_rstd)``."""
-    return _ReplayResidualAddRmsNorm.apply(residual, delta, weight, saved_res_out, saved_rstd, True, False)
+    return replay_residual_add_rms_norm(residual, delta, weight, saved_res_out, saved_rstd, casting_mode="llama")
 
 
 def fused_dual_llama_rms_norm_split(

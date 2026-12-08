@@ -152,7 +152,7 @@ def restore_fp32_master_parameters(
             aliases[id(param)].append(key)
     layout = resolve_checkpoint_weights(local_dir)
     disk_keys = layout.key_set()
-    weight_map = {key: layout.legacy_bin for key in disk_keys} if layout.legacy_bin is not None else layout.weight_map
+    weight_map = dict.fromkeys(disk_keys, layout.legacy_bin) if layout.legacy_bin is not None else layout.weight_map
     disk_to_model, fanout = family_key_mapping(model, list(weight_map), replay_loaded=True)
     plans = WeightPlanner(None).build(weight_map, disk_to_model, set(state), fanout=fanout)
     plans = [plan for plan in plans if plan.model_key in masters]

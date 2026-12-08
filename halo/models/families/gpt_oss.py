@@ -7,6 +7,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import threading
 
 import liger_kernel.transformers.model.gpt_oss as liger_gpt_oss_modeling
 import torch
@@ -31,7 +32,12 @@ from halo.kernels.moe_routing import (
     supports_fused_load_balancing_loss,
     supports_fused_topk_softmax,
 )
-from halo.kernels.rms_norm import residual_add_rms_norm, supports_residual_add_rms_norm
+from halo.kernels.rms_norm import (
+    replay_residual_add_rms_norm,
+    residual_add_rms_norm,
+    residual_add_rms_norm_with_rstd,
+    supports_residual_add_rms_norm,
+)
 from halo.kernels.rotary import (
     fused_rotary_pos_emb_half,
     packed_qkv_half_rope_bwd,
@@ -50,6 +56,7 @@ from halo.models.gradient_checkpointing import active_recompute_scope, patch_lay
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.recompute_terminal import (
     ReplayBiasedLinear,
+    SkipFwdLinearZeroAlloc,
     add_or_skip_recompute,
     has_only_chaining_safe_hooks,
     install_rng_free_ckpt,
@@ -126,6 +133,7 @@ _INERT_DIRECT_FLASH_KWARGS = frozenset(
 )
 _SINGLE_DOC_VARLEN_KWARGS = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"})
 _ALLOWED_DIRECT_FLASH_KWARGS = _INERT_DIRECT_FLASH_KWARGS | _SINGLE_DOC_VARLEN_KWARGS
+_post_attn_tls = threading.local()
 
 
 @functools.cache
@@ -1164,6 +1172,75 @@ class _ReplayBiasedSingleProjLoRA(torch.autograd.Function):
         return (*_FusedBiasedSingleProjLoRA.backward(ctx, grad_out), None, None)
 
 
+class _BiasedLinearDeferredBias(torch.autograd.Function):
+    """Exact ``F.linear(x, weight, bias)`` forward whose ``d_bias`` reduction is deferred to the fused
+    ``residual_add_rms_norm`` backward immediately downstream."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, bias_detached: torch.Tensor) -> torch.Tensor:
+        save_x = ctx.needs_input_grad[1]
+        if save_x:
+            ctx.save_for_backward(x, weight)
+        else:
+            ctx.save_for_backward(weight)
+        ctx.saved_x = save_x
+        ctx.x_shape = x.shape
+        ctx.x_numel = x.numel()
+        ctx.x_dtype = x.dtype
+        ctx.x_device = x.device
+        with torch.amp.autocast(weight.device.type, enabled=False):
+            bias_c = bias_detached if bias_detached.dtype == x.dtype else bias_detached.to(x.dtype)
+            return F.linear(x, weight, bias_c)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        dx, dw = SkipFwdLinearZeroAlloc.backward(ctx, grad_output)
+        return dx, dw, None
+
+
+class _SkipFwdBiasedSingleProjLoRA(torch.autograd.Function):
+    """Pass-2 zero-GEMM, zero-alloc skip for :class:`_FusedBiasedSingleProjLoRA` feeding a replayed
+    ``post_attention_layernorm`` (reuses Pass-1 ``h`` for exact ``dA``/``dB``/``dx`` backward)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_base: torch.Tensor,
+        b_base: torch.Tensor | None,
+        a_w: torch.Tensor,
+        b_w: torch.Tensor,
+        scale: float,
+        saved_h: torch.Tensor,
+    ) -> torch.Tensor:
+        del b_base
+        x_shape = x.shape
+        x_2d = x.reshape(-1, x_shape[-1])
+        if 0 in x_2d.stride():
+            x_2d = x_2d.contiguous()
+        a_param_dtype = a_w.dtype
+        compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
+        x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
+        a_c = a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)
+        b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
+        h_d = saved_h.detach()
+        if x.is_cuda:
+            h_d.record_stream(torch.cuda.current_stream(x.device))
+        ctx.save_for_backward(x_lora, h_d, w_base, a_c, b_c)
+        ctx.x_shape = x_shape
+        ctx.x_dtype = x.dtype
+        ctx.a_param_dtype = a_param_dtype
+        ctx.compute_dtype = compute_dtype
+        ctx.scale = scale
+        return torch.empty((1,), dtype=x.dtype, device=x.device).expand(*x_shape[:-1], w_base.shape[0])
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        return (*_FusedBiasedSingleProjLoRA.backward(ctx, grad_out), None)
+
+
 def _reserve_gpt_oss_gmm_replay(call_idx: int, device: torch.device, nbytes: int):
     """ROI-ordered Pass-1 MoE ``grouped_mm`` replay reservation protecting Tier-1 ``o_proj`` and Tier-2 QKV."""
     margin = _GPT_OSS_GMM_DOWN_REPLAY_MARGIN_BYTES if call_idx == 1 else _GPT_OSS_GMM_GATE_UP_REPLAY_MARGIN_BYTES
@@ -1171,8 +1248,12 @@ def _reserve_gpt_oss_gmm_replay(call_idx: int, device: torch.device, nbytes: int
 
 
 def _o_proj_with_replay(module: nn.Module, attn_output: torch.Tensor, scope) -> torch.Tensor:
-    """Run ``module.o_proj(attn_output)`` with Tier-1 (0 GiB margin) Pass-1->Pass-2 biased-linear or LoRA replay."""
+    """Run ``module.o_proj(attn_output)`` with Tier-1 (0 GiB margin) Pass-1->Pass-2 biased-linear or LoRA replay,
+    zero-alloc skip when ``post_attention_layernorm`` replays, and deferred ``o_proj.bias`` backward fusion."""
     o_proj = module.o_proj
+    pctx = getattr(_post_attn_tls, "ctx", None)
+    if pctx is not None and pctx["attn"] is not module:
+        pctx = None
     can_replay_scope = (
         scope is not None
         and scope.is_reentrant
@@ -1181,38 +1262,107 @@ def _o_proj_with_replay(module: nn.Module, attn_output: torch.Tensor, scope) -> 
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
     )
-    if can_replay_scope and is_plain_replay_biased_linear(o_proj, attn_output):
-        slot = scope.slot(module, "gpt_oss_o_proj_replay")
-        if not scope.is_recompute:
-            out = o_proj(attn_output)
-            if not torch.is_grad_enabled() and out.shape == (*attn_output.shape[:-1], o_proj.weight.shape[0]):
-                lease = reserve_recompute_replay_bytes(attn_output.device, out.nbytes, reserve_margin_bytes=0)
-                if lease is not None:
-                    slot["o_proj"] = (out.detach(), lease)
-            return out
-        entry = slot.pop("o_proj", None)
-        if entry is not None:
-            saved_out, lease = entry
-            lease.release()
-            needs_grad = (
-                attn_output.requires_grad
-                or o_proj.weight.requires_grad
-                or (o_proj.bias is not None and o_proj.bias.requires_grad)
-            )
+    if type(o_proj) is nn.Linear:
+        plain_ok = is_plain_replay_biased_linear(o_proj, attn_output)
+        if plain_ok:
             if (
-                torch.is_grad_enabled()
-                and needs_grad
-                and saved_out.shape == (*attn_output.shape[:-1], o_proj.weight.shape[0])
-                and saved_out.dtype == attn_output.dtype
-                and saved_out.device == attn_output.device
+                pctx is not None
+                and pctx["post_pass2"]
+                and torch.is_grad_enabled()
+                and attn_output.shape[:-1] == pctx["lead_shape"]
+                and o_proj.weight.shape[0] == pctx["out_features"]
+                and attn_output.dtype == pctx["dtype"]
+                and attn_output.device == pctx["device"]
             ):
-                return ReplayBiasedLinear.apply(attn_output, o_proj.weight, o_proj.bias, saved_out)
+                if pctx["defer_bias"] and o_proj.bias is not None and o_proj.bias.requires_grad:
+                    pctx["deferred_bias"] = o_proj.bias
+                return SkipFwdLinearZeroAlloc.apply(attn_output, o_proj.weight)
+            if pctx is not None and pctx["post_pass1"]:
+                return o_proj(attn_output)
+            if can_replay_scope:
+                slot = scope.slot(module, "gpt_oss_o_proj_replay")
+                if not scope.is_recompute:
+                    prev_o = slot.pop("o_proj", None)
+                    if prev_o is not None and prev_o[-1] is not None:
+                        prev_o[-1].release()
+                    out = o_proj(attn_output)
+                    if not torch.is_grad_enabled() and out.shape == (*attn_output.shape[:-1], o_proj.weight.shape[0]):
+                        lease = reserve_recompute_replay_bytes(attn_output.device, out.nbytes, reserve_margin_bytes=0)
+                        if lease is not None:
+                            slot["o_proj"] = (out.detach(), lease)
+                    return out
+                entry = slot.pop("o_proj", None)
+                if entry is not None:
+                    saved_out, lease = entry
+                    lease.release()
+                    needs_grad = (
+                        attn_output.requires_grad
+                        or o_proj.weight.requires_grad
+                        or (o_proj.bias is not None and o_proj.bias.requires_grad)
+                    )
+                    if (
+                        torch.is_grad_enabled()
+                        and needs_grad
+                        and saved_out.shape == (*attn_output.shape[:-1], o_proj.weight.shape[0])
+                        and saved_out.dtype == attn_output.dtype
+                        and saved_out.device == attn_output.device
+                    ):
+                        replay_bias = o_proj.bias
+                        if (
+                            pctx is not None
+                            and pctx["defer_bias"]
+                            and replay_bias is not None
+                            and replay_bias.requires_grad
+                            and attn_output.shape[:-1] == pctx["lead_shape"]
+                            and o_proj.weight.shape[0] == pctx["out_features"]
+                            and attn_output.dtype == pctx["dtype"]
+                            and attn_output.device == pctx["device"]
+                        ):
+                            pctx["deferred_bias"] = replay_bias
+                            replay_bias = None
+                        return ReplayBiasedLinear.apply(attn_output, o_proj.weight, replay_bias, saved_out)
+            if (
+                pctx is not None
+                and pctx["defer_bias"]
+                and torch.is_grad_enabled()
+                and o_proj.bias is not None
+                and o_proj.bias.requires_grad
+                and attn_output.shape[:-1] == pctx["lead_shape"]
+                and o_proj.weight.shape[0] == pctx["out_features"]
+                and attn_output.dtype == pctx["dtype"]
+                and attn_output.device == pctx["device"]
+            ):
+                pctx["deferred_bias"] = o_proj.bias
+                return _BiasedLinearDeferredBias.apply(attn_output, o_proj.weight, o_proj.bias.detach())
+        return o_proj(attn_output)
     o_lora = _extract_fusable_lora_proj(o_proj, attn_output)
     if o_lora is not None:
         w_base, b_base, a_w, b_w, scale = o_lora
         if torch.is_grad_enabled():
             if can_replay_scope and scope.is_recompute:
                 slot = scope.slot(module, "gpt_oss_o_proj_replay")
+                if (
+                    pctx is not None
+                    and pctx["post_pass2"]
+                    and attn_output.shape[:-1] == pctx["lead_shape"]
+                    and w_base.shape[0] == pctx["out_features"]
+                    and attn_output.dtype == pctx["dtype"]
+                    and attn_output.device == pctx["device"]
+                ):
+                    entry_h = slot.pop("o_proj_lora_h", None)
+                    if entry_h is not None:
+                        saved_h, lease = entry_h
+                        lease.release()
+                        n_tokens = attn_output.numel() // attn_output.shape[-1]
+                        compute_dtype = _resolve_lora_dtype(attn_output, a_w.dtype)
+                        if (
+                            saved_h.shape == (n_tokens, a_w.shape[0])
+                            and saved_h.dtype == compute_dtype
+                            and saved_h.device == attn_output.device
+                        ):
+                            return _SkipFwdBiasedSingleProjLoRA.apply(
+                                attn_output, w_base, b_base, a_w, b_w, scale, saved_h
+                            )
                 entry = slot.pop("o_proj_lora", None)
                 if entry is not None:
                     saved_out, saved_h, lease = entry
@@ -1234,9 +1384,22 @@ def _o_proj_with_replay(module: nn.Module, attn_output: torch.Tensor, scope) -> 
         out, _, h, *_ = _fused_biased_single_proj_lora_fwd_impl(attn_output, w_base, b_base, a_w, b_w, scale)
         if can_replay_scope and not scope.is_recompute:
             slot = scope.slot(module, "gpt_oss_o_proj_replay")
-            lease = reserve_recompute_replay_bytes(attn_output.device, out.nbytes + h.nbytes, reserve_margin_bytes=0)
-            if lease is not None:
-                slot["o_proj_lora"] = (out.detach(), h.detach(), lease)
+            if pctx is not None and pctx["post_pass1"]:
+                prev_h = slot.pop("o_proj_lora_h", None)
+                if prev_h is not None and prev_h[-1] is not None:
+                    prev_h[-1].release()
+                lease = reserve_recompute_replay_bytes(attn_output.device, h.nbytes, reserve_margin_bytes=0)
+                if lease is not None:
+                    slot["o_proj_lora_h"] = (h.detach(), lease)
+            else:
+                prev_lora = slot.pop("o_proj_lora", None)
+                if prev_lora is not None and prev_lora[-1] is not None:
+                    prev_lora[-1].release()
+                lease = reserve_recompute_replay_bytes(
+                    attn_output.device, out.nbytes + h.nbytes, reserve_margin_bytes=0
+                )
+                if lease is not None:
+                    slot["o_proj_lora"] = (out.detach(), h.detach(), lease)
         return out
     return o_proj(attn_output)
 
@@ -1721,26 +1884,153 @@ def patch_gpt_oss_decoder_layer() -> None:
         else:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
-        hidden_states, _ = self.self_attn(
-            hidden_states=hidden_states,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            cache=cache,
-            use_cache=use_cache,
-            position_embeddings=position_embeddings,
-            **kwargs,
-        )
         post_norm = self.post_attention_layernorm
-        if _can_fuse_gpt_oss_norm(post_norm, residual, hidden_states):
+        scope = active_recompute_scope()
+        n_tokens_layer = residual.numel() // residual.shape[-1] if residual.ndim >= 2 and residual.shape[-1] > 0 else 0
+        o_proj_mod = getattr(self.self_attn, "o_proj", None)
+        can_post_norm_fuse = (
+            cache is None
+            and not use_cache
+            and _can_fuse_gpt_oss_norm(post_norm, residual, residual)
+            and has_only_chaining_safe_hooks(self)
+            and _has_no_hooks(self.self_attn)
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+            and not torch.is_anomaly_enabled()
+        )
+        can_replay_post_norm = (
+            can_post_norm_fuse
+            and scope is not None
+            and scope.is_reentrant
+            and scope.grad_enabled
+            and uses_direct_flash_replay()
+            and o_proj_mod is not None
+            and (
+                (
+                    is_plain_replay_biased_linear(o_proj_mod, residual)
+                    and o_proj_mod.weight.shape[0] == residual.shape[-1]
+                )
+                or (
+                    _extract_fusable_lora_proj(o_proj_mod, residual) is not None
+                    and getattr(getattr(o_proj_mod, "base_layer", None), "weight", None) is not None
+                    and o_proj_mod.base_layer.weight.shape[0] == residual.shape[-1]
+                )
+            )
+            and (not residual.is_cuda or not torch.cuda.is_current_stream_capturing())
+        )
+        post_slot = scope.slot(self, "gpt_oss_post_attn_replay") if can_replay_post_norm else None
+        post_pass1 = post_slot is not None and not scope.is_recompute and not torch.is_grad_enabled()
+        saved_post_res: torch.Tensor | None = None
+        saved_post_rstd: torch.Tensor | None = None
+        if post_slot is not None and scope.is_recompute and torch.is_grad_enabled():
+            saved_post_entry = post_slot.pop("post_attn_res_norm", None)
+            if saved_post_entry is not None:
+                cand_res, cand_rstd, post_lease = saved_post_entry
+                if post_lease is not None:
+                    post_lease.release()
+                if (
+                    cand_res.shape == residual.shape
+                    and cand_res.dtype == residual.dtype
+                    and cand_res.device == residual.device
+                    and cand_rstd.shape == (n_tokens_layer,)
+                    and cand_rstd.dtype == torch.float32
+                    and cand_rstd.device == residual.device
+                    and (
+                        residual.requires_grad
+                        or hidden_states.requires_grad
+                        or post_norm.weight.requires_grad
+                        or any(p.requires_grad for p in o_proj_mod.parameters())
+                    )
+                ):
+                    saved_post_res = cand_res
+                    saved_post_rstd = cand_rstd
+        pctx = None
+        if can_post_norm_fuse:
+            pctx = {
+                "attn": self.self_attn,
+                "defer_bias": torch.is_grad_enabled(),
+                "post_pass1": post_pass1,
+                "post_pass2": saved_post_res is not None,
+                "lead_shape": residual.shape[:-1],
+                "out_features": residual.shape[-1],
+                "dtype": residual.dtype,
+                "device": residual.device,
+                "deferred_bias": None,
+            }
+        prev_pctx = getattr(_post_attn_tls, "ctx", None)
+        _post_attn_tls.ctx = pctx
+        try:
+            hidden_states, _ = self.self_attn(
+                hidden_states=hidden_states,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                use_cache=use_cache,
+                position_embeddings=position_embeddings,
+                **kwargs,
+            )
+        finally:
+            _post_attn_tls.ctx = prev_pctx
+        deferred_bias = pctx["deferred_bias"] if pctx is not None else None
+        bias_ok = (
+            deferred_bias is not None
+            and deferred_bias.ndim == 1
+            and deferred_bias.shape[0] == hidden_states.shape[-1]
+            and deferred_bias.device == hidden_states.device
+        )
+        if deferred_bias is not None and not bias_ok:
+            hidden_states = hidden_states + (deferred_bias - deferred_bias.detach())
+        if saved_post_res is not None and _can_fuse_gpt_oss_norm(post_norm, residual, hidden_states):
+            residual, hidden_states = replay_residual_add_rms_norm(
+                residual,
+                hidden_states,
+                post_norm.weight,
+                saved_post_res,
+                saved_post_rstd,
+                casting_mode="gemma",
+                delta_bias=deferred_bias if bias_ok else None,
+            )
+        elif post_pass1 and _can_fuse_gpt_oss_norm(post_norm, residual, hidden_states):
+            prev_post = post_slot.pop("post_attn_res_norm", None)
+            if prev_post is not None and prev_post[-1] is not None:
+                prev_post[-1].release()
             eps = getattr(post_norm, "variance_epsilon", getattr(post_norm, "eps", 1e-6))
-            residual, hidden_states = residual_add_rms_norm(
+            residual, hidden_states, post_rstd = residual_add_rms_norm_with_rstd(
                 residual, hidden_states, post_norm.weight, eps, casting_mode="gemma"
             )
+            post_lease = reserve_recompute_replay_bytes(
+                residual.device, residual.nbytes + post_rstd.nbytes, reserve_margin_bytes=0
+            )
+            if post_lease is not None:
+                post_slot["post_attn_res_norm"] = (residual.detach(), post_rstd.detach(), post_lease)
+            else:
+                stale_h = scope.slot(self.self_attn, "gpt_oss_o_proj_replay").pop("o_proj_lora_h", None)
+                if stale_h is not None:
+                    stale_h[1].release()
+        elif _can_fuse_gpt_oss_norm(post_norm, residual, hidden_states):
+            if post_pass1 and scope is not None:
+                stale_h = scope.slot(self.self_attn, "gpt_oss_o_proj_replay").pop("o_proj_lora_h", None)
+                if stale_h is not None:
+                    stale_h[1].release()
+            eps = getattr(post_norm, "variance_epsilon", getattr(post_norm, "eps", 1e-6))
+            if bias_ok:
+                residual, hidden_states = residual_add_rms_norm(
+                    residual, hidden_states, post_norm.weight, eps, casting_mode="gemma", delta_bias=deferred_bias
+                )
+            else:
+                residual, hidden_states = residual_add_rms_norm(
+                    residual, hidden_states, post_norm.weight, eps, casting_mode="gemma"
+                )
         else:
+            if post_pass1 and scope is not None:
+                stale_h = scope.slot(self.self_attn, "gpt_oss_o_proj_replay").pop("o_proj_lora_h", None)
+                if stale_h is not None:
+                    stale_h[1].release()
+            if bias_ok:
+                hidden_states = hidden_states + (deferred_bias - deferred_bias.detach())
             hidden_states = residual + hidden_states
             residual = hidden_states
             hidden_states = post_norm(hidden_states)
-        scope = active_recompute_scope()
         if (
             scope is not None
             and scope.is_reentrant
@@ -1958,7 +2248,8 @@ def patch_gpt_oss_model() -> None:
             )
             and all(
                 isinstance(layer, gpt_oss_modeling.GptOssDecoderLayer)
-                and getattr(layer.forward, "_halo_residual_norm", False)
+                and "forward" not in vars(layer)
+                and getattr(type(layer).forward, "_halo_residual_norm", False)
                 and has_only_chaining_safe_hooks(layer)
                 for layer in self.layers
             )
@@ -2108,13 +2399,19 @@ def _warm_gpt_oss_kernels(model: nn.Module) -> None:
     for device, dtype, hidden, eps in sorted(norm_layouts, key=str):
         w = torch.ones((hidden,), device=device, dtype=dtype, requires_grad=True)
         # Warm both single-row (32) and multi-row (4096) CTA shapes so inter-layer chaining never JITs mid-run.
+        b = torch.zeros((hidden,), device=device, dtype=dtype, requires_grad=True)
         for rows in (32, 4096):
             r = torch.zeros((rows, hidden), device=device, dtype=dtype, requires_grad=True)
             d = torch.zeros((rows, hidden), device=device, dtype=dtype, requires_grad=True)
             with torch.no_grad():
                 residual_add_rms_norm(r, d, w, eps, casting_mode="gemma")
+                res_s, _, rstd_s = residual_add_rms_norm_with_rstd(r, d, w, eps, casting_mode="gemma")
             res_out, norm_out = residual_add_rms_norm(r, d, w, eps, casting_mode="gemma")
             torch.autograd.grad(res_out.sum() + norm_out.sum(), (r, d, w))
+            res_b, norm_b = residual_add_rms_norm(r, d, w, eps, casting_mode="gemma", delta_bias=b)
+            torch.autograd.grad(res_b.sum() + norm_b.sum(), (r, d, w, b))
+            res_r, norm_r = replay_residual_add_rms_norm(r, d, w, res_s, rstd_s, casting_mode="gemma", delta_bias=b)
+            torch.autograd.grad(res_r.sum() + norm_r.sum(), (r, d, w, b))
             _, norm_only = residual_add_rms_norm(r, d, w, eps, casting_mode="gemma")
             torch.autograd.grad(norm_only.sum(), (r, d, w))
 

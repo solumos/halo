@@ -1345,6 +1345,7 @@ def _chunk_scan_bwd_dx_kernel(
     BLOCK_K: tl.constexpr,
     BLOCK_DSTATE: tl.constexpr,
     HAS_D: tl.constexpr,
+    WRITE_DD: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
     IS_FP32: tl.constexpr,
 ):
@@ -1435,14 +1436,15 @@ def _chunk_scan_bwd_dx_kernel(
             acc,
             IS_FP32,
         )
-        x_m = tl.load(
-            x_ptr + tok_m[:, None] * stride_x_l + pid_h * headdim + offs_n[None, :],
-            mask=mask_m[:, None] & mask_n[None, :],
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
-        dD_off = (((pid_b * nchunks + pid_c) * num_m + pid_m) * num_n + pid_n) * nheads + pid_h
-        tl.store(dD_part_ptr + dD_off, tl.sum(dout_m_raw.to(tl.float32) * x_m))
+        if WRITE_DD:
+            x_m = tl.load(
+                x_ptr + tok_m[:, None] * stride_x_l + pid_h * headdim + offs_n[None, :],
+                mask=mask_m[:, None] & mask_n[None, :],
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            dD_off = (((pid_b * nchunks + pid_c) * num_m + pid_m) * num_n + pid_n) * nheads + pid_h
+            tl.store(dD_part_ptr + dD_off, tl.sum(dout_m_raw.to(tl.float32) * x_m))
         for start_k in range(pid_m * BLOCK_M + BLOCK_K, CHUNK_SIZE, BLOCK_K):
             offs_k = start_k + tl.arange(0, BLOCK_K)
             tok_k = pid_b * seqlen + chunk_start + offs_k
@@ -1511,15 +1513,16 @@ def _chunk_scan_bwd_dx_kernel(
                 mask=mask_m[:, None] & mask_n[None, :],
                 other=0.0,
             ).to(tl.float32)
-            x_m = tl.load(
-                x_ptr + tok_m[:, None] * stride_x_l + pid_h * headdim + offs_n[None, :],
-                mask=mask_m[:, None] & mask_n[None, :],
-                other=0.0,
-                eviction_policy="evict_first",
-            ).to(tl.float32)
             dx_val += dout_m * D_val
-            dD_off = (((pid_b * nchunks + pid_c) * num_m + pid_m) * num_n + pid_n) * nheads + pid_h
-            tl.store(dD_part_ptr + dD_off, tl.sum(dout_m * x_m))
+            if WRITE_DD:
+                x_m = tl.load(
+                    x_ptr + tok_m[:, None] * stride_x_l + pid_h * headdim + offs_n[None, :],
+                    mask=mask_m[:, None] & mask_n[None, :],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+                dD_off = (((pid_b * nchunks + pid_c) * num_m + pid_m) * num_n + pid_n) * nheads + pid_h
+                tl.store(dD_part_ptr + dD_off, tl.sum(dout_m * x_m))
 
     dx_ptrs = tok_m[:, None] * stride_dx_l + pid_h * headdim + offs_n[None, :]
     tl.store(dx_ptr + dx_ptrs, dx_val.to(dx_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_n[None, :])
@@ -1563,6 +1566,8 @@ def _chunk_cumsum_bwd_kernel(
     HAS_DT_LIMIT: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
     HAS_D_FOLD: tl.constexpr,
+    WRITE_DA: tl.constexpr,
+    WRITE_DDT_BIAS: tl.constexpr,
     N_D_TILES: tl.constexpr,
     IS_FP32: tl.constexpr,
 ):
@@ -1628,14 +1633,16 @@ def _chunk_cumsum_bwd_kernel(
             eviction_policy="evict_first",
         )
 
-    dt_out = tl.load(
-        dt_out_ptr + bhc * CHUNK_SIZE + offs_q[None, :], mask=mask_hq, other=0.0, eviction_policy="evict_first"
-    )
+    if WRITE_DA:
+        dt_out = tl.load(
+            dt_out_ptr + bhc * CHUNK_SIZE + offs_q[None, :], mask=mask_hq, other=0.0, eviction_policy="evict_first"
+        )
     A_raw = tl.load(A_ptr + offs_h, mask=mask_h, other=0.0).to(tl.float32)
     A_val = tl.where(a_is_log != 0, -_libdevice_exp(tl.where(a_is_log != 0, A_raw, 0.0)), A_raw)
 
-    dA_chunk = tl.sum(ddA * dt_out, axis=1)
-    dA_chunk = tl.where(a_is_log != 0, dA_chunk * A_val, dA_chunk)
+    if WRITE_DA:
+        dA_chunk = tl.sum(ddA * dt_out, axis=1)
+        dA_chunk = tl.where(a_is_log != 0, dA_chunk * A_val, dA_chunk)
     ddt_clamped = ddt + ddA * A_val[:, None]
 
     dt_raw = tl.load(
@@ -1665,8 +1672,9 @@ def _chunk_cumsum_bwd_kernel(
         mask=mask_hq,
     )
     part_ptrs = (pid_b * nchunks + pid_c) * nheads + offs_h
-    tl.store(dA_part_ptr + part_ptrs, dA_chunk, mask=mask_h)
-    if HAS_DT_BIAS:
+    if WRITE_DA:
+        tl.store(dA_part_ptr + part_ptrs, dA_chunk, mask=mask_h)
+    if WRITE_DDT_BIAS:
         tl.store(ddt_bias_part_ptr + part_ptrs, tl.sum(ddt_pre, axis=1), mask=mask_h)
     if HAS_D_FOLD:
         dD_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
@@ -2090,6 +2098,9 @@ def mamba2_ssd_backward(
     packed_dxbc: bool = False,
     ddt_out: torch.Tensor | None = None,
     a_is_log: bool = False,
+    needs_dA: bool = True,
+    needs_dD: bool = True,
+    needs_ddt_bias: bool = True,
 ):
     """Run the 7-stage Triton SSD backward pass.
 
@@ -2574,25 +2585,43 @@ def mamba2_ssd_backward(
         )
     del dCB
 
-    # Fused parameter-gradient partial buffer: [dA, optional ddt_bias, optional dD] reduced in one .sum(dim=(1, 2)).
+    # Fused parameter-gradient partial buffer: only allocate slots for unfrozen parameters (0 slots under LoRA).
     has_D = D_c is not None
     has_bias = dt_bias_c is not None
-    n_grad_parts = 1 + (1 if has_bias else 0) + (1 if has_D else 0)
-    grad_parts = torch.empty((n_grad_parts, batch, nchunks, nheads), device=device, dtype=torch.float32)
-    dA_part = grad_parts[0]
-    ddt_bias_part = grad_parts[1] if has_bias else dA_part
-    dD_out_part = grad_parts[n_grad_parts - 1] if has_D else dA_part
+    want_dA = bool(needs_dA)
+    want_ddt_bias = bool(has_bias and needs_ddt_bias)
+    want_dD = bool(has_D and needs_dD)
+    n_grad_parts = (1 if want_dA else 0) + (1 if want_ddt_bias else 0) + (1 if want_dD else 0)
+    if n_grad_parts > 0:
+        grad_parts = torch.empty((n_grad_parts, batch, nchunks, nheads), device=device, dtype=torch.float32)
+        p_idx = 0
+        if want_dA:
+            dA_part = grad_parts[p_idx]
+            p_idx += 1
+        else:
+            dA_part = A_c
+        if want_ddt_bias:
+            ddt_bias_part = grad_parts[p_idx]
+            p_idx += 1
+        else:
+            ddt_bias_part = A_c
+        dD_out_part = grad_parts[p_idx] if want_dD else A_c
+    else:
+        grad_parts = None
+        dA_part = A_c
+        ddt_bias_part = A_c
+        dD_out_part = A_c
 
-    # Backward stage 5: compute input gradient dx and skip gradient dD (BLOCK_M=64 skips lower-triangular half).
+    # Backward stage 5: compute input gradient dx and optional skip gradient dD (BLOCK_M=64 skips lower-triangular half).
     bm5, bn5 = _tile_dim(chunk_size, 64), _tile_dim(headdim)
     bk5, bds5 = _tile_dim(chunk_size), _tile_dim(dstate)
     n_bm5, n_bn5 = triton.cdiv(chunk_size, bm5), triton.cdiv(headdim, bn5)
     n_d_tiles = n_bm5 * n_bn5
-    has_d_fold = has_D and n_d_tiles > 1
+    has_d_fold = want_dD and n_d_tiles > 1
     if has_d_fold:
         dD_tile_part = torch.empty((batch, nchunks, n_bm5, n_bn5, nheads), device=device, dtype=torch.float32)
         dD_b5_arg = dD_tile_part
-    elif has_D:
+    elif want_dD:
         dD_tile_part = None
         dD_b5_arg = dD_out_part
     else:
@@ -2621,6 +2650,7 @@ def mamba2_ssd_backward(
         bk5,
         bds5,
         has_D,
+        want_dD,
         has_seq,
         is_fp32,
         b5_warps,
@@ -2676,6 +2706,7 @@ def mamba2_ssd_backward(
                 "BLOCK_K": bk5,
                 "BLOCK_DSTATE": bds5,
                 "HAS_D": has_D,
+                "WRITE_DD": want_dD,
                 "HAS_SEQ_IDX": has_seq,
                 "IS_FP32": is_fp32,
                 "num_warps": b5_warps,
@@ -2732,6 +2763,8 @@ def mamba2_ssd_backward(
         has_dt_limit,
         has_seq,
         has_d_fold,
+        want_dA,
+        want_ddt_bias,
         n_d_tiles_b6,
         is_fp32,
     )
@@ -2795,6 +2828,8 @@ def mamba2_ssd_backward(
                 "HAS_DT_LIMIT": has_dt_limit,
                 "HAS_SEQ_IDX": has_seq,
                 "HAS_D_FOLD": has_d_fold,
+                "WRITE_DA": want_dA,
+                "WRITE_DDT_BIAS": want_ddt_bias,
                 "N_D_TILES": n_d_tiles_b6,
                 "IS_FP32": is_fp32,
                 "num_warps": 4,
@@ -2802,26 +2837,32 @@ def mamba2_ssd_backward(
         )
     del ddA_cs_parts, ddA_last_parts, ddt_parts, dD_tile_part
 
-    if (
+    if grad_parts is None:
+        dA = None
+        ddt_bias = None
+        dD = None
+    elif (
         nheads <= 256
         and device.type == "cuda"
-        and (not has_bias or dt_bias_dtype is not None)
-        and (not has_D or D_dtype is not None)
+        and (not want_ddt_bias or dt_bias_dtype is not None)
+        and (not want_dD or D_dtype is not None)
     ):
         n_rows_gp = batch * nchunks
         block_gp = triton.next_power_of_2(nheads)
-        dA = torch.empty((nheads,), device=device, dtype=A_dtype)
+        dA = torch.empty((nheads,), device=device, dtype=A_dtype) if want_dA else None
         ddt_bias = (
             torch.empty((nheads,), device=device, dtype=dt_bias_dtype)
-            if (has_bias and dt_bias_dtype is not None)
+            if (want_ddt_bias and dt_bias_dtype is not None)
             else None
         )
-        dD = torch.empty((nheads,), device=device, dtype=D_dtype) if (has_D and D_dtype is not None) else None
-        outs_list = [dA]
-        if has_bias:
-            outs_list.append(ddt_bias if ddt_bias is not None else dA)
-        if has_D:
-            outs_list.append(dD if dD is not None else dA)
+        dD = torch.empty((nheads,), device=device, dtype=D_dtype) if (want_dD and D_dtype is not None) else None
+        outs_list = []
+        if want_dA and dA is not None:
+            outs_list.append(dA)
+        if want_ddt_bias:
+            outs_list.append(ddt_bias if ddt_bias is not None else A_c)
+        if want_dD:
+            outs_list.append(dD if dD is not None else A_c)
         out0 = outs_list[0]
         out1 = outs_list[1] if len(outs_list) > 1 else out0
         out2 = outs_list[2] if len(outs_list) > 2 else out0
@@ -2851,14 +2892,18 @@ def mamba2_ssd_backward(
             )
     else:
         reduced = grad_parts.sum(dim=(1, 2))
-        dA = reduced[0].to(A_dtype)
-        idx = 1
-        if has_bias:
+        idx = 0
+        if want_dA:
+            dA = reduced[idx].to(A_dtype)
+            idx += 1
+        else:
+            dA = None
+        if want_ddt_bias:
             ddt_bias = reduced[idx].to(dt_bias_dtype) if dt_bias_dtype is not None else None
             idx += 1
         else:
             ddt_bias = None
-        dD = reduced[idx].to(D_dtype) if has_D and D_dtype is not None else None
+        dD = reduced[idx].to(D_dtype) if (want_dD and D_dtype is not None) else None
     if packed_dxbc:
         return dxbc, ddt_raw, dA, dD, ddt_bias, dinit
     return dx, ddt_raw, dA, dB, dC, dD, ddt_bias, dinit

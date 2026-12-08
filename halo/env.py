@@ -206,6 +206,11 @@ def uses_gemma4_fused_gate_up() -> bool:
     return env_flag("HALO_GEMMA4_FUSED_GATE_UP", True)
 
 
+def uses_gemma4_fused_qkv_sep() -> bool:
+    """Whether Gemma 4 attention fuses QKV/QK RMSNorm + RoPE over separate FSDP2 projection outputs."""
+    return env_flag("HALO_GEMMA4_FUSED_QKV_SEP", True)
+
+
 def uses_gptoss_fused_aux_loss() -> bool:
     """Whether GptOss Switch-Transformer aux loss uses the 1-pass multi-layer Triton kernel on CUDA."""
     return env_flag("HALO_GPTOSS_FUSED_AUX_LOSS", True)

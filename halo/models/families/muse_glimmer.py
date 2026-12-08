@@ -41,6 +41,7 @@ from halo.kernels.muse_spark import (
     build_qk_rope_warmup_units,
     centered_rms_norm,
     qk_rms_norm_rope_bthd,
+    replay_centered_rms_norm,
 )
 from halo.kernels.selective_log_softmax import build_true_indices_sync_free
 from halo.models.attention.backend_setup import (
@@ -2353,6 +2354,160 @@ def _resolve_synthesized_rotary(
     return position_ids, position_embeddings
 
 
+def _can_use_glimmer_norm_replay(layer: nn.Module, layer_scope, x: torch.Tensor, cache) -> bool:
+    return (
+        layer_scope is not None
+        and layer_scope.grad_enabled
+        and layer.training
+        and bool(getattr(layer, "gradient_checkpointing", False))
+        and bool(getattr(getattr(layer, "_gradient_checkpointing_func", None), "_ep_scoped", False))
+        and uses_direct_flash_replay()
+        and cache is None
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and has_only_chaining_safe_hooks(layer)
+        and not (x.is_cuda and torch.cuda.is_current_stream_capturing())
+    )
+
+
+def _run_sandwich_with_replay(
+    layer: nn.Module,
+    layer_scope,
+    slot_name: str,
+    residual: torch.Tensor,
+    x: torch.Tensor,
+    norm1: nn.Module,
+    norm2: nn.Module,
+    cache,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    width = norm1.weight.numel()
+    res_2d = residual.reshape(-1, width)
+    x_2d = x.reshape(-1, width)
+    w1, w2 = norm1.weight, norm2.weight
+    eps1, eps2 = float(norm1.eps), float(norm2.eps)
+    can_replay = _can_use_glimmer_norm_replay(layer, layer_scope, x_2d, cache)
+    sw_slot = layer_scope.slot(layer, slot_name) if can_replay else None
+    sw_sig = (
+        res_2d.shape,
+        res_2d.dtype,
+        res_2d.device,
+        w1.shape,
+        w1.dtype,
+        w1._version,
+        w2.shape,
+        w2.dtype,
+        w2._version,
+        eps1,
+        eps2,
+    )
+    has_grad = layer_scope is not None and (
+        layer_scope.is_reentrant or res_2d.requires_grad or x_2d.requires_grad or w1.requires_grad or w2.requires_grad
+    )
+    res_out: torch.Tensor | None = None
+    norm_out: torch.Tensor | None = None
+    if sw_slot is not None and not layer_scope.is_recompute:
+        prev_entry = sw_slot.pop("entry", None)
+        if prev_entry is not None and prev_entry[-1] is not None:
+            prev_entry[-1].release()
+        if not torch.is_anomaly_enabled() and has_grad:
+            stats_slot: list[tuple[torch.Tensor, torch.Tensor] | None] = [None]
+            res_out, norm_out = centered_rms_norm_residual_add_centered_rms_norm(
+                res_2d, x_2d, w1, w2, eps1, eps2, stats_slot=stats_slot
+            )
+            if stats_slot[0] is not None:
+                rstd1, rstd2 = stats_slot[0]
+                step_state = getattr(_glimmer_replay_tls, "state", None)
+                tier3_margin = int(step_state["o_proj_margin"]) if step_state is not None else 0
+                stash_bytes = res_out.nbytes + norm_out.nbytes + rstd1.nbytes + rstd2.nbytes
+                sw_lease = reserve_recompute_replay_bytes(
+                    res_out.device,
+                    stash_bytes,
+                    reserve_margin_bytes=max(tier3_margin, 2 * 1024**3, 8 * res_out.nbytes),
+                )
+                if sw_lease is not None:
+                    sw_slot["entry"] = (res_out.detach(), norm_out.detach(), rstd1, rstd2, sw_sig, sw_lease)
+    elif sw_slot is not None and torch.is_grad_enabled() and layer_scope.is_recompute:
+        entry = sw_slot.pop("entry", None)
+        if entry is not None:
+            saved_res, saved_norm, rstd1, rstd2, saved_sig, sw_lease = entry
+            if sw_lease is not None:
+                sw_lease.release()
+            if (
+                not torch.is_anomaly_enabled()
+                and has_grad
+                and saved_sig == sw_sig
+                and saved_res.device == res_2d.device
+                and saved_res.dtype == res_2d.dtype
+                and saved_norm.device == res_2d.device
+                and saved_norm.dtype == res_2d.dtype
+            ):
+                res_out, norm_out = replay_centered_rms_norm_residual_add_centered_rms_norm(
+                    res_2d, x_2d, w1, w2, saved_res, saved_norm, rstd1, rstd2
+                )
+    if res_out is None or norm_out is None:
+        res_out, norm_out = centered_rms_norm_residual_add_centered_rms_norm(res_2d, x_2d, w1, w2, eps1, eps2)
+    return res_out.view(residual.shape), norm_out.view(residual.shape)
+
+
+def _run_centered_input_ln_with_replay(
+    layer: nn.Module,
+    layer_scope,
+    norm: nn.Module,
+    x: torch.Tensor,
+    cache,
+) -> torch.Tensor:
+    if not (
+        isinstance(norm, modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm) and _is_centered_norm_fusable(norm, x)
+    ):
+        return norm(x)
+    width = norm.weight.numel()
+    x_2d = x.reshape(-1, width)
+    w = norm.weight
+    eps = float(norm.eps)
+    can_replay = _can_use_glimmer_norm_replay(layer, layer_scope, x_2d, cache)
+    ln_slot = layer_scope.slot(layer, "input_ln_replay") if can_replay else None
+    ln_sig = (x_2d.shape, x_2d.dtype, x_2d.device, w.shape, w.dtype, w._version, eps)
+    has_grad = layer_scope is not None and (layer_scope.is_reentrant or x_2d.requires_grad or w.requires_grad)
+    out: torch.Tensor | None = None
+    if ln_slot is not None and not layer_scope.is_recompute:
+        prev_entry = ln_slot.pop("entry", None)
+        if prev_entry is not None and prev_entry[-1] is not None:
+            prev_entry[-1].release()
+        if not torch.is_anomaly_enabled() and has_grad:
+            rstd_box: dict[str, torch.Tensor] = {}
+            out = centered_rms_norm(x_2d, w, eps, rstd_slot=rstd_box)
+            rstd = rstd_box.get("rstd")
+            if rstd is not None:
+                step_state = getattr(_glimmer_replay_tls, "state", None)
+                tier3_margin = int(step_state["o_proj_margin"]) if step_state is not None else 0
+                ln_lease = reserve_recompute_replay_bytes(
+                    out.device,
+                    out.nbytes + rstd.nbytes,
+                    reserve_margin_bytes=max(tier3_margin, 2 * 1024**3, 8 * out.nbytes),
+                )
+                if ln_lease is not None:
+                    ln_slot["entry"] = (out.detach(), rstd, ln_sig, ln_lease)
+    elif ln_slot is not None and torch.is_grad_enabled() and layer_scope.is_recompute:
+        entry = ln_slot.pop("entry", None)
+        if entry is not None:
+            saved_out, saved_rstd, saved_sig, ln_lease = entry
+            if ln_lease is not None:
+                ln_lease.release()
+            if (
+                not torch.is_anomaly_enabled()
+                and has_grad
+                and saved_sig == ln_sig
+                and saved_out.device == x_2d.device
+                and saved_out.dtype == x_2d.dtype
+                and saved_rstd.device == x_2d.device
+                and saved_rstd.dtype == torch.float32
+            ):
+                out = replay_centered_rms_norm(x_2d, w, saved_out, saved_rstd)
+    if out is None:
+        out = centered_rms_norm(x_2d, w, eps)
+    return out.view(x.shape)
+
+
 @takes_legacy_cache_names
 def _decoder_layer_forward(
     self,
@@ -2396,6 +2551,7 @@ def _decoder_layer_forward(
         hidden_states = self.pre_feedforward_layernorm(residual)
         hidden_states = self.mlp(hidden_states)
         return residual, hidden_states
+    layer_scope = active_recompute_scope()
     if prev_mlp_out is not None and prev_post_ffn_norm is not None:
         input_norm = self.input_layernorm
         if (
@@ -2406,23 +2562,24 @@ def _decoder_layer_forward(
             and hidden_states.dtype == prev_mlp_out.dtype
             and hidden_states.shape == prev_mlp_out.shape
         ):
-            width = input_norm.weight.numel()
-            res_out, norm_out = centered_rms_norm_residual_add_centered_rms_norm(
-                hidden_states.reshape(-1, width),
-                prev_mlp_out.reshape(-1, width),
-                prev_post_ffn_norm.weight,
-                input_norm.weight,
-                float(prev_post_ffn_norm.eps),
-                float(input_norm.eps),
+            residual, hidden_states = _run_sandwich_with_replay(
+                self,
+                layer_scope,
+                "chained_in_sandwich_replay",
+                hidden_states,
+                prev_mlp_out,
+                prev_post_ffn_norm,
+                input_norm,
+                cache,
             )
-            residual = res_out.view(hidden_states.shape)
-            hidden_states = norm_out.view(hidden_states.shape)
         else:
             residual = hidden_states + prev_post_ffn_norm(prev_mlp_out)
             hidden_states = input_norm(residual)
     else:
         residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states = _run_centered_input_ln_with_replay(
+            self, layer_scope, self.input_layernorm, hidden_states, cache
+        )
     hidden_states, _ = self.self_attn(
         hidden_states=hidden_states,
         position_embeddings=position_embeddings,
@@ -2433,7 +2590,6 @@ def _decoder_layer_forward(
     )
     post_attn = self.post_attention_layernorm
     pre_ffn = self.pre_feedforward_layernorm
-    layer_scope = active_recompute_scope()
     if (
         isinstance(post_attn, modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm)
         and isinstance(pre_ffn, modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm)
@@ -2443,75 +2599,16 @@ def _decoder_layer_forward(
         and residual.dtype == hidden_states.dtype
         and residual.shape == hidden_states.shape
     ):
-        width = post_attn.weight.numel()
-        res_2d = residual.reshape(-1, width)
-        x_2d = hidden_states.reshape(-1, width)
-        eps1, eps2 = float(post_attn.eps), float(pre_ffn.eps)
-        can_sandwich_replay = (
-            layer_scope is not None
-            and layer_scope.is_reentrant
-            and layer_scope.grad_enabled
-            and uses_direct_flash_replay()
-            and cache is None
-            and not torch.compiler.is_compiling()
-            and not torch.is_inference_mode_enabled()
-            and not (x_2d.is_cuda and torch.cuda.is_current_stream_capturing())
+        residual, hidden_states = _run_sandwich_with_replay(
+            self,
+            layer_scope,
+            "post_attn_sandwich_replay",
+            residual,
+            hidden_states,
+            post_attn,
+            pre_ffn,
+            cache,
         )
-        sw_slot = layer_scope.slot(self, "post_attn_sandwich_replay") if can_sandwich_replay else None
-        sw_sig = (
-            res_2d.shape,
-            res_2d.dtype,
-            res_2d.device,
-            post_attn.weight.shape,
-            post_attn.weight.dtype,
-            post_attn.weight._version,
-            pre_ffn.weight.shape,
-            pre_ffn.weight.dtype,
-            pre_ffn.weight._version,
-            eps1,
-            eps2,
-        )
-        res_out: torch.Tensor | None = None
-        norm_out: torch.Tensor | None = None
-        if sw_slot is not None and not torch.is_grad_enabled() and not layer_scope.is_recompute:
-            stats_slot: list[tuple[torch.Tensor, torch.Tensor] | None] = [None]
-            res_out, norm_out = centered_rms_norm_residual_add_centered_rms_norm(
-                res_2d, x_2d, post_attn.weight, pre_ffn.weight, eps1, eps2, stats_slot=stats_slot
-            )
-            if stats_slot[0] is not None:
-                rstd1, rstd2 = stats_slot[0]
-                prev_entry = sw_slot.pop("entry", None)
-                if prev_entry is not None and prev_entry[-1] is not None:
-                    prev_entry[-1].release()
-                stash_bytes = res_out.nbytes + norm_out.nbytes + rstd1.nbytes + rstd2.nbytes
-                sw_lease = reserve_recompute_replay_bytes(
-                    res_out.device, stash_bytes, reserve_margin_bytes=max(2 * 1024**3, 8 * res_out.nbytes)
-                )
-                if sw_lease is not None:
-                    sw_slot["entry"] = (res_out.detach(), norm_out.detach(), rstd1, rstd2, sw_sig, sw_lease)
-        elif sw_slot is not None and torch.is_grad_enabled() and layer_scope.is_recompute:
-            entry = sw_slot.pop("entry", None)
-            if entry is not None:
-                saved_res, saved_norm, rstd1, rstd2, saved_sig, sw_lease = entry
-                if sw_lease is not None:
-                    sw_lease.release()
-                if (
-                    not torch.is_anomaly_enabled()
-                    and saved_sig == sw_sig
-                    and saved_res.device == res_2d.device
-                    and saved_res.dtype == res_2d.dtype
-                    and saved_norm.device == res_2d.device
-                    and saved_norm.dtype == res_2d.dtype
-                ):
-                    res_out, norm_out = replay_centered_rms_norm_residual_add_centered_rms_norm(
-                        res_2d, x_2d, post_attn.weight, pre_ffn.weight, saved_res, saved_norm, rstd1, rstd2
-                    )
-        if res_out is None or norm_out is None:
-            res_out, norm_out = centered_rms_norm_residual_add_centered_rms_norm(
-                res_2d, x_2d, post_attn.weight, pre_ffn.weight, eps1, eps2
-            )
-        residual = res_out.view(residual.shape)
-        hidden_states = norm_out.view(residual.shape)
     else:
         hidden_states = post_attn(hidden_states)
         residual = residual + hidden_states

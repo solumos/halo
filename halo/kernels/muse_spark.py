@@ -2346,8 +2346,10 @@ def _rms_norm_bwd_impl(
 
 class _CenteredRMSNorm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float, rstd_slot: dict | None = None) -> torch.Tensor:
         x_2d, w_1d, out, rstd = _centered_rms_norm_fwd_impl(x, weight, eps, write_rstd=True, centered=True)
+        if rstd_slot is not None and rstd is not None:
+            rstd_slot["rstd"] = rstd.detach()
         ctx.save_for_backward(x_2d, w_1d, rstd)
         ctx.weight_shape = weight.shape
         return out
@@ -2366,7 +2368,44 @@ class _CenteredRMSNorm(torch.autograd.Function):
             need_w=ctx.needs_input_grad[1],
             centered=True,
         )
-        return dx, dweight, None
+        return dx, dweight, None, None
+
+
+class _ReplayCenteredRMSNorm(torch.autograd.Function):
+    """Zero-launch Pass-2 replay for :class:`_CenteredRMSNorm` reusing Pass-1 ``saved_out`` and ``saved_rstd`` (same
+    3-tensor ``save_for_backward`` arity for both reentrant and non-reentrant GC)."""
+
+    @staticmethod
+    def forward(
+        ctx, x: torch.Tensor, weight: torch.Tensor, saved_out: torch.Tensor, saved_rstd: torch.Tensor
+    ) -> torch.Tensor:
+        hidden = weight.numel()
+        x_2d = x.contiguous().view(-1, hidden)
+        w_1d = weight.contiguous().view(hidden)
+        out_view = saved_out.detach()
+        if x_2d.is_cuda:
+            cur_stream = torch.cuda.current_stream(x_2d.device)
+            out_view.record_stream(cur_stream)
+            saved_rstd.record_stream(cur_stream)
+        ctx.save_for_backward(x_2d, w_1d, saved_rstd)
+        ctx.weight_shape = weight.shape
+        return out_view.view_as(out_view)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        x_2d, w_1d, rstd = ctx.saved_tensors
+        dx, dweight = _rms_norm_bwd_impl(
+            x_2d,
+            w_1d,
+            rstd,
+            grad_out,
+            ctx.weight_shape,
+            need_x=ctx.needs_input_grad[0],
+            need_w=ctx.needs_input_grad[1],
+            centered=True,
+        )
+        return dx, dweight, None, None
 
 
 class _ReplayWeightedRMSNorm(torch.autograd.Function):
@@ -2946,7 +2985,15 @@ class _ReplayRMSNormResidualGateCenteredNorm(torch.autograd.Function):
         x_2d = x.contiguous()
         gate_1d = gate.contiguous()
         pw_1d = pre_weight.contiguous()
-        res_out_2d = saved_res_out.contiguous().view(n_rows, hidden)
+        r_view = saved_res_out.detach()
+        n_view = saved_norm_out.detach()
+        if x_2d.is_cuda:
+            cur_stream = torch.cuda.current_stream(x_2d.device)
+            r_view.record_stream(cur_stream)
+            n_view.record_stream(cur_stream)
+            rstd1.record_stream(cur_stream)
+            rstd2.record_stream(cur_stream)
+        res_out_2d = r_view.contiguous().view(n_rows, hidden)
         if need_gate:
             ctx.save_for_backward(res_out_2d, x_2d, rstd1, rstd2, gate_1d, pw_1d, residual.contiguous())
         else:
@@ -2956,8 +3003,6 @@ class _ReplayRMSNormResidualGateCenteredNorm(torch.autograd.Function):
         ctx.temperature = temperature
         ctx.gate_eps = gate_eps
         ctx.res_dtype = residual.dtype
-        r_view = saved_res_out.detach()
-        n_view = saved_norm_out.detach()
         return r_view.view_as(r_view), n_view.view_as(n_view)
 
     @staticmethod
@@ -4578,11 +4623,24 @@ def warm_split3_router(num_experts: int, hidden: int, device: torch.device, top_
 
 
 @torch.compiler.disable
-def centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+def centered_rms_norm(
+    x: torch.Tensor, weight: torch.Tensor, eps: float, *, rstd_slot: dict | None = None
+) -> torch.Tensor:
     """``(x.float() * rsqrt(mean(x^2) + eps) * (1 + weight).float()).to(x.dtype)`` over ``[rows, hidden]``."""
     if not torch.is_grad_enabled():
-        return _centered_rms_norm_fwd_impl(x, weight, eps, write_rstd=False, centered=True)[2]
-    return _CenteredRMSNorm.apply(x, weight, eps)
+        _, _, out, rstd = _centered_rms_norm_fwd_impl(x, weight, eps, write_rstd=rstd_slot is not None, centered=True)
+        if rstd_slot is not None and rstd is not None:
+            rstd_slot["rstd"] = rstd.detach()
+        return out
+    return _CenteredRMSNorm.apply(x, weight, eps, rstd_slot)
+
+
+@torch.compiler.disable
+def replay_centered_rms_norm(
+    x: torch.Tensor, weight: torch.Tensor, saved_out: torch.Tensor, saved_rstd: torch.Tensor
+) -> torch.Tensor:
+    """Zero-launch Pass-2 replay for :func:`centered_rms_norm` reusing Pass-1 output and ``rstd``."""
+    return _ReplayCenteredRMSNorm.apply(x, weight, saved_out, saved_rstd)
 
 
 @torch.compiler.disable

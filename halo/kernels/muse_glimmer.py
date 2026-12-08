@@ -979,12 +979,15 @@ class _CenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
         pre_weight: torch.Tensor,
         norm1_eps: float,
         norm2_eps: float,
+        stats_slot: list[tuple[torch.Tensor, torch.Tensor] | None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         x_2d, w1_1d, w2_1d, res_out_2d, res_out, norm_out, rstd1, rstd2 = (
             _centered_norm_res_add_centered_norm_fwd_impl(
                 residual, x, post_weight, pre_weight, norm1_eps, norm2_eps, write_rstd=True
             )
         )
+        if stats_slot is not None and rstd1 is not None and rstd2 is not None:
+            stats_slot[0] = (rstd1.detach(), rstd2.detach())
         ctx.save_for_backward(x_2d, res_out_2d, w1_1d, w2_1d, rstd1, rstd2)
         ctx.x_shape = x.shape
         ctx.res_dtype = residual.dtype
@@ -1002,7 +1005,7 @@ class _CenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
         has_dres = grad_res_out is not None
         has_dnorm = grad_norm_out is not None
         if not (need_res or need_x or need_w1 or need_w2) or not (has_dres or has_dnorm):
-            return None, None, None, None, None, None
+            return None, None, None, None, None, None, None
         dres_o_2d = grad_res_out.contiguous().view(n_rows, hidden) if has_dres else x_2d
         dnorm_o_2d = grad_norm_out.contiguous().view(n_rows, hidden) if has_dnorm else x_2d
         dres = torch.empty((n_rows, hidden), device=x_2d.device, dtype=ctx.res_dtype) if need_res else x_2d
@@ -1044,12 +1047,13 @@ class _CenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
             dw2,
             None,
             None,
+            None,
         )
 
 
 class _ReplayCenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
     """Zero-launch Pass-2 replay for :class:`_CenteredRMSNormResidualAddCenteredNorm` reusing Pass-1 outputs and
-    reduction stats."""
+    reduction stats (same 6-tensor ``save_for_backward`` arity for both reentrant and non-reentrant GC)."""
 
     @staticmethod
     def forward(
@@ -1067,20 +1071,28 @@ class _ReplayCenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
         x_2d = x.contiguous().view(-1, hidden)
         w1_1d = post_weight.contiguous().view(hidden)
         w2_1d = pre_weight.contiguous().view(hidden)
-        res_out_2d = saved_res_out.contiguous().view(-1, hidden)
+        r_view = saved_res_out.detach()
+        n_view = saved_norm_out.detach()
+        if x_2d.is_cuda:
+            cur_stream = torch.cuda.current_stream(x_2d.device)
+            r_view.record_stream(cur_stream)
+            n_view.record_stream(cur_stream)
+            rstd1.record_stream(cur_stream)
+            rstd2.record_stream(cur_stream)
+        res_out_2d = r_view.contiguous().view(-1, hidden)
         ctx.save_for_backward(x_2d, res_out_2d, w1_1d, w2_1d, rstd1, rstd2)
         ctx.x_shape = x.shape
         ctx.res_dtype = residual.dtype
         ctx.w1_dtype = post_weight.dtype
         ctx.w2_dtype = pre_weight.dtype
-        r_view = saved_res_out.detach()
-        n_view = saved_norm_out.detach()
         return r_view.view_as(r_view), n_view.view_as(n_view)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_res_out: torch.Tensor | None, grad_norm_out: torch.Tensor | None):
-        dres, dx, dw1, dw2, _, _ = _CenteredRMSNormResidualAddCenteredNorm.backward(ctx, grad_res_out, grad_norm_out)
+        dres, dx, dw1, dw2, _, _, _ = _CenteredRMSNormResidualAddCenteredNorm.backward(
+            ctx, grad_res_out, grad_norm_out
+        )
         return dres, dx, dw1, dw2, None, None, None, None
 
 
@@ -1194,7 +1206,9 @@ def centered_rms_norm_residual_add_centered_rms_norm(
         if stats_slot is not None and rstd1 is not None and rstd2 is not None:
             stats_slot[0] = (rstd1.detach(), rstd2.detach())
         return res_out, norm_out
-    return _CenteredRMSNormResidualAddCenteredNorm.apply(residual, x, post_weight, pre_weight, norm1_eps, norm2_eps)
+    return _CenteredRMSNormResidualAddCenteredNorm.apply(
+        residual, x, post_weight, pre_weight, norm1_eps, norm2_eps, stats_slot
+    )
 
 
 @torch.compiler.disable

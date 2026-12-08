@@ -608,9 +608,11 @@ def test_dual_rms_fwd_one_warp_has_zero_spills_and_zero_barriers(capability):
 
 
 @pytest.mark.parametrize("capability", [90, 100, 103])
-def test_residual_rms_bwd_16w_native_w_has_zero_spills(capability):
-    """Mistral 4 residual-add RMSNorm backward (``H=4096, HAS_D_RES=True, 16w``) with native-dtype ``w_raw`` compiles
-    with 0 ``.local`` spills on SM90/100/103."""
+@pytest.mark.parametrize("compute_db,even_h", [(False, True), (True, False)])
+def test_residual_rms_bwd_16w_native_w_has_zero_spills(capability, compute_db, even_h):
+    """Residual-add RMSNorm backward (16w, ``HAS_D_RES=True``) compiles with 0 ``.local`` spills on SM90/100/103
+    for both Mistral 4 (``H=4096, EVEN_H=True, COMPUTE_DB=False``) and GPT-OSS deferred-bias
+    (``H=2880, BLOCK_H=4096, EVEN_H=False, COMPUTE_DB=True``)."""
     src = ASTSource(
         fn=_rms_norm_bwd_1d_kernel,
         signature={
@@ -621,6 +623,7 @@ def test_residual_rms_bwd_16w_native_w_has_zero_spills(capability):
             "rstd_ptr": "*fp32",
             "dx_ptr": "*bf16",
             "dw_part_ptr": "*fp32",
+            "db_part_ptr": "*fp32",
             "n_rows": "i32",
             "dy_row_stride": "i32",
             "dres_row_stride": "i32",
@@ -630,16 +633,19 @@ def test_residual_rms_bwd_16w_native_w_has_zero_spills(capability):
         },
         constexprs={
             "BLOCK_H": 4096,
-            "EVEN_H": True,
-            "LLAMA_CAST": True,
+            "EVEN_H": even_h,
+            "LLAMA_CAST": even_h,
             "OFFSET_ONE": False,
             "HAS_D_RES": True,
             "COMPUTE_DX": True,
             "COMPUTE_DW": True,
+            "COMPUTE_DB": compute_db,
         },
     )
     compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 16})
-    assert ".local" not in compiled.asm["ptx"], f"SM{capability} 16w residual_rms bwd spilled to .local"
+    assert ".local" not in compiled.asm["ptx"], (
+        f"SM{capability} 16w residual_rms bwd (compute_db={compute_db}) spilled to .local"
+    )
 
 
 def test_dual_rms_norm_rstd_pair_keeps_16byte_alignment_for_unaligned_rows(monkeypatch):

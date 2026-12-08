@@ -13,7 +13,12 @@ from torch.autograd.function import once_differentiable
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.gemma4 import modeling_gemma4
 
-from halo.env import uses_direct_flash_replay, uses_gemma4_fused_gate_up, uses_gemma4_fused_layer
+from halo.env import (
+    uses_direct_flash_replay,
+    uses_gemma4_fused_gate_up,
+    uses_gemma4_fused_layer,
+    uses_gemma4_fused_qkv_sep,
+)
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.fused_rotary import (
     fused_rotary_bshd_to_bhsd,
@@ -32,7 +37,9 @@ from halo.kernels.gemma4_norms import (
     fused_kv_shared_rmsnorm_bhsd,
     fused_post_ffn_norm_res_scale,
     fused_qk_shared_rmsnorm_rotary,
+    fused_qk_shared_rmsnorm_rotary_sep,
     fused_qkv_rmsnorm_rotary,
+    fused_qkv_rmsnorm_rotary_sep,
     fused_residual_add_scale,
     fused_router_norm_scale,
     fused_router_renorm_scale,
@@ -62,6 +69,7 @@ from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.recompute_terminal import (
     ReplayDualLinear,
     ReplayLinear,
+    ReplayTripleLinear,
     has_only_chaining_safe_hooks,
     install_rng_free_ckpt,
     is_plain_replay_linear,
@@ -269,6 +277,10 @@ def _stacked_linear_with_replay(
         slot = scope.slot(owner, slot_name)
         total_out = sum(w.shape[0] for w in weights)
         if not scope.is_recompute:
+            for stale_key in ("out", "outs"):
+                prev = slot.pop(stale_key, None)
+                if prev is not None and prev[-1] is not None:
+                    prev[-1].release()
             out = _FusedStackedLinear.apply(x, *weights)
             if not torch.is_grad_enabled() and out.shape == (*x.shape[:-1], total_out):
                 lease = reserve_recompute_replay_bytes(x.device, out.nbytes, reserve_margin_bytes=margin_bytes)
@@ -288,6 +300,63 @@ def _stacked_linear_with_replay(
             ):
                 return _ReplayStackedLinear.apply(x, saved_out, *weights)
     return _FusedStackedLinear.apply(x, *weights)
+
+
+def _multi_proj_with_replay(
+    owner: nn.Module,
+    slot_name: str,
+    x: torch.Tensor,
+    weights: tuple[torch.Tensor, ...],
+    *,
+    scope,
+    margin_bytes: int,
+) -> tuple[torch.Tensor, ...]:
+    """Run ``_FusedMultiProjLinear`` with budgeted Pass-1->Pass-2 replay via ``ReplayDualLinear`` /
+    ``ReplayTripleLinear`` under reentrant gradient checkpointing."""
+    if (
+        len(weights) in (2, 3)
+        and scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and uses_direct_flash_replay()
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and not (x.is_cuda and torch.cuda.is_current_stream_capturing())
+    ):
+        slot = scope.slot(owner, slot_name)
+        if not scope.is_recompute:
+            for stale_key in ("out", "outs"):
+                prev = slot.pop(stale_key, None)
+                if prev is not None and prev[-1] is not None:
+                    prev[-1].release()
+            outs = _FusedMultiProjLinear.apply(x, *weights)
+            if not torch.is_grad_enabled() and not torch.is_anomaly_enabled():
+                total_bytes = sum(o.nbytes for o in outs)
+                lease = reserve_recompute_replay_bytes(x.device, total_bytes, reserve_margin_bytes=margin_bytes)
+                if lease is not None:
+                    slot["outs"] = (tuple(o.detach() for o in outs), lease)
+            return outs
+        entry = slot.pop("outs", None)
+        if entry is not None:
+            saved_outs, lease = entry
+            if lease is not None:
+                lease.release()
+            if (
+                torch.is_grad_enabled()
+                and not torch.is_anomaly_enabled()
+                and (x.requires_grad or any(w.requires_grad for w in weights))
+                and len(saved_outs) == len(weights)
+                and all(
+                    o.shape == (*x.shape[:-1], w.shape[0]) and o.dtype == x.dtype and o.device == x.device
+                    for o, w in zip(saved_outs, weights, strict=True)
+                )
+            ):
+                if len(weights) == 2:
+                    return ReplayDualLinear.apply(x, weights[0], weights[1], saved_outs[0], saved_outs[1])
+                return ReplayTripleLinear.apply(
+                    x, weights[0], weights[1], weights[2], saved_outs[0], saved_outs[1], saved_outs[2]
+                )
+    return _FusedMultiProjLinear.apply(x, *weights)
 
 
 def _plain_linear_with_replay(
@@ -618,13 +687,14 @@ def _gemma4_attention_forward(
         ):
             q_out = self.q_proj.weight.shape[0]
             k_out, v_out = self.k_proj.weight.shape[0], self.v_proj.weight.shape[0]
+            can_alias_qkv = _can_alias_cat_dim0(self.q_proj.weight, self.k_proj.weight, self.v_proj.weight)
             qkv_norm_spec = (
                 _can_use_fused_qkv_norm_rotary(self, hidden_states, cos, sin)
                 if (
                     k_out == v_out
                     and q_out % self.head_dim == 0
                     and k_out % self.head_dim == 0
-                    and _can_alias_cat_dim0(self.q_proj.weight, self.k_proj.weight, self.v_proj.weight)
+                    and (can_alias_qkv or uses_gemma4_fused_qkv_sep())
                 )
                 else None
             )
@@ -644,26 +714,50 @@ def _gemma4_attention_forward(
                     dropout,
                     kwargs,
                 )
-                qkv_packed = _stacked_linear_with_replay(
-                    self,
-                    "gemma4_qkv_replay",
-                    hidden_states,
-                    (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight),
-                    scope=active_recompute_scope(),
-                    margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
-                )
-                query_states, key_states, value_states = fused_qkv_rmsnorm_rotary(
-                    qkv_packed,
-                    q_weight,
-                    k_weight,
-                    cos,
-                    sin,
-                    q_eps,
-                    q_heads,
-                    kv_heads,
-                    self.head_dim,
-                    layout=target_layout,
-                )
+                if can_alias_qkv:
+                    qkv_packed = _stacked_linear_with_replay(
+                        self,
+                        "gemma4_qkv_replay",
+                        hidden_states,
+                        (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight),
+                        scope=active_recompute_scope(),
+                        margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
+                    )
+                    query_states, key_states, value_states = fused_qkv_rmsnorm_rotary(
+                        qkv_packed,
+                        q_weight,
+                        k_weight,
+                        cos,
+                        sin,
+                        q_eps,
+                        q_heads,
+                        kv_heads,
+                        self.head_dim,
+                        layout=target_layout,
+                    )
+                else:
+                    q_raw, k_raw, v_raw = _multi_proj_with_replay(
+                        self,
+                        "gemma4_qkv_replay",
+                        hidden_states,
+                        (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight),
+                        scope=active_recompute_scope(),
+                        margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
+                    )
+                    query_states, key_states, value_states = fused_qkv_rmsnorm_rotary_sep(
+                        q_raw,
+                        k_raw,
+                        v_raw,
+                        q_weight,
+                        k_weight,
+                        cos,
+                        sin,
+                        q_eps,
+                        q_heads,
+                        kv_heads,
+                        self.head_dim,
+                        layout=target_layout,
+                    )
                 rotary_done = True
             else:
                 k_weight = getattr(self.k_norm, "weight", None)
@@ -705,15 +799,17 @@ def _gemma4_attention_forward(
                     value_states = self.v_norm(v_raw.view(hidden_shape)).transpose(1, 2)
         else:
             qk_norm_spec = None
+            can_alias_qk = False
             if (
                 self.v_proj is None
                 and fused_layer
                 and _can_use_fused_projs(hidden_states, self.q_proj, self.k_proj)
-                and _can_alias_cat_dim0(self.q_proj.weight, self.k_proj.weight)
                 and self.q_proj.weight.shape[0] % self.head_dim == 0
                 and self.k_proj.weight.shape[0] % self.head_dim == 0
             ):
-                qk_norm_spec = _can_use_fused_qkv_norm_rotary(self, hidden_states, cos, sin)
+                can_alias_qk = _can_alias_cat_dim0(self.q_proj.weight, self.k_proj.weight)
+                if can_alias_qk or uses_gemma4_fused_qkv_sep():
+                    qk_norm_spec = _can_use_fused_qkv_norm_rotary(self, hidden_states, cos, sin)
             if qk_norm_spec is not None:
                 q_weight, k_weight, q_eps = qk_norm_spec
                 q_heads = self.q_proj.weight.shape[0] // self.head_dim
@@ -731,26 +827,49 @@ def _gemma4_attention_forward(
                     dropout,
                     kwargs,
                 )
-                qk_packed = _stacked_linear_with_replay(
-                    self,
-                    "gemma4_qk_replay",
-                    hidden_states,
-                    (self.q_proj.weight, self.k_proj.weight),
-                    scope=active_recompute_scope(),
-                    margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
-                )
-                query_states, key_states, value_states = fused_qk_shared_rmsnorm_rotary(
-                    qk_packed,
-                    q_weight,
-                    k_weight,
-                    cos,
-                    sin,
-                    q_eps,
-                    q_heads,
-                    kv_heads,
-                    self.head_dim,
-                    layout=target_layout,
-                )
+                if can_alias_qk:
+                    qk_packed = _stacked_linear_with_replay(
+                        self,
+                        "gemma4_qk_replay",
+                        hidden_states,
+                        (self.q_proj.weight, self.k_proj.weight),
+                        scope=active_recompute_scope(),
+                        margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
+                    )
+                    query_states, key_states, value_states = fused_qk_shared_rmsnorm_rotary(
+                        qk_packed,
+                        q_weight,
+                        k_weight,
+                        cos,
+                        sin,
+                        q_eps,
+                        q_heads,
+                        kv_heads,
+                        self.head_dim,
+                        layout=target_layout,
+                    )
+                else:
+                    q_raw, k_raw = _multi_proj_with_replay(
+                        self,
+                        "gemma4_qk_replay",
+                        hidden_states,
+                        (self.q_proj.weight, self.k_proj.weight),
+                        scope=active_recompute_scope(),
+                        margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
+                    )
+                    query_states, key_states, value_states = fused_qk_shared_rmsnorm_rotary_sep(
+                        q_raw,
+                        k_raw,
+                        q_weight,
+                        k_weight,
+                        cos,
+                        sin,
+                        q_eps,
+                        q_heads,
+                        kv_heads,
+                        self.head_dim,
+                        layout=target_layout,
+                    )
                 rotary_done = True
             else:
                 if (

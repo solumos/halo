@@ -280,6 +280,24 @@ class ReplayBiasedLinear(torch.autograd.Function):
         return dx, dw, db, None
 
 
+class FusedDualLinear(torch.autograd.Function):
+    """Fused forward+backward for two bias-free linears sharing ``x`` (single ``mm`` + in-place ``addmm`` ``dx`` and
+    L2-hot back-to-back ``dW`` on live FSDP2 weights, avoiding duplicate ``dx`` allocation and add)."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(x, w1, w2)
+        with torch.amp.autocast(w1.device.type, enabled=False):
+            return torch.nn.functional.linear(x, w1), torch.nn.functional.linear(x, w2)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, g1: torch.Tensor | None, g2: torch.Tensor | None):
+        dx, dw1, dw2, _, _ = ReplayDualLinear.backward(ctx, g1, g2)
+        return dx, dw1, dw2
+
+
 class ReplayDualLinear(torch.autograd.Function):
     """Pass-2 recompute replay for two bias-free linears sharing ``x`` (zero fwd GEMMs, fused ``mm`` + ``addmm``
     ``dx`` and L2-hot back-to-back ``dW`` on live FSDP2 weights)."""
@@ -320,9 +338,13 @@ class ReplayDualLinear(torch.autograd.Function):
             g1_2d = (
                 (g1.to(w1.dtype) if g1.dtype != w1.dtype else g1).reshape(-1, w1.shape[0]) if g1 is not None else None
             )
+            if g1_2d is not None and 0 in g1_2d.stride():
+                g1_2d = g1_2d.contiguous()
             g2_2d = (
                 (g2.to(w2.dtype) if g2.dtype != w2.dtype else g2).reshape(-1, w2.shape[0]) if g2 is not None else None
             )
+            if g2_2d is not None and 0 in g2_2d.stride():
+                g2_2d = g2_2d.contiguous()
             dx: torch.Tensor | None = None
             if needs_x:
                 if g1_2d is not None:
@@ -335,6 +357,8 @@ class ReplayDualLinear(torch.autograd.Function):
                 if dx is not None:
                     dx = dx.view_as(x)
             x2d = x.reshape(-1, x.shape[-1]) if (needs_w1 or needs_w2) else None
+            if x2d is not None and 0 in x2d.stride():
+                x2d = x2d.contiguous()
             dw1 = torch.mm(g1_2d.t(), x2d) if (needs_w1 and g1_2d is not None) else None
             dw2 = torch.mm(g2_2d.t(), x2d) if (needs_w2 and g2_2d is not None) else None
         return dx, dw1, dw2, None, None
@@ -388,6 +412,8 @@ class ReplayTripleLinear(torch.autograd.Function):
                     g2ds.append(None)
                     continue
                 g2d = (grad.to(w.dtype) if grad.dtype != w.dtype else grad).reshape(-1, w.shape[0])
+                if 0 in g2d.stride():
+                    g2d = g2d.contiguous()
                 g2ds.append(g2d)
                 if needs_x:
                     if dx is None:
@@ -397,6 +423,8 @@ class ReplayTripleLinear(torch.autograd.Function):
             if dx is not None:
                 dx = dx.view_as(x)
             x2d = x.reshape(-1, x.shape[-1]) if (needs_w1 or needs_w2 or needs_w3) else None
+            if x2d is not None and 0 in x2d.stride():
+                x2d = x2d.contiguous()
             dw1 = torch.mm(g2ds[0].t(), x2d) if (needs_w1 and g2ds[0] is not None) else None
             dw2 = torch.mm(g2ds[1].t(), x2d) if (needs_w2 and g2ds[1] is not None) else None
             dw3 = torch.mm(g2ds[2].t(), x2d) if (needs_w3 and g2ds[2] is not None) else None

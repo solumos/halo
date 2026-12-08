@@ -463,6 +463,9 @@ class _CausalConv1dMamba2Core(torch.autograd.Function):
             packed_dxbc=True,
             ddt_out=ddt_view,
             a_is_log=True,
+            needs_dA=ctx.needs_input_grad[3],
+            needs_dD=ctx.needs_input_grad[4],
+            needs_ddt_bias=ctx.needs_input_grad[5],
         )
         del dscan_flat
         seq_c = ssd_saved[7]
@@ -738,6 +741,9 @@ class _CausalConv1dMamba2CoreLeanReplay(torch.autograd.Function):
             packed_dxbc=True,
             ddt_out=ddt_view,
             a_is_log=True,
+            needs_dA=ctx.needs_input_grad[3],
+            needs_dD=ctx.needs_input_grad[4],
+            needs_ddt_bias=ctx.needs_input_grad[5],
         )
         del dscan_flat, ssd_saved, CB, x, B, C, xbc_post
         _, dconv_w2d, dconv_b = causal_conv1d_bwd(
@@ -1109,6 +1115,47 @@ class _SkipFwdLoRALinear(torch.autograd.Function):
         return grad_x, None, grad_a, grad_b, None, None
 
 
+class _FusedLoRALinear(torch.autograd.Function):
+    """Fused bias-free frozen-base PEFT LoRA projection using in-place ``addmm_`` in forward and backward (eliminates
+    extra ``[T, out]`` output and ``[T, in]`` gradient buffers)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        base_w: torch.Tensor,
+        a_w: torch.Tensor,
+        b_w: torch.Tensor,
+        scaling: float,
+        compute_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        need_x = ctx.needs_input_grad[0]
+        need_a = ctx.needs_input_grad[2]
+        need_b = ctx.needs_input_grad[3]
+        with torch.autocast("cuda", enabled=False):
+            x_2d = _as_contiguous_2d(x, compute_dtype)
+            base_c = base_w if base_w.dtype == compute_dtype else base_w.to(compute_dtype)
+            a_c = a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)
+            b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
+            h = torch.mm(x_2d, a_c.t())
+            out_2d = torch.mm(x_2d, base_c.t())
+            out_2d.addmm_(h, b_c.t(), alpha=scaling)
+        ctx.save_for_backward(
+            x_2d if need_a else None,
+            h if need_b else None,
+            base_c if need_x else None,
+            a_c if need_x else None,
+            b_c if (need_x or need_a) else None,
+        )
+        ctx.meta = (x.shape, x.dtype, a_w.dtype, b_w.dtype, scaling, compute_dtype)
+        return out_2d.view(*x.shape[:-1], base_w.shape[0])
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        return _SkipFwdLoRALinear.backward(ctx, grad_out)
+
+
 class _ReplayLoRALinear(torch.autograd.Function):
     """Pass-2 zero-GEMM replay for a bias-free frozen-base PEFT LoRA projection reusing Pass-1 ``(out, h)``."""
 
@@ -1153,6 +1200,15 @@ def _linear_or_skip_recompute_with_lora(proj: nn.Module, x: torch.Tensor) -> tor
             base_w, a_w, b_w, scaling, compute_dtype = lora_params
             if x.requires_grad or a_w.requires_grad or b_w.requires_grad:
                 return _SkipFwdLoRALinear.apply(x, base_w, a_w, b_w, scaling, compute_dtype)
+        return linear_or_skip_recompute(proj, x)
+    if type(proj) is not nn.Linear:
+        lora_params = _extract_fusable_lora_linear(proj, x)
+        if lora_params is not None:
+            if not torch.is_grad_enabled():
+                return _run_fused_lora_linear_fwd(x, *lora_params)[0]
+            base_w, a_w, b_w, scaling, compute_dtype = lora_params
+            if not torch.is_anomaly_enabled() and (x.requires_grad or a_w.requires_grad or b_w.requires_grad):
+                return _FusedLoRALinear.apply(x, base_w, a_w, b_w, scaling, compute_dtype)
     return linear_or_skip_recompute(proj, x)
 
 
@@ -1220,14 +1276,15 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
                         hidden_states, base_w, a_w, b_w, scaling, compute_dtype, saved_proj, saved_h
                     )
     if projected_states is None:
-        if (
-            in_proj_lora is not None
-            and in_proj_replay_slot is not None
-            and scope is not None
-            and not scope.is_recompute
-            and not torch.is_grad_enabled()
-        ):
-            projected_states, in_proj_lora_h = _run_fused_lora_linear_fwd(hidden_states, *in_proj_lora)
+        if in_proj_lora is not None:
+            if not torch.is_grad_enabled():
+                projected_states, in_proj_lora_h = _run_fused_lora_linear_fwd(hidden_states, *in_proj_lora)
+            elif not torch.is_anomaly_enabled() and (
+                hidden_states.requires_grad or in_proj_lora[1].requires_grad or in_proj_lora[2].requires_grad
+            ):
+                projected_states = _FusedLoRALinear.apply(hidden_states, *in_proj_lora)
+            else:
+                projected_states = self.in_proj(hidden_states)
         else:
             projected_states = self.in_proj(hidden_states)
     seq_idx = kwargs.get("seq_idx")
@@ -1661,41 +1718,87 @@ def _patch_mlp_relu2() -> None:
             scope = active_recompute_scope()
             up_out: torch.Tensor | None = None
             n_tokens = x.numel() // x.shape[-1] if x.ndim >= 2 else 0
+            up_plain = is_plain_replay_linear(self.up_proj, x)
+            up_lora = None if up_plain else _extract_fusable_lora_linear(self.up_proj, x)
             if (
                 scope is not None
                 and scope.is_reentrant
                 and scope.grad_enabled
                 and n_tokens >= _NEMOTRON_LINEAR_REPLAY_MIN_TOKENS
                 and uses_mamba2_replay()
-                and is_plain_replay_linear(self.up_proj, x)
+                and (up_plain or up_lora is not None)
                 and not torch.compiler.is_compiling()
                 and not torch.is_inference_mode_enabled()
             ):
                 up_slot = scope.slot(self, "up_proj_replay")
                 if not torch.is_grad_enabled() and not scope.is_recompute:
-                    up_out = self.up_proj(x)
                     margins = getattr(_nemotron_replay_tls, "margins", None)
                     up_margin = margins["tier3"] if margins is not None else 0
-                    up_lease = _reserve_nemotron_replay_bytes(
-                        up_out.device, up_out.nbytes, reserve_margin_bytes=up_margin
-                    )
-                    if up_lease is not None:
-                        up_slot["out"] = (up_out.detach(), up_lease)
+                    if up_plain:
+                        up_out = self.up_proj(x)
+                        up_lease = _reserve_nemotron_replay_bytes(
+                            up_out.device, up_out.nbytes, reserve_margin_bytes=up_margin
+                        )
+                        if up_lease is not None:
+                            up_slot["out"] = (up_out.detach(), up_lease)
+                    elif up_lora is not None:
+                        up_out, up_h = _run_fused_lora_linear_fwd(x, *up_lora)
+                        _, _, _, up_scaling, up_dtype = up_lora
+                        up_lease = _reserve_nemotron_replay_bytes(
+                            up_out.device, up_out.nbytes + up_h.nbytes, reserve_margin_bytes=up_margin
+                        )
+                        if up_lease is not None:
+                            up_slot["lora_out"] = (up_out.detach(), up_h.detach(), up_scaling, up_dtype, up_lease)
                 elif scope.is_recompute and torch.is_grad_enabled():
-                    entry = up_slot.pop("out", None)
-                    if entry is not None:
-                        saved_up, saved_lease = entry
-                        if saved_lease is not None:
-                            saved_lease.release()
-                        expected_shape = (*x.shape[:-1], self.up_proj.weight.shape[0])
-                        if (
-                            saved_up.shape == expected_shape
-                            and saved_up.dtype == x.dtype
-                            and saved_up.device == x.device
-                        ):
-                            up_out = ReplayLinear.apply(x, self.up_proj.weight, saved_up)
+                    if up_plain:
+                        entry = up_slot.pop("out", None)
+                        if entry is not None:
+                            saved_up, saved_lease = entry
+                            if saved_lease is not None:
+                                saved_lease.release()
+                            expected_shape = (*x.shape[:-1], self.up_proj.weight.shape[0])
+                            if (
+                                saved_up.shape == expected_shape
+                                and saved_up.dtype == x.dtype
+                                and saved_up.device == x.device
+                            ):
+                                up_out = ReplayLinear.apply(x, self.up_proj.weight, saved_up)
+                    elif up_lora is not None:
+                        entry = up_slot.pop("lora_out", None)
+                        if entry is not None:
+                            saved_up, saved_h, saved_scaling, saved_dtype, saved_lease = entry
+                            if saved_lease is not None:
+                                saved_lease.release()
+                            base_w, a_w, b_w, scaling, compute_dtype = up_lora
+                            expected_shape = (*x.shape[:-1], base_w.shape[0])
+                            expected_h_shape = (x.numel() // x.shape[-1], a_w.shape[0])
+                            if (
+                                not torch.is_anomaly_enabled()
+                                and (x.requires_grad or a_w.requires_grad or b_w.requires_grad)
+                                and saved_scaling == scaling
+                                and saved_dtype == compute_dtype
+                                and saved_up.shape == expected_shape
+                                and saved_up.dtype == compute_dtype
+                                and saved_up.device == x.device
+                                and saved_h.shape == expected_h_shape
+                                and saved_h.dtype == compute_dtype
+                                and saved_h.device == x.device
+                            ):
+                                up_out = _ReplayLoRALinear.apply(
+                                    x, base_w, a_w, b_w, scaling, compute_dtype, saved_up, saved_h
+                                )
             if up_out is None:
-                up_out = self.up_proj(x)
+                if up_lora is not None:
+                    if not torch.is_grad_enabled():
+                        up_out = _run_fused_lora_linear_fwd(x, *up_lora)[0]
+                    elif not torch.is_anomaly_enabled() and (
+                        x.requires_grad or up_lora[1].requires_grad or up_lora[2].requires_grad
+                    ):
+                        up_out = _FusedLoRALinear.apply(x, *up_lora)
+                    else:
+                        up_out = self.up_proj(x)
+                else:
+                    up_out = self.up_proj(x)
             return _linear_or_skip_recompute_with_lora(self.down_proj, fused_relu2(up_out))
         if is_recompute_skip_target(self.down_proj):
             return _linear_or_skip_recompute_with_lora(self.down_proj, self.act_fn(self.up_proj(x)))

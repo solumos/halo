@@ -238,6 +238,25 @@ static inline void bpe_block64_case_space_masks_scan(
 #endif
 }
 
+static inline int bpe_block64_check_non_ascii(
+    const uint8_t *s, size_t blk, size_t end, uint64_t non_ascii_m, int has_nfc, size_t *out_checked_end
+) {
+    size_t checked = blk + 64u;
+    while (non_ascii_m != 0ULL) {
+        unsigned bit = (unsigned)__builtin_ctzll(non_ascii_m);
+        size_t clen = 0;
+        if (classify_utf8_non_ascii(s, blk + (size_t)bit, end, has_nfc, &clen) == 0u) return 0;
+        unsigned next_bit = bit + (unsigned)clen;
+        if (next_bit >= 64u) {
+            checked = blk + (size_t)next_bit;
+            break;
+        }
+        non_ascii_m &= (~0ULL << next_bit);
+    }
+    *out_checked_end = checked;
+    return 1;
+}
+
 static inline int bpe_check_added_triggers_u64(
     const BpeModel *m, const uint8_t *s, size_t base, size_t end, uint64_t m_add
 ) {
@@ -256,6 +275,13 @@ static inline int bpe_check_added_triggers_u64(
     return 0;
 }
 #endif
+
+static inline int bpe_is_safe_boundary(const uint8_t *s, size_t b, size_t end) {
+    if (b == 0 || b + 1 >= end) return 0;
+    uint8_t prev = s[b - 1], curr = s[b], next = s[b + 1];
+    return curr == ' ' && prev < 0x80u && next < 0x80u &&
+           (ASCII_CLASS[prev] & CC_ALNUM) != 0 && (ASCII_CLASS[next] & CC_LETTER) != 0;
+}
 
 static inline int bpe_byte_is_clean(
     const BpeModel *m, const uint8_t *s, size_t pos, size_t end, int check_added, int reject_non_ascii
@@ -280,6 +306,54 @@ static inline int bpe_span_is_clean(
         if (!bpe_byte_is_clean(m, s, k, end, check_added, reject_non_ascii)) return 0;
     }
     return 1;
+}
+
+/* ByteLevel variant starting at a UTF-8 codepoint boundary: validates non-ASCII codepoints inline when
+ * reject_non_ascii == 0 (matching bpe_scan_document's classify_utf8_non_ascii predicate). */
+static inline int bpe_span_is_clean_utf8(
+    const BpeModel *m, const uint8_t *s, size_t lo, size_t hi, size_t end,
+    int check_added, int reject_non_ascii, int has_nfc
+) {
+    size_t k = lo;
+    while (k < hi) {
+        uint8_t c = s[k];
+        if (c >= 0x80u) {
+            if (reject_non_ascii) return 0;
+            size_t clen = 0;
+            if (classify_utf8_non_ascii(s, k, end, has_nfc, &clen) == 0u) return 0;
+            k += clen;
+            continue;
+        }
+        if (check_added && (m->scan_flags[c] & 1u)) {
+            uint8_t t = m->trig1[c];
+            if ((t & 1u) != 0u) return 0;
+            if ((t & 2u) != 0u && k + 1u < end) {
+                uint32_t pair = ((uint32_t)c << 8) | (uint32_t)s[k + 1u];
+                if ((m->trig2_bits[pair >> 3] & (uint8_t)(1u << (pair & 7u))) != 0u) return 0;
+            }
+        }
+        k++;
+    }
+    return 1;
+}
+
+/* On early stop_at_len exit in O200K/Tekken with has_nfc==1, bpe_next_pretoken_o200k_tekken_slow may have
+ * scanned past an uppercase run and backtracked to last_a_end upon hitting an NFC_UNSAFE byte. Advance past
+ * any CC_UPPER run starting at p so bpe_span_is_clean_utf8 inspects its terminating byte + 2 codepoints. */
+static inline size_t bpe_o200k_stop_check_end(const uint8_t *s, size_t p, size_t end, int has_nfc) {
+    size_t q = p;
+    while (q < end) {
+        uint8_t c = s[q];
+        if (c < 0x80u) {
+            if (c >= 'A' && c <= 'Z') { q++; continue; }
+            break;
+        }
+        size_t clen = 0;
+        uint8_t cls = classify_utf8_non_ascii(s, q, end, has_nfc, &clen);
+        if (cls == CC_UPPER) { q += clen; continue; }
+        break;
+    }
+    return (q + 5u <= end) ? (q + 5u) : end;
 }
 
 static inline size_t match_contraction(const uint8_t *s, size_t p, size_t end) {

@@ -4,7 +4,10 @@ and saving only the input-dtype tensors for backward."""
 
 from __future__ import annotations
 
+import contextlib
 import math
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -509,6 +512,42 @@ class _FusedSoftcappedSwiGLU(torch.autograd.Function):
         )
 
 
+_skip_packed_fwd_tls = threading.local()
+
+
+@contextlib.contextmanager
+def scoped_skip_softcapped_swiglu_fwd(predicate: Callable[[torch.Tensor], bool]):
+    """One-shot Pass-2 scope skipping dead :class:`_FusedPackedSoftcappedSwiGLU` forward work when the downstream
+    frozen-bank ``down_proj`` will replay its Pass-1 output and never read the activation tensor."""
+    prev = getattr(_skip_packed_fwd_tls, "box", None)
+    _skip_packed_fwd_tls.box = [predicate]
+    try:
+        yield
+    finally:
+        _skip_packed_fwd_tls.box = prev
+
+
+class _SkipFwdPackedSoftcappedSwiGLU(torch.autograd.Function):
+    """Zero-alloc Pass-2 skip for :class:`_FusedPackedSoftcappedSwiGLU` when the returned activation is unread by a
+    downstream replayed frozen-bank ``down_proj`` (exact same ``ctx.save_for_backward`` and backward kernel)."""
+
+    @staticmethod
+    def forward(ctx, gate_up: torch.Tensor, gate_softcap: float, up_softcap: float) -> torch.Tensor:
+        orig_shape = gate_up.shape
+        cols = orig_shape[-1] // 2
+        gu2d, _ = _flatten_row_strided(gate_up)
+        ctx.save_for_backward(gu2d)
+        ctx.orig_shape = orig_shape
+        ctx.gate_softcap = gate_softcap
+        ctx.up_softcap = up_softcap
+        return torch.zeros((1,), dtype=gate_up.dtype, device=gate_up.device).expand(*orig_shape[:-1], cols)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        return _FusedPackedSoftcappedSwiGLU.backward(ctx, grad_output)
+
+
 class _FusedPackedSoftcappedSwiGLU(torch.autograd.Function):
     """Packed ``[*, 2*cols]`` variant writing backward gradients directly into one contiguous ``[*, 2*cols]`` buffer
     so ``chunk(2)``'s ``SplitBackward`` never allocates a duplicate ``torch.cat`` buffer."""
@@ -697,6 +736,17 @@ class SoftcappedSwiGLUCombine(GluCombine):
             and gate_up.shape[-1] > 0
             and gate_up.shape[-1] % 2 == 0
         ):
+            skip_box = getattr(_skip_packed_fwd_tls, "box", None)
+            if skip_box is not None and skip_box[0] is not None:
+                pred = skip_box[0]
+                skip_box[0] = None
+                if (
+                    torch.is_grad_enabled()
+                    and gate_up.requires_grad
+                    and not torch.is_anomaly_enabled()
+                    and pred(gate_up)
+                ):
+                    return _SkipFwdPackedSoftcappedSwiGLU.apply(gate_up, self.gate_softcap, self.up_softcap)
             return fused_packed_softcapped_swiglu(gate_up, self.gate_softcap, self.up_softcap)
         gate, up = gate_up.chunk(2, dim=-1)
         return self(gate, up)
