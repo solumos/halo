@@ -71,6 +71,27 @@ static int decode_sp_bytes(const uint8_t *src, size_t src_len, uint8_t *dst, siz
     }
     return (int)out;
 }
+
+static int decode_sp_ascii_only(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap) {
+    /* Optional ASCII-only SP vocab decode under verify_merges: maps U+2581 to ' ' and rejects non-ASCII tokens. */
+    if (src_len == 6u && src[0] == '<' && src[1] == '0' && src[2] == 'x' && src[5] == '>') return -1;
+    size_t i = 0, out = 0;
+    while (i < src_len) {
+        if (out >= dst_cap) return -1;
+        uint8_t c = src[i];
+        if (c == ' ') return -1;
+        if (c < 0x80u) {
+            dst[out++] = c;
+            i++;
+        } else if (i + 2 < src_len && c == 0xE2u && src[i + 1] == 0x96u && src[i + 2] == 0x81u) {
+            dst[out++] = ' ';
+            i += 3;
+        } else {
+            return -1;
+        }
+    }
+    return (int)out;
+}
 #endif
 
 void bpe_direct_seg_insert(
@@ -127,7 +148,7 @@ void *bpe_direct_decode_worker(void *arg) {
         return NULL;
     }
     size_t d_count = 0;
-    int ascii_only_verify = (t->verify_merges && !t->is_sp_mode && t->model->ascii_pair != NULL);
+    int ascii_only_verify = (t->verify_merges && t->model->ascii_pair != NULL);
     for (size_t i = 0; i < vs->count; i++) {
         uint32_t rlen = vs->recs[i].len;
         if (rlen == 0) continue;
@@ -139,14 +160,17 @@ void *bpe_direct_decode_worker(void *arg) {
         int dlen = -1;
 #if !defined(BPE_ACTIVE_FAMILY)
         dlen = t->is_sp_mode
-            ? decode_sp_bytes(t->v_arena + base_off + vs->recs[i].off, rlen, dec_buf.buf, dec_buf.cap)
+            ? (ascii_only_verify ? decode_sp_ascii_only : decode_sp_bytes)(
+                  t->v_arena + base_off + vs->recs[i].off, rlen, dec_buf.buf, dec_buf.cap
+              )
             : (ascii_only_verify ? decode_bytelevel_ascii_only : decode_bytelevel_bytes)(
                   t->cp_to_byte, t->v_arena + base_off + vs->recs[i].off, rlen, dec_buf.buf, dec_buf.cap
               );
 #elif BPE_ACTIVE_FAMILY == 5
-        (void)ascii_only_verify;
         if (t->is_sp_mode) {
-            dlen = decode_sp_bytes(t->v_arena + base_off + vs->recs[i].off, rlen, dec_buf.buf, dec_buf.cap);
+            dlen = (ascii_only_verify ? decode_sp_ascii_only : decode_sp_bytes)(
+                t->v_arena + base_off + vs->recs[i].off, rlen, dec_buf.buf, dec_buf.cap
+            );
         }
 #else
         if (!t->is_sp_mode) {
@@ -168,14 +192,6 @@ void *bpe_direct_decode_worker(void *arg) {
                 if ((hi & 0x80u) == 0u && m->ascii_pair != NULL) {
                     if (dlen <= 3) continue;
                     out_n = bpe_merge_stack_ascii(m, dec_buf.buf, dlen, syms);
-                } else if (t->is_sp_mode) {
-#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
-                    out_n = bpe_merge_stack_ids(
-                        m, syms, (int)bpe_sp_map_initial_symbols(m, dec_buf.buf, (size_t)dlen, syms)
-                    );
-#else
-                    continue;
-#endif
                 } else {
                     /* Optional cache under verify_merges: skip non-ASCII tokens (halves load time & L3 footprint). */
                     continue;

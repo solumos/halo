@@ -16,7 +16,7 @@ from halo.hardware import available_cpu_count
 
 # Minimum Arrow table size before splitting a single split's IPC output across parallel writer threads.
 FAST_IPC_MIN_SHARD_BYTES = 8 * 1024 * 1024
-FAST_IPC_MAX_SHARDS = 12
+FAST_IPC_MAX_SHARDS = 16
 _IPC_EOS_MARKER = b"\xff\xff\xff\xff\x00\x00\x00\x00"
 
 _packed_text_schema_cache: tuple[bytes, DatasetInfo] | None = None

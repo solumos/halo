@@ -190,7 +190,7 @@ int bpe_encode_word_slow(
             syms[1] = is_sp ? m->sp_ascii_to_id[word[1]] : m->byte_to_id[word[1]];
             n = 2;
         }
-    } else if (m->direct_vocab != NULL && (m->ignore_merges || (is_sp && !is_ascii) || (wlen >= 4u && is_ascii))) {
+    } else if (m->direct_vocab != NULL && (m->ignore_merges || (wlen >= 4u && is_ascii))) {
         int32_t direct_id = -1;
         if (bpe_direct_vocab_lookup(
                 m->direct_vocab, m->direct_seg_mask, m->direct_seg_shift, m->direct_seg_and,
