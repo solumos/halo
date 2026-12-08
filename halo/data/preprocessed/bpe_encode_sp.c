@@ -38,12 +38,11 @@ static inline size_t next_pretoken_sp(const BpeModel *m, const uint8_t *s, size_
 
 static inline int encode_sp_fast_loop(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t end,
-    IdVec *out, int32_t **wp_ptr, int64_t stop_at_len, int has_stop
+    IdVec *out, int32_t **wp_ptr
 ) {
     int32_t *wp = *wp_ptr;
-    int32_t *wp_stop = has_stop ? (out->data + stop_at_len) : NULL;
 #ifdef HALO_BPE_BLOCK64
-    while (p + 64u <= end && (!has_stop || wp < wp_stop)) {
+    while (p + 64u <= end) {
         size_t blk = p;
         uint64_t alpha_m, space_m, non_ascii_m;
         bpe_block64_alpha_space_masks(s + blk, &alpha_m, &space_m, &non_ascii_m);
@@ -101,12 +100,8 @@ static inline int encode_sp_fast_loop(
                 return -1;
             }
             p = q;
-            if (has_stop) {
-                wp_stop = out->data + stop_at_len;
-                if (wp >= wp_stop) break;
-            }
         }
-        if (p < end && (!has_stop || wp < wp_stop)) {
+        if (p < end) {
             size_t q = next_pretoken_sp(m, s, p, end);
             if (q - p == 1u) {
                 uint8_t c = s[p];
@@ -115,18 +110,16 @@ static inline int encode_sp_fast_loop(
                 return -1;
             }
             p = q;
-            if (has_stop) wp_stop = out->data + stop_at_len;
         }
     }
 #endif
-    while (p < end && (!has_stop || wp < wp_stop)) {
+    while (p < end) {
         size_t q = next_pretoken_sp(m, s, p, end);
         if (q - p == 1u) {
             uint8_t c = s[p];
             *wp++ = (c < 0x80u) ? m->sp_ascii_to_id[c] : m->sp_byte_to_id[c];
-        } else {
-            if (emit_pretoken_fast_cached(m, cache, s, p, q, end, out, &wp) != 0) return -1;
-            if (has_stop) wp_stop = out->data + stop_at_len;
+        } else if (emit_pretoken_fast_cached(m, cache, s, p, q, end, out, &wp) != 0) {
+            return -1;
         }
         p = q;
     }
@@ -144,7 +137,7 @@ int bpe_encode_segment_sp(
             /* SentencePiece-BPE with byte fallback emits at most 1 token per input byte. */
             if (idvec_reserve(out, (int64_t)(end - start)) != 0) return -1;
             int32_t *wp = out->data + out->len;
-            if (encode_sp_fast_loop(m, cache, s, p, end, out, &wp, 0, 0) != 0) return -1;
+            if (encode_sp_fast_loop(m, cache, s, p, end, out, &wp) != 0) return -1;
             out->len = (int64_t)(wp - out->data);
             return 0;
         }
@@ -154,7 +147,18 @@ int bpe_encode_segment_sp(
         int64_t resv = (est < need + 128) ? est : (need + 128);
         if (idvec_reserve(out, resv) != 0) return -1;
         int32_t *wp = out->data + out->len;
-        if (encode_sp_fast_loop(m, cache, s, p, end, out, &wp, stop_at_len, 1) != 0) return -1;
+        int32_t *wp_stop = out->data + stop_at_len;
+        while (p < end && wp < wp_stop) {
+            size_t q = next_pretoken_sp(m, s, p, end);
+            if (q - p == 1u) {
+                uint8_t c = s[p];
+                *wp++ = (c < 0x80u) ? m->sp_ascii_to_id[c] : m->sp_byte_to_id[c];
+            } else {
+                if (emit_pretoken_fast_cached(m, cache, s, p, q, end, out, &wp) != 0) return -1;
+                wp_stop = out->data + stop_at_len;
+            }
+            p = q;
+        }
         out->len = (int64_t)(wp - out->data);
         return 0;
     }

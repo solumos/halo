@@ -524,7 +524,14 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                     warm_futures.append(warm_pool.submit(warm_parallel_parquet_reader, args.input))
                 if warm_bpe:
                     fam_key, fam_nfc = peek_bpe_family_from_path(config.model_name_or_path)
-                    warm_futures.append(warm_pool.submit(warm_native_bpe_encoder, family_key=fam_key, has_nfc=fam_nfc))
+                    warm_futures.append(
+                        warm_pool.submit(
+                            warm_native_bpe_encoder,
+                            family_key=fam_key,
+                            has_nfc=fam_nfc,
+                            wait_runtime=is_raw_chat,
+                        )
+                    )
 
             if config.pack_sequences:
                 hf_config = _load_packing_check_config(config)

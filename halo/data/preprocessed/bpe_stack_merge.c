@@ -1,7 +1,47 @@
 /*
- * Stack-allocated short-word BPE pair merger (compiled at -O2 in its own small TU so bpe_word.c stays at -O1).
+ * Stack-allocated short-word BPE pair merger, L2-resident 128x128 ASCII initial-pair fast path,
+ * and SentencePiece initial-symbol mapping (shared .o between builder and runtime .so).
  */
 #include "bpe_types.h"
+
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
+static inline int sp_cp_lookup(const BpeModel *m, uint32_t cp, int32_t *out_id) {
+    uint32_t pos = (uint32_t)hash_u64((uint64_t)cp) & m->sp_cp_mask;
+    for (;;) {
+        const SpCpSlot *sl = &m->sp_cp_map[pos];
+        if (sl->cp == 0u) return 0;
+        if (sl->cp == cp) {
+            *out_id = sl->id;
+            return 1;
+        }
+        pos = (pos + 1u) & m->sp_cp_mask;
+    }
+}
+
+size_t bpe_sp_map_initial_symbols(const BpeModel *m, const uint8_t *word, size_t wlen, int32_t *syms) {
+    size_t n = 0, i = 0;
+    while (i < wlen) {
+        uint8_t c = word[i];
+        if (__builtin_expect(c < 0x80u, 1)) {
+            syms[n++] = m->sp_ascii_to_id[c];
+            i++;
+        } else {
+            uint32_t cp = 0;
+            size_t clen = decode_utf8_cp(word, i, wlen, &cp);
+            if (clen == 0) {
+                syms[n++] = m->sp_byte_to_id[c];
+                i++;
+            } else {
+                int32_t cid = -1;
+                if (sp_cp_lookup(m, cp, &cid)) syms[n++] = cid;
+                else for (size_t k = 0; k < clen; k++) syms[n++] = m->sp_byte_to_id[word[i + k]];
+                i += clen;
+            }
+        }
+    }
+    return n;
+}
+#endif
 
 static inline int bpe_merge_stack_loop(
     const BpeModel *m, int32_t *syms, uint32_t *pair_rank, int32_t *pair_merged, int n

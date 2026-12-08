@@ -66,12 +66,11 @@ static inline size_t next_pretoken_qwen3_llama3(
 
 static inline int encode_qwen_fast_loop(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t end,
-    IdVec *out, int32_t **wp_ptr, int has_nfc, int max_digits, int64_t stop_at_len, int has_stop
+    IdVec *out, int32_t **wp_ptr, int has_nfc, int max_digits
 ) {
     int32_t *wp = *wp_ptr;
-    int32_t *wp_stop = has_stop ? (out->data + stop_at_len) : NULL;
 #ifdef HALO_BPE_BLOCK64
-    while (p + 64u <= end && (!has_stop || wp < wp_stop)) {
+    while (p + 64u <= end) {
         size_t blk = p;
         uint64_t alpha_m, space_m, non_ascii_m;
         bpe_block64_alpha_space_masks(s + blk, &alpha_m, &space_m, &non_ascii_m);
@@ -126,23 +125,17 @@ static inline int encode_qwen_fast_loop(
             }
             if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
             p = q;
-            if (has_stop) {
-                wp_stop = out->data + stop_at_len;
-                if (wp >= wp_stop) break;
-            }
         }
-        if (p < end && (!has_stop || wp < wp_stop)) {
+        if (p < end) {
             size_t q = next_pretoken_qwen3_llama3(s, p, end, max_digits, has_nfc);
             if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
             p = q;
-            if (has_stop) wp_stop = out->data + stop_at_len;
         }
     }
 #endif
-    while (p < end && (!has_stop || wp < wp_stop)) {
+    while (p < end) {
         size_t q = next_pretoken_qwen3_llama3(s, p, end, max_digits, has_nfc);
         if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
-        if (has_stop) wp_stop = out->data + stop_at_len;
         p = q;
     }
     *wp_ptr = wp;
@@ -160,11 +153,7 @@ int bpe_encode_segment_qwen3_llama3(
             )) {
             if (idvec_reserve(out, (int64_t)(end - start)) != 0) return -1;
             int32_t *wp = out->data + out->len;
-            if (max_digits == 1) {
-                if (encode_qwen_fast_loop(m, cache, s, p, end, out, &wp, has_nfc, 1, 0, 0) != 0) return -1;
-            } else {
-                if (encode_qwen_fast_loop(m, cache, s, p, end, out, &wp, has_nfc, 3, 0, 0) != 0) return -1;
-            }
+            if (encode_qwen_fast_loop(m, cache, s, p, end, out, &wp, has_nfc, max_digits) != 0) return -1;
             out->len = (int64_t)(wp - out->data);
             return 0;
         }
@@ -174,10 +163,12 @@ int bpe_encode_segment_qwen3_llama3(
         int64_t resv = (est < need + 128) ? est : (need + 128);
         if (idvec_reserve(out, resv) != 0) return -1;
         int32_t *wp = out->data + out->len;
-        if (max_digits == 1) {
-            if (encode_qwen_fast_loop(m, cache, s, p, end, out, &wp, has_nfc, 1, stop_at_len, 1) != 0) return -1;
-        } else {
-            if (encode_qwen_fast_loop(m, cache, s, p, end, out, &wp, has_nfc, 3, stop_at_len, 1) != 0) return -1;
+        int32_t *wp_stop = out->data + stop_at_len;
+        while (p < end && wp < wp_stop) {
+            size_t q = next_pretoken_qwen3_llama3(s, p, end, max_digits, has_nfc);
+            if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
+            wp_stop = out->data + stop_at_len;
+            p = q;
         }
         out->len = (int64_t)(wp - out->data);
         return 0;

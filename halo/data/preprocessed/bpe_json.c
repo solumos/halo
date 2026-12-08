@@ -22,29 +22,6 @@ static int parse_hex4(const uint8_t *s, size_t len, size_t pos, uint32_t *out) {
     return 0;
 }
 
-size_t bpe_encode_utf8(uint32_t cp, uint8_t *dst) {
-    if (cp <= 0x7Fu) {
-        dst[0] = (uint8_t)cp;
-        return 1;
-    }
-    if (cp <= 0x7FFu) {
-        dst[0] = (uint8_t)(0xC0u | (cp >> 6));
-        dst[1] = (uint8_t)(0x80u | (cp & 0x3Fu));
-        return 2;
-    }
-    if (cp <= 0xFFFFu) {
-        dst[0] = (uint8_t)(0xE0u | (cp >> 12));
-        dst[1] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
-        dst[2] = (uint8_t)(0x80u | (cp & 0x3Fu));
-        return 3;
-    }
-    dst[0] = (uint8_t)(0xF0u | (cp >> 18));
-    dst[1] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
-    dst[2] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
-    dst[3] = (uint8_t)(0x80u | (cp & 0x3Fu));
-    return 4;
-}
-
 int bpe_bytebuf_reserve(ByteBuf *b, size_t extra) {
     if (b->len + extra <= b->cap) return 0;
     size_t ncap = b->cap ? b->cap * 2 : 1024;

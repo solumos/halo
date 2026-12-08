@@ -659,9 +659,31 @@ static inline int merge_lookup(
 
 void bpe_cache_reset(BpeWorkerCache *c);
 
+static inline size_t bpe_encode_utf8(uint32_t cp, uint8_t *dst) {
+    if (cp <= 0x7Fu) {
+        dst[0] = (uint8_t)cp;
+        return 1;
+    }
+    if (cp <= 0x7FFu) {
+        dst[0] = (uint8_t)(0xC0u | (cp >> 6));
+        dst[1] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        return 2;
+    }
+    if (cp <= 0xFFFFu) {
+        dst[0] = (uint8_t)(0xE0u | (cp >> 12));
+        dst[1] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+        dst[2] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        return 3;
+    }
+    dst[0] = (uint8_t)(0xF0u | (cp >> 18));
+    dst[1] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+    dst[2] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+    dst[3] = (uint8_t)(0x80u | (cp & 0x3Fu));
+    return 4;
+}
+
 /* bpe_json.c */
 int bpe_bytebuf_reserve(ByteBuf *b, size_t extra);
-size_t bpe_encode_utf8(uint32_t cp, uint8_t *dst);
 int bpe_parse_json_string(const uint8_t *s, size_t len, size_t *pos, ByteBuf *out);
 int bpe_parse_json_string_view(
     const uint8_t *s, size_t len, size_t *pos, const uint8_t **out_ptr, size_t *out_len, ByteBuf *scratch
@@ -738,9 +760,10 @@ int bpe_locate_model_fields(
     int allow_tail_fast
 );
 
-/* bpe_word.c (stack merger) */
+/* bpe_stack_merge.c */
 int bpe_merge_stack_ids(const BpeModel *m, int32_t *syms, int n);
 int bpe_merge_stack_ascii(const BpeModel *m, const uint8_t *word, int n, int32_t *syms);
+size_t bpe_sp_map_initial_symbols(const BpeModel *m, const uint8_t *word, size_t wlen, int32_t *syms);
 
 static inline int bpe_emit_cache_slot(
     const BpeWorkerCache *cache, const WordCacheSlot *sl, IdVec *out
@@ -778,8 +801,7 @@ static inline int bpe_emit_cache_slot(
     return 0;
 }
 
-/* bpe_word.c / bpe_direct.c */
-size_t bpe_sp_map_initial_symbols(const BpeModel *m, const uint8_t *word, size_t wlen, int32_t *syms);
+/* bpe_word.c */
 int bpe_direct_vocab_lookup(
     const DirectVocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
     const uint8_t *arena, const uint8_t *key, size_t len, int32_t *out_id
@@ -831,7 +853,7 @@ int bpe_encode_segment_tekken(
     IdVec *out, int64_t stop_at_len, int has_nfc
 );
 
-/* bpe_model.c */
+/* bpe_dfa_slow.c */
 int bpe_nfc_normalize_utf8(
     const uint8_t *src, size_t len, uint8_t *stack_buf, size_t stack_cap,
     uint8_t **out_buf, size_t *out_len
