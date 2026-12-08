@@ -5,7 +5,7 @@ the way upstream's trainer does. Idempotent; a moved upstream signature fails lo
 import functools
 import logging
 import threading
-from types import ModuleType
+from types import MethodType, ModuleType
 from typing import NamedTuple
 
 import peft.tuners.tuners_utils as peft_tuners_utils
@@ -70,6 +70,8 @@ from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.recompute_terminal import (
     ReplayLinear,
     ReplayTripleLinear,
+    SkipFwdLinear,
+    SkipFwdLinearZeroAlloc,
     add_or_skip_recompute,
     has_only_chaining_safe_hooks,
     is_non_chaining_hook,
@@ -102,7 +104,9 @@ _NEMOTRON_REPLAY_CAP_RATIO = (3, 8)
 _MAMBA2_FULL_REPLAY_MAX_BYTES = 512 * 1024**2
 _MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES = 4 * 1024**3
 _NEMOTRON_SUFFIX_COUNTS_ATTR = "_halo_nemotron_suffix_counts"
+_LATENT_SKIP_FWD_ATTR = "_halo_nemotron_latent_skip_fwd"
 _nemotron_replay_tls = threading.local()
+_nemotron_latent_skip_tls = threading.local()
 _WARM_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _INERT_DIRECT_FLASH_KWARGS = frozenset(
@@ -1944,6 +1948,56 @@ def _can_skip_recompute_terminal(
     return True, 0
 
 
+def _latent_skip_linear_forward(self: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+    state = getattr(_nemotron_latent_skip_tls, "state", None)
+    if state is None:
+        return nn.Linear.forward(self, x)
+    mod_id = id(self)
+    is_fc1 = mod_id == state["fc1_id"]
+    if not is_fc1 and mod_id != state["fc2_id"]:
+        return nn.Linear.forward(self, x)
+    w = self.weight
+    if (
+        self.bias is not None
+        or _has_module_hooks(self)
+        or type(x) is not torch.Tensor
+        or type(w) not in (torch.Tensor, nn.Parameter)
+        or hasattr(w, "_local_tensor")
+        or type(w.data) is not torch.Tensor
+        or not x.is_cuda
+        or not w.is_cuda
+        or w.device != x.device
+        or w.dtype != x.dtype
+        or not w.is_contiguous()
+        or w.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or (torch.is_autocast_enabled("cuda") and w.dtype != torch.get_autocast_dtype("cuda"))
+        or not torch.is_grad_enabled()
+        or not (x.requires_grad or w.requires_grad)
+        or torch.compiler.is_compiling()
+        or torch.is_anomaly_enabled()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return nn.Linear.forward(self, x)
+    if is_fc1:
+        return SkipFwdLinearZeroAlloc.apply(x, w)
+    return SkipFwdLinear.apply(x, w)
+
+
+setattr(_latent_skip_linear_forward, _LATENT_SKIP_FWD_ATTR, True)
+
+
+def _ensure_latent_skip_linear(linear: nn.Module | None, ref_tensor: torch.Tensor) -> bool:
+    """Idempotently install the deepcopy-safe bound Pass-2 zero-VRAM skip forward on a plain MoE latent projection."""
+    if linear is None:
+        return False
+    if getattr(linear.forward, _LATENT_SKIP_FWD_ATTR, False):
+        return True
+    if not is_plain_replay_linear(linear, ref_tensor):
+        return False
+    linear.forward = MethodType(_latent_skip_linear_forward, linear)
+    return True
+
+
 def _patch_block_and_model() -> None:
     """Fuse chained ``prev_res + prev_mixer_out`` with ``NemotronHBlock.norm`` and ``NemotronHModel.norm_f``,
     install ``preserve_rng_state=False`` on RNG-free checkpointed blocks, and skip redundant mask creation."""
@@ -2011,6 +2065,41 @@ def _patch_block_and_model() -> None:
                         **kwargs,
                     )
                 else:
+                    latent_skip_state = None
+                    if (
+                        scope is not None
+                        and scope.is_recompute
+                        and scope.is_reentrant
+                        and scope.grad_enabled
+                        and type(self.mixer).__name__ in ("EPNemotronHMoELayer", "NemotronHMoE")
+                        and not torch.compiler.is_compiling()
+                        and not torch.is_anomaly_enabled()
+                        and not torch.is_inference_mode_enabled()
+                        and (not hidden_states.is_cuda or not torch.cuda.is_current_stream_capturing())
+                        and has_only_chaining_safe_hooks(self)
+                        and has_only_chaining_safe_hooks(self.mixer)
+                    ):
+                        dispatcher = getattr(self.mixer, "dispatcher", None)
+                        fc1_proj = getattr(self.mixer, "fc1_latent_proj", None)
+                        fc2_proj = getattr(self.mixer, "fc2_latent_proj", None)
+                        fc1_ok = (
+                            getattr(self.mixer, "ep_size", 1) > 1
+                            and getattr(self.mixer, "expert_tp_size", 1) == 1
+                            and dispatcher is not None
+                            and not getattr(dispatcher, "_noop", True)
+                            and _ensure_latent_skip_linear(fc1_proj, hidden_states)
+                        )
+                        fc2_ok = (
+                            skip_terminal
+                            and not hasattr(self.mixer, "shared_expert_gate")
+                            and getattr(self.mixer, "_output_scale", 1.0) == 1.0
+                            and _ensure_latent_skip_linear(fc2_proj, hidden_states)
+                        )
+                        if fc1_ok or fc2_ok:
+                            latent_skip_state = {
+                                "fc1_id": id(fc1_proj) if fc1_ok else 0,
+                                "fc2_id": id(fc2_proj) if fc2_ok else 0,
+                            }
                     gmm_slot = (
                         scope.slot(self, "gmm_replay")
                         if (
@@ -2024,34 +2113,45 @@ def _patch_block_and_model() -> None:
                             and getattr(getattr(self.mixer, "expert_lora_dropout", None), "p", 0.0) == 0.0
                             and not torch.compiler.is_compiling()
                             and not torch.is_inference_mode_enabled()
-                            and not torch.cuda.is_current_stream_capturing()
+                            and (not hidden_states.is_cuda or not torch.cuda.is_current_stream_capturing())
                         )
                         else None
                     )
-                    if gmm_slot is not None and scope is not None:
-                        margins = getattr(_nemotron_replay_tls, "margins", None)
-                        up_margin = margins["tier2"] if margins is not None else _MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES
-                        down_margin = margins["tier4"] if margins is not None else _MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES
-
-                        def _reserve_gmm(
-                            call_idx: int,
-                            dev: torch.device,
-                            nbytes: int,
-                            _up: int = up_margin,
-                            _down: int = down_margin,
-                        ):
-                            return _reserve_nemotron_replay_bytes(
-                                dev, nbytes, reserve_margin_bytes=_up if call_idx == 0 else _down
+                    prev_latent_skip = getattr(_nemotron_latent_skip_tls, "state", None)
+                    if latent_skip_state is not None:
+                        _nemotron_latent_skip_tls.state = latent_skip_state
+                    try:
+                        if gmm_slot is not None and scope is not None:
+                            margins = getattr(_nemotron_replay_tls, "margins", None)
+                            up_margin = (
+                                margins["tier2"] if margins is not None else _MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES
+                            )
+                            down_margin = (
+                                margins["tier4"] if margins is not None else _MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES
                             )
 
-                        with grouped_mm_output_replay(
-                            gmm_slot,
-                            is_recompute=scope.is_recompute,
-                            call_reserve_fn=_reserve_gmm,
-                        ):
+                            def _reserve_gmm(
+                                call_idx: int,
+                                dev: torch.device,
+                                nbytes: int,
+                                _up: int = up_margin,
+                                _down: int = down_margin,
+                            ):
+                                return _reserve_nemotron_replay_bytes(
+                                    dev, nbytes, reserve_margin_bytes=_up if call_idx == 0 else _down
+                                )
+
+                            with grouped_mm_output_replay(
+                                gmm_slot,
+                                is_recompute=scope.is_recompute,
+                                call_reserve_fn=_reserve_gmm,
+                            ):
+                                hidden_states = self.mixer(hidden_states)
+                        else:
                             hidden_states = self.mixer(hidden_states)
-                    else:
-                        hidden_states = self.mixer(hidden_states)
+                    finally:
+                        if latent_skip_state is not None:
+                            _nemotron_latent_skip_tls.state = prev_latent_skip
             finally:
                 if skip_linear_id:
                     set_recompute_skip_target_id(prev_skip_id)

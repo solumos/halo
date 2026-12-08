@@ -1065,15 +1065,15 @@ def _latent_replay_linear_forward(self: nn.Linear, x: torch.Tensor) -> torch.Ten
 setattr(_latent_replay_linear_forward, _LATENT_REPLAY_FWD_ATTR, True)
 
 
-def _ensure_latent_replay_linear(proj: nn.Module | None, ref_tensor: torch.Tensor) -> bool:
+def _ensure_latent_replay_linear(linear: nn.Module | None, ref_tensor: torch.Tensor) -> bool:
     """Idempotently install the deepcopy-safe bound Pass-2 replay forward on a plain MoE latent projection."""
-    if proj is None:
+    if linear is None:
         return False
-    if getattr(proj.forward, _LATENT_REPLAY_FWD_ATTR, False):
+    if getattr(linear.forward, _LATENT_REPLAY_FWD_ATTR, False):
         return True
-    if not is_plain_replay_linear(proj, ref_tensor) or proj.weight.dtype not in _SUPPORTED_DTYPES:
+    if not is_plain_replay_linear(linear, ref_tensor) or linear.weight.dtype not in _SUPPORTED_DTYPES:
         return False
-    proj.forward = MethodType(_latent_replay_linear_forward, proj)
+    linear.forward = MethodType(_latent_replay_linear_forward, linear)
     return True
 
 
@@ -1308,11 +1308,11 @@ def _rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
             if (
                 state is not None
                 and id(self) == state["pre_norm_id"]
-                and not weight.requires_grad
                 and weight.ndim == 1
                 and hidden_states.shape[-1] == weight.shape[0]
                 and weight.shape[0] <= MAX_SINGLE_PASS_NORM
                 and not torch.compiler.is_compiling()
+                and not torch.is_anomaly_enabled()
                 and not torch.cuda.is_current_stream_capturing()
             ):
                 if not state["is_recompute"] and not torch.is_grad_enabled():
@@ -1326,7 +1326,7 @@ def _rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
                     state["is_recompute"]
                     and torch.is_grad_enabled()
                     and state["can_skip_pre_norm_out"]
-                    and hidden_states.requires_grad
+                    and (hidden_states.requires_grad or weight.requires_grad)
                 ):
                     saved_rstd = state["slot"].pop("pre_norm_rstd", None)
                     if (
@@ -1583,7 +1583,6 @@ def _decoder_layer_forward(
                 isinstance(pre_norm, _UPSTREAM_RMS_NORM_CLS)
                 and getattr(pre_norm, "with_scale", True)
                 and getattr(pre_norm, "weight", None) is not None
-                and not pre_norm.weight.requires_grad
                 and getattr(self.mlp, "ep_size", 1) > 1
                 and getattr(self.mlp, "expert_tp_size", 1) == 1
                 and dispatcher is not None
@@ -1674,14 +1673,36 @@ def _decoder_layer_forward(
         can_replay = (
             scope is not None
             and scope.is_reentrant
-            and not self.post_feedforward_layernorm.weight.requires_grad
-            and not self.post_feedforward_residual_gate.gate.requires_grad
-            and not _has_non_fsdp_hooks(self)
+            and scope.grad_enabled
+            and cache is None
+            and not kwargs.get("output_hidden_states")
+            and not getattr(getattr(self, "config", None), "output_hidden_states", False)
+            and has_only_chaining_safe_hooks(self)
+            and not torch.compiler.is_compiling()
+            and not torch.is_anomaly_enabled()
+            and not torch.is_inference_mode_enabled()
+            and (not residual.is_cuda or not torch.cuda.is_current_stream_capturing())
         )
-        if can_replay and scope.is_recompute and (residual.requires_grad or hidden_states.requires_grad):
+        if (
+            can_replay
+            and scope.is_recompute
+            and torch.is_grad_enabled()
+            and (
+                residual.requires_grad
+                or hidden_states.requires_grad
+                or self.post_feedforward_layernorm.weight.requires_grad
+                or self.post_feedforward_residual_gate.gate.requires_grad
+            )
+        ):
             slot = scope.slot(self, "post_ffn_rstd")
-            saved_rstd = slot.get("rstd")
-            if saved_rstd is not None and saved_rstd.shape[0] == residual.numel() // width:
+            saved_rstd = slot.pop("rstd", None)
+            if (
+                saved_rstd is not None
+                and saved_rstd.ndim == 1
+                and saved_rstd.numel() == residual.numel() // width
+                and saved_rstd.dtype == torch.float32
+                and saved_rstd.device == residual.device
+            ):
                 hidden_states = replay_input_scaled_rms_norm_residual_gate(
                     residual.reshape(-1, width),
                     hidden_states.reshape(-1, width),
@@ -1692,7 +1713,11 @@ def _decoder_layer_forward(
                     self.post_feedforward_residual_gate.eps,
                 ).view(residual.shape)
                 return hidden_states
-        rstd_slot = scope.slot(self, "post_ffn_rstd") if (can_replay and not scope.is_recompute) else None
+        rstd_slot = (
+            scope.slot(self, "post_ffn_rstd")
+            if (can_replay and not scope.is_recompute and not torch.is_grad_enabled())
+            else None
+        )
         hidden_states = input_scaled_rms_norm_residual_gate(
             residual.reshape(-1, width),
             hidden_states.reshape(-1, width),
@@ -2652,7 +2677,6 @@ def _collect_muse_spark_warmup_units(model: nn.Module) -> list[Callable[[], None
                     and getattr(pre_norm, "with_scale", True)
                     and pre_norm_w is not None
                     and not pre_norm_w.is_meta
-                    and (hints.use_peft is True or not pre_norm_w.requires_grad)
                     and pre_norm_w.dtype in _SUPPORTED_DTYPES
                     and _is_plain_tensor(pre_norm_w)
                     and pre_norm_w.ndim == 1

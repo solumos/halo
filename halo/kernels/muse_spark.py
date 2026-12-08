@@ -61,6 +61,13 @@ def _norm_launch(hidden: int) -> tuple[int, bool, int]:
     return _MULTI_PASS_NORM_BLOCK, False, 4
 
 
+def _weight_grad_grid(n_rows: int) -> tuple[int, int]:
+    """``(n_blocks, rows_per_block)`` for atomic-free striped FP32 weight/gate grad reductions."""
+    n_blocks = max(min(128, n_rows), min(triton.cdiv(n_rows, 16), _MAX_WEIGHT_GRAD_BLOCKS, n_rows))
+    rows_per_block = triton.cdiv(n_rows, n_blocks)
+    return triton.cdiv(n_rows, rows_per_block), rows_per_block
+
+
 def _head_tile(head_dim: int, max_heads: int = 0) -> int:
     """Heads packed per CTA for small-head attention norms/RoPE (32 heads at D=64, 16 heads at D=128)."""
     if head_dim <= 64:
@@ -694,33 +701,141 @@ def _rms_norm_residual_gate_centered_norm_fwd_kernel(
         )
 
 
-@triton.jit(do_not_specialize=["n_rows"])
+@triton.jit(do_not_specialize=["n_rows", "rows_per_block"])
 def _rms_norm_residual_gate_centered_norm_bwd_kernel(
     grad_res_out_ptr,
     grad_norm_out_ptr,
     res_out_ptr,
     x_ptr,
+    res_ptr,
     rstd1_ptr,
     rstd2_ptr,
     gate_ptr,
     pre_w_ptr,
     dres_ptr,
     dx_ptr,
+    dpw_part_ptr,
+    dalpha_part_ptr,
+    dbeta_part_ptr,
     n_rows,
     hidden,
     inv_hidden,
+    rows_per_block,
     temperature,
     gate_eps,
     WRITE_RES: tl.constexpr,
     WRITE_X: tl.constexpr,
+    WRITE_PW: tl.constexpr,
+    WRITE_GATE: tl.constexpr,
     EVEN_H: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    if WRITE_PW or WRITE_GATE:
+        x_dtype = x_ptr.dtype.element_ty
+        in_col = cols < hidden
+        mask = None if EVEN_H else in_col
+        pre_scale = _load_centered_scale(pre_w_ptr, cols, mask, EVEN_H)
+        alpha, beta = _load_residual_coeffs(gate_ptr, cols, mask, temperature, gate_eps, EVEN_H)
+        if WRITE_PW:
+            dpw_acc = tl.zeros((BLOCK,), dtype=tl.float32)
+        if WRITE_GATE:
+            dalpha_acc = tl.zeros((BLOCK,), dtype=tl.float32)
+            dbeta_acc = tl.zeros((BLOCK,), dtype=tl.float32)
+        row_start = pid * rows_per_block
+        row_end = tl.minimum(row_start + rows_per_block, n_rows)
+        for row in range(row_start, row_end):
+            base = row * hidden
+            rstd2 = tl.load(rstd2_ptr + row, eviction_policy="evict_first")
+            if EVEN_H:
+                gn = tl.load(grad_norm_out_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+                m = tl.load(res_out_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+            else:
+                gn = tl.load(
+                    grad_norm_out_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first"
+                ).to(tl.float32)
+                m = tl.load(res_out_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+            if WRITE_PW:
+                dpw_acc += gn * (m * rstd2)
+            if WRITE_RES or WRITE_X or WRITE_GATE:
+                gs = gn * pre_scale
+                coeff2 = rstd2 * rstd2 * rstd2 * (tl.sum(gs * m, axis=0) * inv_hidden)
+                if EVEN_H:
+                    gr = tl.load(grad_res_out_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+                else:
+                    gr = tl.load(
+                        grad_res_out_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                dm = gr + (gs * rstd2 - m * coeff2)
+                if WRITE_RES:
+                    if EVEN_H:
+                        tl.store(
+                            dres_ptr + base + cols,
+                            (dm * alpha).to(dres_ptr.dtype.element_ty),
+                            eviction_policy="evict_first",
+                        )
+                    else:
+                        tl.store(
+                            dres_ptr + base + cols,
+                            (dm * alpha).to(dres_ptr.dtype.element_ty),
+                            mask=in_col,
+                            eviction_policy="evict_first",
+                        )
+                if WRITE_X or WRITE_GATE:
+                    rstd1 = tl.load(rstd1_ptr + row, eviction_policy="evict_first")
+                    if EVEN_H:
+                        x = tl.load(x_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+                    else:
+                        x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                            tl.float32
+                        )
+                    if WRITE_X:
+                        gb = dm * beta
+                        coeff1 = rstd1 * rstd1 * rstd1 * (tl.sum(gb * x, axis=0) * inv_hidden)
+                        dx = gb * rstd1 - x * coeff1
+                        if EVEN_H:
+                            tl.store(
+                                dx_ptr + base + cols, dx.to(dx_ptr.dtype.element_ty), eviction_policy="evict_first"
+                            )
+                        else:
+                            tl.store(
+                                dx_ptr + base + cols,
+                                dx.to(dx_ptr.dtype.element_ty),
+                                mask=in_col,
+                                eviction_policy="evict_first",
+                            )
+                    if WRITE_GATE:
+                        if EVEN_H:
+                            res_val = tl.load(res_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+                        else:
+                            res_val = tl.load(
+                                res_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first"
+                            ).to(tl.float32)
+                        normed1 = (x * rstd1).to(x_dtype).to(tl.float32)
+                        dalpha_acc += dm * res_val
+                        dbeta_acc += dm * normed1
+        part_base = pid * hidden + cols
+        if WRITE_PW:
+            if EVEN_H:
+                tl.store(dpw_part_ptr + part_base, dpw_acc, eviction_policy="evict_first")
+            else:
+                tl.store(dpw_part_ptr + part_base, dpw_acc, mask=in_col, eviction_policy="evict_first")
+        if WRITE_GATE:
+            if EVEN_H:
+                tl.store(dalpha_part_ptr + part_base, dalpha_acc, eviction_policy="evict_first")
+                tl.store(dbeta_part_ptr + part_base, dbeta_acc, eviction_policy="evict_first")
+            else:
+                tl.store(dalpha_part_ptr + part_base, dalpha_acc, mask=in_col, eviction_policy="evict_first")
+                tl.store(dbeta_part_ptr + part_base, dbeta_acc, mask=in_col, eviction_policy="evict_first")
+        return
+
+    row = pid
     if row >= n_rows:
         return
     base = row * hidden
-    cols = tl.arange(0, BLOCK)
     rstd2 = tl.load(rstd2_ptr + row)
     if EVEN_H:
         gn = tl.load(grad_norm_out_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
@@ -854,31 +969,128 @@ def _input_scaled_rms_norm_residual_gate_fwd_kernel(
             )
 
 
-@triton.jit(do_not_specialize=["n_rows"])
+@triton.jit(do_not_specialize=["n_rows", "rows_per_block"])
 def _input_scaled_rms_norm_residual_gate_bwd_kernel(
     grad_ptr,
     x_ptr,
+    res_ptr,
     weight_ptr,
     rstd_ptr,
     gate_ptr,
     dres_ptr,
     dx_ptr,
+    dw_part_ptr,
+    dalpha_part_ptr,
+    dbeta_part_ptr,
     n_rows,
     hidden,
     inv_hidden,
+    rows_per_block,
     temperature,
     gate_eps,
     WRITE_RES: tl.constexpr,
     WRITE_X: tl.constexpr,
+    WRITE_W: tl.constexpr,
+    WRITE_GATE: tl.constexpr,
     EVEN_H: tl.constexpr,
     SINGLE_PASS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
+    x_dtype = x_ptr.dtype.element_ty
+    if SINGLE_PASS and (WRITE_W or WRITE_GATE):
+        cols = tl.arange(0, BLOCK)
+        in_col = cols < hidden
+        mask = None if EVEN_H else in_col
+        alpha, beta = _load_residual_coeffs(gate_ptr, cols, mask, temperature, gate_eps, EVEN_H)
+        scale = _load_centered_scale(weight_ptr, cols, mask, EVEN_H)
+        if WRITE_W:
+            dw_acc = tl.zeros((BLOCK,), dtype=tl.float32)
+        if WRITE_GATE:
+            dalpha_acc = tl.zeros((BLOCK,), dtype=tl.float32)
+            dbeta_acc = tl.zeros((BLOCK,), dtype=tl.float32)
+        row_start = pid * rows_per_block
+        row_end = tl.minimum(row_start + rows_per_block, n_rows)
+        for row in range(row_start, row_end):
+            base = row * hidden
+            rstd = tl.load(rstd_ptr + row, eviction_policy="evict_first")
+            if EVEN_H:
+                grad = tl.load(grad_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+            else:
+                grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+            if WRITE_RES:
+                if EVEN_H:
+                    tl.store(
+                        dres_ptr + base + cols,
+                        (grad * alpha).to(dres_ptr.dtype.element_ty),
+                        eviction_policy="evict_first",
+                    )
+                else:
+                    tl.store(
+                        dres_ptr + base + cols,
+                        (grad * alpha).to(dres_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
+            if WRITE_X or WRITE_W or WRITE_GATE:
+                if EVEN_H:
+                    x = tl.load(x_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+                else:
+                    x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+                z = (x * scale).to(x_dtype).to(tl.float32)
+                if WRITE_X or WRITE_W:
+                    gb = grad * beta
+                    coeff = rstd * rstd * rstd * (tl.sum(gb * z, axis=0) * inv_hidden)
+                    dz = gb * rstd - z * coeff
+                    if WRITE_X:
+                        if EVEN_H:
+                            tl.store(
+                                dx_ptr + base + cols,
+                                (dz * scale).to(dx_ptr.dtype.element_ty),
+                                eviction_policy="evict_first",
+                            )
+                        else:
+                            tl.store(
+                                dx_ptr + base + cols,
+                                (dz * scale).to(dx_ptr.dtype.element_ty),
+                                mask=in_col,
+                                eviction_policy="evict_first",
+                            )
+                    if WRITE_W:
+                        dw_acc += dz * x
+                if WRITE_GATE:
+                    if EVEN_H:
+                        res_val = tl.load(res_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+                    else:
+                        res_val = tl.load(
+                            res_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first"
+                        ).to(tl.float32)
+                    normed = (z * rstd).to(x_dtype).to(tl.float32)
+                    dalpha_acc += grad * res_val
+                    dbeta_acc += grad * normed
+        part_base = pid * hidden + cols
+        if WRITE_W:
+            if EVEN_H:
+                tl.store(dw_part_ptr + part_base, dw_acc, eviction_policy="evict_first")
+            else:
+                tl.store(dw_part_ptr + part_base, dw_acc, mask=in_col, eviction_policy="evict_first")
+        if WRITE_GATE:
+            if EVEN_H:
+                tl.store(dalpha_part_ptr + part_base, dalpha_acc, eviction_policy="evict_first")
+                tl.store(dbeta_part_ptr + part_base, dbeta_acc, eviction_policy="evict_first")
+            else:
+                tl.store(dalpha_part_ptr + part_base, dalpha_acc, mask=in_col, eviction_policy="evict_first")
+                tl.store(dbeta_part_ptr + part_base, dbeta_acc, mask=in_col, eviction_policy="evict_first")
+        return
+
+    row = pid
     if row >= n_rows:
         return
     base = row * hidden
-    x_dtype = x_ptr.dtype.element_ty
     rstd = tl.load(rstd_ptr + row)
     if SINGLE_PASS:
         cols = tl.arange(0, BLOCK)
@@ -1765,7 +1977,7 @@ def _input_scaled_norm_unpermute_fwd_kernel(
         tl.store(out_ptr + row * hidden + cols, acc.to(out_dtype), mask=mask, eviction_policy="evict_first")
 
 
-@triton.jit(do_not_specialize=["n_src", "grad_out_stride"])
+@triton.jit(do_not_specialize=["n_src", "grad_out_stride", "rows_per_block"])
 def _input_scaled_norm_unpermute_bwd_kernel(
     grad_out_ptr,
     y_raw_ptr,
@@ -1775,20 +1987,74 @@ def _input_scaled_norm_unpermute_bwd_kernel(
     token_idx_ptr,
     dy_raw_ptr,
     grad_weight_ptr,
+    dnw_part_ptr,
     n_src,
     hidden,
     inv_hidden,
     grad_out_stride,
+    rows_per_block,
     WRITE_Y: tl.constexpr,
     WRITE_SW: tl.constexpr,
+    WRITE_NW: tl.constexpr,
     EVEN_H: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    if row >= n_src:
-        return
+    pid = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     y_dtype = y_raw_ptr.dtype.element_ty
+    if WRITE_NW:
+        mask = cols < hidden
+        scale = _load_centered_scale(weight_ptr, cols, None if EVEN_H else mask, EVEN_H)
+        dnw_acc = tl.zeros((BLOCK,), dtype=tl.float32)
+        row_start = pid * rows_per_block
+        row_end = tl.minimum(row_start + rows_per_block, n_src)
+        for row in range(row_start, row_end):
+            token = tl.load(token_idx_ptr + row).to(tl.int64)
+            w = tl.load(weight_sw_ptr + row).to(tl.float32)
+            rstd = tl.load(rstd_ptr + row, eviction_policy="evict_first")
+            if EVEN_H:
+                grad = tl.load(grad_out_ptr + token * grad_out_stride + cols, eviction_policy="evict_last").to(
+                    tl.float32
+                )
+                y = tl.load(y_raw_ptr + row * hidden + cols, eviction_policy="evict_first").to(tl.float32)
+            else:
+                grad = tl.load(
+                    grad_out_ptr + token * grad_out_stride + cols, mask=mask, other=0.0, eviction_policy="evict_last"
+                ).to(tl.float32)
+                y = tl.load(y_raw_ptr + row * hidden + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+            z = (y * scale).to(y_dtype).to(tl.float32)
+            if WRITE_SW:
+                normed = (z * rstd).to(y_dtype).to(tl.float32)
+                tl.store(grad_weight_ptr + row, tl.sum(grad * normed, axis=0))
+            d_normed = (grad * w).to(y_dtype).to(tl.float32)
+            coeff = rstd * rstd * rstd * (tl.sum(d_normed * z, axis=0) * inv_hidden)
+            dz = d_normed * rstd - z * coeff
+            dnw_acc += dz * y
+            if WRITE_Y:
+                if EVEN_H:
+                    tl.store(
+                        dy_raw_ptr + row * hidden + cols,
+                        (dz * scale).to(dy_raw_ptr.dtype.element_ty),
+                        eviction_policy="evict_first",
+                    )
+                else:
+                    tl.store(
+                        dy_raw_ptr + row * hidden + cols,
+                        (dz * scale).to(dy_raw_ptr.dtype.element_ty),
+                        mask=mask,
+                        eviction_policy="evict_first",
+                    )
+        if EVEN_H:
+            tl.store(dnw_part_ptr + pid * hidden + cols, dnw_acc, eviction_policy="evict_first")
+        else:
+            tl.store(dnw_part_ptr + pid * hidden + cols, dnw_acc, mask=mask, eviction_policy="evict_first")
+        return
+
+    row = pid
+    if row >= n_src:
+        return
     token = tl.load(token_idx_ptr + row).to(tl.int64)
     w = tl.load(weight_sw_ptr + row).to(tl.float32)
     rstd = tl.load(rstd_ptr + row)
@@ -2515,113 +2781,142 @@ class _RMSNormResidualGateCenteredNorm(torch.autograd.Function):
         gn_2d = grad_norm_out.contiguous() if grad_norm_out is not None else torch.zeros_like(res_out)
         write_res = ctx.needs_input_grad[0]
         write_x = ctx.needs_input_grad[1]
-        d_res = torch.empty(n_rows, hidden, device=res_out.device, dtype=ctx.res_dtype) if write_res else gr_2d
-        d_x = torch.empty_like(x_2d) if write_x else x_2d
-        if write_res or write_x:
-            block, _, num_warps = _norm_launch(hidden)
-            even_h = hidden == block
-            if n_rows > 0:
-                dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
-                align_or = (
-                    (
-                        gr_2d.data_ptr()
-                        | gn_2d.data_ptr()
-                        | res_out.data_ptr()
-                        | x_2d.data_ptr()
-                        | rstd1.data_ptr()
-                        | rstd2.data_ptr()
-                        | gate_1d.data_ptr()
-                        | pw_1d.data_ptr()
-                        | d_res.data_ptr()
-                        | d_x.data_ptr()
-                    )
-                    & 15
-                ) | (hidden >> 31)
-                key = (
-                    _rms_norm_residual_gate_centered_norm_bwd_kernel,
-                    dev_idx,
-                    gr_2d.dtype,
-                    gn_2d.dtype,
-                    res_out.dtype,
-                    x_2d.dtype,
-                    gate_1d.dtype,
-                    pw_1d.dtype,
-                    d_res.dtype,
-                    d_x.dtype,
-                    hidden,
-                    write_res,
-                    write_x,
-                    even_h,
-                    block,
-                    num_warps,
-                )
-                args = (
-                    gr_2d,
-                    gn_2d,
-                    res_out,
-                    x_2d,
-                    rstd1,
-                    rstd2,
-                    gate_1d,
-                    pw_1d,
-                    d_res,
-                    d_x,
-                    n_rows,
-                    hidden,
-                    1.0 / hidden,
-                    ctx.temperature,
-                    ctx.gate_eps,
-                )
-                if not try_direct_launch(
-                    _rms_norm_residual_gate_centered_norm_bwd_kernel, n_rows, 1, 1, key, dev_idx, align_or, args
-                ):
-                    launch_triton_kernel(
-                        _rms_norm_residual_gate_centered_norm_bwd_kernel,
-                        (n_rows,),
-                        key,
-                        dev_idx,
-                        align_or,
-                        args,
-                        {
-                            "WRITE_RES": write_res,
-                            "WRITE_X": write_x,
-                            "EVEN_H": even_h,
-                            "BLOCK": block,
-                            "num_warps": num_warps,
-                        },
-                    )
-        d_gate = None
-        d_pre_weight = None
         need_gate = ctx.needs_input_grad[2]
         need_pw = ctx.needs_input_grad[3]
-        if need_gate or need_pw:
-            pre_scale = (1.0 + pw_1d).float()
-            d_pw_acc = torch.zeros(hidden, device=res_out.device, dtype=torch.float32) if need_pw else None
-            d_alpha = torch.zeros(hidden, device=res_out.device, dtype=torch.float32) if need_gate else None
-            d_beta = torch.zeros(hidden, device=res_out.device, dtype=torch.float32) if need_gate else None
-            res_2d = saved[6] if need_gate else None
-            for start in range(0, n_rows, _WEIGHT_GRAD_ROWS):
-                stop = start + _WEIGHT_GRAD_ROWS
-                m_chunk = res_out[start:stop].float()
-                gn_chunk = gn_2d[start:stop].float()
-                r2_chunk = rstd2[start:stop].unsqueeze(-1)
-                if need_pw and d_pw_acc is not None:
-                    d_pw_acc += (gn_chunk * (m_chunk * r2_chunk)).sum(dim=0)
-                if need_gate and d_alpha is not None and d_beta is not None and res_2d is not None:
-                    gs = gn_chunk * pre_scale
-                    dot2 = (gs * m_chunk).mean(dim=-1, keepdim=True)
-                    dm = gr_2d[start:stop].float() + (
-                        gs * r2_chunk - m_chunk * (r2_chunk * r2_chunk * r2_chunk) * dot2
-                    )
-                    normed1 = (x_2d[start:stop].float() * rstd1[start:stop].unsqueeze(-1)).to(x_2d.dtype).float()
-                    d_alpha += (dm * res_2d[start:stop].float()).sum(dim=0)
-                    d_beta += (dm * normed1).sum(dim=0)
-            if need_pw and d_pw_acc is not None:
-                d_pre_weight = d_pw_acc.reshape(ctx.pre_weight_shape).to(pw_1d.dtype)
-            if need_gate and d_alpha is not None and d_beta is not None:
+        d_res = torch.empty(n_rows, hidden, device=res_out.device, dtype=ctx.res_dtype) if write_res else gr_2d
+        d_x = torch.empty_like(x_2d) if write_x else x_2d
+        d_gate = None
+        d_pre_weight = None
+        if n_rows == 0:
+            if need_pw:
+                d_pre_weight = torch.zeros(ctx.pre_weight_shape, device=res_out.device, dtype=pw_1d.dtype)
+            if need_gate:
+                d_gate = torch.zeros(ctx.gate_shape, device=res_out.device, dtype=gate_1d.dtype)
+            return (
+                (d_res if write_res else None),
+                (d_x if write_x else None),
+                d_gate,
+                d_pre_weight,
+                None,
+                None,
+                None,
+                None,
+            )
+        if write_res or write_x or need_gate or need_pw:
+            block, _, num_warps = _norm_launch(hidden)
+            even_h = hidden == block
+            res_2d = saved[6] if need_gate else res_out
+            if need_pw or need_gate:
+                grid_x, rows_per_block = _weight_grad_grid(n_rows)
+                dpw_part = (
+                    torch.empty((grid_x, hidden), device=res_out.device, dtype=torch.float32) if need_pw else res_out
+                )
+                if need_gate:
+                    dg_parts = torch.empty((2, grid_x, hidden), device=res_out.device, dtype=torch.float32)
+                    dalpha_part, dbeta_part = dg_parts[0], dg_parts[1]
+                else:
+                    dg_parts = None
+                    dalpha_part = res_out
+                    dbeta_part = res_out
+            else:
+                grid_x = n_rows
+                rows_per_block = 1
+                dpw_part = res_out
+                dg_parts = None
+                dalpha_part = res_out
+                dbeta_part = res_out
+            dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
+            align_or = (
+                (
+                    gr_2d.data_ptr()
+                    | gn_2d.data_ptr()
+                    | res_out.data_ptr()
+                    | x_2d.data_ptr()
+                    | res_2d.data_ptr()
+                    | rstd1.data_ptr()
+                    | rstd2.data_ptr()
+                    | gate_1d.data_ptr()
+                    | pw_1d.data_ptr()
+                    | d_res.data_ptr()
+                    | d_x.data_ptr()
+                    | dpw_part.data_ptr()
+                    | dalpha_part.data_ptr()
+                    | dbeta_part.data_ptr()
+                )
+                & 15
+            ) | ((n_rows | hidden | rows_per_block) >> 31)
+            key = (
+                _rms_norm_residual_gate_centered_norm_bwd_kernel,
+                dev_idx,
+                gr_2d.dtype,
+                gn_2d.dtype,
+                res_out.dtype,
+                x_2d.dtype,
+                res_2d.dtype,
+                gate_1d.dtype,
+                pw_1d.dtype,
+                d_res.dtype,
+                d_x.dtype,
+                dpw_part.dtype,
+                dalpha_part.dtype,
+                hidden,
+                write_res,
+                write_x,
+                need_pw,
+                need_gate,
+                even_h,
+                block,
+                num_warps,
+            )
+            args = (
+                gr_2d,
+                gn_2d,
+                res_out,
+                x_2d,
+                res_2d,
+                rstd1,
+                rstd2,
+                gate_1d,
+                pw_1d,
+                d_res,
+                d_x,
+                dpw_part,
+                dalpha_part,
+                dbeta_part,
+                n_rows,
+                hidden,
+                1.0 / hidden,
+                rows_per_block,
+                ctx.temperature,
+                ctx.gate_eps,
+            )
+            if not try_direct_launch(
+                _rms_norm_residual_gate_centered_norm_bwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args
+            ):
+                launch_triton_kernel(
+                    _rms_norm_residual_gate_centered_norm_bwd_kernel,
+                    (grid_x,),
+                    key,
+                    dev_idx,
+                    align_or,
+                    args,
+                    {
+                        "WRITE_RES": write_res,
+                        "WRITE_X": write_x,
+                        "WRITE_PW": need_pw,
+                        "WRITE_GATE": need_gate,
+                        "EVEN_H": even_h,
+                        "BLOCK": block,
+                        "num_warps": num_warps,
+                    },
+                )
+            if need_pw:
+                d_pre_weight = dpw_part.sum(dim=0).reshape(ctx.pre_weight_shape).to(pw_1d.dtype)
+            if need_gate and dg_parts is not None:
+                dg_sum = dg_parts.sum(dim=1)
                 alpha, beta = _residual_gate_coeffs(gate_1d, ctx.temperature, ctx.gate_eps)
                 d_gate = _residual_gate_param_grad(
-                    gate_1d.reshape(ctx.gate_shape), alpha, beta, d_alpha, d_beta, ctx.temperature, ctx.gate_eps
+                    gate_1d.reshape(ctx.gate_shape), alpha, beta, dg_sum[0], dg_sum[1], ctx.temperature, ctx.gate_eps
                 )
         return (d_res if write_res else None), (d_x if write_x else None), d_gate, d_pre_weight, None, None, None, None
 
@@ -2720,80 +3015,130 @@ def _input_scaled_rms_norm_residual_gate_bwd_impl(ctx, grad_out: torch.Tensor):
     n_rows, hidden = x_2d.shape
     write_res = ctx.needs_input_grad[0]
     write_x = ctx.needs_input_grad[1]
-    d_res = torch.empty(n_rows, hidden, device=grad_2d.device, dtype=ctx.res_dtype) if write_res else grad_2d
-    d_x = torch.empty_like(x_2d) if write_x else x_2d
-    if write_res or write_x:
-        block, single_pass, num_warps = _norm_launch(hidden)
-        even_h = single_pass and hidden == block
-        if n_rows > 0:
-            dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
-            align_or = (
-                (
-                    grad_2d.data_ptr()
-                    | x_2d.data_ptr()
-                    | nw_1d.data_ptr()
-                    | rstd.data_ptr()
-                    | gate_1d.data_ptr()
-                    | d_res.data_ptr()
-                    | d_x.data_ptr()
-                )
-                & 15
-            ) | (hidden >> 31)
-            key = (
-                _input_scaled_rms_norm_residual_gate_bwd_kernel,
-                dev_idx,
-                grad_2d.dtype,
-                x_2d.dtype,
-                nw_1d.dtype,
-                gate_1d.dtype,
-                d_res.dtype,
-                d_x.dtype,
-                hidden,
-                write_res,
-                write_x,
-                even_h,
-                single_pass,
-                block,
-                num_warps,
-            )
-            args = (
-                grad_2d,
-                x_2d,
-                nw_1d,
-                rstd,
-                gate_1d,
-                d_res,
-                d_x,
-                n_rows,
-                hidden,
-                1.0 / hidden,
-                ctx.temperature,
-                ctx.gate_eps,
-            )
-            if not try_direct_launch(
-                _input_scaled_rms_norm_residual_gate_bwd_kernel, n_rows, 1, 1, key, dev_idx, align_or, args
-            ):
-                launch_triton_kernel(
-                    _input_scaled_rms_norm_residual_gate_bwd_kernel,
-                    (n_rows,),
-                    key,
-                    dev_idx,
-                    align_or,
-                    args,
-                    {
-                        "WRITE_RES": write_res,
-                        "WRITE_X": write_x,
-                        "EVEN_H": even_h,
-                        "SINGLE_PASS": single_pass,
-                        "BLOCK": block,
-                        "num_warps": num_warps,
-                    },
-                )
-    d_weight = None
-    d_gate = None
     need_w = ctx.needs_input_grad[2]
     need_g = ctx.needs_input_grad[3]
-    if need_w or need_g:
+    d_res = torch.empty(n_rows, hidden, device=grad_2d.device, dtype=ctx.res_dtype) if write_res else grad_2d
+    d_x = torch.empty_like(x_2d) if write_x else x_2d
+    d_weight = None
+    d_gate = None
+    if n_rows == 0:
+        if need_w:
+            d_weight = torch.zeros(ctx.weight_shape, device=grad_2d.device, dtype=nw_1d.dtype)
+        if need_g:
+            d_gate = torch.zeros(ctx.gate_shape, device=grad_2d.device, dtype=gate_1d.dtype)
+        return (d_res if write_res else None), (d_x if write_x else None), d_weight, d_gate
+    block, single_pass, num_warps = _norm_launch(hidden)
+    even_h = single_pass and hidden == block
+    use_triton_wg = single_pass and (need_w or need_g)
+    if write_res or write_x or use_triton_wg:
+        res_2d = saved[4] if (use_triton_wg and need_g) else x_2d
+        if use_triton_wg:
+            grid_x, rows_per_block = _weight_grad_grid(n_rows)
+            dw_part = torch.empty((grid_x, hidden), device=grad_2d.device, dtype=torch.float32) if need_w else x_2d
+            if need_g:
+                dg_parts = torch.empty((2, grid_x, hidden), device=grad_2d.device, dtype=torch.float32)
+                dalpha_part, dbeta_part = dg_parts[0], dg_parts[1]
+            else:
+                dg_parts = None
+                dalpha_part = x_2d
+                dbeta_part = x_2d
+        else:
+            grid_x = n_rows
+            rows_per_block = 1
+            dw_part = x_2d
+            dg_parts = None
+            dalpha_part = x_2d
+            dbeta_part = x_2d
+        dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
+        align_or = (
+            (
+                grad_2d.data_ptr()
+                | x_2d.data_ptr()
+                | res_2d.data_ptr()
+                | nw_1d.data_ptr()
+                | rstd.data_ptr()
+                | gate_1d.data_ptr()
+                | d_res.data_ptr()
+                | d_x.data_ptr()
+                | dw_part.data_ptr()
+                | dalpha_part.data_ptr()
+                | dbeta_part.data_ptr()
+            )
+            & 15
+        ) | ((n_rows | hidden | rows_per_block) >> 31)
+        write_w_k = use_triton_wg and need_w
+        write_g_k = use_triton_wg and need_g
+        key = (
+            _input_scaled_rms_norm_residual_gate_bwd_kernel,
+            dev_idx,
+            grad_2d.dtype,
+            x_2d.dtype,
+            res_2d.dtype,
+            nw_1d.dtype,
+            gate_1d.dtype,
+            d_res.dtype,
+            d_x.dtype,
+            dw_part.dtype,
+            dalpha_part.dtype,
+            hidden,
+            write_res,
+            write_x,
+            write_w_k,
+            write_g_k,
+            even_h,
+            single_pass,
+            block,
+            num_warps,
+        )
+        args = (
+            grad_2d,
+            x_2d,
+            res_2d,
+            nw_1d,
+            rstd,
+            gate_1d,
+            d_res,
+            d_x,
+            dw_part,
+            dalpha_part,
+            dbeta_part,
+            n_rows,
+            hidden,
+            1.0 / hidden,
+            rows_per_block,
+            ctx.temperature,
+            ctx.gate_eps,
+        )
+        if not try_direct_launch(
+            _input_scaled_rms_norm_residual_gate_bwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args
+        ):
+            launch_triton_kernel(
+                _input_scaled_rms_norm_residual_gate_bwd_kernel,
+                (grid_x,),
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {
+                    "WRITE_RES": write_res,
+                    "WRITE_X": write_x,
+                    "WRITE_W": write_w_k,
+                    "WRITE_GATE": write_g_k,
+                    "EVEN_H": even_h,
+                    "SINGLE_PASS": single_pass,
+                    "BLOCK": block,
+                    "num_warps": num_warps,
+                },
+            )
+        if write_w_k:
+            d_weight = dw_part.sum(dim=0).reshape(ctx.weight_shape).to(nw_1d.dtype)
+        if write_g_k and dg_parts is not None:
+            dg_sum = dg_parts.sum(dim=1)
+            alpha, beta = _residual_gate_coeffs(gate_1d, ctx.temperature, ctx.gate_eps)
+            d_gate = _residual_gate_param_grad(
+                gate_1d.reshape(ctx.gate_shape), alpha, beta, dg_sum[0], dg_sum[1], ctx.temperature, ctx.gate_eps
+            )
+    if (need_w or need_g) and not use_triton_wg:
         scale = (1.0 + nw_1d).float()
         alpha, beta = _residual_gate_coeffs(gate_1d, ctx.temperature, ctx.gate_eps)
         d_w_acc = torch.zeros(hidden, device=grad_2d.device, dtype=torch.float32) if need_w else None
@@ -2915,24 +3260,37 @@ def _rms_norm_sigmoid_gate_fwd_impl(
         rows_per_cta = _head_tile(head_dim, 32)
         if head_dim <= 256:
             block, single_pass, num_warps = triton.next_power_of_2(head_dim), True, 4
-            grid = (triton.cdiv(n_rows, rows_per_cta),)
+            grid_x = triton.cdiv(n_rows, rows_per_cta)
         else:
             block, single_pass, num_warps = _norm_launch(head_dim)
-            grid = (n_rows,)
-        _rms_norm_sigmoid_gate_fwd_kernel[grid](
-            x_2d,
-            g_2d,
-            out,
-            rstd,
-            n_rows,
-            head_dim,
-            1.0 / head_dim,
-            eps,
-            ROWS_PER_CTA=rows_per_cta,
-            SINGLE_PASS=single_pass,
-            BLOCK=block,
-            num_warps=num_warps,
+            grid_x = n_rows
+        dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
+        align_or = ((x_2d.data_ptr() | g_2d.data_ptr() | out.data_ptr() | rstd.data_ptr()) & 15) | (
+            (n_rows | head_dim) >> 31
         )
+        key = (
+            _rms_norm_sigmoid_gate_fwd_kernel,
+            dev_idx,
+            x_2d.dtype,
+            g_2d.dtype,
+            out.dtype,
+            head_dim,
+            rows_per_cta,
+            single_pass,
+            block,
+            num_warps,
+        )
+        args = (x_2d, g_2d, out, rstd, n_rows, head_dim, 1.0 / head_dim, float(eps))
+        if not try_direct_launch(_rms_norm_sigmoid_gate_fwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _rms_norm_sigmoid_gate_fwd_kernel,
+                (grid_x,),
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {"ROWS_PER_CTA": rows_per_cta, "SINGLE_PASS": single_pass, "BLOCK": block, "num_warps": num_warps},
+            )
     return x_2d, g_2d, out, rstd
 
 
@@ -3758,11 +4116,23 @@ def _input_scaled_norm_unpermute_bwd_impl(ctx, grad_out: torch.Tensor):
     need_sw = ctx.needs_input_grad[2]
     dy_raw = torch.empty_like(y_2d) if need_y else y_2d
     d_sw = torch.empty(n_src if need_sw else 0, device=y_2d.device, dtype=torch.float32)
-    if n_src > 0 and (need_y or need_sw):
+    d_nw = None
+    if n_src == 0:
+        if need_nw:
+            d_nw = torch.zeros(ctx.weight_shape, device=y_2d.device, dtype=nw_1d.dtype)
+        return dy_raw if need_y else None, d_nw, d_sw.to(w_1d.dtype) if need_sw else None
+    if need_y or need_sw or need_nw:
         block = triton.next_power_of_2(hidden)
         num_warps = 8 if block >= 2048 else 4
         even_h = hidden == block
         grad_stride = grad_out.stride(0)
+        if need_nw:
+            grid_x, rows_per_block = _weight_grad_grid(n_src)
+            dnw_part = torch.empty((grid_x, hidden), device=y_2d.device, dtype=torch.float32)
+        else:
+            grid_x = n_src
+            rows_per_block = 1
+            dnw_part = y_2d
         dev_idx = (y_2d.device.index or 0) if y_2d.is_cuda else -1
         align_or = (
             (
@@ -3774,9 +4144,10 @@ def _input_scaled_norm_unpermute_bwd_impl(ctx, grad_out: torch.Tensor):
                 | sorted_token_idx.data_ptr()
                 | dy_raw.data_ptr()
                 | (d_sw.data_ptr() if need_sw else 0)
+                | dnw_part.data_ptr()
             )
             & 15
-        ) | (hidden >> 31)
+        ) | ((n_src | hidden | grad_stride | rows_per_block) >> 31)
         key = (
             _input_scaled_norm_unpermute_bwd_kernel,
             dev_idx,
@@ -3785,9 +4156,11 @@ def _input_scaled_norm_unpermute_bwd_impl(ctx, grad_out: torch.Tensor):
             nw_1d.dtype,
             w_1d.dtype,
             sorted_token_idx.dtype,
+            dnw_part.dtype,
             hidden,
             need_y,
             need_sw,
+            need_nw,
             even_h,
             block,
             num_warps,
@@ -3801,15 +4174,17 @@ def _input_scaled_norm_unpermute_bwd_impl(ctx, grad_out: torch.Tensor):
             sorted_token_idx,
             dy_raw,
             d_sw,
+            dnw_part,
             n_src,
             hidden,
             1.0 / hidden,
             grad_stride,
+            rows_per_block,
         )
-        if not try_direct_launch(_input_scaled_norm_unpermute_bwd_kernel, n_src, 1, 1, key, dev_idx, align_or, args):
+        if not try_direct_launch(_input_scaled_norm_unpermute_bwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args):
             launch_triton_kernel(
                 _input_scaled_norm_unpermute_bwd_kernel,
-                (n_src,),
+                (grid_x,),
                 key,
                 dev_idx,
                 align_or,
@@ -3817,28 +4192,14 @@ def _input_scaled_norm_unpermute_bwd_impl(ctx, grad_out: torch.Tensor):
                 {
                     "WRITE_Y": need_y,
                     "WRITE_SW": need_sw,
+                    "WRITE_NW": need_nw,
                     "EVEN_H": even_h,
                     "BLOCK": block,
                     "num_warps": num_warps,
                 },
             )
-    d_nw = None
-    if need_nw:
-        scale = (1.0 + nw_1d).float()
-        d_nw_acc = torch.zeros(hidden, device=y_2d.device, dtype=torch.float32)
-        for start in range(0, n_src, _WEIGHT_GRAD_ROWS):
-            stop = start + _WEIGHT_GRAD_ROWS
-            tok_chunk = sorted_token_idx[start:stop]
-            g_chunk = grad_out.index_select(0, tok_chunk).float()
-            w_chunk = w_1d[start:stop].float().unsqueeze(-1)
-            d_normed = (g_chunk * w_chunk).to(y_2d.dtype).float()
-            y_chunk = y_2d[start:stop].float()
-            z_chunk = (y_chunk * scale).to(y_2d.dtype).float()
-            r_chunk = rstd[start:stop].unsqueeze(-1)
-            dot_chunk = (d_normed * z_chunk).mean(dim=-1, keepdim=True)
-            dz_chunk = d_normed * r_chunk - z_chunk * (r_chunk * r_chunk * r_chunk) * dot_chunk
-            d_nw_acc += (dz_chunk * y_chunk).sum(dim=0)
-        d_nw = d_nw_acc.reshape(ctx.weight_shape).to(nw_1d.dtype)
+        if need_nw:
+            d_nw = dnw_part.sum(dim=0).reshape(ctx.weight_shape).to(nw_1d.dtype)
     return dy_raw if need_y else None, d_nw, d_sw.to(w_1d.dtype) if need_sw else None
 
 
@@ -4453,9 +4814,12 @@ def warm_post_expert_unpermute(
     inv_map = torch.arange(top_k, device=device, dtype=torch.long).unsqueeze(0)
     out = input_scaled_rms_norm_weighted_unpermute(y_raw, nw, sw, tok_idx, inv_map, eps)
     torch.autograd.grad(out, (y_raw, sw), torch.ones_like(out))
-    # Also warm WRITE_SW=False (e.g. expert-only LoRA with frozen router) before entering DeepEP spans.
+    # Also warm WRITE_SW=False (e.g. expert-only LoRA with frozen router) and WRITE_NW=True (Full-SFT) before DeepEP.
     out_frozen_sw = input_scaled_rms_norm_weighted_unpermute(y_raw, nw, sw.detach(), tok_idx, inv_map, eps)
     torch.autograd.grad(out_frozen_sw, (y_raw,), torch.ones_like(out_frozen_sw))
+    nw_train = torch.zeros(hidden, device=device, dtype=weight_dtype, requires_grad=True)
+    out_train = input_scaled_rms_norm_weighted_unpermute(y_raw, nw_train, sw, tok_idx, inv_map, eps)
+    torch.autograd.grad(out_train, (y_raw, nw_train, sw), torch.ones_like(out_train))
     _warmed_post_expert_unpermute.add(key)
 
 
@@ -4685,16 +5049,30 @@ def build_muse_spark_warmup_units(
             with torch.no_grad():
                 weighted_rms_norm_with_rstd(x, w, e, rstd_slot={})
 
-        def _warm_weighted_replay_bwd(h=hidden):
-            x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-            w = torch.zeros(h, device=device, dtype=weight_dtype)
-            rstd = torch.ones(1, device=device, dtype=torch.float32)
-            out = replay_weighted_rms_norm(x, w, rstd)
-            torch.autograd.grad(out, (x,), torch.ones_like(out))
-
         _warm_weighted_fwd._halo_warmup_weight = 4
-        _warm_weighted_replay_bwd._halo_warmup_weight = 4
-        units.extend((_warm_weighted_fwd, _warm_weighted_replay_bwd))
+        units.append(_warm_weighted_fwd)
+        if warm_frozen:
+
+            def _warm_weighted_replay_bwd(h=hidden):
+                x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
+                w = torch.zeros(h, device=device, dtype=weight_dtype)
+                rstd = torch.ones(1, device=device, dtype=torch.float32)
+                out = replay_weighted_rms_norm(x, w, rstd)
+                torch.autograd.grad(out, (x,), torch.ones_like(out))
+
+            _warm_weighted_replay_bwd._halo_warmup_weight = 4
+            units.append(_warm_weighted_replay_bwd)
+        if warm_trainable:
+
+            def _warm_weighted_replay_bwd_train(h=hidden):
+                x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
+                w = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
+                rstd = torch.ones(1, device=device, dtype=torch.float32)
+                out = replay_weighted_rms_norm(x, w, rstd)
+                torch.autograd.grad(out, (x, w), torch.ones_like(out))
+
+            _warm_weighted_replay_bwd_train._halo_warmup_weight = 4
+            units.append(_warm_weighted_replay_bwd_train)
 
     for hidden, eps in sorted(input_scaled_layouts):
         if warm_trainable:
@@ -4821,6 +5199,30 @@ def build_muse_spark_warmup_units(
 
             _warm_attn_res_pre_ffn_bwd_rx._halo_warmup_weight = 9
             units.append(_warm_attn_res_pre_ffn_bwd_rx)
+        if warm_trainable:
+
+            def _warm_attn_res_pre_ffn_bwd_train(h=hidden, temp=temperature, ge=gate_eps, _bwd=raw_attn_pre_ffn_bwd):
+                res_out = torch.zeros(1, h, device=device, dtype=dtype)
+                x = torch.zeros(1, h, device=device, dtype=dtype)
+                rstd1 = torch.ones(1, device=device, dtype=torch.float32)
+                rstd2 = torch.ones(1, device=device, dtype=torch.float32)
+                gate = torch.zeros(h, device=device, dtype=weight_dtype)
+                pw = torch.zeros(h, device=device, dtype=weight_dtype)
+                g = torch.ones(1, h, device=device, dtype=dtype)
+                ctx = SimpleNamespace(
+                    saved_tensors=(res_out, x, rstd1, rstd2, gate, pw, res_out),
+                    needs_input_grad=(True, True, True, True, False, False, False, False),
+                    gate_shape=(h,),
+                    pre_weight_shape=(h,),
+                    temperature=temp,
+                    gate_eps=ge,
+                    res_dtype=dtype,
+                )
+                with torch.no_grad():
+                    _bwd(ctx, g, g)
+
+            _warm_attn_res_pre_ffn_bwd_train._halo_warmup_weight = 9
+            units.append(_warm_attn_res_pre_ffn_bwd_train)
         if warm_frozen and warm_frozen_res:
 
             def _warm_attn_res_pre_ffn_bwd_x(h=hidden, temp=temperature, ge=gate_eps, _bwd=raw_attn_pre_ffn_bwd):
@@ -4890,6 +5292,28 @@ def build_muse_spark_warmup_units(
             _warm_ffn_res_fwd._halo_warmup_weight = 7
             _warm_ffn_res_bwd_rx._halo_warmup_weight = 8
             units.extend((_warm_ffn_res_fwd, _warm_ffn_res_bwd_rx))
+        if warm_trainable:
+
+            def _warm_ffn_res_bwd_train(h=hidden, temp=temperature, ge=gate_eps):
+                x = torch.zeros(1, h, device=device, dtype=dtype)
+                w = torch.zeros(h, device=device, dtype=weight_dtype)
+                rstd = torch.ones(1, device=device, dtype=torch.float32)
+                gate = torch.zeros(h, device=device, dtype=weight_dtype)
+                g = torch.ones(1, h, device=device, dtype=dtype)
+                ctx = SimpleNamespace(
+                    saved_tensors=(x, w, rstd, gate, x),
+                    needs_input_grad=(True, True, True, True),
+                    weight_shape=(h,),
+                    gate_shape=(h,),
+                    temperature=temp,
+                    gate_eps=ge,
+                    res_dtype=dtype,
+                )
+                with torch.no_grad():
+                    _input_scaled_rms_norm_residual_gate_bwd_impl(ctx, g)
+
+            _warm_ffn_res_bwd_train._halo_warmup_weight = 8
+            units.append(_warm_ffn_res_bwd_train)
         if warm_frozen and warm_frozen_res:
 
             def _warm_ffn_res_bwd_x(h=hidden, temp=temperature, ge=gate_eps):
@@ -5047,6 +5471,25 @@ def build_muse_spark_warmup_units(
         _warm_ep_unperm_fwd._halo_warmup_weight = 8
         _warm_ep_unperm_bwd_sw._halo_warmup_weight = 9
         units.extend((_warm_ep_unperm_fwd, _warm_ep_unperm_bwd_sw))
+        if warm_trainable:
+
+            def _warm_ep_unperm_bwd_train(h=hidden, k=top_k, w_dt=pen_w_dtype):
+                y_raw = torch.zeros((k, h), device=device, dtype=dtype)
+                nw = torch.zeros(h, device=device, dtype=w_dt)
+                rstd = torch.ones(k, device=device, dtype=torch.float32)
+                sw = torch.zeros(k, device=device, dtype=dtype)
+                tok_idx = torch.zeros(k, device=device, dtype=torch.long)
+                go = torch.ones((1, h), device=device, dtype=dtype)
+                ctx = SimpleNamespace(
+                    saved_tensors=(y_raw, nw, rstd, sw, tok_idx),
+                    needs_input_grad=(True, True, True, False, False, False, False),
+                    weight_shape=(h,),
+                )
+                with torch.no_grad():
+                    _input_scaled_norm_unpermute_bwd_impl(ctx, go)
+
+            _warm_ep_unperm_bwd_train._halo_warmup_weight = 9
+            units.append(_warm_ep_unperm_bwd_train)
         if warm_frozen_sw:
 
             def _warm_ep_unperm_bwd_fsw(h=hidden, k=top_k, w_dt=pen_w_dtype):
