@@ -73,6 +73,7 @@ UPSTREAM_MLP_FORWARD = modeling_muse_glimmer.MuseGlimmerTextMLP.forward
 UPSTREAM_ATTENTION_FORWARD = modeling_muse_glimmer.MuseGlimmerTextAttention.forward
 UPSTREAM_DECODER_LAYER_FORWARD = modeling_muse_glimmer.MuseGlimmerTextDecoderLayer.forward
 UPSTREAM_MODEL_FORWARD = modeling_muse_glimmer.MuseGlimmerTextModel.forward
+UPSTREAM_VLM_MODEL_FORWARD = modeling_muse_glimmer.MuseGlimmerModel.forward
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _SILU_MUL = GluCombine.silu()
@@ -85,6 +86,8 @@ _FLASH_EXPLICIT_KEYS = frozenset(("is_causal", "sliding_window", "dropout", "sof
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _PATCHED_ATTR = "_halo_muse_glimmer_patched"
 _MODEL_FORWARD_ATTR = "_halo_muse_glimmer_model_forward"
+_VLM_MODEL_FORWARD_ATTR = "_halo_muse_glimmer_vlm_model_forward"
+_VLM_CLAMP_IDS_KWARG = "_halo_vlm_clamp_token_ids"
 _NO_RNG_CKPT_ATTR = "_halo_muse_glimmer_no_rng_ckpt"
 _CHAIN_PEAK_BYTES_ATTR = "_halo_muse_glimmer_chain_peak_bytes"
 _ROTARY_CACHE_ATTR = "_halo_muse_glimmer_rotary_cache"
@@ -1703,6 +1706,24 @@ def _decoder_layer_forward(
 _RAW_DECODER_LAYER_FORWARD = inspect.unwrap(_decoder_layer_forward)
 
 
+def _clamp_vlm_token_ids(
+    input_ids: torch.Tensor, clamp_ids: tuple[int | None, int | None] | None
+) -> torch.Tensor:
+    """Replace VLM placeholder token IDs with 0 without cloning or boolean-indexed scatter."""
+    if clamp_ids is None:
+        return input_ids
+    image_id, video_id = clamp_ids
+    if image_id is None and video_id is None:
+        return input_ids
+    if image_id is not None and video_id is not None:
+        mask = (input_ids == image_id) | (input_ids == video_id)
+    elif image_id is not None:
+        mask = input_ids == image_id
+    else:
+        mask = input_ids == video_id
+    return torch.where(mask, 0, input_ids)
+
+
 def _build_model_forward(original):
     @takes_legacy_cache_names
     @functools.wraps(original)
@@ -1716,6 +1737,7 @@ def _build_model_forward(original):
         use_cache: bool | None = None,
         **kwargs,
     ) -> BaseModelOutputWithPast:
+        vlm_clamp_ids = kwargs.pop(_VLM_CLAMP_IDS_KWARG, None)
         use_cache_eff = bool(getattr(self.config, "use_cache", False)) if use_cache is None else bool(use_cache)
         if (
             not uses_muse_glimmer_kernels()
@@ -1729,6 +1751,8 @@ def _build_model_forward(original):
             or getattr(self.config, "output_attentions", False)
             or (input_ids is None) ^ (inputs_embeds is not None)
         ):
+            if input_ids is not None and vlm_clamp_ids is not None:
+                input_ids = _clamp_vlm_token_ids(input_ids, vlm_clamp_ids)
             return original(
                 self,
                 input_ids=input_ids,
@@ -1805,7 +1829,7 @@ def _build_model_forward(original):
             )
             total_tokens = orig_bsz * orig_seq
             if n_real == total_tokens:
-                inputs_embeds = self.embed_tokens(input_ids)
+                inputs_embeds = self.embed_tokens(_clamp_vlm_token_ids(input_ids, vlm_clamp_ids))
                 if position_ids_was_none:
                     position_ids, position_embeddings = _resolve_synthesized_rotary(self, inputs_embeds)
                     layer_position_ids = position_ids
@@ -1819,7 +1843,7 @@ def _build_model_forward(original):
                 unpad_kept_active = n_kept_active
                 cu_seqlens = F.pad(torch.cumsum(seqlens, dim=0, dtype=torch.int32), (1, 0))
                 packed_ids = input_ids.reshape(total_tokens).index_select(0, unpad_indices).unsqueeze(0)
-                hidden_states = self.embed_tokens(packed_ids)
+                hidden_states = self.embed_tokens(_clamp_vlm_token_ids(packed_ids, vlm_clamp_ids))
                 if position_ids_was_none:
                     _, synth_rotary = _resolve_synthesized_rotary(self, hidden_states, seq_len=orig_seq)
                     position_embeddings = gather_unpad_rotary(synth_rotary, unpad_indices, orig_bsz, orig_seq)
@@ -1845,7 +1869,7 @@ def _build_model_forward(original):
                 causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
                 pre_embed_done = True
             else:
-                inputs_embeds = self.embed_tokens(input_ids)
+                inputs_embeds = self.embed_tokens(_clamp_vlm_token_ids(input_ids, vlm_clamp_ids))
                 if position_ids_was_none:
                     position_ids, position_embeddings = _resolve_synthesized_rotary(self, inputs_embeds)
                     layer_position_ids = position_ids
@@ -1865,7 +1889,7 @@ def _build_model_forward(original):
 
         if not pre_embed_done:
             if inputs_embeds is None:
-                inputs_embeds = self.embed_tokens(input_ids)
+                inputs_embeds = self.embed_tokens(_clamp_vlm_token_ids(input_ids, vlm_clamp_ids))
             if position_ids_was_none:
                 position_ids, position_embeddings = _resolve_synthesized_rotary(self, inputs_embeds)
                 layer_position_ids = position_ids
@@ -2077,6 +2101,80 @@ def _build_model_forward(original):
     return forward
 
 
+def _build_vlm_model_forward(original):
+    """Defer ``embed_tokens`` on text-only VLM forwards into ``MuseGlimmerTextModel`` so pre-embed unpadding skips
+    dead padding tokens and avoids cloning/mask-scattering ``input_ids``."""
+
+    @takes_legacy_cache_names
+    @functools.wraps(original)
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_thw: torch.LongTensor | None = None,
+        pixel_values_videos: torch.Tensor | None = None,
+        video_grid_thw: torch.LongTensor | None = None,
+        mm_encoder_outputs=None,
+        **kwargs,
+    ):
+        use_cache_eff = bool(getattr(self.config, "use_cache", False)) if use_cache is None else bool(use_cache)
+        if (
+            uses_muse_glimmer_kernels()
+            and inputs_embeds is None
+            and input_ids is not None
+            and pixel_values is None
+            and pixel_values_videos is None
+            and not mm_encoder_outputs
+            and cache is None
+            and not use_cache_eff
+            and kwargs.get("return_dict") is not False
+            and getattr(self.config, "use_return_dict", True)
+            and getattr(self.language_model.config, "use_return_dict", True)
+            and getattr(self.language_model, "embed_tokens", None) is self.get_input_embeddings()
+            and getattr(type(self.language_model).forward, _MODEL_FORWARD_ATTR, False)
+        ):
+            clamp_ids = (
+                getattr(self.config, "image_token_id", None),
+                getattr(self.config, "video_token_id", None),
+            )
+            outputs = self.language_model(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+                cache=cache,
+                inputs_embeds=None,
+                use_cache=use_cache,
+                **{_VLM_CLAMP_IDS_KWARG: clamp_ids},
+                **kwargs,
+            )
+            return modeling_muse_glimmer.MuseGlimmerModelOutputWithPast(
+                **outputs, image_outputs=None, video_outputs=None
+            )
+        return original(
+            self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            pixel_values_videos=pixel_values_videos,
+            video_grid_thw=video_grid_thw,
+            mm_encoder_outputs=mm_encoder_outputs,
+            **kwargs,
+        )
+
+    setattr(forward, _VLM_MODEL_FORWARD_ATTR, True)
+    return forward
+
+
 def _collect_muse_glimmer_warmup_units(model: nn.Module) -> list[Callable[[], None]]:
     """Collect reachable Muse Glimmer Triton warm-up units so :func:`warm_registered_kernels` pools and rank-rotates
     them together with head/CE warm-ups across ranks. Rank-local, no collective."""
@@ -2283,5 +2381,28 @@ def apply_muse_glimmer_patches() -> None:
             "_model_forward",
         )
         patch_layer_forward(model_cls, _build_model_forward(model_cls.forward))
+
+    vlm_cls = modeling_muse_glimmer.MuseGlimmerModel
+    if not getattr(vlm_cls.forward, _VLM_MODEL_FORWARD_ATTR, False):
+        verify_upstream_parameters(
+            vlm_cls.forward,
+            (
+                "self",
+                "input_ids",
+                "attention_mask",
+                "position_ids",
+                "cache",
+                "inputs_embeds",
+                "use_cache",
+                "pixel_values",
+                "image_grid_thw",
+                "pixel_values_videos",
+                "video_grid_thw",
+                "mm_encoder_outputs",
+                "kwargs",
+            ),
+            "_vlm_model_forward",
+        )
+        patch_layer_forward(vlm_cls, _build_vlm_model_forward(vlm_cls.forward))
 
     register_kernel_warmup_units(_collect_muse_glimmer_warmup_units)
