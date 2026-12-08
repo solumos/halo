@@ -585,7 +585,11 @@ def _build_forward(original):
             ):
                 num_heads = q_proj_mod.weight.shape[0] // self.qk_head_dim
                 qkv_bytes = (
-                    batch_size * seq_length * num_heads * (2 * self.qk_head_dim + self.v_head_dim) * q_in.element_size()
+                    batch_size
+                    * seq_length
+                    * num_heads
+                    * (2 * self.qk_head_dim + self.v_head_dim)
+                    * q_in.element_size()
                 )
                 qkv_lease = reserve_recompute_replay_bytes(
                     q_in.device,
@@ -825,7 +829,9 @@ def warm_mistral4_mla(model: nn.Module) -> None:
                 interleave,
                 batch_sizes=batch_sizes,
                 zero_copy_v_choices=(
-                    (True,) if (always_zero_copy_v and not scope.warm_varlen and not uses_direct_flash_replay()) else (False, True)
+                    (True,)
+                    if (always_zero_copy_v and not scope.warm_varlen and not uses_direct_flash_replay())
+                    else (False, True)
                 ),
                 warm_unfused=scope_unfused or not can_fuse_kv_b,
                 warm_fused=(scope_fused or uses_direct_flash_replay()) and can_fuse_kv_b,
