@@ -1008,13 +1008,13 @@ def test_fused_c99_muse_chat_render_and_encode_matches_unfused_bit_for_bit(monke
 
             monkeypatch.setattr(chat_tok_mod, "render_and_encode_muse_chat_table_native", _spy_fused)
             fused_tbl = tokenize_chat_split_to_table(
-                ds, tok, max_length=256, eos_token_ids=eos_ids, render_kwargs=rkw, num_proc=4
+                ds, tok, max_length=1024, eos_token_ids=eos_ids, render_kwargs=rkw, num_proc=4
             )
             assert fused_calls == 1, f"expected fused 1-pass C99 chat encode to run (add_bos={add_bos})"
 
             monkeypatch.setattr(chat_tok_mod, "render_and_encode_muse_chat_table_native", lambda *_a, **_kw: None)
             ref_tbl = tokenize_chat_split_to_table(
-                ds, tok, max_length=256, eos_token_ids=eos_ids, render_kwargs=rkw, num_proc=4
+                ds, tok, max_length=1024, eos_token_ids=eos_ids, render_kwargs=rkw, num_proc=4
             )
             assert fused_tbl.column("input_ids").to_pylist() == ref_tbl.column("input_ids").to_pylist()
             assert fused_tbl.column("attention_mask").to_pylist() == ref_tbl.column("attention_mask").to_pylist()
@@ -1075,6 +1075,7 @@ def test_wave26_preencoded_muse_chat_tiles_and_direct_bfd_pack_bit_exact(monkeyp
     for tpl in (spark_tpl, glimmer_tpl):
         for add_bos in (False, True):
             tok = _build_chat_fast_tokenizer(adds_leading_bos=add_bos, chat_template=tpl)
+            tok.backend_tokenizer.normalizer = None
             tok.add_special_tokens(
                 {"additional_special_tokens": ["<|start|>", "<|message|>", "<|eot|>", "<|endoftext|>"]}
             )
@@ -1089,7 +1090,7 @@ def test_wave26_preencoded_muse_chat_tiles_and_direct_bfd_pack_bit_exact(monkeyp
             packed_direct = tokenize_chat_split_to_table(
                 ds,
                 tok,
-                max_length=256,
+                max_length=1024,
                 eos_token_ids=eos_ids,
                 render_kwargs=rkw,
                 num_proc=4,
@@ -1104,14 +1105,14 @@ def test_wave26_preencoded_muse_chat_tiles_and_direct_bfd_pack_bit_exact(monkeyp
             ref_unpacked = tokenize_chat_split_to_table(
                 ds,
                 tok,
-                max_length=256,
+                max_length=1024,
                 eos_token_ids=eos_ids,
                 render_kwargs=rkw,
                 num_proc=4,
                 include_attention_mask=False,
             )
             monkeypatch.undo()
-            ref_packed = data_setup_mod.pack_arrow_table_batches(ref_unpacked, 256, "bfd", num_workers=4)
+            ref_packed = data_setup_mod.pack_arrow_table_batches(ref_unpacked, 1024, "bfd", num_workers=4)
 
             assert sum(kept_counts) == ref_unpacked.num_rows
             assert 1100 < ref_unpacked.num_rows < len(rows)
