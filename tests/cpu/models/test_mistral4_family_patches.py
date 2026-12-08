@@ -160,11 +160,30 @@ def test_rng_free_ckpt_and_output_capturing_hook_safety():
     finally:
         h1.remove()
 
+    # Halo FSDP2 unit/lockstep hooks are tuple-safe and must not disable chaining or recompute skips.
+    def _fake_fsdp_hook(mod, inp, out):
+        return out
+
+    _fake_fsdp_hook.__module__ = "halo.distributed.fsdp"
+    h_fsdp = layer_clean.register_forward_hook(_fake_fsdp_hook)
+    try:
+        assert recompute_terminal.has_only_chaining_safe_hooks(layer_clean) is True
+    finally:
+        h_fsdp.remove()
+
     h2 = layer_clean.register_forward_hook(lambda mod, inp, out: None)
     try:
         assert recompute_terminal.has_only_chaining_safe_hooks(layer_clean) is False
     finally:
         h2.remove()
+    assert recompute_terminal.has_only_chaining_safe_hooks(layer_clean) is True
+
+    # Global backward hooks must also disable chaining.
+    h_gbwd = nn.modules.module.register_module_full_backward_hook(lambda mod, gi, go: None)
+    try:
+        assert recompute_terminal.has_only_chaining_safe_hooks(layer_clean) is False
+    finally:
+        h_gbwd.remove()
     assert recompute_terminal.has_only_chaining_safe_hooks(layer_clean) is True
 
 
@@ -568,6 +587,16 @@ def test_mistral4_recompute_terminal_skips_shared_down_proj_and_matches_grads(mo
     enable_scoped_gradient_checkpointing(nr_model, gradient_checkpointing_kwargs={"use_reentrant": False})
     nr_model.model(input_ids=ids, use_cache=False).last_hidden_state.sum().backward()
     assert skipped_linear_ids == [] and skipped_adds == 0
+
+    # Re-calling patch_mistral4_mlp after a subclass swap (like Liger's _FusedGluMLP) must not wrap the subclass.
+    class _SubclassMLP(m4.Mistral4MLP):
+        def forward(self, x):
+            return super().forward(x)
+
+    orig_subclass_fwd = _SubclassMLP.forward
+    monkeypatch.setattr(m4, "Mistral4MLP", _SubclassMLP)
+    mistral4_family.patch_mistral4_mlp()
+    assert _SubclassMLP.forward is orig_subclass_fwd
 
 
 if __name__ == "__main__":

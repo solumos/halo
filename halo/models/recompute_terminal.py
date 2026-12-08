@@ -3,12 +3,15 @@ checks shared across model families."""
 
 from __future__ import annotations
 
+import functools
 import threading
 
 import torch
+import torch.utils.checkpoint as torch_checkpoint
 from torch import nn
 from torch.autograd.function import once_differentiable
 
+NO_RNG_CKPT_ATTR = "_halo_no_rng_ckpt"
 _SAFE_HOOKS_CACHE_ATTR = "_halo_chaining_safe_hooks_cache"
 
 # Per-thread target id of the terminal nn.Linear skipping its forward GEMM in reentrant checkpoint recompute.
@@ -64,14 +67,21 @@ def is_non_chaining_hook(hook) -> bool:
     """True when ``hook`` is not known safe for tuple-chaining and recompute-terminal skipping."""
     owner = getattr(hook, "__self__", None)
     mod = getattr(owner, "__module__", None) or getattr(hook, "__module__", "")
-    # FSDP2 hooks use tree_map_only (tuple-safe), and transformers' output_capturing hook is a no-op when
-    # output_hidden_states / output_attentions / output_router_logits are False (verified before chaining).
-    return not (mod.startswith("torch.distributed.") or mod == "transformers.utils.output_capturing")
+    # FSDP2 hooks (torch + Halo's unit/lockstep wrappers) are tuple-safe, and transformers' output_capturing hook is
+    # a no-op when output_hidden_states / output_attentions / output_router_logits are False (checked before chaining).
+    return not (
+        mod.startswith(("torch.distributed.", "halo.distributed.fsdp")) or mod == "transformers.utils.output_capturing"
+    )
 
 
 def has_only_chaining_safe_hooks(module: nn.Module) -> bool:
     """Memoized per-module check that no global hooks or non-FSDP/non-capturing module hooks are installed."""
-    if nn.modules.module._global_forward_pre_hooks or nn.modules.module._global_forward_hooks:
+    if (
+        nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_backward_pre_hooks
+        or nn.modules.module._global_backward_hooks
+    ):
         return False
     fwd = module._forward_hooks
     fpre = module._forward_pre_hooks
@@ -135,3 +145,62 @@ def add_or_skip_recompute(residual: torch.Tensor, delta: torch.Tensor, *, skip_t
     ):
         return SkipFwdAdd.apply(residual, delta)
     return residual + delta
+
+
+def is_rng_free_layer(layer: nn.Module) -> bool:
+    """True when ``layer`` and its subtree have zero dropout, jitter noise, stochastic rounding, or unsafe hooks."""
+    if nn.modules.module._global_forward_hooks or nn.modules.module._global_forward_pre_hooks:
+        return False
+    for attr_name in ("self_attn", "mixer"):
+        sub = getattr(layer, attr_name, None)
+        if getattr(sub, "attention_dropout", 0.0) != 0 or getattr(sub, "router_jitter_noise", 0.0) != 0:
+            return False
+    mlp = getattr(layer, "mlp", None)
+    if getattr(mlp, "router_jitter_noise", 0.0) != 0:
+        return False
+    for mod in layer.modules():
+        if isinstance(mod, nn.modules.dropout._DropoutNd) and mod.p > 0:
+            return False
+        if getattr(mod, "stochastic_rounding", False):
+            return False
+        for hook_map in (mod._forward_hooks, mod._forward_pre_hooks):
+            for hook in hook_map.values():
+                if is_non_chaining_hook(hook):
+                    return False
+    return True
+
+
+def install_rng_free_ckpt(layer: nn.Module) -> None:
+    """Idempotent. Wrap an RNG-free layer's default checkpoint callable with ``preserve_rng_state=False`` so reentrant
+    GC skips per-layer CPU/CUDA RNG state save/restore without overriding explicit caller kwargs."""
+    if torch.compiler.is_compiling() or not getattr(layer, "gradient_checkpointing", False):
+        return
+    ckpt = getattr(layer, "_gradient_checkpointing_func", None)
+    if not callable(ckpt) or getattr(ckpt, NO_RNG_CKPT_ATTR, False):
+        return
+    inner = ckpt
+    while hasattr(inner, "__wrapped__"):
+        inner = inner.__wrapped__
+    is_default_ckpt = inner is torch_checkpoint.checkpoint or (
+        isinstance(inner, functools.partial)
+        and inner.func is torch_checkpoint.checkpoint
+        and "preserve_rng_state" not in inner.keywords
+    )
+    if not is_default_ckpt or not is_rng_free_layer(layer):
+        return
+
+    @functools.wraps(ckpt)
+    def _ckpt_no_rng(*args, **kwargs):
+        if (
+            "preserve_rng_state" not in kwargs
+            and not nn.modules.module._global_forward_hooks
+            and not nn.modules.module._global_forward_pre_hooks
+            and has_only_chaining_safe_hooks(layer)
+        ):
+            kwargs["preserve_rng_state"] = False
+        return ckpt(*args, **kwargs)
+
+    if hasattr(ckpt, "_ep_scoped"):
+        _ckpt_no_rng._ep_scoped = ckpt._ep_scoped
+    setattr(_ckpt_no_rng, NO_RNG_CKPT_ATTR, True)
+    layer._gradient_checkpointing_func = _ckpt_no_rng

@@ -15,6 +15,7 @@ from halo.hardware import device_sm_count
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _MAX_FUSED_HIDDEN = 8192
+_ATEN_FWD_MAX_HIDDEN = 4096
 _NARROW_256_MAX = 256
 _NARROW_512_MAX = 512
 _NARROW_256_BLOCK_M = 16
@@ -759,6 +760,7 @@ def _rms_norm_fwd(
         and x2d.dtype == w.dtype
         and out_dtype == x2d.dtype
         and x_row_stride == hidden
+        and hidden <= _ATEN_FWD_MAX_HIDDEN
     ):
         with torch.no_grad():
             y2d, rstd_2d = torch.ops.aten._fused_rms_norm(x2d, (hidden,), w, float(eps))

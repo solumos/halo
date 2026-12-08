@@ -11,6 +11,7 @@ import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
 from transformers import GptOssConfig, GptOssForCausalLM
 from transformers.integrations.flash_attention import flash_attention_forward
 
+from halo.models import recompute_terminal
 from halo.models.attention.backend_setup import ensure_flash_mask_memo, is_memoized_all_ones_mask
 from halo.models.attention.gpt_oss_sinks import SKIP_FLASH_SINKS_ATTR, SinksPolicy, apply_sinks_policy
 from halo.models.families import gpt_oss as gpt_oss_family
@@ -20,6 +21,7 @@ from halo.models.families.gpt_oss import (
     _batched_load_balancing_loss_func,
     apply_gpt_oss_patches,
 )
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 
 
 def _tiny_gpt_oss(attn_implementation: str = "eager"):
@@ -364,12 +366,17 @@ def test_gpt_oss_model_inter_layer_chaining_and_guards(monkeypatch):
     assert len(fused_calls) == 2, fused_calls
     assert len(hs_out.hidden_states) == 3
 
-    # gradient_checkpointing=True on any layer disables inter-layer tuple handoff.
+    # Under GC with 0 interior chain budget (CPU), interior layers stay unchained while final layer -> norm still fuses
+    # (zero extra VRAM: 2 post-attn + 1 final norm = 3 calls) and RNG-free ckpt installs on dropout-free layers.
     fused_calls.clear()
     model.gradient_checkpointing_enable()
     try:
         model.model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
-        assert len(fused_calls) == 2, fused_calls
+        assert len(fused_calls) == 3, fused_calls
+        assert all(
+            getattr(layer._gradient_checkpointing_func, recompute_terminal.NO_RNG_CKPT_ATTR, False)
+            for layer in model.model.layers
+        )
     finally:
         model.gradient_checkpointing_disable()
 
@@ -460,6 +467,80 @@ def test_fused_stacked_qkv_linear_forward_backward_parity_and_compact_v(with_bia
         torch.testing.assert_close(bq_got.grad, bq_ref.grad, rtol=1e-5, atol=1e-5)
         torch.testing.assert_close(bk_got.grad, bk_ref.grad, rtol=1e-5, atol=1e-5)
         torch.testing.assert_close(bv_got.grad, bv_ref.grad, rtol=1e-5, atol=1e-5)
+
+
+def test_gpt_oss_gc_chaining_and_recompute_skip_add_parity(monkeypatch):
+    """Verify GptOss Pass-2 reentrant recompute skips terminal ``residual + hidden_states`` add, refuses non-reentrant
+    GC and ``output_hidden_states=True``, and matches uncheckpointed outputs and gradients under positional GC
+    inter-layer chaining."""
+    apply_gpt_oss_patches()
+    torch.manual_seed(11)
+    ref, _ = _tiny_gpt_oss("eager")
+    ref.train()
+    gc_model, _ = _tiny_gpt_oss("eager")
+    gc_model.load_state_dict(ref.state_dict())
+    gc_model.train()
+    enable_scoped_gradient_checkpointing(gc_model, gradient_checkpointing_kwargs={"use_reentrant": True})
+
+    skipped_adds = 0
+    orig_skip_add = recompute_terminal.SkipFwdAdd.apply
+
+    def _spy_add(a, b):
+        nonlocal skipped_adds
+        skipped_adds += 1
+        return orig_skip_add(a, b)
+
+    monkeypatch.setattr(recompute_terminal.SkipFwdAdd, "apply", staticmethod(_spy_add))
+
+    ids = torch.randint(0, 64, (2, 8))
+    out_ref = ref.model(input_ids=ids, use_cache=False).last_hidden_state
+    out_ref.sum().backward()
+
+    # Unchained interior (0 budget): both layers emit SkipFwdAdd on Pass-2 recompute.
+    out_gc = gc_model.model(input_ids=ids, use_cache=False).last_hidden_state
+    assert skipped_adds == 0
+    out_gc.sum().backward()
+    assert skipped_adds == len(gc_model.model.layers)
+    torch.testing.assert_close(out_gc, out_ref, rtol=1e-5, atol=1e-5)
+    for (name, p_ref), (_, p_gc) in zip(ref.named_parameters(), gc_model.named_parameters(), strict=True):
+        if p_ref.grad is None:
+            assert p_gc.grad is None, name
+        else:
+            torch.testing.assert_close(p_gc.grad, p_ref.grad, rtol=1e-4, atol=1e-5)
+
+    # Positional prev_mlp_out GC inter-layer chaining matches exact outputs and gradients.
+    gc_chained, _ = _tiny_gpt_oss("eager")
+    gc_chained.load_state_dict(ref.state_dict())
+    gc_chained.train()
+    enable_scoped_gradient_checkpointing(gc_chained, gradient_checkpointing_kwargs={"use_reentrant": True})
+    monkeypatch.setattr(gpt_oss_family, "supports_residual_add_rms_norm", lambda *a, **kw: True)
+    monkeypatch.setattr(gpt_oss_family, "_can_fuse_gpt_oss_norm", lambda *a, **kw: False)
+    monkeypatch.setattr(gpt_oss_family, "_resolve_inter_layer_chain_count", lambda *a, **kw: 1)
+    out_ch = gc_chained.model(input_ids=ids, use_cache=False).last_hidden_state
+    out_ch.sum().backward()
+    torch.testing.assert_close(out_ch, out_ref, rtol=1e-5, atol=1e-5)
+    for (name, p_ref), (_, p_ch) in zip(ref.named_parameters(), gc_chained.named_parameters(), strict=True):
+        if p_ref.grad is None:
+            assert p_ch.grad is None, name
+        else:
+            torch.testing.assert_close(p_ch.grad, p_ref.grad, rtol=1e-4, atol=1e-5)
+
+    # Non-reentrant GC and output_hidden_states=True must refuse SkipFwdAdd.
+    skipped_adds = 0
+    nr_model, _ = _tiny_gpt_oss("eager")
+    nr_model.load_state_dict(ref.state_dict())
+    nr_model.train()
+    enable_scoped_gradient_checkpointing(nr_model, gradient_checkpointing_kwargs={"use_reentrant": False})
+    nr_model.model(input_ids=ids, use_cache=False).last_hidden_state.sum().backward()
+    assert skipped_adds == 0
+
+    skipped_adds = 0
+    gc_hs, _ = _tiny_gpt_oss("eager")
+    gc_hs.load_state_dict(ref.state_dict())
+    gc_hs.train()
+    enable_scoped_gradient_checkpointing(gc_hs, gradient_checkpointing_kwargs={"use_reentrant": True})
+    gc_hs.model(input_ids=ids, use_cache=False, output_hidden_states=True).last_hidden_state.sum().backward()
+    assert skipped_adds == 0
 
 
 if __name__ == "__main__":

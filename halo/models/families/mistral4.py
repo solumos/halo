@@ -886,8 +886,9 @@ def _build_decoder_forward(original):
 
 
 def patch_mistral4_mlp() -> None:
-    """Idempotent. Skip ``Mistral4MLP.down_proj``'s discarded forward GEMM when targeted by a reentrant recompute."""
-    mlp_cls = mistral4_modeling.Mistral4MLP
+    """Idempotent. Skip ``Mistral4MLP.down_proj``'s discarded forward GEMM when targeted by a reentrant recompute.
+    Patches the upstream class so a post-Liger re-application never wraps Liger's ``_FusedGluMLP`` subclass."""
+    mlp_cls = _UPSTREAM_MISTRAL4_MLP_CLS
     if getattr(mlp_cls.forward, _MLP_FORWARD_ATTR, False):
         return
     original = mlp_cls.forward

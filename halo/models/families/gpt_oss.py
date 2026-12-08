@@ -26,11 +26,19 @@ from halo.kernels.moe_routing import (
 )
 from halo.kernels.rms_norm import residual_add_rms_norm, supports_residual_add_rms_norm
 from halo.kernels.rotary import fused_rotary_pos_emb_half, supports_fused_rotary_pair
-from halo.models.attention.backend_setup import is_memoized_all_ones_mask, mark_unpacked_position_ids
+from halo.models.attention.backend_setup import (
+    is_memoized_all_ones_mask,
+    mark_unpacked_position_ids,
+    run_replayed_direct_flash,
+)
 from halo.models.attention.gpt_oss_sinks import FLASH_SINK_ATTN_IMPLEMENTATIONS, SKIP_FLASH_SINKS_ATTR
 from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
-from halo.models.recompute_terminal import add_or_skip_recompute, has_only_chaining_safe_hooks
+from halo.models.recompute_terminal import (
+    add_or_skip_recompute,
+    has_only_chaining_safe_hooks,
+    install_rng_free_ckpt,
+)
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
@@ -69,6 +77,9 @@ _MODEL_PARAMS = (
 _ROUTER_PARAMS = ("self", "hidden_states")
 # Below 32768 tokens, GptOssTopKRouter is autograd/launch-bound and eager torch.topk + F.softmax ties or wins on H200.
 _MIN_FUSED_ROUTER_TOKENS = 32768
+_CHAIN_PEAK_BYTES_ATTR = "_halo_gpt_oss_chain_peak_bytes"
+_INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES = 8 * 1024**3
+_INTER_LAYER_CHAIN_MIN_FREE_BYTES = 16 * 1024**3
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _INERT_DIRECT_FLASH_KWARGS = frozenset(
     {
@@ -418,9 +429,9 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                     )
                     query_states = query_states.transpose(1, 2)
                     key_states = key_states.transpose(1, 2)
-                attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
-                if isinstance(attn_output, tuple):
-                    attn_output = attn_output[0]
+                attn_output = run_replayed_direct_flash(
+                    self, attn_impl, flash_fn, query_states, key_states, value_states, call_kwargs
+                )
                 attn_output = attn_output.reshape(*input_shape, -1)
                 if not attn_output.is_contiguous():
                     attn_output = attn_output.contiguous()
@@ -476,6 +487,48 @@ def patch_gpt_oss_load_balancing_loss() -> None:
         logger.info("Patched GptOss load_balancing_loss_func (transformers + Liger) with batched sync-free kernel")
 
 
+@functools.cache
+def _device_total_memory(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).total_memory
+
+
+def _resolve_inter_layer_chain_count(model: nn.Module, layers: nn.ModuleList, hidden_states: torch.Tensor) -> int:
+    """Return how many checkpointed interior ``(residual, mlp_out)`` boundaries fit within the VRAM budget without
+    double-counting bytes already absorbed into PyTorch's caching-allocator ``reserved`` watermark."""
+    n_ckpt = (
+        sum(1 for layer in layers[1:] if getattr(layer, "gradient_checkpointing", False))
+        if torch.is_grad_enabled()
+        else 0
+    )
+    if n_ckpt == 0:
+        return max(0, len(layers) - 1)
+    layer_bytes = hidden_states.numel() * hidden_states.element_size()
+    if layer_bytes <= 0:
+        return n_ckpt
+    dev_idx = hidden_states.device.index or 0
+    try:
+        total_mem = _device_total_memory(dev_idx)
+        reserved = torch.cuda.memory_reserved(dev_idx)
+        allocated = torch.cuda.memory_allocated(dev_idx)
+    except RuntimeError:
+        return 0
+    alloc_budget = total_mem - allocated - _INTER_LAYER_CHAIN_MIN_FREE_BYTES
+    if alloc_budget < layer_bytes:
+        return 0
+    prev_peak = getattr(model, _CHAIN_PEAK_BYTES_ATTR, 0)
+    if reserved < total_mem // 2:
+        cap = total_mem // 24
+    else:
+        unreserved_budget = prev_peak + (total_mem - reserved) - _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES
+        cap = min(total_mem // 16, max(0, unreserved_budget))
+    safe_budget = min(alloc_budget, cap)
+    n_chain = min(n_ckpt, safe_budget // layer_bytes)
+    chosen_bytes = n_chain * layer_bytes
+    if chosen_bytes > prev_peak:
+        setattr(model, _CHAIN_PEAK_BYTES_ATTR, chosen_bytes)
+    return n_chain
+
+
 def _can_fuse_gpt_oss_norm(norm: nn.Module, residual: torch.Tensor, delta: torch.Tensor) -> bool:
     if not isinstance(norm, (_UPSTREAM_GPT_OSS_RMS_NORM_CLS, gpt_oss_modeling.GptOssRMSNorm)):
         return False
@@ -503,11 +556,14 @@ def patch_gpt_oss_decoder_layer() -> None:
         cache=None,
         use_cache: bool | None = False,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prev_mlp_out: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         defer_residual_add = kwargs.pop("_defer_residual_add", False)
         if not uses_gptoss_residual_norm():
-            if isinstance(hidden_states, tuple):
+            if prev_mlp_out is not None:
+                hidden_states = hidden_states + prev_mlp_out
+            elif isinstance(hidden_states, tuple):
                 hidden_states = hidden_states[0] + hidden_states[1]
             return original_forward(
                 self,
@@ -519,8 +575,13 @@ def patch_gpt_oss_decoder_layer() -> None:
                 position_embeddings=position_embeddings,
                 **kwargs,
             )
-        if isinstance(hidden_states, tuple):
+        if prev_mlp_out is not None:
+            prev_residual, prev_delta = hidden_states, prev_mlp_out
+        elif isinstance(hidden_states, tuple):
             prev_residual, prev_delta = hidden_states
+        else:
+            prev_residual = prev_delta = None
+        if prev_delta is not None:
             in_norm = self.input_layernorm
             if _can_fuse_gpt_oss_norm(in_norm, prev_residual, prev_delta):
                 in_eps = getattr(in_norm, "variance_epsilon", getattr(in_norm, "eps", 1e-6))
@@ -566,6 +627,12 @@ def patch_gpt_oss_decoder_layer() -> None:
             and getattr(getattr(self, "_gradient_checkpointing_func", None), "_ep_scoped", False)
             and cache is None
             and not use_cache
+            and not kwargs.get("output_hidden_states")
+            and not kwargs.get("output_attentions")
+            and not kwargs.get("output_router_logits")
+            and not getattr(getattr(self, "config", None), "output_hidden_states", False)
+            and not getattr(getattr(self, "config", None), "output_attentions", False)
+            and not getattr(getattr(self, "config", None), "output_router_logits", False)
             and not torch.compiler.is_compiling()
             and not torch.is_anomaly_enabled()
             and has_only_chaining_safe_hooks(self)
@@ -648,6 +715,7 @@ def patch_gpt_oss_model() -> None:
             if hidden_states.ndim >= 2 and hidden_states.numel() > 0
             else None
         )
+        grad_enabled = torch.is_grad_enabled()
         can_chain = (
             uses_gptoss_residual_norm()
             and cache is None
@@ -662,18 +730,48 @@ def patch_gpt_oss_model() -> None:
             and supports_residual_add_rms_norm(hidden_states, norm_probe, casting_mode="gemma")
             and all(
                 isinstance(layer, gpt_oss_modeling.GptOssDecoderLayer)
-                and not getattr(layer, "gradient_checkpointing", False)
                 and getattr(layer.forward, "_halo_residual_norm", False)
                 and has_only_chaining_safe_hooks(layer)
                 for layer in self.layers
             )
         )
+        max_ckpt_chains = (
+            _resolve_inter_layer_chain_count(self, self.layers, hidden_states) if can_chain and num_layers > 1 else 0
+        )
         can_fuse_final = can_chain and _can_fuse_gpt_oss_norm(self.norm, hidden_states, hidden_states)
 
+        prev_mlp_out: torch.Tensor | None = None
+        ckpt_chained = 0
         for i, decoder_layer in enumerate(self.layers):
+            if grad_enabled and getattr(decoder_layer, "gradient_checkpointing", False):
+                install_rng_free_ckpt(decoder_layer)
             layer_mask = causal_mask_mapping[self.config.layer_types[i]]
-            if can_chain and (i + 1 < num_layers or can_fuse_final):
-                hidden_states = decoder_layer(
+            is_last = i == num_layers - 1
+            if is_last:
+                return_pair = can_fuse_final
+            elif can_chain:
+                next_is_ckpt = grad_enabled and getattr(self.layers[i + 1], "gradient_checkpointing", False)
+                return_pair = (not next_is_ckpt) or (ckpt_chained < max_ckpt_chains)
+                if return_pair and next_is_ckpt:
+                    ckpt_chained += 1
+            else:
+                return_pair = False
+            if prev_mlp_out is not None:
+                # Pass prev_mlp_out as a top-level positional tensor so reentrant CheckpointFunction saves both
+                # residual inputs and propagates gradients through both branches.
+                out = decoder_layer(
+                    hidden_states,
+                    layer_mask,
+                    position_ids,
+                    cache,
+                    use_cache,
+                    position_embeddings,
+                    prev_mlp_out,
+                    _defer_residual_add=return_pair,
+                    **kwargs,
+                )
+            elif return_pair:
+                out = decoder_layer(
                     hidden_states,
                     attention_mask=layer_mask,
                     position_embeddings=position_embeddings,
@@ -684,7 +782,7 @@ def patch_gpt_oss_model() -> None:
                     **kwargs,
                 )
             else:
-                hidden_states = decoder_layer(
+                out = decoder_layer(
                     hidden_states,
                     attention_mask=layer_mask,
                     position_embeddings=position_embeddings,
@@ -693,16 +791,20 @@ def patch_gpt_oss_model() -> None:
                     use_cache=use_cache,
                     **kwargs,
                 )
+            if return_pair:
+                hidden_states, prev_mlp_out = out
+            else:
+                hidden_states = out
+                prev_mlp_out = None
 
-        if isinstance(hidden_states, tuple):
-            prev_residual, prev_delta = hidden_states
-            if _can_fuse_gpt_oss_norm(self.norm, prev_residual, prev_delta):
+        if prev_mlp_out is not None:
+            if _can_fuse_gpt_oss_norm(self.norm, hidden_states, prev_mlp_out):
                 eps = getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6))
                 _, hidden_states = residual_add_rms_norm(
-                    prev_residual, prev_delta, self.norm.weight, eps, casting_mode="gemma"
+                    hidden_states, prev_mlp_out, self.norm.weight, eps, casting_mode="gemma"
                 )
             else:
-                hidden_states = self.norm(prev_residual + prev_delta)
+                hidden_states = self.norm(hidden_states + prev_mlp_out)
         else:
             hidden_states = self.norm(hidden_states)
         return gpt_oss_modeling.MoeModelOutputWithPast(

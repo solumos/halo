@@ -37,6 +37,7 @@ from halo.models.attention.sdpa_flex_sliding import (
 )
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
+from halo.models.recompute_terminal import install_rng_free_ckpt
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 UPSTREAM_ATTENTION_FORWARD = modeling_gemma4.Gemma4TextAttention.forward
@@ -420,6 +421,8 @@ def _gemma4_decoder_layer_forward(
 ) -> torch.Tensor:
     """Upstream ``Gemma4TextDecoderLayer.forward`` with 0-ULP triple-RMSNorm, FSDP2-safe fused ``gate_up`` MLP,
     and vectorized residual-add-scale."""
+    if self.training and getattr(self, "gradient_checkpointing", False):
+        install_rng_free_ckpt(self)
     residual = hidden_states
     hidden_states = self.input_layernorm(hidden_states)
     hidden_states, _ = self.self_attn(

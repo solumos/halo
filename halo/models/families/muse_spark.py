@@ -60,6 +60,7 @@ from halo.models.kernel_warmups import (
     register_kernel_warmup_units,
     rotate_units_for_local_rank,
 )
+from halo.models.recompute_terminal import has_only_chaining_safe_hooks
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
@@ -1101,18 +1102,7 @@ def _is_deterministic_hook(hook) -> bool:
 
 
 def _has_only_deterministic_hooks(module: nn.Module) -> bool:
-    if nn.modules.module._global_forward_pre_hooks or nn.modules.module._global_forward_hooks:
-        return False
-    for table in (
-        module._forward_hooks,
-        module._forward_pre_hooks,
-        module._backward_hooks,
-        module._backward_pre_hooks,
-    ):
-        for hook in table.values():
-            if not _is_deterministic_hook(hook):
-                return False
-    return True
+    return has_only_chaining_safe_hooks(module)
 
 
 def _is_rng_free_decoder_layer(layer: nn.Module) -> bool:
