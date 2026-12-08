@@ -998,17 +998,15 @@ def _warm_gpt_oss_kernels(model: nn.Module) -> None:
             torch.autograd.grad(norm_only.sum(), (r, d, w))
 
     for device, dtype, n_q, n_kv, hd in sorted(rotary_layouts, key=str):
-        # Warm both single-token (16) and multi-token (2048) CTA shapes so step 1 has zero rotary JIT stalls.
-        for seq in (16, 2048):
-            q = torch.zeros((1, seq, n_q, hd), device=device, dtype=dtype, requires_grad=True)
-            k = torch.zeros((1, seq, n_kv, hd), device=device, dtype=dtype, requires_grad=True)
-            cos = torch.ones((1, seq, hd // 2), device=device, dtype=dtype)
-            sin = torch.zeros((1, seq, hd // 2), device=device, dtype=dtype)
-            if supports_fused_rotary_pair(q, k, cos, sin, 2, half_cos=True):
-                with torch.no_grad():
-                    fused_rotary_pos_emb_half(q, k, cos, sin, unsqueeze_dim=2)
-                qo, ko = fused_rotary_pos_emb_half(q, k, cos, sin, unsqueeze_dim=2)
-                torch.autograd.grad(qo.sum() + ko.sum(), (q, k))
+        q = torch.zeros((1, 16, n_q, hd), device=device, dtype=dtype, requires_grad=True)
+        k = torch.zeros((1, 16, n_kv, hd), device=device, dtype=dtype, requires_grad=True)
+        cos = torch.ones((1, 16, hd // 2), device=device, dtype=dtype)
+        sin = torch.zeros((1, 16, hd // 2), device=device, dtype=dtype)
+        if supports_fused_rotary_pair(q, k, cos, sin, 2, half_cos=True):
+            with torch.no_grad():
+                fused_rotary_pos_emb_half(q, k, cos, sin, unsqueeze_dim=2)
+            qo, ko = fused_rotary_pos_emb_half(q, k, cos, sin, unsqueeze_dim=2)
+            torch.autograd.grad(qo.sum() + ko.sum(), (q, k))
 
 
 def apply_gpt_oss_patches() -> None:
