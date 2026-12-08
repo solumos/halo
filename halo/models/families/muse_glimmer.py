@@ -624,9 +624,7 @@ class _FusedMultiProjLoRA(torch.autograd.Function):
                 ctx.scales = scales
                 stash["used"] = True
                 return tuple(
-                    _zero_stub(x.device, out_dtype, (*out_prefix, w.shape[0]))
-                    if o is None
-                    else _detach_replay_view(o)
+                    _zero_stub(x.device, out_dtype, (*out_prefix, w.shape[0])) if o is None else _detach_replay_view(o)
                     for o, w in zip(saved_outs, all_w, strict=True)
                 )
         h_all = F.linear(x_lora, a_cat)
@@ -1484,11 +1482,7 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.down_proj(act)
     gate = self.gate_proj(x)
     up = self.up_proj(x)
-    act = (
-        _SILU_MUL(gate, up)
-        if gate.dtype in _SUPPORTED_DTYPES and up.dtype == gate.dtype
-        else self.act_fn(gate) * up
-    )
+    act = _SILU_MUL(gate, up) if gate.dtype in _SUPPORTED_DTYPES and up.dtype == gate.dtype else self.act_fn(gate) * up
     if is_chained_down:
         return _apply_terminal_down_proj(self.down_proj, act)
     return _project_single_with_replay(self.down_proj, act, scope=scope, slot=mlp_slot, slot_key="down")
@@ -1797,9 +1791,7 @@ def _attention_forward(
     # Measured on H200 at [4096, 4096]: eager PyTorch sigmoid*mul (0.208 ms) beats Triton fused_sigmoid_gate_mul
     # (0.258 ms, -24%) because the elementwise op is small enough that eager CUDA vectorization wins.
     attn_output = attn_output * torch.sigmoid(gate_logits)
-    attn_output = _project_single_with_replay(
-        self.o_proj, attn_output, scope=scope, slot=attn_slot, slot_key="o_proj"
-    )
+    attn_output = _project_single_with_replay(self.o_proj, attn_output, scope=scope, slot=attn_slot, slot_key="o_proj")
     return attn_output, attn_weights
 
 
