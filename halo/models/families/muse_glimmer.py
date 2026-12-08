@@ -1145,10 +1145,7 @@ def _project_single_with_replay(
             if can_stash:
                 _commit_stash_to_slot(slot, slot_key, stash, x.device)
             return out
-        if not scope.is_reentrant:
-            out = linear_or_replay_non_reentrant(proj, x, replay_out=None)
-        else:
-            out = proj(x)
+        out = proj(x) if scope.is_reentrant else linear_or_replay_non_reentrant(proj, x, replay_out=None)
         can_stash_plain = (
             is_plain_replay_linear(proj, x)
             and out.shape == (*x.shape[:-1], proj.weight.shape[0])
@@ -1423,9 +1420,14 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
 
     lora_outs = _project_multi_lora((self.gate_proj, self.up_proj), x, replay_spec=gu_spec)
     if lora_outs is not None:
-        if mlp_slot is not None and gu_stash is not None and gu_spec is not None and gu_spec[0] == "stash":
-            if scope.is_reentrant or lora_outs[0].requires_grad or lora_outs[1].requires_grad:
-                _commit_stash_to_slot(mlp_slot, "gate_up", gu_stash, x.device)
+        if (
+            mlp_slot is not None
+            and gu_stash is not None
+            and gu_spec is not None
+            and gu_spec[0] == "stash"
+            and (scope.is_reentrant or lora_outs[0].requires_grad or lora_outs[1].requires_grad)
+        ):
+            _commit_stash_to_slot(mlp_slot, "gate_up", gu_stash, x.device)
         act = _SILU_MUL(lora_outs[0], lora_outs[1])
         if is_chained_down:
             return _project_single_lora(self.down_proj, act, skip_fwd=skip_lora_fwd)
@@ -1444,9 +1446,14 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
                 gate, up = _FusedMultiProjLinear.apply(x, w_gate, w_up)
                 act = _SILU_MUL(gate, up)
                 out_req = gate.requires_grad or up.requires_grad
-        if mlp_slot is not None and gu_stash is not None and gu_spec is not None and gu_spec[0] == "stash":
-            if scope.is_reentrant or out_req:
-                _commit_stash_to_slot(mlp_slot, "gate_up", gu_stash, x.device)
+        if (
+            mlp_slot is not None
+            and gu_stash is not None
+            and gu_spec is not None
+            and gu_spec[0] == "stash"
+            and (scope.is_reentrant or out_req)
+        ):
+            _commit_stash_to_slot(mlp_slot, "gate_up", gu_stash, x.device)
         if is_chained_down:
             return _apply_terminal_down_proj(self.down_proj, act)
         return _project_single_with_replay(self.down_proj, act, scope=scope, slot=mlp_slot, slot_key="down")
@@ -1466,16 +1473,22 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
                 gate, up = _FusedMultiProjLinear.apply(x_tp, lw_gate, lw_up)
                 act = _SILU_MUL(gate, up)
                 out_req = gate.requires_grad or up.requires_grad
-        if mlp_slot is not None and gu_stash is not None and gu_spec is not None and gu_spec[0] == "stash":
-            if scope.is_reentrant or out_req:
-                _commit_stash_to_slot(mlp_slot, "gate_up", gu_stash, x.device)
+        if (
+            mlp_slot is not None
+            and gu_stash is not None
+            and gu_spec is not None
+            and gu_spec[0] == "stash"
+            and (scope.is_reentrant or out_req)
+        ):
+            _commit_stash_to_slot(mlp_slot, "gate_up", gu_stash, x.device)
         return self.down_proj(act)
     gate = self.gate_proj(x)
     up = self.up_proj(x)
-    if gate.dtype in _SUPPORTED_DTYPES and up.dtype == gate.dtype:
-        act = _SILU_MUL(gate, up)
-    else:
-        act = self.act_fn(gate) * up
+    act = (
+        _SILU_MUL(gate, up)
+        if gate.dtype in _SUPPORTED_DTYPES and up.dtype == gate.dtype
+        else self.act_fn(gate) * up
+    )
     if is_chained_down:
         return _apply_terminal_down_proj(self.down_proj, act)
     return _project_single_with_replay(self.down_proj, act, scope=scope, slot=mlp_slot, slot_key="down")
