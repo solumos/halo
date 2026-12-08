@@ -28,22 +28,26 @@ track: "opt-gpt-oss"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Fused interleaved MoE, slice-GEMM experts, sync-free fused CE and direct FlashAttention for gpt-oss-20b"
+title: "Fused interleaved MoE, slice-GEMM experts, 4-row residual RMSNorm, sync-free FLCE and direct FlashAttention for gpt-oss-20b"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
   Speeds up gpt-oss-20b EP8 SFT without changing what it trains. The expert path keeps gate_up_proj
-  interleaved and fuses both expert biases into the Triton GLU and unpermute kernels, rounding each biased
-  sum to bf16 so top-4 routing matches the base. Up to 8 local experts with enough rows run as contiguous
-  cuBLASLt torch.mm slices instead of grouped GEMM (halo/kernels/grouped_mm.py). Neutralized sinks take the
-  sink-less FlashAttention kernel, called directly on unmasked batches (halo/models/families/gpt_oss.py),
-  and the aux load-balancing loss runs batched with a sync-free histogram. The 201,088-token head uses a
-  sync-free fused linear cross-entropy that drops -100 rows before the head GEMM, with label shifting and
-  row selection hoisted ahead of the backbone (halo/model_loading/liger/). Hot Triton kernels launch through
-  a cached CompiledKernel C launcher (halo/kernels/triton_launch.py), and AdamWBF16 caches its step plan.
+  interleaved, fuses both expert biases into the Triton GLU and unpermute kernels with bf16 rounding so
+  top-4 routing matches base, releases intermediates early, overlaps router sync, uses _foreach_copy_
+  scatter-back, and defers power-of-2 expert scaling into AdamWBF16. Wide local experts (E<=4 from 4,096
+  sorted rows; up to E<=16 above max(16384, 3072*E)) run as contiguous cuBLASLt torch.mm slices instead
+  of grouped GEMM (halo/kernels/grouped_mm.py). Neutralized sinks take the sink-less FlashAttention kernel
+  directly on unmasked batches, GptOssDecoderLayer and GptOssModel chain fused 4-row Gemma residual-add
+  RMSNorm from 20 MiB (halo/kernels/rms_norm.py, halo/models/families/gpt_oss.py), and the auxiliary
+  load-balancing loss runs in one fused Triton pass. The 201,088-token head runs sync-free fused linear
+  cross-entropy with hoisted async -100 compaction, 2-bit async flash-mask memoization, folded backward
+  grad scaling, segmented dW, and 5 GiB H200 / 8 GiB B300 chunk tiers (halo/model_loading/liger/). Hot
+  Triton kernels use a cached CompiledKernel C launcher, AdamWBF16 uses 48-register 1024-tensor batching
+  and fast zero_grad, and startup/data paths use Direct-to-CUDA preadv loading plus C99 O200K BPE/Parquet.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -129,7 +133,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: "Modal (cpu8, 1xH200, 2xH200, 4xH200, 1xB300) for all Gate A CPU/TRITON_INTERPRET test runs, single-GPU Hopper/Blackwell kernel microbenchmarks, and 4xH200 EP4 A/B throughput and loss-parity verification."
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -168,8 +172,8 @@ artifacts: []       # paths with logs, traces or profiles
 agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Antigravity CLI", model: "Gemini 4 Neon"}
   - {name: "Antigravity CLI", model: "Claude Opus 5.5"}
-notes: "Changes under .github/sensitive-paths (MoE kernels, EP layer, trainer) came in through forward-only merges of the repository's work branch, reviewed and gated there; the opt-gpt-oss branch edits only non-sensitive paths on top. The agent session switched from Gemini 4 Neon to Claude Opus 5.5 at commit 23e3e4d1; code at 1ec6e62d is what the Gate C run measured."  # free form: anything else the judges should know
-limitations: "The -100 row compaction helps only when train_on_completions_only masks prompt tokens, and it and the pre-forward flash-mask check fall back to the plain sync-free path under sync debug mode or CUDA graph capture. Sink-less and direct FlashAttention apply only with reset_sinks under FA3 or FA4 on unmasked dense batches; live-sink RL and packed varlen batches keep the upstream path. The slice-GEMM expert path engages only for at most 8 local experts above max(16384, 4096*E) rows, so EP2 and smaller local batches keep grouped GEMM. The direct Triton launcher falls back on unaligned pointers, TRITON_INTERPRET, torch.compile or active Triton hooks. Not measured: multi-node, gpt-oss-120b, and non-SFT methods. The diff against base_commit is large because it carries shared work-branch waves."  # free form: where it does not help, what it costs, what you did not test
+notes: "Changes under .github/sensitive-paths (MoE kernels, EP layer, trainer) came in through forward-only merges of the repository's work branch, reviewed and gated there; the opt-gpt-oss branch edits only non-sensitive paths on top. The agent session switched from Gemini 4 Neon to Claude Opus 5.5 at commit 23e3e4d1 and resumed on Gemini 4 Neon after Wave S7-2 and Waves S8-4..S8-15 merges. Official 8x Gate C compare.py run against base_commit 70cd62be is pending."  # free form: anything else the judges should know
+limitations: "The -100 row compaction helps only when train_on_completions_only masks prompt tokens, and it and the pre-forward flash-mask check fall back to the plain sync-free path under sync debug mode or CUDA graph capture. Sink-less and direct FlashAttention apply only with reset_sinks under FA3 or FA4 on unmasked dense batches; live-sink RL and packed varlen batches keep the upstream path. The slice-GEMM expert path engages for wide E<=4 experts from 4,096 sorted rows and E<=16 above max(16384, 3072*E) rows, so narrow E>=9 experts and smaller batches keep grouped GEMM. Same-dtype Gemma residual-add RMSNorm engages from 20 MiB (T>=4096 at H=2880), keeping smaller batches on native fp32 F.rms_norm. The direct Triton launcher falls back on unaligned pointers, TRITON_INTERPRET, torch.compile or active Triton hooks. Not measured: multi-node, gpt-oss-120b, and non-SFT methods. The diff against base_commit carries shared work-branch waves."  # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
