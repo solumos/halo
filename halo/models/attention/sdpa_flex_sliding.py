@@ -77,6 +77,7 @@ _TUNED_HEAD_DIM = 256
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
+FLEX_BLOCK_TILE = _TILE
 # The narrowest query/key or value head Inductor's FlexAttention kernel takes (``tl.dot``'s minimum); a narrower
 # one keeps SDPA, as a head wider than FLASH_MAX_HEAD_DIM does.
 FLEX_MIN_HEAD_DIM = 16

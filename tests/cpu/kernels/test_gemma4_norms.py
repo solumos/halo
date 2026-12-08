@@ -5,25 +5,32 @@ from __future__ import annotations
 
 import pytest
 import torch
-from transformers import Gemma4ForCausalLM, Gemma4TextConfig
+from transformers import Gemma4Config, Gemma4ForCausalLM, Gemma4ForConditionalGeneration, Gemma4TextConfig
 from transformers.models.gemma4 import modeling_gemma4
 
 from halo.kernels.gemma4_norms import (
     fused_geglu,
     fused_geglu_packed,
+    fused_kv_packed_rmsnorm,
     fused_kv_shared_rmsnorm_bhsd,
     fused_residual_add_scale,
+    fused_router_norm_scale,
     fused_router_renorm_scale,
     supports_triple_rmsnorm,
     triple_rmsnorm,
 )
 from halo.models.families.gemma4 import (
+    _ROTARY_CACHE_ATTR,
     UPSTREAM_ATTENTION_FORWARD,
     UPSTREAM_DECODER_LAYER_FORWARD,
-    _can_alias_cat2_dim0,
+    UPSTREAM_MODEL_FORWARD,
+    UPSTREAM_TEXT_MODEL_FORWARD,
+    _can_alias_cat_dim0,
     _FusedMultiProjLinear,
+    _FusedQAndStackedKVLinear,
     _FusedStackedLinear,
-    _try_alias_cat2_dim0_no_grad,
+    _try_alias_cat_dim0_no_grad,
+    _try_bypass_gemma4_masks,
     apply_gemma4_patches,
 )
 
@@ -190,6 +197,8 @@ def test_gemma4_decoder_layer_patch_matches_upstream_with_moe_enabled():
 
     modeling_gemma4.Gemma4TextAttention.forward = UPSTREAM_ATTENTION_FORWARD
     modeling_gemma4.Gemma4TextDecoderLayer.forward = UPSTREAM_DECODER_LAYER_FORWARD
+    modeling_gemma4.Gemma4TextModel.forward = UPSTREAM_TEXT_MODEL_FORWARD
+    modeling_gemma4.Gemma4Model.forward = UPSTREAM_MODEL_FORWARD
     ref_model = Gemma4ForCausalLM(cfg).to(torch.bfloat16)
     cand_model = Gemma4ForCausalLM(cfg).to(torch.bfloat16)
     cand_model.load_state_dict(ref_model.state_dict())
@@ -207,6 +216,20 @@ def test_gemma4_decoder_layer_patch_matches_upstream_with_moe_enabled():
         if p_ref.grad is not None:
             assert torch.equal(p_cand.grad, p_ref.grad), f"grad mismatch on {n}"
 
+    # Second call with same seq_len must hit the 1-entry synthesized rotary cache and stay bit-exact.
+    cached_before = getattr(cand_model.model, _ROTARY_CACHE_ATTR, None)
+    assert cached_before is not None
+    cached_pos = cached_before[3]
+    cand_model.zero_grad(set_to_none=True)
+    cand_loss_2 = cand_model(input_ids=ids, labels=ids, use_cache=False).loss
+    assert torch.equal(cand_loss_2, ref_loss)
+    assert getattr(cand_model.model, _ROTARY_CACHE_ATTR)[3] is cached_pos
+
+    # Mutating an inv_freq buffer in place must invalidate the rotary cache cleanly.
+    cand_model.model.rotary_emb.sliding_attention_inv_freq.mul_(1.0)
+    cand_model(input_ids=ids, use_cache=False)
+    assert getattr(cand_model.model, _ROTARY_CACHE_ATTR)[3] is not cached_pos
+
 
 def test_fused_stacked_linear_zero_copy_alias_and_fallback():
     torch.manual_seed(7)
@@ -214,12 +237,12 @@ def test_fused_stacked_linear_zero_copy_alias_and_fallback():
     # Non-zero storage_offset slice mimicking an FSDP2 flat all-gather buffer.
     w1_alias = buf[8:24].detach().requires_grad_(True)
     w2_alias = buf[24:40].detach().requires_grad_(True)
-    assert _can_alias_cat2_dim0(w1_alias, w2_alias)
+    assert _can_alias_cat_dim0(w1_alias, w2_alias)
     with torch.no_grad():
-        view = _try_alias_cat2_dim0_no_grad(w1_alias, w2_alias)
+        view = _try_alias_cat_dim0_no_grad(w1_alias, w2_alias)
     assert view is not None and view.data_ptr() == w1_alias.data_ptr()
     assert torch.equal(view, torch.cat((w1_alias.detach(), w2_alias.detach()), dim=0))
-    assert _try_alias_cat2_dim0_no_grad(w1_alias, w2_alias) is None  # refuses under grad_enabled
+    assert _try_alias_cat_dim0_no_grad(w1_alias, w2_alias) is None  # refuses under grad_enabled
 
     class _FakeDTensor(torch.Tensor):
         def untyped_storage(self):
@@ -227,11 +250,11 @@ def test_fused_stacked_linear_zero_copy_alias_and_fallback():
 
     w1_dt = w1_alias.detach().as_subclass(_FakeDTensor)
     w2_dt = w2_alias.detach().as_subclass(_FakeDTensor)
-    assert not _can_alias_cat2_dim0(w1_dt, w2_dt)
+    assert not _can_alias_cat_dim0(w1_dt, w2_dt)
 
     w1_sep = w1_alias.detach().clone().requires_grad_(True)
     w2_sep = w2_alias.detach().clone().requires_grad_(True)
-    assert not _can_alias_cat2_dim0(w1_sep, w2_sep)
+    assert not _can_alias_cat_dim0(w1_sep, w2_sep)
 
     x1 = torch.randn(2, 5, 24, dtype=torch.float32, requires_grad=True)
     x2 = x1.detach().clone().requires_grad_(True)
@@ -274,6 +297,124 @@ def test_fused_multi_proj_linear_qkv_and_qk_parity():
     oa, _ = _FusedMultiProjLinear.apply(x_p, w_a, w_b)
     oa.sum().backward()
     assert x_p.grad is not None and w_a.grad is not None and w_b.grad is None
+
+
+def test_fused_q_and_stacked_kv_linear_and_packed_kv_rmsnorm_and_router_norm_scale():
+    torch.manual_seed(17)
+    # Adjacent FSDP2-style [k_proj; v_proj] storage plus separate q_proj.
+    kv_buf = torch.randn(32, 24, dtype=torch.float32)
+    wq_a = torch.randn(32, 24, dtype=torch.float32, requires_grad=True)
+    wk_a = kv_buf[:16].detach().requires_grad_(True)
+    wv_a = kv_buf[16:].detach().requires_grad_(True)
+    assert _can_alias_cat_dim0(wk_a, wv_a)
+
+    wq_r = wq_a.detach().clone().requires_grad_(True)
+    wk_r = wk_a.detach().clone().requires_grad_(True)
+    wv_r = wv_a.detach().clone().requires_grad_(True)
+    x_a = torch.randn(2, 5, 24, dtype=torch.float32, requires_grad=True)
+    x_r = x_a.detach().clone().requires_grad_(True)
+
+    q_a, kv_a = _FusedQAndStackedKVLinear.apply(x_a, wq_a, wk_a, wv_a)
+    q_r = torch.nn.functional.linear(x_r, wq_r)
+    k_r = torch.nn.functional.linear(x_r, wk_r)
+    v_r = torch.nn.functional.linear(x_r, wv_r)
+    assert torch.equal(q_a, q_r)
+    assert torch.equal(kv_a, torch.cat((k_r, v_r), dim=-1))
+
+    gq = torch.randn_like(q_a)
+    gkv = torch.randn_like(kv_a)
+    torch.autograd.backward((q_a, kv_a), (gq, gkv))
+    torch.autograd.backward((q_r, k_r, v_r), (gq, gkv[..., :16], gkv[..., 16:]))
+    torch.testing.assert_close(x_a.grad, x_r.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wq_a.grad, wq_r.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wk_a.grad, wk_r.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wv_a.grad, wv_r.grad, rtol=1e-5, atol=1e-5)
+
+    # Packed KV rmsnorm CPU fallback bit-exact parity.
+    kv_p = torch.randn(2, 5, 2 * 2 * 16, dtype=torch.bfloat16, requires_grad=True)
+    wk_norm = torch.randn(16, dtype=torch.bfloat16, requires_grad=True)
+    kn_p, vn_p = fused_kv_packed_rmsnorm(kv_p, wk_norm, 1e-6, 2, 16)
+    gkn, gvn = torch.randn_like(kn_p), torch.randn_like(vn_p)
+    torch.autograd.backward((kn_p, vn_p), (gkn, gvn))
+
+    kv_pr = kv_p.detach().clone().requires_grad_(True)
+    wk_nr = wk_norm.detach().clone().requires_grad_(True)
+    k_pr, v_pr = kv_pr.split(32, dim=-1)
+    kn_r = torch.nn.functional.rms_norm(k_pr.reshape(2, 5, 2, 16), (16,), wk_nr, 1e-6)
+    vn_r = torch.nn.functional.rms_norm(v_pr.reshape(2, 5, 2, 16), (16,), None, 1e-6)
+    torch.autograd.backward((kn_r, vn_r), (gkn, gvn))
+    assert torch.equal(kn_p, kn_r)
+    assert torch.equal(vn_p, vn_r)
+    assert torch.equal(kv_p.grad, kv_pr.grad)
+    assert torch.equal(wk_norm.grad, wk_nr.grad)
+
+    # Fused router norm + scale CPU fallback bit-exact parity.
+    rx = torch.randn(6, 32, dtype=torch.bfloat16, requires_grad=True)
+    rscale = torch.randn(32, dtype=torch.bfloat16, requires_grad=True)
+    rroot = torch.tensor([32**-0.5], dtype=torch.bfloat16)
+    ry = fused_router_norm_scale(rx, rscale, rroot, 1e-6)
+    gry = torch.randn_like(ry)
+    ry.backward(gry)
+    rx_r = rx.detach().clone().requires_grad_(True)
+    rs_r = rscale.detach().clone().requires_grad_(True)
+    ry_r = torch.nn.functional.rms_norm(rx_r, (32,), None, 1e-6) * rs_r * rroot
+    ry_r.backward(gry)
+    assert torch.equal(ry, ry_r)
+    assert torch.equal(rx.grad, rx_r.grad)
+    assert torch.equal(rscale.grad, rs_r.grad)
+
+    # Mask bypass refuses CPU tensors cleanly.
+    cfg = Gemma4TextConfig(sliding_window=8, layer_types=["sliding_attention", "full_attention"])
+    cfg._attn_implementation = "sdpa_flex_sliding"
+    assert _try_bypass_gemma4_masks(cfg, torch.zeros(1, 16, 8), None, None, {}) is None
+
+
+def test_gemma4_conditional_generation_model_patch_parity_and_kv_shared_guard():
+    text_cfg = Gemma4TextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        global_head_dim=32,
+        sliding_window=8,
+        layer_types=["sliding_attention", "full_attention", "sliding_attention", "full_attention"],
+        attention_k_eq_v=True,
+        num_kv_shared_layers=2,
+        hidden_size_per_layer_input=0,
+        enable_moe_block=False,
+        use_cache=False,
+    )
+    cfg = Gemma4Config(text_config=text_cfg)
+    cfg.text_config._attn_implementation = "sdpa"
+    cfg._attn_implementation = "sdpa"
+    torch.manual_seed(19)
+    ids = torch.randint(3, 64, (2, 10))
+
+    modeling_gemma4.Gemma4TextAttention.forward = UPSTREAM_ATTENTION_FORWARD
+    modeling_gemma4.Gemma4TextDecoderLayer.forward = UPSTREAM_DECODER_LAYER_FORWARD
+    modeling_gemma4.Gemma4TextModel.forward = UPSTREAM_TEXT_MODEL_FORWARD
+    modeling_gemma4.Gemma4Model.forward = UPSTREAM_MODEL_FORWARD
+    ref_vlm = Gemma4ForConditionalGeneration(cfg).to(torch.bfloat16)
+    cand_vlm = Gemma4ForConditionalGeneration(cfg).to(torch.bfloat16)
+    cand_vlm.load_state_dict(ref_vlm.state_dict())
+
+    ref_loss = ref_vlm(input_ids=ids, labels=ids, use_cache=False).loss
+    ref_tuple = ref_vlm.model(input_ids=ids, use_cache=False, return_dict=False)
+    ref_kv = ref_vlm(input_ids=ids, use_cache=True, logits_to_keep=1).logits
+
+    apply_gemma4_patches()
+    cand_loss = cand_vlm(input_ids=ids, labels=ids, use_cache=False).loss
+    cand_tuple = cand_vlm.model(input_ids=ids, use_cache=False, return_dict=False)
+    cand_kv = cand_vlm(input_ids=ids, use_cache=True, logits_to_keep=1).logits
+
+    assert torch.equal(cand_loss, ref_loss)
+    assert isinstance(cand_tuple, tuple) and torch.equal(cand_tuple[0], ref_tuple[0])
+    assert torch.equal(cand_kv, ref_kv)
+    # Rotary cache must have populated on language_model through Gemma4Model.forward.
+    assert getattr(cand_vlm.model.language_model, _ROTARY_CACHE_ATTR, None) is not None
 
 
 if __name__ == "__main__":
