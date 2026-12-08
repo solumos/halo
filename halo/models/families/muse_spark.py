@@ -1618,11 +1618,7 @@ def _attention_forward(
                     rstd = rstd_box.get("rstd")
                     if rstd is not None:
                         qkv_bytes = (
-                            query_states.nbytes
-                            + key_states.nbytes
-                            + v_raw.nbytes
-                            + gate_logits.nbytes
-                            + rstd.nbytes
+                            query_states.nbytes + key_states.nbytes + v_raw.nbytes + gate_logits.nbytes + rstd.nbytes
                         )
                         qkv_lease = _reserve_spark_attn_replay_bytes(hidden_states.device, qkv_bytes)
                         if qkv_lease is not None:
