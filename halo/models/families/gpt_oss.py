@@ -78,7 +78,10 @@ _MODEL_PARAMS = (
 _ROUTER_PARAMS = ("self", "hidden_states")
 # Below 32768 tokens, GptOssTopKRouter is autograd/launch-bound and eager torch.topk + F.softmax ties or wins on H200.
 _MIN_FUSED_ROUTER_TOKENS = 32768
+# Below 8,192 tokens, copying 28 MiB of unsharded (q, k, v) weights under FSDP2 exceeds the saved x read.
+_FUSED_QKV_MIN_ROWS = 8192
 _CHAIN_PEAK_BYTES_ATTR = "_halo_gpt_oss_chain_peak_bytes"
+_ROTARY_CACHE_ATTR = "_halo_gpt_oss_rotary_cache"
 _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES = 8 * 1024**3
 _INTER_LAYER_CHAIN_MIN_FREE_BYTES = 16 * 1024**3
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
@@ -345,6 +348,8 @@ class _FusedStackedQKVLinear(torch.autograd.Function):
 
 def _can_use_fused_qkv(module: nn.Module, hidden_states: torch.Tensor) -> bool:
     if not hidden_states.is_cuda or hidden_states.numel() == 0:
+        return False
+    if hidden_states.numel() // hidden_states.shape[-1] < _FUSED_QKV_MIN_ROWS:
         return False
     if torch.is_autocast_enabled(hidden_states.device.type) and hidden_states.dtype != torch.get_autocast_dtype(
         hidden_states.device.type
@@ -646,6 +651,79 @@ def patch_gpt_oss_decoder_layer() -> None:
         logger.info("Patched GptOssDecoderLayer.forward to fuse residual add + Gemma RMSNorm on CUDA")
 
 
+def _resolve_synthesized_rotary(
+    model: nn.Module, inputs_embeds: torch.Tensor
+) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    """Return ``(position_ids, (cos, sin))`` for ``position_ids=None, cache=None``, caching the last
+    ``(seq_len, device, dtype)`` entry when ``rotary_emb`` is an unhooked ``GptOssRotaryEmbedding``."""
+    seq_len = inputs_embeds.shape[1]
+    device = inputs_embeds.device
+    dtype = inputs_embeds.dtype
+    rotary_emb = model.rotary_emb
+    inv_freq = getattr(rotary_emb, "inv_freq", None)
+    can_cache = (
+        not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and type(rotary_emb) is gpt_oss_modeling.GptOssRotaryEmbedding
+        and "forward" not in vars(rotary_emb)
+        and getattr(rotary_emb, "rope_type", "default") != "dynamic"
+        and _has_no_hooks(rotary_emb)
+        and not nn.modules.module._global_forward_hooks
+        and not nn.modules.module._global_forward_pre_hooks
+        and isinstance(inv_freq, torch.Tensor)
+        and not inv_freq.requires_grad
+        and not inv_freq.is_inference()
+        and (device.type != "cuda" or not torch.cuda.is_current_stream_capturing())
+    )
+    key = None
+    if can_cache:
+        key = (
+            seq_len,
+            device,
+            dtype,
+            inv_freq.data_ptr(),
+            inv_freq._version,
+            getattr(rotary_emb, "attention_scaling", None),
+        )
+        cached = getattr(model, _ROTARY_CACHE_ATTR, None)
+        if cached is not None and cached[0] == key:
+            _, cached_rotary, cached_inv, pos_ids, pos_ver, cos, cos_ver, sin, sin_ver = cached
+            if (
+                cached_rotary is rotary_emb
+                and cached_inv is inv_freq
+                and pos_ids._version == pos_ver
+                and cos._version == cos_ver
+                and sin._version == sin_ver
+            ):
+                return pos_ids, (cos, sin)
+
+    position_ids = torch.arange(seq_len, device=device).unsqueeze(0)
+    mark_unpacked_position_ids(position_ids)
+    position_embeddings = rotary_emb(inputs_embeds, position_ids)
+    if (
+        can_cache
+        and getattr(rotary_emb, "inv_freq", None) is inv_freq
+        and inv_freq.data_ptr() == key[3]
+        and inv_freq._version == key[4]
+        and isinstance(position_embeddings, tuple)
+        and len(position_embeddings) == 2
+        and isinstance(position_embeddings[0], torch.Tensor)
+        and isinstance(position_embeddings[1], torch.Tensor)
+        and not position_embeddings[0].requires_grad
+        and not position_embeddings[1].requires_grad
+        and not position_ids.is_inference()
+        and not position_embeddings[0].is_inference()
+        and not position_embeddings[1].is_inference()
+    ):
+        cos, sin = position_embeddings
+        setattr(
+            model,
+            _ROTARY_CACHE_ATTR,
+            (key, rotary_emb, inv_freq, position_ids, position_ids._version, cos, cos._version, sin, sin._version),
+        )
+    return position_ids, position_embeddings
+
+
 def patch_gpt_oss_model() -> None:
     """Bypass causal mask construction on all-ones FlashAttention masks and chain inter-layer ``(residual, mlp_out)``
     tuples into the next layer's ``input_layernorm`` and final ``self.norm`` on CUDA."""
@@ -679,11 +757,15 @@ def patch_gpt_oss_model() -> None:
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
+        synthesized_rotary = None
         if position_ids is None:
-            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
-            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
-            position_ids = position_ids.unsqueeze(0)
-            mark_unpacked_position_ids(position_ids)
+            if cache is None:
+                position_ids, synthesized_rotary = _resolve_synthesized_rotary(self, inputs_embeds)
+            else:
+                past_seen_tokens = cache.get_seq_length()
+                position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
+                position_ids = position_ids.unsqueeze(0)
+                mark_unpacked_position_ids(position_ids)
 
         if not isinstance(causal_mask_mapping := attention_mask, dict):
             attn_impl = self.config._attn_implementation
@@ -706,7 +788,9 @@ def patch_gpt_oss_model() -> None:
                 }
 
         hidden_states = inputs_embeds
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        position_embeddings = (
+            synthesized_rotary if synthesized_rotary is not None else self.rotary_emb(hidden_states, position_ids)
+        )
 
         num_layers = len(self.layers)
         # Probe eligibility on a zero-copy 1-D view of hidden_states so FSDP2-sharded layer weights (unsharded only
