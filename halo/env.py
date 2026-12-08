@@ -232,6 +232,12 @@ def uses_fsdp_shard_frozen() -> bool:
     return env_flag("HALO_FSDP_SHARD_FROZEN", True)
 
 
+def uses_mistral4_fa_replay() -> bool:
+    """Whether Mistral4 reentrant checkpointing caches Pass-1 FlashAttention outputs and LSE to skip Pass-2
+    attention forward recompute."""
+    return env_flag("HALO_MISTRAL4_FA_REPLAY", True)
+
+
 def uses_numa_affinity() -> bool:
     """Whether each rank binds its process CPU affinity to its bound CUDA device's local NUMA node at startup."""
     return env_flag("HALO_NUMA_AFFINITY", True)

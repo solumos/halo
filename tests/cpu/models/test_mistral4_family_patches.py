@@ -16,6 +16,7 @@ from transformers import Mistral4Config
 
 from halo.models.attention import backend_setup
 from halo.models.families import mistral4 as mistral4_family
+from halo.models.gradient_checkpointing import RecomputeScope
 
 
 def _tiny_config(*, num_hidden_layers: int = 3, attention_dropout: float = 0.0) -> Mistral4Config:
@@ -345,6 +346,96 @@ def test_warmup_layouts_skip_pure_fp32_and_dual_norms_on_bf16_config(monkeypatch
     }
     # Pure-fp32 layout must never claim always_zero_copy_v=True (direct flash refuses fp32).
     assert all(not layout[7] for layout in mistral4_family._mla_layouts(model_fp32) if layout[1] == torch.float32)
+
+
+@pytest.mark.parametrize("impl", ["flash_attention_3", "flash_attention_4"])
+def test_direct_flash_replay_skips_pass2_fwd_and_preserves_gradients(monkeypatch, impl):
+    """Verify Pass-2 FlashAttention replay calls ``flash_fn`` once per reentrant checkpoint step, runs the backend
+    backward kernel directly with Pass-1 ``(out, lse)``, frees its slot, and falls back on OOM or env off."""
+    fwd_calls: list[dict] = []
+    bwd_calls: list[tuple] = []
+
+    def _fake_flash_fn(q, k, v, **kwargs):
+        fwd_calls.append(dict(kwargs))
+        out = q * 2.0 + k * 0.5 + v * 0.25
+        lse = torch.zeros((q.shape[0], q.shape[2], q.shape[1]), dtype=torch.float32)
+        if kwargs.get("return_attn_probs") or kwargs.get("return_lse"):
+            return out, lse
+        return out
+
+    def _fake_fa3_bwd(dout, q, k, v, out, lse, *args):
+        dq, dk, dv = args[6], args[7], args[8]
+        bwd_calls.append((out.data_ptr(), lse.data_ptr(), args[9], args[10], args[14]))
+        dq.copy_(dout * 2.0)
+        dk.copy_(dout * 0.5)
+        dv.copy_(dout * 0.25)
+
+    def _fake_fa4_bwd(q, k, v, out, dout, lse, softmax_scale, causal, softcap, **kwargs):
+        bwd_calls.append((out.data_ptr(), lse.data_ptr(), softmax_scale, causal, kwargs.get("deterministic")))
+        return dout * 2.0, dout * 0.5, dout * 0.25
+
+    monkeypatch.setattr(
+        mistral4_family,
+        "_replay_flash_backward_fn",
+        lambda name: (_fake_fa3_bwd if name == "flash_attention_3" else _fake_fa4_bwd) if name == impl else None,
+    )
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _self: True))
+    headroom = {"ok": True}
+    monkeypatch.setattr(mistral4_family, "_has_fa_replay_headroom", lambda dev, nbytes: headroom["ok"])
+    monkeypatch.setenv("HALO_MISTRAL4_FA_REPLAY", "1")
+
+    mod = SimpleNamespace()
+    call_kwargs = {"causal": True, "softmax_scale": 0.125, "deterministic": False}
+    q = torch.randn((1, 8, 2, 16), requires_grad=True)
+    k = torch.randn((1, 8, 2, 16), requires_grad=True)
+    v = torch.randn((1, 8, 2, 16), requires_grad=True)
+
+    scope = RecomputeScope(is_reentrant=True)
+    # Pass 1 (no_grad) stashes (out, lse).
+    with scope, torch.no_grad():
+        out1 = mistral4_family._run_direct_flash(mod, impl, _fake_flash_fn, q, k, v, call_kwargs)
+    assert len(fwd_calls) == 1
+    expected_flag = "return_attn_probs" if impl == "flash_attention_3" else "return_lse"
+    assert fwd_calls[0][expected_flag] is True
+
+    # Pass 2 (enable_grad) skips flash_fn and runs backend backward with exact gradients.
+    with scope:
+        out2 = mistral4_family._run_direct_flash(mod, impl, _fake_flash_fn, q, k, v, call_kwargs)
+    assert len(fwd_calls) == 1
+    assert torch.equal(out2, out1)
+    assert scope._slots == {}
+
+    dout = torch.randn_like(out2)
+    out2.backward(dout)
+    assert len(bwd_calls) == 1
+    assert bwd_calls[0][0] == out1.data_ptr()
+    assert torch.allclose(q.grad, dout * 2.0)
+    assert torch.allclose(k.grad, dout * 0.5)
+    assert torch.allclose(v.grad, dout * 0.25)
+
+    # Insufficient VRAM headroom on Pass 1 cleanly falls back to normal 2-pass flash_fn without slot mismatch.
+    fwd_calls.clear()
+    bwd_calls.clear()
+    headroom["ok"] = False
+    scope_oom = RecomputeScope(is_reentrant=True)
+    with scope_oom, torch.no_grad():
+        mistral4_family._run_direct_flash(mod, impl, _fake_flash_fn, q, k, v, call_kwargs)
+    with scope_oom:
+        mistral4_family._run_direct_flash(mod, impl, _fake_flash_fn, q, k, v, call_kwargs)
+    assert len(fwd_calls) == 2
+    assert expected_flag not in fwd_calls[0]
+    assert bwd_calls == []
+
+    # HALO_MISTRAL4_FA_REPLAY=0 disables replay.
+    fwd_calls.clear()
+    headroom["ok"] = True
+    monkeypatch.setenv("HALO_MISTRAL4_FA_REPLAY", "0")
+    scope_off = RecomputeScope(is_reentrant=True)
+    with scope_off, torch.no_grad():
+        mistral4_family._run_direct_flash(mod, impl, _fake_flash_fn, q, k, v, call_kwargs)
+    with scope_off:
+        mistral4_family._run_direct_flash(mod, impl, _fake_flash_fn, q, k, v, call_kwargs)
+    assert len(fwd_calls) == 2
 
 
 if __name__ == "__main__":
