@@ -1,5 +1,5 @@
 /*
- * AVX2/SSE2 added-token & UTF-8 document scanner compiled at -O1 -march=native.
+ * AVX2/SSE2 added-token & UTF-8 document scanner compiled at -O2 -march=native.
  */
 #include "bpe_utf8.h"
 
@@ -7,7 +7,7 @@
 typedef unsigned char bpe_v32u __attribute__((vector_size(32)));
 #endif
 
-static inline int match_added_at(
+static __attribute__((noinline)) int match_added_at(
     const BpeModel *m, const uint8_t *s, size_t i, size_t len, size_t *out_len, int32_t *out_id
 ) {
     uint8_t b0 = s[i];
@@ -18,12 +18,36 @@ static inline int match_added_at(
         uint8_t b1 = s[i + 1];
         uint32_t pair = ((uint32_t)b0 << 8) | (uint32_t)b1;
         if (m->trig2_bits[pair >> 3] & (uint8_t)(1u << (pair & 7u))) {
-            if (i + 2 < len) {
+            if (len - i >= 8u) {
+                uint64_t w8;
+                memcpy(&w8, s + i, 8);
+                uint32_t bucket8 = (uint32_t)hash_u64(w8) & 4095u;
+                int32_t head8 = m->added_8p_head[bucket8];
+                if (head8 >= 0) {
+                    uint32_t lcp_len = m->added_8p_lcp_len[bucket8];
+                    if (len - i >= (size_t)lcp_len &&
+                        (lcp_len == 0u ||
+                         memcmp(s + i, m->added_arena + m->added_8p_lcp_off[bucket8], lcp_len) == 0)) {
+                        for (int32_t e = head8; e >= 0; e = m->added_entries[e].next) {
+                            uint32_t alen = m->added_entries[e].len;
+                            if (alen > best_len && len - i >= (size_t)alen &&
+                                (alen == lcp_len ||
+                                 memcmp(s + i + lcp_len, m->added_arena + m->added_entries[e].off + lcp_len,
+                                        alen - lcp_len) == 0)) {
+                                best_len = (size_t)alen;
+                                best_id = m->added_entries[e].id;
+                                if (!out_len) return 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if (best_len == 0 && len - i >= 3u) {
                 uint8_t b2 = s[i + 2];
                 uint32_t bucket3 = (((((uint32_t)b0 * 257u) ^ (uint32_t)b1) * 257u) ^ (uint32_t)b2) & 1023u;
                 for (int32_t e = m->added_3b_head[bucket3]; e >= 0; e = m->added_entries[e].next) {
                     uint32_t alen = m->added_entries[e].len;
-                    if (alen > best_len && i + alen <= len &&
+                    if (alen > best_len && len - i >= (size_t)alen &&
                         memcmp(s + i, m->added_arena + m->added_entries[e].off, alen) == 0) {
                         best_len = (size_t)alen;
                         best_id = m->added_entries[e].id;
@@ -63,7 +87,11 @@ int bpe_scan_document(
 ) {
     size_t unhandled = len;
     const uint8_t *flags = m->scan_flags;
+#if defined(BPE_ACTIVE_FAMILY) && BPE_ACTIVE_FAMILY != 5
+    const int is_sp = 0;
+#else
     int is_sp = (m->regex_mode == BPE_REGEX_SP_REPLACE_SPACE);
+#endif
     int check_added = (!skip_added && m->num_added > 0);
     if (is_sp && !check_added) {
         *first_unhandled = len;
@@ -74,6 +102,8 @@ int bpe_scan_document(
     int n_starts = check_added ? m->num_added_starts : 0;
     bpe_v32c va0 = bpe_v32_splat(n_starts >= 1 ? (char)m->added_starts[0] : 0);
     bpe_v32c va1 = bpe_v32_splat(n_starts >= 2 ? (char)m->added_starts[1] : 0);
+    bpe_v32c vb1 = bpe_v32_splat(m->has_single_2b_prefix ? (char)m->added_common_b1 : 0);
+    int use_2b_prefix = (n_starts == 1 && m->has_single_2b_prefix);
     bpe_v32c lut_lo = bpe_v32_splat(0);
     bpe_v32c lut_hi = bpe_v32_splat(0);
     if (n_starts >= 3) {
@@ -98,11 +128,40 @@ int bpe_scan_document(
     while (i < len) {
 #if defined(HALO_BPE_AVX2)
         if (!is_sp && n_starts == 1) {
-            while (i + 32 <= len) {
-                bpe_v32c v = bpe_v32_loadu(s + i);
-                unsigned mask = bpe_v32_movemask(v | (v == va0));
-                if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
-                i += 32;
+            if (use_2b_prefix) {
+                int hit_2b = 0;
+                while (i + 65 <= len) {
+                    bpe_v32c v0 = bpe_v32_loadu(s + i);
+                    bpe_v32c v1 = bpe_v32_loadu(s + i + 1);
+                    bpe_v32c w0 = bpe_v32_loadu(s + i + 32);
+                    bpe_v32c w1 = bpe_v32_loadu(s + i + 33);
+                    bpe_v32c m0 = v0 | ((v0 == va0) & (v1 == vb1));
+                    bpe_v32c m1 = w0 | ((w0 == va0) & (w1 == vb1));
+                    if (__builtin_expect(bpe_v32_movemask(m0 | m1) != 0u, 0)) {
+                        unsigned mask0 = bpe_v32_movemask(m0);
+                        if (mask0 != 0u) i += (size_t)__builtin_ctz(mask0);
+                        else i += 32 + (size_t)__builtin_ctz(bpe_v32_movemask(m1));
+                        hit_2b = 1;
+                        break;
+                    }
+                    i += 64;
+                }
+                if (!hit_2b) {
+                    while (i + 33 <= len) {
+                        bpe_v32c v0 = bpe_v32_loadu(s + i);
+                        bpe_v32c v1 = bpe_v32_loadu(s + i + 1);
+                        unsigned mask = bpe_v32_movemask(v0 | ((v0 == va0) & (v1 == vb1)));
+                        if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
+                        i += 32;
+                    }
+                }
+            } else {
+                while (i + 32 <= len) {
+                    bpe_v32c v = bpe_v32_loadu(s + i);
+                    unsigned mask = bpe_v32_movemask(v | (v == va0));
+                    if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
+                    i += 32;
+                }
             }
         } else if (!is_sp && n_starts == 2) {
             while (i + 32 <= len) {
@@ -118,11 +177,21 @@ int bpe_scan_document(
                 i += 32;
             }
         } else if (is_sp && n_starts == 1) {
-            while (i + 32 <= len) {
-                bpe_v32c v = bpe_v32_loadu(s + i);
-                unsigned mask = bpe_v32_movemask(v == va0);
-                if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
-                i += 32;
+            if (use_2b_prefix) {
+                while (i + 33 <= len) {
+                    bpe_v32c v0 = bpe_v32_loadu(s + i);
+                    bpe_v32c v1 = bpe_v32_loadu(s + i + 1);
+                    unsigned mask = bpe_v32_movemask((v0 == va0) & (v1 == vb1));
+                    if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
+                    i += 32;
+                }
+            } else {
+                while (i + 32 <= len) {
+                    bpe_v32c v = bpe_v32_loadu(s + i);
+                    unsigned mask = bpe_v32_movemask(v == va0);
+                    if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
+                    i += 32;
+                }
             }
         } else if (is_sp && n_starts == 2) {
             while (i + 32 <= len) {

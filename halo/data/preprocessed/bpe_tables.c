@@ -7,19 +7,36 @@ int bpe_vocab_seg_insert(
     VocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
     const uint8_t *arena, uint32_t off, uint32_t len, int32_t id, uint64_t h
 ) {
-    uint32_t tag = vocab_hash_tag(h);
     uint32_t base = ((uint32_t)(h >> 60) & seg_and) << seg_shift;
     uint32_t pos = (uint32_t)h & seg_mask;
+    if (__builtin_expect(len >= 1u && len <= 8u, 1)) {
+        uint64_t k64 = bpe_load_u64_zpad(arena + off, (size_t)len);
+        for (;;) {
+            VocabSlot *sl = &slots[base + pos];
+            if (sl->meta == 0u) {
+                sl->data = k64;
+                sl->meta = len;
+                sl->id = id;
+                return 1;
+            }
+            if (sl->meta == len && sl->data == k64) {
+                sl->id = id;
+                return 0;
+            }
+            pos = (pos + 1u) & seg_mask;
+        }
+    }
+    uint32_t tag = vocab_long_tag(h);
+    uint64_t off_len = ((uint64_t)off << 32) | (uint64_t)len;
     for (;;) {
         VocabSlot *sl = &slots[base + pos];
-        if (sl->hash_tag == 0u) {
-            sl->hash_tag = tag;
-            sl->off = off;
-            sl->len = len;
+        if (sl->meta == 0u) {
+            sl->data = off_len;
+            sl->meta = tag;
             sl->id = id;
             return 1;
         }
-        if (sl->hash_tag == tag && sl->len == len && memcmp(arena + sl->off, arena + off, len) == 0) {
+        if (sl->meta == tag && (uint32_t)sl->data == len && memcmp(arena + (sl->data >> 32), arena + off, len) == 0) {
             sl->id = id;
             return 0;
         }
@@ -108,13 +125,13 @@ void *bpe_vocab_parse_worker(void *arg) {
         if (pos >= end) break;
         if (s[pos] == '}') { t->err = -1; return NULL; }
         size_t koff = t->arena.len;
-        if (bpe_parse_json_string(s, end, &pos, &t->arena) != 0) { t->err = -1; return NULL; }
+        if (bpe_parse_json_string_fast(s, end, &pos, &t->arena) != 0) { t->err = -1; return NULL; }
         size_t klen = t->arena.len - koff;
         skip_ws(s, end, &pos);
         if (pos >= end || s[pos] != ':') { t->err = -1; return NULL; }
         pos++;
         int32_t tid = 0;
-        if (bpe_parse_json_int32(s, end, &pos, &tid) != 0 || tid < 0) { t->err = -1; return NULL; }
+        if (bpe_parse_json_int32_fast(s, end, &pos, &tid) != 0 || tid < 0) { t->err = -1; return NULL; }
         if (t->count == t->cap) {
             size_t ncap = t->cap * 2;
             RawVocabRec *nr = (RawVocabRec *)realloc(t->recs, ncap * sizeof(RawVocabRec));

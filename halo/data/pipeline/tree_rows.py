@@ -260,12 +260,7 @@ def _trained_tokens_batch(
     span_bounds: SpanBounds,
 ) -> list[list[bool]]:
     """Batch C99 completion-span masking matching :func:`_trained_tokens`, falling back per row when ineligible."""
-    if (
-        paths
-        and resolve_spans_or_warn is _DEFAULT_RESOLVE_SPANS_OR_WARN
-        and response_token_ids
-        and span_bounds.segment_closer is None
-    ):
+    if paths and resolve_spans_or_warn is _DEFAULT_RESOLVE_SPANS_OR_WARN and response_token_ids:
         lengths = [len(p) for p in paths]
         total = sum(lengths)
         if total > 0 and total <= 0x7FFFFFFF:
@@ -289,6 +284,7 @@ def _trained_tokens_batch(
                     inj_opener=inj.opener if inj is not None else None,
                     inj_head=inj.head if inj is not None else None,
                     inj_closer=inj.closer if inj is not None else None,
+                    segment_closer=span_bounds.segment_closer,
                     ignore_index=LABEL_IGNORE_INDEX,
                     num_threads=1,
                 )

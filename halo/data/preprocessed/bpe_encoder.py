@@ -33,17 +33,17 @@ logger = logging.getLogger(__name__)
 
 _C_DIR = Path(__file__).parent
 _C_COMMON_UNITS: tuple[tuple[str, str], ...] = (
+    ("bpe_word.c", "-O2"),
+    ("bpe_scan.c", "-O2"),
+    ("bpe_stack_merge.c", "-O2"),
+    ("bpe_merges.c", "-O2"),
+    ("bpe_tables.c", "-O2"),
+    ("bpe_pack.c", "-O2"),
+    ("bpe_json.c", "-O1"),
+    ("bpe_doc.c", "-O1"),
+    ("bpe_direct.c", "-O1"),
     ("bpe_batches.c", "-O0"),
     ("bpe_model.c", "-O0"),
-    ("bpe_merges.c", "-O1"),
-    ("bpe_pack.c", "-O1"),
-    ("bpe_stack_merge.c", "-O2"),
-    ("bpe_scan.c", "-O1"),
-    ("bpe_doc.c", "-O1"),
-    ("bpe_tables.c", "-O1"),
-    ("bpe_word.c", "-O1"),
-    ("bpe_json.c", "-O1"),
-    ("bpe_direct.c", "-O1"),
 )
 _C_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_encode.c", "-O2"),
@@ -61,13 +61,18 @@ _H_FILES: tuple[str, ...] = (
     "bpe_unicode_table.h",
     "bpe_nfc_table.h",
 )
-_CHAT_PACK_UNITS: tuple[tuple[str, str], ...] = (("bpe_pack_chat.c", "-O1"),)
+_CHAT_PACK_UNITS: tuple[tuple[str, str], ...] = (("bpe_pack_chat.c", "-O1"), ("bpe_chat_render.c", "-O1"))
 _CHAT_PACK_H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_bfd.h")
 _ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()
 _LINUX_LINK_FLAGS: tuple[str, ...] = ("-Wl,-Bsymbolic",) if platform.system() == "Linux" else ()
+_LINUX_X86_LD_FLAGS: tuple[str, ...] = ("-shared", "-Bsymbolic", "--hash-style=gnu", "--no-eh-frame-hdr")
 _OPT_EXTRA_FLAGS: tuple[str, ...] = (
     (*_ARCH_FLAGS, "-fno-semantic-interposition") if platform.system() == "Linux" else _ARCH_FLAGS
 )
+_LINUX_LEAN_FLAGS: tuple[str, ...] = (
+    ("-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=0", "-fno-stack-protector") if platform.system() == "Linux" else ()
+)
+_GCC_LINUX_LEAN_FLAGS: tuple[str, ...] = ("-fno-stack-clash-protection",) if platform.system() == "Linux" else ()
 
 _BASE_COMPILE_FLAGS: tuple[str, ...] = (
     "-std=c99",
@@ -77,6 +82,7 @@ _BASE_COMPILE_FLAGS: tuple[str, ...] = (
     "-pipe",
     "-pthread",
     "-fPIC",
+    *_LINUX_LEAN_FLAGS,
 )
 _BPE_FLAG_SKIP_NFC = 1
 _BPE_FLAG_SKIP_ADDED = 2
@@ -237,6 +243,77 @@ class _BpeBatchesResult(ctypes.Structure):
         ("fb_byte_end", ctypes.POINTER(ctypes.c_int64)),
         ("id_slabs", ctypes.c_void_p),
     ]
+
+
+class _ChatArrowChunkDesc(ctypes.Structure):
+    _fields_ = [
+        ("list_offsets", ctypes.c_void_p),
+        ("list_is_large", ctypes.c_int32),
+        ("list_arr_offset", ctypes.c_int64),
+        ("num_rows", ctypes.c_int64),
+        ("role_offsets", ctypes.c_void_p),
+        ("role_data", ctypes.c_void_p),
+        ("role_validity", ctypes.c_void_p),
+        ("role_is_large", ctypes.c_int32),
+        ("role_arr_offset", ctypes.c_int64),
+        ("content_offsets", ctypes.c_void_p),
+        ("content_data", ctypes.c_void_p),
+        ("content_validity", ctypes.c_void_p),
+        ("content_is_large", ctypes.c_int32),
+        ("content_arr_offset", ctypes.c_int64),
+    ]
+
+
+class _ChatRenderTemplateParams(ctypes.Structure):
+    _fields_ = [
+        ("mode", ctypes.c_int32),
+        ("add_generation_prompt", ctypes.c_int32),
+        ("bos", ctypes.c_void_p),
+        ("bos_len", ctypes.c_size_t),
+        ("strip_bos", ctypes.c_void_p),
+        ("strip_bos_len", ctypes.c_size_t),
+        ("default_sys_block", ctypes.c_void_p),
+        ("default_sys_block_len", ctypes.c_size_t),
+        ("prefix_joined", ctypes.c_void_p),
+        ("prefix_joined_len", ctypes.c_size_t),
+        ("rs_line", ctypes.c_void_p),
+        ("rs_line_len", ctypes.c_size_t),
+        ("sys_meta", ctypes.c_void_p),
+        ("sys_meta_len", ctypes.c_size_t),
+        ("system_prompt", ctypes.c_void_p),
+        ("system_prompt_len", ctypes.c_size_t),
+    ]
+
+
+class _ChatRenderOutChunk(ctypes.Structure):
+    _fields_ = [
+        ("data", ctypes.c_void_p),
+        ("offsets", ctypes.c_void_p),
+        ("flags", ctypes.c_void_p),
+        ("num_rows", ctypes.c_int64),
+        ("total_bytes", ctypes.c_int64),
+    ]
+
+
+class _ChatRenderResult(ctypes.Structure):
+    _fields_ = [
+        ("num_out_chunks", ctypes.c_int32),
+        ("status", ctypes.c_int32),
+        ("chunks", ctypes.POINTER(_ChatRenderOutChunk)),
+    ]
+
+
+class _ChatRenderOwner:
+    """Lifetime anchor freeing C chat-render output buffers when Arrow releases all references."""
+
+    def __init__(self, lib: ctypes.CDLL, res_ptr: ctypes.POINTER(_ChatRenderResult)) -> None:
+        self._lib = lib
+        self._res_ptr = res_ptr
+
+    def __del__(self) -> None:
+        if self._res_ptr:
+            self._lib.bpe_chat_render_result_free(self._res_ptr)
+            self._res_ptr = None
 
 
 class _MultiPackedOwner:
@@ -435,6 +512,33 @@ def _configure_chat_pack_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.bpe_finalize_chat_ids.restype = ctypes.c_int32
 
+    c_i32_pp = ctypes.POINTER(c_i32_p)
+    lib.bpe_plan_chat_ids_chunks.argtypes = [
+        c_i32_pp,
+        c_i32_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        c_i32_p,
+        ctypes.c_int32,
+        c_i32_p,
+        ctypes.POINTER(ctypes.c_int64),
+    ]
+    lib.bpe_plan_chat_ids_chunks.restype = ctypes.c_int32
+
+    lib.bpe_fill_chat_ids_chunks_mt.argtypes = [
+        c_i32_pp,
+        c_i32_pp,
+        c_i32_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        c_i32_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        c_i32_p,
+        c_i32_p,
+    ]
+    lib.bpe_fill_chat_ids_chunks_mt.restype = ctypes.c_int32
+
     lib.bpe_build_chat_labels.argtypes = [
         c_i32_p,
         c_i32_p,
@@ -453,10 +557,22 @@ def _configure_chat_pack_signatures(lib: ctypes.CDLL) -> None:
         ctypes.c_int32,
         ctypes.c_int32,
         ctypes.c_int32,
+        ctypes.c_int32,
         c_i32_p,
         c_u8_p,
     ]
     lib.bpe_build_chat_labels.restype = ctypes.c_int32
+
+    lib.bpe_render_muse_chat_arrow.argtypes = [
+        ctypes.POINTER(_ChatArrowChunkDesc),
+        ctypes.c_int32,
+        ctypes.POINTER(_ChatRenderTemplateParams),
+        ctypes.c_int32,
+    ]
+    lib.bpe_render_muse_chat_arrow.restype = ctypes.POINTER(_ChatRenderResult)
+
+    lib.bpe_chat_render_result_free.argtypes = [ctypes.POINTER(_ChatRenderResult)]
+    lib.bpe_chat_render_result_free.restype = None
 
 
 def _compile_and_load_so(
@@ -475,8 +591,16 @@ def _compile_and_load_so(
     if compiler is None or not all(p.is_file() for p, _ in unit_paths) or not all(p.is_file() for p in header_paths):
         return None
 
+    compiler_lean_flags = _GCC_LINUX_LEAN_FLAGS if os.path.basename(compiler).startswith("gcc") else ()
     hasher = hashlib.sha256()
-    for flag in (*_BASE_COMPILE_FLAGS, *_OPT_EXTRA_FLAGS, *extra_flags, *_LINUX_LINK_FLAGS, "-shared", "-Bsymbolic"):
+    for flag in (
+        *_BASE_COMPILE_FLAGS,
+        *compiler_lean_flags,
+        *_OPT_EXTRA_FLAGS,
+        *extra_flags,
+        *_LINUX_LINK_FLAGS,
+        *_LINUX_X86_LD_FLAGS,
+    ):
         hasher.update(flag.encode("ascii"))
     for src_path, opt in unit_paths:
         hasher.update(opt.encode("ascii"))
@@ -497,7 +621,18 @@ def _compile_and_load_so(
         try:
             for (src, opt), obj in zip(unit_paths, obj_paths, strict=True):
                 extra = _OPT_EXTRA_FLAGS if opt != "-O0" else ()
-                cmd = [compiler, *_BASE_COMPILE_FLAGS, *extra_flags, opt, *extra, "-c", str(src), "-o", obj]
+                cmd = [
+                    compiler,
+                    *_BASE_COMPILE_FLAGS,
+                    *compiler_lean_flags,
+                    *extra_flags,
+                    opt,
+                    *extra,
+                    "-c",
+                    str(src),
+                    "-o",
+                    obj,
+                ]
                 procs.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
             err_msg: str | None = None
             for proc in procs:
@@ -507,16 +642,16 @@ def _compile_and_load_so(
             if err_msg is not None:
                 logger.debug("Skipping %s (compile failed: %s)", label, err_msg)
                 return None
-            # On Linux x86_64, `ld -shared -Bsymbolic` avoids gcc driver latency (~25 ms) and binds internal
+            # On Linux x86_64, `ld.gold`/`ld -shared -Bsymbolic` avoids gcc driver latency (~25 ms) and binds internal
             # calls directly (zero PLT); verify dlopen before publishing, else fall back to gcc.
             linker = (
-                shutil.which("ld")
+                shutil.which("ld.gold") or shutil.which("ld")
                 if platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
                 else None
             )
             if linker is not None:
                 ld_res = subprocess.run(
-                    [linker, "-shared", "-Bsymbolic", *obj_paths, "-o", tmp_path],
+                    [linker, *_LINUX_X86_LD_FLAGS, *obj_paths, "-o", tmp_path],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -684,13 +819,24 @@ def _load_any_native_library() -> ctypes.CDLL | None:
 def peek_bpe_family_from_bytes(raw_json: bytes | mmap.mmap) -> tuple[int, bool]:
     """Quickly detect ``(family_key, has_nfc)`` from the header before ``"model"`` (``(0, True)`` if uncertain)."""
     model_pos = raw_json.find(b'"model"')
-    head = raw_json[:model_pos] if model_pos > 0 else raw_json[:65536]
-    has_nfc = b'"NFC"' in head
-    for pattern_bytes, family in _SUPPORTED_REGEX_BYTES:
-        if pattern_bytes in head:
-            return family, has_nfc
-    if b'"Replace"' in head and (b"\\u2581" in head or "\u2581".encode() in head):
-        return _REGEX_SP_REPLACE_SPACE, False
+    # Normalizer and pre_tokenizer sit just before "model"; scan the trailing 8 KiB first so tokenizers with
+    # thousands of leading added_tokens (e.g. Meta Muse's ~426 KiB block) avoid 4x full-header scans.
+    regions = (
+        (raw_json[model_pos - 8192 : model_pos], raw_json[:model_pos])
+        if model_pos > 8192
+        else ((raw_json[:model_pos] if model_pos > 0 else raw_json[:65536]),)
+    )
+    for idx, head in enumerate(regions):
+        for pattern_bytes, family in _SUPPORTED_REGEX_BYTES:
+            if pattern_bytes in head:
+                has_nfc = (
+                    b'"NFC"' in head
+                    if (idx > 0 or model_pos <= 8192 or b'"normalizer"' in head)
+                    else b'"NFC"' in raw_json[:model_pos]
+                )
+                return family, has_nfc
+        if b'"Replace"' in head and (b"\\u2581" in head or "\u2581".encode() in head):
+            return _REGEX_SP_REPLACE_SPACE, False
     return 0, True
 
 
@@ -1046,13 +1192,36 @@ def _build_fallback_plan(meta: dict[str, Any], *, regex_mode: int, has_nfc: bool
 class NativeBpeEncoder:
     """COW-fork-safe wrapper around the compiled C99 ByteLevel-BPE tables for one fast tokenizer."""
 
-    def __init__(self, lib: ctypes.CDLL, model_ptr: int, fallback_plan: _FallbackPlan) -> None:
+    def __init__(
+        self,
+        lib: ctypes.CDLL,
+        model_ptr: int,
+        fallback_plan: _FallbackPlan | Callable[[], _FallbackPlan],
+    ) -> None:
         self._lib = lib
         self._model_ptr = model_ptr
         self._getpid = os.getpid
         self._owner_pid = self._getpid()
         self._vocab_size = int(lib.bpe_model_vocab_size(model_ptr))
-        self._fallback_plan = fallback_plan
+        if isinstance(fallback_plan, _FallbackPlan):
+            self._fallback_plan: _FallbackPlan | None = fallback_plan
+            self._fallback_plan_factory: Callable[[], _FallbackPlan] | None = None
+        else:
+            self._fallback_plan = None
+            self._fallback_plan_factory = fallback_plan
+
+    def _get_fallback_plan(self) -> _FallbackPlan:
+        plan = self._fallback_plan
+        if plan is None:
+            factory = self._fallback_plan_factory
+            if factory is None:
+                plan = self._fallback_plan
+                assert plan is not None
+                return plan
+            plan = factory()
+            self._fallback_plan = plan
+            self._fallback_plan_factory = None
+        return plan
 
     @property
     def vocab_size(self) -> int:
@@ -1511,7 +1680,7 @@ class NativeBpeEncoder:
         if getattr(backend, "encode_special_tokens", False):
             return _encode_fallbacks(backend, fb_texts, num_threads=num_threads)
 
-        plan = self._fallback_plan
+        plan = self._get_fallback_plan()
         if plan.has_unparseable_added:
             return _encode_fallbacks(backend, fb_texts, num_threads=num_threads)
         # Each entry in ``items`` is either None (needs Rust) or a list of (kind, val):
@@ -1809,6 +1978,92 @@ def pause_cyclic_gc():
                 gc.enable()
 
 
+def finalize_chat_ids_chunks(
+    chunk_ids: list[np.ndarray],
+    chunk_offs: list[np.ndarray],
+    *,
+    bos_id: int,
+    row_closer_id: np.ndarray | None,
+    max_length: int,
+    num_threads: int = 1,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Compact kept chat rows across multiple encoded chunks in 2-pass multi-threaded C99 without concatenating."""
+    lib = _load_native_chat_pack_library()
+    if lib is None:
+        return None
+    if len(chunk_ids) != len(chunk_offs):
+        raise ValueError("chunk_ids and chunk_offs must have the same length.")
+    kept_chunks: list[tuple[np.ndarray, np.ndarray, int]] = []
+    total_rows = 0
+    for ids_arr, offs_arr in zip(chunk_ids, chunk_offs, strict=True):
+        nr = len(offs_arr) - 1
+        if nr <= 0:
+            continue
+        ids_c = np.ascontiguousarray(ids_arr, dtype=np.int32)
+        offs_c = np.ascontiguousarray(offs_arr, dtype=np.int32)
+        kept_chunks.append((ids_c, offs_c, nr))
+        total_rows += nr
+    if total_rows <= 0:
+        return np.empty(0, dtype=np.int32), np.zeros(1, dtype=np.int32)
+    closer_c: np.ndarray | None = None
+    if row_closer_id is not None:
+        closer_c = np.ascontiguousarray(row_closer_id, dtype=np.int32)
+        if len(closer_c) != total_rows:
+            raise ValueError(f"row_closer_id length ({len(closer_c)}) must match total_rows ({total_rows}).")
+
+    num_chunks = len(kept_chunks)
+    c_i32_p = ctypes.POINTER(ctypes.c_int32)
+    ids_ptrs = (c_i32_p * num_chunks)()
+    offs_ptrs = (c_i32_p * num_chunks)()
+    rows_arr = np.empty(num_chunks, dtype=np.int32)
+    for idx, (ids_c, offs_c, nr) in enumerate(kept_chunks):
+        ids_ptrs[idx] = ids_c.ctypes.data_as(c_i32_p) if len(ids_c) > 0 else c_i32_p()
+        offs_ptrs[idx] = offs_c.ctypes.data_as(c_i32_p)
+        rows_arr[idx] = nr
+    closer_ptr = closer_c.ctypes.data_as(c_i32_p) if closer_c is not None else c_i32_p()
+
+    out_kept_rows = ctypes.c_int32(0)
+    out_kept_toks = ctypes.c_int64(0)
+    c_max_length = min(int(max_length), 0x7FFFFFFF)
+    rc = int(
+        lib.bpe_plan_chat_ids_chunks(
+            offs_ptrs,
+            rows_arr.ctypes.data_as(c_i32_p),
+            num_chunks,
+            int(bos_id),
+            closer_ptr,
+            c_max_length,
+            ctypes.byref(out_kept_rows),
+            ctypes.byref(out_kept_toks),
+        )
+    )
+    if rc < 0:
+        raise OverflowError("Finalized chat token array exceeded int32 Arrow list offsets.")
+    n_kept = int(out_kept_rows.value)
+    n_toks = int(out_kept_toks.value)
+    if n_kept == 0:
+        return np.empty(0, dtype=np.int32), np.zeros(1, dtype=np.int32)
+    out_ids = np.empty(n_toks, dtype=np.int32)
+    out_offs = np.empty(n_kept + 1, dtype=np.int32)
+    filled = int(
+        lib.bpe_fill_chat_ids_chunks_mt(
+            ids_ptrs,
+            offs_ptrs,
+            rows_arr.ctypes.data_as(c_i32_p),
+            num_chunks,
+            int(bos_id),
+            closer_ptr,
+            c_max_length,
+            max(1, int(num_threads)),
+            out_ids.ctypes.data_as(c_i32_p) if n_toks > 0 else c_i32_p(),
+            out_offs.ctypes.data_as(c_i32_p),
+        )
+    )
+    if filled < 0:
+        raise OverflowError("Finalized chat token array exceeded int32 Arrow list offsets.")
+    return out_ids, out_offs
+
+
 def finalize_chat_ids_array(
     in_ids: np.ndarray,
     in_offs: np.ndarray,
@@ -1816,46 +2071,17 @@ def finalize_chat_ids_array(
     bos_id: int,
     row_closer_id: np.ndarray | None,
     max_length: int,
+    num_threads: int = 1,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Compact kept chat rows (`0 < len <= max_length`), optionally prepending ``bos_id`` and appending per-row closers."""
-    lib = _load_native_chat_pack_library()
-    if lib is None:
-        return None
-    num_rows = len(in_offs) - 1
-    if num_rows <= 0:
-        return np.empty(0, dtype=np.int32), np.zeros(1, dtype=np.int32)
-    in_ids_c = np.ascontiguousarray(in_ids, dtype=np.int32)
-    in_offs_c = np.ascontiguousarray(in_offs, dtype=np.int32)
-    closer_c: np.ndarray | None = None
-    if row_closer_id is not None:
-        closer_c = np.ascontiguousarray(row_closer_id, dtype=np.int32)
-        if len(closer_c) != num_rows:
-            raise ValueError(f"row_closer_id length ({len(closer_c)}) must match num_rows ({num_rows}).")
-    extra_per_row = (1 if bos_id >= 0 else 0) + (1 if closer_c is not None else 0)
-    max_out_ids = int(in_offs_c[num_rows]) + num_rows * extra_per_row
-    out_ids = np.empty(max(1, max_out_ids), dtype=np.int32)
-    out_offs = np.empty(num_rows + 1, dtype=np.int32)
-    c_i32_p = ctypes.POINTER(ctypes.c_int32)
-    closer_ptr = closer_c.ctypes.data_as(c_i32_p) if closer_c is not None else c_i32_p()
-    kept = int(
-        lib.bpe_finalize_chat_ids(
-            in_ids_c.ctypes.data_as(c_i32_p) if len(in_ids_c) > 0 else c_i32_p(),
-            in_offs_c.ctypes.data_as(c_i32_p),
-            num_rows,
-            int(bos_id),
-            closer_ptr,
-            int(max_length),
-            out_ids.ctypes.data_as(c_i32_p),
-            out_offs.ctypes.data_as(c_i32_p),
-        )
+    return finalize_chat_ids_chunks(
+        [in_ids],
+        [in_offs],
+        bos_id=bos_id,
+        row_closer_id=row_closer_id,
+        max_length=max_length,
+        num_threads=num_threads,
     )
-    if kept < 0:
-        raise OverflowError("Finalized chat token array exceeded int32 Arrow list offsets.")
-    final_ids = int(out_offs[kept])
-    final_slice = out_ids[:final_ids]
-    if final_ids * 4 < len(out_ids) * 3:
-        final_slice = final_slice.copy()
-    return final_slice, out_offs[: kept + 1]
 
 
 def build_chat_labels_array(
@@ -1874,6 +2100,7 @@ def build_chat_labels_array(
     num_threads: int,
     bound_by_next_start: bool = True,
     train_on_last_assistant_only: bool = False,
+    segment_closer: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Build completion-only ``int32`` labels and per-row miss flags in C99 pthreads, bit-exact with span rules."""
     lib = _load_native_chat_pack_library()
@@ -1891,7 +2118,7 @@ def build_chat_labels_array(
         return None
     if any(not (0 <= int(t) <= 0x7FFFFFFF) for t in eos_token_ids):
         return None
-    for opt_id in (turn_opener, inj_opener, inj_head, inj_closer):
+    for opt_id in (turn_opener, inj_opener, inj_head, inj_closer, segment_closer):
         if opt_id is not None and not (0 <= int(opt_id) <= 0x7FFFFFFF):
             return None
     resp_arr = np.ascontiguousarray(response_token_ids, dtype=np.int32)
@@ -1915,6 +2142,7 @@ def build_chat_labels_array(
             -1 if inj_opener is None else int(inj_opener),
             -1 if inj_head is None else int(inj_head),
             -1 if inj_closer is None else int(inj_closer),
+            -1 if segment_closer is None else int(segment_closer),
             int(ignore_index),
             int(num_threads),
             out_labels.ctypes.data_as(c_i32_p) if total_ids > 0 else c_i32_p(),
@@ -1924,6 +2152,170 @@ def build_chat_labels_array(
     if rc != 0:
         raise MemoryError("Native C99 chat label construction failed.")
     return out_labels, out_miss
+
+
+def _bytes_ptr(buf: bytes, keep_alive: list[Any]) -> tuple[int, int]:
+    if not buf:
+        return 0, 0
+    arr = np.frombuffer(buf, dtype=np.uint8)
+    keep_alive.append(buf)
+    keep_alive.append(arr)
+    return int(arr.ctypes.data), len(buf)
+
+
+def render_muse_chat_table_native(
+    table: pa.Table,
+    conv_field: str,
+    template_params: dict[str, Any],
+    *,
+    num_threads: int = 1,
+) -> tuple[pa.ChunkedArray, np.ndarray] | None:
+    """Render plain Arrow ``list<struct<role, content>>`` Meta Muse chats across C99 pthreads, or return ``None``."""
+    n_rows = table.num_rows
+    if n_rows == 0:
+        return pa.chunked_array([], type=pa.large_string()), np.empty(0, dtype=np.uint8)
+    lib = _load_native_chat_pack_library()
+    if lib is None:
+        return None
+
+    col = table.column(conv_field)
+    descs: list[_ChatArrowChunkDesc] = []
+    keep_alive: list[Any] = [col]
+    for chunk in col.chunks:
+        if len(chunk) == 0:
+            continue
+        if chunk.null_count != 0:
+            return None
+        ctype = chunk.type
+        if pa.types.is_list(ctype):
+            list_is_large = 0
+        elif pa.types.is_large_list(ctype):
+            list_is_large = 1
+        else:
+            return None
+        struct_arr = chunk.values
+        if not pa.types.is_struct(struct_arr.type) or struct_arr.null_count != 0:
+            return None
+        stype = struct_arr.type
+        field_names = [stype.field(i).name for i in range(stype.num_fields)]
+        if "role" not in field_names or "content" not in field_names:
+            return None
+        for fname in field_names:
+            if fname not in ("role", "content") and struct_arr.field(fname).null_count != len(struct_arr):
+                return None
+
+        role_arr = struct_arr.field("role")
+        content_arr = struct_arr.field("content")
+        if pa.types.is_string(role_arr.type):
+            role_is_large = 0
+        elif pa.types.is_large_string(role_arr.type):
+            role_is_large = 1
+        else:
+            return None
+        if pa.types.is_string(content_arr.type):
+            content_is_large = 0
+        elif pa.types.is_large_string(content_arr.type):
+            content_is_large = 1
+        else:
+            return None
+
+        l_bufs = chunk.buffers()
+        r_bufs = role_arr.buffers()
+        c_bufs = content_arr.buffers()
+        if len(l_bufs) < 2 or l_bufs[1] is None:
+            return None
+        keep_alive.extend((chunk, struct_arr, role_arr, content_arr, l_bufs, r_bufs, c_bufs))
+
+        r_val = r_bufs[0].address if (role_arr.null_count > 0 and r_bufs[0] is not None) else 0
+        c_val = c_bufs[0].address if (content_arr.null_count > 0 and c_bufs[0] is not None) else 0
+        r_off = r_bufs[1].address if (len(r_bufs) > 1 and r_bufs[1] is not None) else 0
+        r_dat = r_bufs[2].address if (len(r_bufs) > 2 and r_bufs[2] is not None) else 0
+        c_off = c_bufs[1].address if (len(c_bufs) > 1 and c_bufs[1] is not None) else 0
+        c_dat = c_bufs[2].address if (len(c_bufs) > 2 and c_bufs[2] is not None) else 0
+        if len(struct_arr) > 0 and (r_off == 0 or c_off == 0):
+            return None
+
+        descs.append(
+            _ChatArrowChunkDesc(
+                list_offsets=l_bufs[1].address,
+                list_is_large=list_is_large,
+                list_arr_offset=chunk.offset,
+                num_rows=len(chunk),
+                role_offsets=r_off,
+                role_data=r_dat,
+                role_validity=r_val,
+                role_is_large=role_is_large,
+                role_arr_offset=role_arr.offset,
+                content_offsets=c_off,
+                content_data=c_dat,
+                content_validity=c_val,
+                content_is_large=content_is_large,
+                content_arr_offset=content_arr.offset,
+            )
+        )
+
+    if not descs:
+        return pa.chunked_array([], type=pa.large_string()), np.empty(0, dtype=np.uint8)
+
+    bos_p, bos_l = _bytes_ptr(template_params["bos"], keep_alive)
+    sbo_p, sbo_l = _bytes_ptr(template_params["strip_bos"], keep_alive)
+    dsb_p, dsb_l = _bytes_ptr(template_params["default_sys_block"], keep_alive)
+    pfj_p, pfj_l = _bytes_ptr(template_params["prefix_joined"], keep_alive)
+    rsl_p, rsl_l = _bytes_ptr(template_params["rs_line"], keep_alive)
+    smt_p, smt_l = _bytes_ptr(template_params["sys_meta"], keep_alive)
+    spr_p, spr_l = _bytes_ptr(template_params["system_prompt"], keep_alive)
+
+    c_params = _ChatRenderTemplateParams(
+        mode=int(template_params["mode"]),
+        add_generation_prompt=1 if template_params.get("add_generation_prompt") else 0,
+        bos=bos_p,
+        bos_len=bos_l,
+        strip_bos=sbo_p,
+        strip_bos_len=sbo_l,
+        default_sys_block=dsb_p,
+        default_sys_block_len=dsb_l,
+        prefix_joined=pfj_p,
+        prefix_joined_len=pfj_l,
+        rs_line=rsl_p,
+        rs_line_len=rsl_l,
+        sys_meta=smt_p,
+        sys_meta_len=smt_l,
+        system_prompt=spr_p,
+        system_prompt_len=spr_l,
+    )
+    desc_arr = (_ChatArrowChunkDesc * len(descs))(*descs)
+    res_ptr = lib.bpe_render_muse_chat_arrow(desc_arr, len(descs), ctypes.byref(c_params), int(num_threads))
+    if not res_ptr:
+        raise MemoryError("Native C99 Meta Muse chat rendering failed to allocate result.")
+    status = int(res_ptr.contents.status)
+    if status != 0:
+        lib.bpe_chat_render_result_free(res_ptr)
+        if status == -1:
+            raise MemoryError("Native C99 Meta Muse chat rendering ran out of memory.")
+        return None
+
+    owner = _ChatRenderOwner(lib, res_ptr)
+    num_out = int(res_ptr.contents.num_out_chunks)
+    text_chunks: list[pa.Array] = []
+    flags_out = np.empty(n_rows, dtype=np.uint8)
+    flag_pos = 0
+    for idx in range(num_out):
+        oc = res_ptr.contents.chunks[idx]
+        oc_rows = int(oc.num_rows)
+        if oc_rows <= 0:
+            continue
+        off_buf = pa.foreign_buffer(int(oc.offsets), (oc_rows + 1) * 8, base=owner)
+        data_buf = (
+            pa.foreign_buffer(int(oc.data), int(oc.total_bytes), base=owner)
+            if oc.total_bytes > 0
+            else pa.py_buffer(b"")
+        )
+        text_chunks.append(pa.Array.from_buffers(pa.large_string(), oc_rows, [None, off_buf, data_buf]))
+        flag_view = np.ctypeslib.as_array((ctypes.c_uint8 * oc_rows).from_address(int(oc.flags)))
+        flags_out[flag_pos : flag_pos + oc_rows] = flag_view
+        flag_pos += oc_rows
+
+    return pa.chunked_array(text_chunks, type=pa.large_string()), flags_out
 
 
 def _parse_json_metadata(
@@ -2011,8 +2403,11 @@ def _build_from_parsed(
         )
         if not model_ptr:
             return None
-        fallback_plan = _build_fallback_plan(meta, regex_mode=regex_mode, has_nfc=has_nfc)
-        return NativeBpeEncoder(lib, int(model_ptr), fallback_plan)
+        return NativeBpeEncoder(
+            lib,
+            int(model_ptr),
+            lambda m=meta, rm=regex_mode, hn=has_nfc: _build_fallback_plan(m, regex_mode=rm, has_nfc=hn),
+        )
 
 
 def _snapshot_backend_meta(backend: Any) -> tuple[dict[int, Any], bool] | None:
