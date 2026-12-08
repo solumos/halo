@@ -1706,9 +1706,7 @@ def _decoder_layer_forward(
 _RAW_DECODER_LAYER_FORWARD = inspect.unwrap(_decoder_layer_forward)
 
 
-def _clamp_vlm_token_ids(
-    input_ids: torch.Tensor, clamp_ids: tuple[int | None, int | None] | None
-) -> torch.Tensor:
+def _clamp_vlm_token_ids(input_ids: torch.Tensor, clamp_ids: tuple[int | None, int | None] | None) -> torch.Tensor:
     """Replace VLM placeholder token IDs with 0 without cloning or boolean-indexed scatter."""
     if clamp_ids is None:
         return input_ids
