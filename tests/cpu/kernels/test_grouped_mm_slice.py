@@ -19,9 +19,12 @@ from halo.kernels.grouped_mm import (
     _SLICE_MM_MIN_ROWS_PER_EXPERT,
     _SLICE_MM_WIDE_EXPERT_MIN_DIM,
     _can_use_slice_mm,
+    _ReplaySliceGroupedMMFunction,
     _slice_grouped_mm_forward,
     _SliceGroupedMMFunction,
     _uses_hybrid_slice_mm,
+    grouped_mm,
+    grouped_mm_output_replay,
 )
 from halo.kernels.lowp.spec import LowpSpec
 
@@ -244,6 +247,80 @@ class TestSliceGroupedMM(unittest.TestCase):
         # E <= 8 always uses full slice, and offs=None falls back to full slice.
         self.assertFalse(_uses_hybrid_slice_mm(_FakeCudaTensor((49152, 16)), (6144,) * 8, offs))
         self.assertFalse(_uses_hybrid_slice_mm(_FakeCudaTensor((49152, 16)), (3072,) * 16, None))
+
+    def test_grouped_mm_output_replay_parity_and_lease_cleanup(self) -> None:
+        torch.manual_seed(7)
+        counts = (0, 5, 0, 7)
+        a = torch.randn((sum(counts), 16), dtype=torch.float32)
+        b = torch.randn((len(counts), 16, 12), dtype=torch.float32)
+        with torch.no_grad():
+            saved = _slice_grouped_mm_forward(a, b, counts)
+
+        a_ref = a.clone().requires_grad_(True)
+        b_ref = b.clone().requires_grad_(True)
+        ref = _SliceGroupedMMFunction.apply(a_ref, b_ref, counts)
+        grad_out = torch.randn_like(ref)
+        ref.backward(grad_out)
+
+        a_rep = a.clone().requires_grad_(True)
+        b_rep = b.clone().requires_grad_(True)
+        rep = _ReplaySliceGroupedMMFunction.apply(a_rep, b_rep, saved, counts)
+        self.assertTrue(torch.equal(rep.detach(), ref.detach()))
+        rep.backward(grad_out)
+        torch.testing.assert_close(a_rep.grad, a_ref.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(b_rep.grad, b_ref.grad, rtol=1e-5, atol=1e-5)
+
+        class _FakeLease:
+            def __init__(self, nbytes: int) -> None:
+                self.nbytes = nbytes
+                self.released = 0
+
+            def release(self) -> None:
+                self.released += 1
+
+        leases: list[_FakeLease] = []
+
+        def _reserve(_dev: torch.device, nbytes: int) -> _FakeLease:
+            lease = _FakeLease(nbytes)
+            leases.append(lease)
+            return lease
+
+        slot: dict[str, object] = {}
+        with (
+            patch("halo.kernels.grouped_mm._can_use_slice_mm", return_value=True),
+            patch("halo.kernels.grouped_mm._uses_hybrid_slice_mm", return_value=False),
+            patch.object(torch.Tensor, "is_cuda", property(lambda _self: True)),
+        ):
+            with torch.no_grad(), grouped_mm_output_replay(slot, is_recompute=False, reserve_fn=_reserve):
+                p1 = grouped_mm(a, b, recv_counts=counts)
+            self.assertEqual(len(leases), 1)
+            self.assertEqual(leases[0].released, 0)
+            self.assertTrue(torch.equal(p1, saved))
+
+            # Pass 2 replays saved output without invoking eager forward and releases its lease.
+            a2 = a.clone().requires_grad_(True)
+            b2 = b.clone().requires_grad_(True)
+            with (
+                patch("halo.kernels.grouped_mm._run_grouped_mm_eager", side_effect=AssertionError("should replay")),
+                grouped_mm_output_replay(slot, is_recompute=True),
+            ):
+                p2 = grouped_mm(a2, b2, recv_counts=counts)
+            self.assertEqual(leases[0].released, 1)
+            self.assertNotIn("gmm_outputs", slot)
+            self.assertTrue(torch.equal(p2.detach(), saved))
+            p2.backward(grad_out)
+            torch.testing.assert_close(a2.grad, a_ref.grad, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(b2.grad, b_ref.grad, rtol=1e-5, atol=1e-5)
+
+            # Pass-1 exception must release any already-acquired leases immediately.
+            leases.clear()
+            with self.assertRaises(RuntimeError):
+                with torch.no_grad(), grouped_mm_output_replay(slot, is_recompute=False, reserve_fn=_reserve):
+                    grouped_mm(a, b, recv_counts=counts)
+                    raise RuntimeError("boom")
+            self.assertEqual(len(leases), 1)
+            self.assertEqual(leases[0].released, 1)
+            self.assertNotIn("gmm_outputs", slot)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import threading
 from collections.abc import Callable
 
 import torch
@@ -18,14 +19,16 @@ from transformers.integrations import flash_attention
 from transformers.modeling_outputs import MoeModelOutputWithPast
 from transformers.models.muse_spark import modeling_muse_spark
 
-from halo.env import env_flag
+from halo.env import env_flag, uses_direct_flash_replay
 from halo.hardware import supports_flash_attention
+from halo.kernels.grouped_mm import grouped_mm_output_replay
 from halo.kernels.lowp.frozen_bank import (
     clear_prefetched_frozen_bank,
     evict_persistent_for_headroom,
     frozen_bank_output_replay,
     has_all_replayed_frozen_banks,
     register_backward_prefetch_cleanup,
+    resolve_post_budget_replay_spare_bytes,
     try_prefetch_frozen_banks,
     uses_frozen_bank_output_replay,
 )
@@ -100,6 +103,8 @@ _ROTARY_CACHE_ATTR = "_halo_muse_spark_rotary_cache"
 _EXPECTED_FALLBACK = "off CUDA, empty or misshapen input"
 _warned_fallbacks: set[str] = set()
 _zero_1_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+_spark_post_budget_replay_lock = threading.Lock()
+_spark_post_budget_replay_live_bytes: dict[int, int] = {}
 
 
 def _cached_zero_1(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -859,6 +864,48 @@ def _project_single_lora(proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
     return proj(x)
 
 
+class _SparkPostBudgetReplayLease:
+    """Tracks transient Pass-1 attention replay bytes inside post-Step-5 persistent-bank spare VRAM."""
+
+    def __init__(self, dev_idx: int, nbytes: int) -> None:
+        self._dev_idx = dev_idx
+        self._nbytes = nbytes
+
+    def release(self) -> None:
+        nbytes = self._nbytes
+        if nbytes <= 0:
+            return
+        self._nbytes = 0
+        lock = _spark_post_budget_replay_lock
+        live_map = _spark_post_budget_replay_live_bytes
+        if lock is None or live_map is None:
+            return
+        with lock:
+            cur = live_map.get(self._dev_idx, 0)
+            live_map[self._dev_idx] = max(0, cur - nbytes)
+
+    def __del__(self) -> None:
+        self.release()
+
+
+def _reserve_spark_attn_replay_bytes(device: torch.device, extra_bytes: int):
+    """Protect NVFP4 persistent-bank calibration/pinning on Steps 1-5; fall back to normal replay budget on BF16."""
+    if extra_bytes <= 0:
+        return None
+    spare = resolve_post_budget_replay_spare_bytes(device)
+    if spare is None:
+        return reserve_recompute_replay_bytes(device, extra_bytes)
+    if spare <= 0:
+        return None
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    with _spark_post_budget_replay_lock:
+        live = _spark_post_budget_replay_live_bytes.get(dev_idx, 0)
+        if live + extra_bytes > spare:
+            return None
+        _spark_post_budget_replay_live_bytes[dev_idx] = live + extra_bytes
+    return _SparkPostBudgetReplayLease(dev_idx, extra_bytes)
+
+
 def _project_o_norm_gate_lora(
     o_proj: nn.Module,
     attn_output: torch.Tensor,
@@ -930,23 +977,28 @@ def _project_o_norm_gate_lora(
                         + n_tokens * rank * attn_output.element_size()
                         + n_tokens * n_heads * 4
                     )
-                    o_lease = reserve_recompute_replay_bytes(attn_output.device, o_bytes)
+                    o_lease = _reserve_spark_attn_replay_bytes(attn_output.device, o_bytes)
                     if o_lease is not None:
                         o_rstd_box = {}
-                gated, h_o = rms_norm_sigmoid_gate_lora_a(attn_output, gate_logits, a_c, eps, rstd_slot=o_rstd_box)
-                gated_view = gated.reshape(*input_shape, -1)
-                o_out = _fused_single_proj_lora_fwd_impl(gated_view, base_w, base_b, a_w, b_w, scale, h_o, a_c)[0]
-                if o_lease is not None:
-                    if o_rstd_box is not None and "rstd" in o_rstd_box:
-                        replay_slot["o_proj"] = (
-                            gated.detach(),
-                            h_o.detach(),
-                            o_rstd_box["rstd"].detach(),
-                            o_out.detach(),
-                            o_lease,
-                        )
-                    else:
+                try:
+                    gated, h_o = rms_norm_sigmoid_gate_lora_a(attn_output, gate_logits, a_c, eps, rstd_slot=o_rstd_box)
+                    gated_view = gated.reshape(*input_shape, -1)
+                    o_out = _fused_single_proj_lora_fwd_impl(gated_view, base_w, base_b, a_w, b_w, scale, h_o, a_c)[0]
+                    if o_lease is not None:
+                        if o_rstd_box is not None and "rstd" in o_rstd_box:
+                            replay_slot["o_proj"] = (
+                                gated.detach(),
+                                h_o.detach(),
+                                o_rstd_box["rstd"].detach(),
+                                o_out.detach(),
+                                o_lease,
+                            )
+                        else:
+                            o_lease.release()
+                except BaseException:
+                    if o_lease is not None:
                         o_lease.release()
+                    raise
                 return o_out
             gated, h_o = rms_norm_sigmoid_gate_lora_a(attn_output, gate_logits, a_c, eps)
             gated_view = gated.reshape(*input_shape, -1)
@@ -1233,6 +1285,25 @@ def _decoder_layer_forward(
         if replay_slot is not None and scope is not None:
             with frozen_bank_output_replay(replay_slot, is_recompute=scope.is_recompute):
                 hidden_states = self.mlp(hidden_states)
+        elif (
+            not has_frozen
+            and scope is not None
+            and scope.is_reentrant
+            and scope.grad_enabled
+            and uses_direct_flash_replay()
+            and getattr(self.mlp, "ep_size", 1) > 1
+            and getattr(self.mlp, "_use_grouped_mm", False)
+            and getattr(getattr(self.mlp, "expert_lora_dropout", None), "p", 0.0) == 0.0
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            with grouped_mm_output_replay(
+                scope.slot(self, "gmm_replay"),
+                is_recompute=scope.is_recompute,
+                reserve_fn=reserve_recompute_replay_bytes,
+            ):
+                hidden_states = self.mlp(hidden_states)
         else:
             hidden_states = self.mlp(hidden_states)
     except BaseException:
@@ -1337,32 +1408,37 @@ def _attention_forward(
                     + h_all.nbytes
                     + n_tok * (q_4d.shape[2] + k_4d.shape[2]) * 4
                 )
-                qkv_lease = reserve_recompute_replay_bytes(hidden_states.device, qkv_bytes)
+                qkv_lease = _reserve_spark_attn_replay_bytes(hidden_states.device, qkv_bytes)
                 rstd_box: dict[str, torch.Tensor] | None = {} if qkv_lease is not None else None
-                query_states, key_states = qk_rms_norm_rope_bthd(
-                    q_4d,
-                    k_4d,
-                    cos,
-                    sin,
-                    self.qk_norm.eps,
-                    q_scale,
-                    orthogonal_rope=True,
-                    rstd_slot=rstd_box,
-                )
-                del q_raw, k_raw, q_4d, k_4d
-                if qkv_lease is not None:
-                    if rstd_box is not None and "rstd" in rstd_box:
-                        attn_replay_slot["qkv"] = (
-                            query_states.detach(),
-                            key_states.detach(),
-                            v_raw.detach(),
-                            gate_logits.detach(),
-                            rstd_box["rstd"].detach(),
-                            h_all.detach(),
-                            qkv_lease,
-                        )
-                    else:
+                try:
+                    query_states, key_states = qk_rms_norm_rope_bthd(
+                        q_4d,
+                        k_4d,
+                        cos,
+                        sin,
+                        self.qk_norm.eps,
+                        q_scale,
+                        orthogonal_rope=True,
+                        rstd_slot=rstd_box,
+                    )
+                    del q_raw, k_raw, q_4d, k_4d
+                    if qkv_lease is not None:
+                        if rstd_box is not None and "rstd" in rstd_box:
+                            attn_replay_slot["qkv"] = (
+                                query_states.detach(),
+                                key_states.detach(),
+                                v_raw.detach(),
+                                gate_logits.detach(),
+                                rstd_box["rstd"].detach(),
+                                h_all.detach(),
+                                qkv_lease,
+                            )
+                        else:
+                            qkv_lease.release()
+                except BaseException:
+                    if qkv_lease is not None:
                         qkv_lease.release()
+                    raise
                 value_states = v_raw.view(hidden_shape)
                 qkv_replayed = True
             elif scope.is_recompute and torch.is_grad_enabled():

@@ -17,6 +17,7 @@ from transformers.integrations.flash_attention import flash_attention_forward
 from transformers.modeling_outputs import MoeModelOutputWithPast
 
 from halo.env import env_flag, uses_direct_flash_replay
+from halo.kernels.grouped_mm import grouped_mm_output_replay
 from halo.kernels.mla_rotary import (
     mla_kv_proj_qkv_rope_scale_expand,
     mla_pre_attn_replay,
@@ -60,7 +61,7 @@ logger = logging.getLogger(__name__)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MIN_FUSED_QKV_A_TOKENS = 1024
 _MIN_FUSED_KV_B_TOKENS = 12288
-_MIN_MLA_REPLAY_TOKENS = 2048
+_MIN_MLA_REPLAY_TOKENS = 1024
 _MLA_QKV_REPLAY_RESERVE_MARGIN_BYTES = 4 * 1024**3
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _UPSTREAM_MISTRAL4_MLP_CLS = mistral4_modeling.Mistral4MLP
@@ -575,63 +576,75 @@ def _build_forward(original):
                 and self.qk_nope_head_dim % 8 == 0
                 and self.v_head_dim % 8 == 0
             )
-            if _can_fuse_kv_b_proj(self, kv_normed, q_states, batch_size, seq_length):
-                query_states, key_states, value_states = mla_kv_proj_qkv_rope_scale_expand(
-                    q_states,
-                    kv_normed,
-                    self.kv_b_proj.weight,
-                    k_rot,
-                    cos,
-                    sin,
-                    position_ids,
-                    d_nope=self.qk_nope_head_dim,
-                    d_rope=self.qk_rope_head_dim,
-                    d_v=self.v_head_dim,
-                    beta=beta,
-                    orig_max_pe=orig_max_pe,
-                    interleave=interleave,
-                    in_place_q=in_place_q,
-                    zero_copy_v=can_zero_copy_v,
-                )
-            else:
-                kv_b = self.kv_b_proj(kv_normed).view(
-                    batch_size, seq_length, -1, self.qk_nope_head_dim + self.v_head_dim
-                )
-                # Direct FlashAttention reads 16B-aligned strided V views natively without copying V.
-                query_states, key_states, value_states = mla_qkv_rope_scale_expand(
-                    q_states,
-                    kv_b,
-                    k_rot,
-                    cos,
-                    sin,
-                    position_ids,
-                    d_nope=self.qk_nope_head_dim,
-                    d_rope=self.qk_rope_head_dim,
-                    d_v=self.v_head_dim,
-                    beta=beta,
-                    orig_max_pe=orig_max_pe,
-                    interleave=interleave,
-                    in_place_q=in_place_q,
-                    zero_copy_v=can_zero_copy_v and kv_b.is_contiguous(),
-                )
-            query_states = query_states.view(batch_size, seq_length, -1, self.qk_head_dim)
+            qkv_lease = None
             if (
                 slot is not None
                 and not scope.is_recompute
                 and not torch.is_grad_enabled()
                 and _can_replay_mla_pre_attn(self, q_proj_mod, q_in, kv_normed)
             ):
-                qkv_bytes = query_states.nbytes + key_states.nbytes + value_states.nbytes
+                num_heads = q_proj_mod.weight.shape[0] // self.qk_head_dim
+                qkv_bytes = (
+                    batch_size * seq_length * num_heads * (2 * self.qk_head_dim + self.v_head_dim) * q_in.element_size()
+                )
                 qkv_lease = reserve_recompute_replay_bytes(
-                    query_states.device,
+                    q_in.device,
                     qkv_bytes,
                     reserve_margin_bytes=_MLA_QKV_REPLAY_RESERVE_MARGIN_BYTES,
                 )
+            # When stashing V for Pass-2 replay, emit contiguous V directly inside the Triton kernel to avoid a
+            # redundant post-kernel v_saved.contiguous() copy while still keeping kv_b L2-hot.
+            use_zero_copy_v = can_zero_copy_v and qkv_lease is None
+            try:
+                if _can_fuse_kv_b_proj(self, kv_normed, q_states, batch_size, seq_length):
+                    query_states, key_states, value_states = mla_kv_proj_qkv_rope_scale_expand(
+                        q_states,
+                        kv_normed,
+                        self.kv_b_proj.weight,
+                        k_rot,
+                        cos,
+                        sin,
+                        position_ids,
+                        d_nope=self.qk_nope_head_dim,
+                        d_rope=self.qk_rope_head_dim,
+                        d_v=self.v_head_dim,
+                        beta=beta,
+                        orig_max_pe=orig_max_pe,
+                        interleave=interleave,
+                        in_place_q=in_place_q,
+                        zero_copy_v=use_zero_copy_v,
+                    )
+                else:
+                    kv_b = self.kv_b_proj(kv_normed).view(
+                        batch_size, seq_length, -1, self.qk_nope_head_dim + self.v_head_dim
+                    )
+                    # Direct FlashAttention reads 16B-aligned strided V views natively without copying V.
+                    query_states, key_states, value_states = mla_qkv_rope_scale_expand(
+                        q_states,
+                        kv_b,
+                        k_rot,
+                        cos,
+                        sin,
+                        position_ids,
+                        d_nope=self.qk_nope_head_dim,
+                        d_rope=self.qk_rope_head_dim,
+                        d_v=self.v_head_dim,
+                        beta=beta,
+                        orig_max_pe=orig_max_pe,
+                        interleave=interleave,
+                        in_place_q=in_place_q,
+                        zero_copy_v=use_zero_copy_v and kv_b.is_contiguous(),
+                    )
+                query_states = query_states.view(batch_size, seq_length, -1, self.qk_head_dim)
                 if qkv_lease is not None:
                     v_saved = value_states.detach()
                     if v_saved._base is not None:
                         v_saved = v_saved.contiguous()
                     slot["mla_qkv"] = (query_states.detach(), key_states.detach(), v_saved, qkv_lease)
+            except BaseException:
+                if qkv_lease is not None:
+                    qkv_lease.release()
+                raise
 
         if direct_flash is not None:
             flash_fn, call_kwargs, is_varlen = direct_flash
@@ -811,7 +824,9 @@ def warm_mistral4_mla(model: nn.Module) -> None:
                 d_v,
                 interleave,
                 batch_sizes=batch_sizes,
-                zero_copy_v_choices=(True,) if (always_zero_copy_v and not scope.warm_varlen) else (False, True),
+                zero_copy_v_choices=(
+                    (True,) if (always_zero_copy_v and not scope.warm_varlen and not uses_direct_flash_replay()) else (False, True)
+                ),
                 warm_unfused=scope_unfused or not can_fuse_kv_b,
                 warm_fused=(scope_fused or uses_direct_flash_replay()) and can_fuse_kv_b,
                 seq_len_is_pow2=scope.seq_len_is_pow2,
@@ -1098,8 +1113,31 @@ def _build_decoder_forward(original):
             hidden_states = post_norm(hidden_states)
         skip_terminal, skip_linear_id = _can_skip_recompute_terminal(self, cache, use_cache, kwargs)
         prev_skip_id = set_recompute_skip_target_id(skip_linear_id) if skip_linear_id else 0
+        scope = active_recompute_scope()
+        gmm_replay_slot = (
+            scope.slot(self, "gmm_replay")
+            if (
+                scope is not None
+                and scope.is_reentrant
+                and scope.grad_enabled
+                and uses_direct_flash_replay()
+                and getattr(self.mlp, "ep_size", 1) > 1
+                and getattr(self.mlp, "_use_grouped_mm", False)
+                and getattr(getattr(self.mlp, "expert_lora_dropout", None), "p", 0.0) == 0.0
+                and not torch.compiler.is_compiling()
+                and not torch.is_inference_mode_enabled()
+                and not torch.cuda.is_current_stream_capturing()
+            )
+            else None
+        )
         try:
-            hidden_states = self.mlp(hidden_states)
+            if gmm_replay_slot is not None and scope is not None:
+                with grouped_mm_output_replay(
+                    gmm_replay_slot, is_recompute=scope.is_recompute, reserve_fn=reserve_recompute_replay_bytes
+                ):
+                    hidden_states = self.mlp(hidden_states)
+            else:
+                hidden_states = self.mlp(hidden_states)
         finally:
             if skip_linear_id:
                 set_recompute_skip_target_id(prev_skip_id)

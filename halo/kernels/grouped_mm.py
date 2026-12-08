@@ -1,6 +1,11 @@
 """``torch.nn.functional.grouped_mm`` with a backward that materializes the broadcast (zero-stride) grads SM100+
 rejects (``"Invalid strides/sizes, got [0, 0, 0]"``) and offsets cast to the int32 the kernel requires."""
 
+import contextlib
+import threading
+from collections.abc import Callable
+from typing import Any
+
 import torch
 import torch.nn.functional as F
 from torch.autograd import Function
@@ -27,6 +32,7 @@ _SLICE_MM_FEW_EXPERTS_MIN_WIDTH = 1024
 _HYBRID_SLICE_MM_MIN_EXPERTS = 9
 _HYBRID_SLICE_MM_MAX_ROWS = 131072
 _SLICE_MM_WIDE_EXPERT_MIN_DIM = 1536
+_grouped_mm_replay_tls = threading.local()
 
 
 def _materialize_broadcast_grad(grad_output: torch.Tensor) -> torch.Tensor:
@@ -232,7 +238,103 @@ def _uses_hybrid_slice_mm(mat_a: torch.Tensor, recv_counts: tuple[int, ...], off
     )
 
 
-def grouped_mm(mat_a, mat_b, *, offs=None, recv_counts: tuple[int, ...] | None = None):
+class _ReplaySliceGroupedMMFunction(Function):
+    """Replay Pass-1 ``grouped_mm`` output during Pass-2 recompute using exact per-expert slice backward."""
+
+    @staticmethod
+    def forward(
+        ctx, mat_a: torch.Tensor, mat_b: torch.Tensor, saved_out: torch.Tensor, counts: tuple[int, ...]
+    ) -> torch.Tensor:
+        ctx.save_for_backward(
+            mat_a if mat_b.requires_grad else None,
+            mat_b if mat_a.requires_grad else None,
+        )
+        ctx.counts = counts
+        ctx.mat_b_shape = mat_b.shape
+        ctx.mat_b_dtype = mat_b.dtype
+        ctx.mat_b_device = mat_b.device
+        out = saved_out.detach()
+        return out.view_as(out)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        mat_a, mat_b = ctx.saved_tensors
+        grad_a, grad_b = _slice_grouped_mm_backward(
+            grad_output,
+            mat_a,
+            mat_b,
+            ctx.counts,
+            ctx.mat_b_shape,
+            ctx.mat_b_dtype,
+            ctx.mat_b_device,
+            ctx.needs_input_grad[0],
+            ctx.needs_input_grad[1],
+        )
+        return grad_a, grad_b, None, None
+
+
+class _ReplayGroupedMMFunction(Function):
+    """Replay Pass-1 ``grouped_mm`` output during Pass-2 recompute while keeping exact ``grouped_mm_grads`` backward."""
+
+    @staticmethod
+    def forward(ctx, mat_a: torch.Tensor, mat_b: torch.Tensor, offs, saved_out: torch.Tensor) -> torch.Tensor:
+        if offs is not None and offs.dtype != torch.int32:
+            offs = offs.to(torch.int32)
+        ctx.save_for_backward(
+            mat_a if mat_b.requires_grad else None,
+            mat_b if mat_a.requires_grad else None,
+            offs,
+        )
+        out = saved_out.detach()
+        return out.view_as(out)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        mat_a, mat_b, offs = ctx.saved_tensors
+        grad_mat_a, grad_mat_b = grouped_mm_grads(
+            mat_a, mat_b, grad_output, offs, ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        )
+        return grad_mat_a, grad_mat_b, None, None
+
+
+def _release_replay_entries(entries: Any) -> None:
+    if isinstance(entries, list):
+        for item in entries:
+            if item is not None and item[7] is not None:
+                item[7].release()
+
+
+@contextlib.contextmanager
+def grouped_mm_output_replay(
+    slot: dict[str, Any],
+    *,
+    is_recompute: bool,
+    reserve_fn: Callable[[torch.device, int], Any] | None = None,
+):
+    """Stash Pass-1 ``grouped_mm`` outputs inside ``slot`` under ``reserve_fn`` and replay them in Pass-2 recompute."""
+    prev = getattr(_grouped_mm_replay_tls, "state", None)
+    if is_recompute:
+        entries = slot.get("gmm_outputs")
+        state: dict[str, Any] = {"entries": entries if isinstance(entries, list) else [], "idx": 0, "recompute": True}
+    else:
+        _release_replay_entries(slot.pop("gmm_outputs", None))
+        entries = []
+        slot["gmm_outputs"] = entries
+        state = {"entries": entries, "reserve_fn": reserve_fn, "recompute": False}
+    _grouped_mm_replay_tls.state = state
+    try:
+        yield
+    except BaseException:
+        if not is_recompute:
+            _release_replay_entries(slot.pop("gmm_outputs", None))
+        raise
+    finally:
+        _grouped_mm_replay_tls.state = prev
+        if is_recompute:
+            _release_replay_entries(slot.pop("gmm_outputs", None))
+
+
+def _run_grouped_mm_eager(mat_a, mat_b, *, offs=None, recv_counts: tuple[int, ...] | None = None):
     if _can_use_slice_mm(mat_a, mat_b, recv_counts):
         assert recv_counts is not None
         if _uses_hybrid_slice_mm(mat_a, recv_counts, offs):
@@ -249,3 +351,56 @@ def grouped_mm(mat_a, mat_b, *, offs=None, recv_counts: tuple[int, ...] | None =
             offs = offs.to(torch.int32)
         return F.grouped_mm(mat_a, mat_b, offs=offs)
     return _GroupedMMFunction.apply(mat_a, mat_b, offs)
+
+
+def grouped_mm(mat_a, mat_b, *, offs=None, recv_counts: tuple[int, ...] | None = None):
+    replay_state = getattr(_grouped_mm_replay_tls, "state", None)
+    if replay_state is not None:
+        if replay_state["recompute"]:
+            entries = replay_state["entries"]
+            idx = replay_state["idx"]
+            replay_state["idx"] = idx + 1
+            if idx < len(entries):
+                item = entries[idx]
+                entries[idx] = None
+                if item is not None:
+                    saved_out, a_shape, b_shape, a_dtype, b_dtype, out_dev, saved_counts, lease = item
+                    if lease is not None:
+                        lease.release()
+                    if (
+                        torch.is_grad_enabled()
+                        and (mat_a.requires_grad or mat_b.requires_grad)
+                        and mat_a.shape == a_shape
+                        and mat_b.shape == b_shape
+                        and mat_a.dtype == a_dtype
+                        and mat_b.dtype == b_dtype
+                        and mat_a.device == out_dev
+                        and mat_b.device == out_dev
+                        and recv_counts == saved_counts
+                    ):
+                        if _can_use_slice_mm(mat_a, mat_b, recv_counts):
+                            assert recv_counts is not None
+                            return _ReplaySliceGroupedMMFunction.apply(mat_a, mat_b, saved_out, recv_counts)
+                        return _ReplayGroupedMMFunction.apply(mat_a, mat_b, offs, saved_out)
+        elif not torch.is_grad_enabled():
+            out = _run_grouped_mm_eager(mat_a, mat_b, offs=offs, recv_counts=recv_counts)
+            reserve_fn = replay_state["reserve_fn"]
+            if reserve_fn is not None and out.is_cuda and out.nbytes > 0:
+                lease = reserve_fn(out.device, out.nbytes)
+                if lease is not None:
+                    replay_state["entries"].append(
+                        (
+                            out.detach(),
+                            mat_a.shape,
+                            mat_b.shape,
+                            mat_a.dtype,
+                            mat_b.dtype,
+                            out.device,
+                            recv_counts,
+                            lease,
+                        )
+                    )
+                    return out
+            replay_state["entries"].append(None)
+            return out
+    return _run_grouped_mm_eager(mat_a, mat_b, offs=offs, recv_counts=recv_counts)

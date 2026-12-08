@@ -581,5 +581,40 @@ def test_muse_spark_replay_lora_and_step2_replay_budget_parity(monkeypatch):
         backend_setup._replay_completed_steps.pop(99, None)
 
 
+def test_reserve_spark_attn_replay_bytes_protects_nvfp4_persistent_banks(monkeypatch):
+    fake_dev = SimpleNamespace(type="cuda", index=98)
+    fallback_calls: list[tuple[object, int]] = []
+
+    def _fake_fallback(dev, nbytes):
+        fallback_calls.append((dev, nbytes))
+        return "bf16_lease"
+
+    monkeypatch.setattr(family, "reserve_recompute_replay_bytes", _fake_fallback)
+    try:
+        # BF16 (no frozen banks calibrated): resolve_post_budget_replay_spare_bytes returns None -> normal budget.
+        monkeypatch.setattr(family, "resolve_post_budget_replay_spare_bytes", lambda _d: None)
+        assert family._reserve_spark_attn_replay_bytes(fake_dev, 1 << 20) == "bf16_lease"
+        assert fallback_calls == [(fake_dev, 1 << 20)]
+
+        # NVFP4 Steps 1-5 (uncalibrated): spare == 0 -> refuses replay to protect persistent-bank pinning.
+        monkeypatch.setattr(family, "resolve_post_budget_replay_spare_bytes", lambda _d: 0)
+        assert family._reserve_spark_attn_replay_bytes(fake_dev, 1 << 20) is None
+
+        # NVFP4 Step 6+ (calibrated): spare > 0 -> enforces live-byte cap and releases cleanly.
+        monkeypatch.setattr(family, "resolve_post_budget_replay_spare_bytes", lambda _d: 10 << 20)
+        l1 = family._reserve_spark_attn_replay_bytes(fake_dev, 6 << 20)
+        assert l1 is not None
+        assert family._reserve_spark_attn_replay_bytes(fake_dev, 5 << 20) is None
+        l2 = family._reserve_spark_attn_replay_bytes(fake_dev, 4 << 20)
+        assert l2 is not None
+        l1.release()
+        l1.release()  # idempotent
+        assert family._spark_post_budget_replay_live_bytes.get(98) == 4 << 20
+        l2.release()
+        assert family._spark_post_budget_replay_live_bytes.get(98) == 0
+    finally:
+        family._spark_post_budget_replay_live_bytes.pop(98, None)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

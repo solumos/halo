@@ -16,6 +16,7 @@ from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _Q_HEAD_TILE = 8
 _KV_HEAD_TILE = 8
+_MIN_SKIP_DV_COPY_TOKENS = 12288
 _use_unified_fwd = True
 _use_unified_bwd = True
 
@@ -1679,6 +1680,7 @@ def _mla_kv_proj_bwd_core(
     need_kv_in: bool,
     need_w_kv: bool,
     need_k_rot: bool,
+    skip_dv_copy: bool = True,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Shared backward for ``_MlaKvProjQkvRopeScaleExpand`` and ``_ReplayMlaPreAttn``."""
     d_nope, d_rope, d_v, beta, orig_max_pe, interleave = dims
@@ -1708,6 +1710,38 @@ def _mla_kv_proj_bwd_core(
             if grad_k is not None
             else dy.new_zeros(batch_size, seq_len, num_heads, d_q)
         )
+        if not skip_dv_copy:
+            dv_in = (
+                (grad_v if grad_v.is_contiguous() else grad_v.contiguous())
+                if grad_v is not None
+                else dy.new_zeros(batch_size, seq_len, num_heads, d_v)
+            )
+            dq, dkv_b, dk_rot = _launch_mla_qkv_bwd_fused(
+                dy,
+                dk,
+                dv_in,
+                cos_t,
+                sin_t,
+                pos_t,
+                strides,
+                d_nope,
+                d_rope,
+                d_v,
+                beta,
+                orig_max_pe,
+                interleave,
+                k_rot_shape,
+                skip_dv_copy=False,
+            )
+            d_kv_normed = None
+            d_w_kv_b = None
+            if need_kv_in or need_w_kv:
+                dkv_2d = dkv_b.view(n_tokens, num_heads * (d_nope + d_v))
+                if need_kv_in:
+                    d_kv_normed = torch.mm(dkv_2d, w_kv_b).view(batch_size, seq_len, kv_rank)
+                if need_w_kv:
+                    d_w_kv_b = torch.mm(dkv_2d.t(), kv_normed.reshape(n_tokens, kv_rank))
+            return dq, d_kv_normed, d_w_kv_b, (dk_rot if need_k_rot else None)
         dq, dk_nope, dk_rot = _launch_mla_qkv_bwd_fused(
             dy,
             dk,
@@ -2008,6 +2042,7 @@ class _ReplayMlaPreAttn(torch.autograd.Function):
         need_q_in = ctx.needs_input_grad[0]
         need_w_q = ctx.needs_input_grad[1]
         need_q_proj = grad_q is not None and (need_q_in or need_w_q)
+        n_tokens = q_in.shape[0] * q_in.shape[1]
         dq_raw, d_kv_normed, d_w_kv_b, dk_rot = _mla_kv_proj_bwd_core(
             kv_normed,
             w_kv_b,
@@ -2024,11 +2059,11 @@ class _ReplayMlaPreAttn(torch.autograd.Function):
             need_kv_in=ctx.needs_input_grad[2],
             need_w_kv=ctx.needs_input_grad[3],
             need_k_rot=ctx.needs_input_grad[4],
+            skip_dv_copy=n_tokens >= _MIN_SKIP_DV_COPY_TOKENS,
         )
         d_q_in = None
         d_w_q = None
         if dq_raw is not None:
-            n_tokens = q_in.shape[0] * q_in.shape[1]
             dq_2d = dq_raw.reshape(n_tokens, -1)
             if dq_2d.dtype != q_in.dtype:
                 dq_2d = dq_2d.to(q_in.dtype)
