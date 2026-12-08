@@ -66,8 +66,8 @@ def _resolve_tile_budget(device: torch.device, seq: int) -> int:
 
 
 def _saved_tensors_hooks_active() -> bool:
-    checker = getattr(torch._C._autograd, "_saved_tensors_hooks_is_enabled", None)
-    return bool(checker()) if checker is not None else False
+    getter = getattr(torch._C._autograd, "_top_saved_tensors_default_hooks", None)
+    return getter(False) is not None if getter is not None else True
 
 
 def _should_save_probs(

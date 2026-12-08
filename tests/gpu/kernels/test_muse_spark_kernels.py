@@ -15,17 +15,25 @@ import torch.nn.functional as F
 from peft import LoraConfig, inject_adapter_in_model
 from safetensors.torch import save_file
 from torch.utils.checkpoint import checkpoint
-from transformers import MuseSparkConfig, MuseSparkForConditionalGeneration
+from transformers import (
+    AutoModelForCausalLM,
+    MuseSparkConfig,
+    MuseSparkForConditionalGeneration,
+    Qwen3Config,
+    Qwen3ForCausalLM,
+)
 from transformers.models.muse_spark.configuration_muse_spark import MuseSparkTextConfig
 from transformers.models.muse_spark.modeling_muse_spark import (
     MuseSparkMoE,
     MuseSparkResidualGate,
+    MuseSparkRMSNorm,
     MuseSparkTextAttention,
     MuseSparkTextCenteredRMSNorm,
     MuseSparkTextInputScaledRMSNorm,
     apply_rotary_pos_emb,
 )
 
+from halo.checkpoint import reading as checkpoint_reading
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.families.muse_spark import EPMuseSparkMoELayer
 from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map
@@ -50,10 +58,13 @@ from halo.kernels.muse_spark import (
     split3_bf16_weight,
     split3_fp32_linear,
 )
+from halo.model_loading import checkpoint_coverage
+from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.lazy_safetensors.materialization import SafetensorsWeightLoader, WeightAction, WeightPlan
 from halo.model_loading.liger.cross_entropy import _SyncFreeFusedLinearCrossEntropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
+from halo.models.families import muse_spark as ms_family
 from halo.models.families.muse_spark import apply_muse_spark_patches, warm_muse_spark
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from tests.common.harness import gpu_test_main, record_check
@@ -848,15 +859,17 @@ def _check_route_sort_replay_and_chunked_moe():
 
 
 def _check_pinned_lazy_safetensors_loader():
-    """Shard-sorted double-buffered pinned H2D ``SafetensorsWeightLoader`` matches exact tensor values across multiple
-    shards, ``EXPERT_SHARD`` slicing, and tensors larger than one 32 MiB pinned chunk."""
+    """Direct ``libc.pread`` + bump-pointer packed quad-buffered pinned H2D ``SafetensorsWeightLoader`` matches exact
+    tensor values across large >64 MiB tensors, packed small tensors, dim-0 ``EXPERT_SHARD`` slicing (zero mmap
+    fallback), and dim-1 ``EXPERT_SHARD`` fallback."""
     torch.manual_seed(59)
     with tempfile.TemporaryDirectory() as tmpdir:
-        # 36M bf16 elements = 72 MiB (> 64 MiB quad-buffered pinned chunk) to exercise multi-threaded staging.
+        # 36M bf16 elements = 72 MiB (> 64 MiB quad-buffered pinned chunk) to exercise multi-threaded pread staging.
         big_bf16 = torch.randn(4096, 9216, dtype=torch.bfloat16)
         experts_bf16 = torch.randn(8, 64, 128, dtype=torch.bfloat16)
         router_fp32 = torch.randn(8, 128, dtype=torch.float32)
-        save_file({"big": big_bf16, "router": router_fp32}, os.path.join(tmpdir, "shard_a.safetensors"))
+        smalls = {f"small_{i}": torch.randn(37 + i, dtype=torch.bfloat16) for i in range(64)}
+        save_file({"big": big_bf16, "router": router_fp32, **smalls}, os.path.join(tmpdir, "shard_a.safetensors"))
         save_file({"experts": experts_bf16}, os.path.join(tmpdir, "shard_b.safetensors"))
 
         class _Shell(torch.nn.Module):
@@ -865,16 +878,20 @@ def _check_pinned_lazy_safetensors_loader():
                 self.big = torch.nn.Parameter(torch.empty((4096, 9216), device="meta", dtype=torch.bfloat16))
                 self.experts = torch.nn.Parameter(torch.empty((8, 64, 128), device="meta", dtype=torch.bfloat16))
                 self.router = torch.nn.Parameter(torch.empty((8, 128), device="meta", dtype=torch.float32))
+                for k, t in smalls.items():
+                    setattr(self, k, torch.nn.Parameter(torch.empty(t.shape, device="meta", dtype=torch.bfloat16)))
 
         shell = _Shell()
         weight_map = {
             "big": "shard_a.safetensors",
             "router": "shard_a.safetensors",
             "experts": "shard_b.safetensors",
+            **{k: "shard_a.safetensors" for k in smalls},
         }
         plans = [
             WeightPlan(WeightAction.REPLICATE, "shard_a.safetensors", "big", "big"),
             WeightPlan(WeightAction.REPLICATE, "shard_a.safetensors", "router", "router"),
+            *[WeightPlan(WeightAction.REPLICATE, "shard_a.safetensors", k, k) for k in smalls],
             WeightPlan(
                 WeightAction.EXPERT_SHARD,
                 "shard_b.safetensors",
@@ -887,13 +904,49 @@ def _check_pinned_lazy_safetensors_loader():
             ),
         ]
         loader = SafetensorsWeightLoader(tmpdir, weight_map, device="cuda:0")
+        opened_mmap: list[str] = []
+        orig_handle = loader._handle
+
+        def _spy_handle(shard_file: str):
+            opened_mmap.append(shard_file)
+            return orig_handle(shard_file)
+
+        loader._handle = _spy_handle
         loader.load_into_model(shell, plans, dtype=torch.bfloat16, keep_fp32=frozenset({"router"}))
 
+        assert not opened_mmap, f"direct pread path unexpectedly fell back to mmap safe_open: {opened_mmap}"
         assert shell.big.is_cuda and shell.experts.is_cuda and shell.router.is_cuda
         assert shell.router.dtype == torch.float32 and shell.big.dtype == torch.bfloat16
         assert torch.equal(shell.big.cpu(), big_bf16)
         assert torch.equal(shell.router.cpu(), router_fp32)
         assert torch.equal(shell.experts.cpu(), experts_bf16[2:6])
+        for k, ref in smalls.items():
+            got = getattr(shell, k)
+            assert got.is_cuda and torch.equal(got.cpu(), ref), k
+
+        # Also verify dim-1 EXPERT_SHARD falls back cleanly to safe_open + pinned H2D.
+        class _Dim1Shell(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.experts = torch.nn.Parameter(torch.empty((8, 64, 128), device="meta", dtype=torch.bfloat16))
+
+        dim1_shell = _Dim1Shell()
+        dim1_plans = [
+            WeightPlan(
+                WeightAction.EXPERT_SHARD,
+                "shard_b.safetensors",
+                "experts",
+                "experts",
+                shard_dim=1,
+                shard_start=16,
+                shard_end=48,
+                shard_total=64,
+            )
+        ]
+        SafetensorsWeightLoader(tmpdir, {"experts": "shard_b.safetensors"}, device="cuda:0").load_into_model(
+            dim1_shell, dim1_plans, dtype=torch.bfloat16
+        )
+        assert dim1_shell.experts.is_cuda and torch.equal(dim1_shell.experts.cpu(), experts_bf16[:, 16:48, :])
 
 
 def _check_flce_ignored_row_compaction():
@@ -1096,6 +1149,103 @@ def _check_pass1_and_replay_ffn_residual():
     assert torch.equal(x_rep.grad, x_ref.grad), "post_ffn_res replay d_x mismatch"
 
 
+def _check_wave13a_rms_norm_and_direct_cuda_load():
+    """Verify native ``F.rms_norm`` on ``MuseSparkRMSNorm`` (weighted & weightless) and direct-to-CUDA
+    ``from_pretrained_verified(..., device_map={"": 0})`` bit-exact parity vs stock HF."""
+    # 1. MuseSparkRMSNorm (with_scale=False and with_scale=True) fwd & bwd parity on CUDA.
+    torch.manual_seed(91)
+    for with_scale in (False, True):
+        for dtype in (torch.bfloat16, torch.float32):
+            norm = MuseSparkRMSNorm(8192 if with_scale else None, eps=1e-6, with_scale=with_scale).cuda().to(dtype)
+            if with_scale:
+                with torch.no_grad():
+                    norm.weight.normal_(std=0.2)
+            x0 = torch.randn(4, 16, 8192, device="cuda", dtype=dtype)
+            dy = torch.randn_like(x0)
+
+            x_r = x0.clone().requires_grad_(True)
+            with _knob("0"):
+                y_r = norm(x_r)
+                y_r.backward(dy)
+            dw_r = norm.weight.grad.clone() if with_scale else None
+            norm.zero_grad(set_to_none=True)
+
+            x_f = x0.clone().requires_grad_(True)
+            with _knob("1"):
+                y_f = norm(x_f)
+                y_f.backward(dy)
+            dw_f = norm.weight.grad.clone() if with_scale else None
+
+            tol = 2e-3 if dtype == torch.bfloat16 else 1e-5
+            assert fro_rel_err(y_f.detach(), y_r.detach()) < tol, (
+                f"MuseSparkRMSNorm fwd mismatch ({with_scale}, {dtype})"
+            )
+            assert fro_rel_err(x_f.grad, x_r.grad) < tol, f"MuseSparkRMSNorm dx mismatch ({with_scale}, {dtype})"
+            if with_scale:
+                assert fro_rel_err(dw_f, dw_r) < tol, f"MuseSparkRMSNorm dw mismatch ({dtype})"
+
+    # 2. Direct-to-CUDA fast sharded loader matches stock HF from_pretrained bit-for-bit on device_map={"": 0}.
+    torch.manual_seed(93)
+    qcfg = Qwen3Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        tie_word_embeddings=True,
+    )
+    src = Qwen3ForCausalLM(qcfg).to(torch.bfloat16)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        src.save_pretrained(tmpdir, max_shard_size="16KB")
+        for load_dt in (torch.bfloat16, torch.float32):
+            m_stock = AutoModelForCausalLM.from_pretrained(
+                tmpdir, dtype=load_dt, device_map={"": 0}, local_files_only=True
+            )
+            fast_hits = 0
+            orig_fast = checkpoint_coverage._try_fast_sharded_cpu_load
+
+            def _spy_fast(*a, _orig=orig_fast, **kw):
+                nonlocal fast_hits
+                out = _orig(*a, **kw)
+                if out is not None:
+                    fast_hits += 1
+                return out
+
+            pread_calls = 0
+            orig_pread = checkpoint_reading._submit_pread_into_buffer
+
+            def _counting_pread(*a, _orig=orig_pread, **kw):
+                nonlocal pread_calls
+                pread_calls += 1
+                return _orig(*a, **kw)
+
+            checkpoint_coverage._try_fast_sharded_cpu_load = _spy_fast
+            checkpoint_reading._submit_pread_into_buffer = _counting_pread
+            try:
+                m_fast = from_pretrained_verified(
+                    AutoModelForCausalLM, tmpdir, dtype=load_dt, device_map={"": 0}, local_files_only=True
+                )
+            finally:
+                checkpoint_reading._submit_pread_into_buffer = orig_pread
+                checkpoint_coverage._try_fast_sharded_cpu_load = orig_fast
+            assert fast_hits == 1, "from_pretrained_verified fell back to stock from_pretrained on tied-weight shards"
+            assert getattr(m_fast, "hf_device_map", None) == {"": 0}
+            assert 0 < pread_calls < len(m_fast.state_dict()), (
+                f"expected span coalescing to cut pread calls ({pread_calls}) below tensor count "
+                f"({len(m_fast.state_dict())})"
+            )
+            assert m_fast.lm_head.weight.data_ptr() == m_fast.model.embed_tokens.weight.data_ptr()
+            stock_sd = m_stock.state_dict()
+            for k, v in m_fast.state_dict().items():
+                assert v.device.type == "cuda" and v.device.index == 0, f"{k} stranded on {v.device}"
+                assert torch.equal(v, stock_sd[k]), f"direct CUDA load mismatch ({load_dt}) on {k}"
+            for name, buf in m_fast.named_buffers():
+                assert buf.device.type == "cuda" and buf.device.index == 0, f"buffer {name} on {buf.device}"
+    assert ms_family.UPSTREAM_RMS_NORM_FORWARD is not None
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_spark_kernels", partial_state=False)
 def run(ctx) -> dict:
     apply_muse_spark_patches()
@@ -1123,6 +1273,11 @@ def run(ctx) -> dict:
     record_check(checks, "muse_spark_flce_cuda", _check_muse_spark_flce_cuda)
     record_check(checks, "flce_ignored_row_compaction", _check_flce_ignored_row_compaction)
     record_check(checks, "pass1_and_replay_ffn_residual", _check_pass1_and_replay_ffn_residual)
+    record_check(
+        checks,
+        "wave13a_rms_norm_and_direct_cuda_load",
+        _check_wave13a_rms_norm_and_direct_cuda_load,
+    )
     return {"checks": checks}
 
 

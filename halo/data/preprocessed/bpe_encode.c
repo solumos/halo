@@ -3,48 +3,57 @@
  */
 #include "bpe_utf8.h"
 
+static inline size_t scan_ascii_ws_o200k(const uint8_t *s, size_t p, size_t end, int has_nfc) {
+    size_t q = p, prev_q = p, count = 0, last_nl_end = 0;
+    while (q < end) {
+        uint8_t b = s[q];
+        if (b >= 0x80u) {
+            return bpe_next_pretoken_o200k_tekken_slow(s, p, end, 1, 3, has_nfc);
+        }
+        uint8_t cls = ASCII_CLASS[b];
+        if (!(cls & CC_SPACE)) break;
+        if (cls & CC_NL) last_nl_end = q + 1;
+        prev_q = q;
+        q++;
+        count++;
+    }
+    if (last_nl_end > 0) return last_nl_end;
+    if (q == end) return q;
+    return (count > 1) ? prev_q : q;
+}
+
 static inline size_t next_pretoken_o200k(const uint8_t *s, size_t p, size_t end, int has_nfc) {
     uint8_t c0 = s[p];
-    if ((c0 == ' ' || (c0 < 0x80u && ASCII_CLASS[c0] == CC_PUNCT)) && p + 1 < end) {
-        uint8_t c1 = s[p + 1];
-        if (is_ascii_letter(c1)) {
-            size_t q = p + 2;
-            if (__builtin_expect(c1 <= 'Z' && q < end && (unsigned)(s[q] - 'A') <= 25u, 0)) {
-                q = scan_ascii_upper(s, q + 1, end);
-            }
-            q = scan_ascii_lower(s, q, end);
-            if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
-                if (q < end && s[q] == '\'') q += match_contraction(s, q, end);
-                return q;
-            }
-        } else if (c0 != ' ' && c1 == ' ') {
-            return p + 1;
-        } else if (c0 == ' ') {
-            if ((unsigned)(c1 - '0') <= 9u) return p + 1;
-            if (c1 < 0x80u && ASCII_CLASS[c1] == CC_PUNCT) {
+    if (__builtin_expect(c0 == ' ', 1)) {
+        if (__builtin_expect(p + 1 < end, 1)) {
+            uint8_t c1 = s[p + 1];
+            if (__builtin_expect(is_ascii_letter(c1), 1)) {
                 size_t q = p + 2;
-                while (q < end && s[q] < 0x80u && ASCII_CLASS[s[q]] == CC_PUNCT) q++;
+                if (__builtin_expect(c1 <= 'Z' && q < end && (unsigned)(s[q] - 'A') <= 25u, 0)) {
+                    q = scan_ascii_upper(s, q + 1, end);
+                }
+                q = scan_ascii_lower(s, q, end);
                 if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
-                    while (q < end && (s[q] == '\r' || s[q] == '\n' || s[q] == '/')) q++;
+                    if (q < end && s[q] == '\'') q += match_contraction(s, q, end);
                     return q;
                 }
-            }
-        } else if (c1 < 0x80u) {
-            uint8_t cl1 = ASCII_CLASS[c1];
-            if (cl1 == CC_PUNCT) {
-                size_t q = p + 2;
-                while (q < end && s[q] < 0x80u && ASCII_CLASS[s[q]] == CC_PUNCT) q++;
-                if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
-                    while (q < end && (s[q] == '\r' || s[q] == '\n' || s[q] == '/')) q++;
-                    return q;
-                }
-            } else if (c1 == '\n' || c1 == '\r') {
-                size_t q = p + 2;
-                while (q < end && (s[q] == '\r' || s[q] == '\n' || s[q] == '/')) q++;
-                return q;
-            } else {
+            } else if ((unsigned)(c1 - '0') <= 9u) {
                 return p + 1;
+            } else if (c1 < 0x80u) {
+                uint8_t cl1 = ASCII_CLASS[c1];
+                if (cl1 == CC_PUNCT) {
+                    size_t q = p + 2;
+                    while (q < end && s[q] < 0x80u && ASCII_CLASS[s[q]] == CC_PUNCT) q++;
+                    if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
+                        while (q < end && (s[q] == '\r' || s[q] == '\n' || s[q] == '/')) q++;
+                        return q;
+                    }
+                } else if (cl1 & CC_SPACE) {
+                    return scan_ascii_ws_o200k(s, p, end, has_nfc);
+                }
             }
+        } else {
+            return p + 1;
         }
     } else if (is_ascii_letter(c0)) {
         size_t q = p + 1;
@@ -56,15 +65,70 @@ static inline size_t next_pretoken_o200k(const uint8_t *s, size_t p, size_t end,
             if (q < end && s[q] == '\'') q += match_contraction(s, q, end);
             return q;
         }
-    } else if ((unsigned)(c0 - '0') <= 9u) {
-        size_t q = p + 1;
-        int taken = 1;
-        while (taken < 3 && q < end && (unsigned)(s[q] - '0') <= 9u) { q++; taken++; }
-        if (__builtin_expect(taken == 3 || q >= end || s[q] < 0x80u, 1)) return q;
-    } else if (c0 == '\n') {
-        size_t q = p + 1;
-        while (q < end && s[q] == '\n') q++;
-        if (__builtin_expect(q >= end || (s[q] < 0x80u && !(ASCII_CLASS[s[q]] & CC_SPACE)), 1)) return q;
+    } else if (c0 < 0x80u) {
+        uint8_t cl0 = ASCII_CLASS[c0];
+        if (cl0 == CC_PUNCT) {
+            if (p + 1 < end) {
+                uint8_t c1 = s[p + 1];
+                if (is_ascii_letter(c1)) {
+                    size_t q = p + 2;
+                    if (__builtin_expect(c1 <= 'Z' && q < end && (unsigned)(s[q] - 'A') <= 25u, 0)) {
+                        q = scan_ascii_upper(s, q + 1, end);
+                    }
+                    q = scan_ascii_lower(s, q, end);
+                    if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
+                        if (q < end && s[q] == '\'') q += match_contraction(s, q, end);
+                        return q;
+                    }
+                } else if (c1 == ' ') {
+                    return p + 1;
+                } else if (c1 < 0x80u) {
+                    uint8_t cl1 = ASCII_CLASS[c1];
+                    if (cl1 == CC_PUNCT) {
+                        size_t q = p + 2;
+                        while (q < end && s[q] < 0x80u && ASCII_CLASS[s[q]] == CC_PUNCT) q++;
+                        if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
+                            while (q < end && (s[q] == '\r' || s[q] == '\n' || s[q] == '/')) q++;
+                            return q;
+                        }
+                    } else if (c1 == '\n' || c1 == '\r') {
+                        size_t q = p + 2;
+                        while (q < end && (s[q] == '\r' || s[q] == '\n' || s[q] == '/')) q++;
+                        return q;
+                    } else {
+                        return p + 1;
+                    }
+                }
+            } else {
+                return p + 1;
+            }
+        } else if (cl0 == CC_DIGIT) {
+            size_t q = p + 1;
+            int taken = 1;
+            while (taken < 3 && q < end && (unsigned)(s[q] - '0') <= 9u) { q++; taken++; }
+            if (__builtin_expect(taken == 3 || q >= end || s[q] < 0x80u, 1)) return q;
+        } else if (c0 == '\n') {
+            size_t q = p + 1;
+            while (q < end && s[q] == '\n') q++;
+            if (__builtin_expect(q >= end || (s[q] < 0x80u && !(ASCII_CLASS[s[q]] & CC_SPACE)), 1)) return q;
+            if (s[q] < 0x80u) return scan_ascii_ws_o200k(s, p, end, has_nfc);
+        } else if (cl0 & CC_SPACE) {
+            /* Non-newline ASCII whitespace (\t, \v, \f) attaches to a following ASCII letter per [^\r\n\p{L}\p{N}]?\p{L}+. */
+            if (!(cl0 & CC_NL) && p + 1 < end && is_ascii_letter(s[p + 1])) {
+                uint8_t c1 = s[p + 1];
+                size_t q = p + 2;
+                if (__builtin_expect(c1 <= 'Z' && q < end && (unsigned)(s[q] - 'A') <= 25u, 0)) {
+                    q = scan_ascii_upper(s, q + 1, end);
+                }
+                q = scan_ascii_lower(s, q, end);
+                if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
+                    if (q < end && s[q] == '\'') q += match_contraction(s, q, end);
+                    return q;
+                }
+            } else if ((cl0 & CC_NL) || p + 1 >= end || s[p + 1] < 0x80u) {
+                return scan_ascii_ws_o200k(s, p, end, has_nfc);
+            }
+        }
     }
     return bpe_next_pretoken_o200k_tekken_slow(s, p, end, 1, 3, has_nfc);
 }
@@ -74,13 +138,23 @@ int bpe_encode_segment_o200k(
     IdVec *out, int64_t stop_at_len, int has_nfc
 ) {
     size_t p = start;
-    if (__builtin_expect(stop_at_len < 0 && cache != NULL, 1)) {
-        if (idvec_reserve(out, (int64_t)(end - start)) != 0) return -1;
+    if (__builtin_expect(cache != NULL, 1)) {
+        int use_ap = (!m->ignore_merges && m->ascii_pair != NULL);
         int32_t *wp = out->data + out->len;
-        while (p < end) {
-            size_t q = next_pretoken_o200k(s, p, end, has_nfc);
-            if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
-            p = q;
+        int32_t *wp_end = out->data + out->cap;
+        PretokLookahead8 batch[8];
+        int stopped = 0;
+        while (p < end && !stopped) {
+            if (stop_at_len >= 0 && (int64_t)(wp - out->data) >= stop_at_len) break;
+            int n = 0;
+            for (; n < 8 && p < end; n++) {
+                size_t q = next_pretoken_o200k(s, p, end, has_nfc);
+                pretok8_fill_one(m, cache, s, p, q, end, use_ap, &batch[n]);
+                p = q;
+            }
+            if (pretok8_emit_batch(m, cache, s, end, batch, n, 0, stop_at_len, out, &wp, &wp_end, &stopped) != 0) {
+                return -1;
+            }
         }
         out->len = (int64_t)(wp - out->data);
         return 0;

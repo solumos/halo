@@ -5,6 +5,7 @@ from typing import Any
 
 import torch
 
+from halo.data.collators.tensor_padding import copy_flat_into_2d, try_flatten_int_sequences
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.log import info_logger
 from halo.runtime.ranks import is_global_main_process
@@ -80,22 +81,44 @@ class OfflineGRPODataCollatorWithPadding:
         completion_attention_mask = torch.zeros((batch_size, max_comp_len), dtype=torch.long)
         ref_logps = torch.zeros((batch_size, max_comp_len), dtype=torch.float32) if has_ref_logps else None
 
-        for i in range(batch_size):
-            prompt = prompts[i]
-            p_len = len(prompt)
-            if p_len:
-                p_start = max_prompt_len - p_len
-                prompt_input_ids[i, p_start:] = torch.as_tensor(prompt, dtype=torch.long)
-                prompt_attention_mask[i, p_start:] = 1
+        flat_prompts = try_flatten_int_sequences(prompts)
+        if flat_prompts is not None:
+            copy_flat_into_2d(flat_prompts, prompts, prompt_input_ids, prompt_attention_mask, left=True)
+        else:
+            for i in range(batch_size):
+                prompt = prompts[i]
+                p_len = len(prompt)
+                if p_len:
+                    p_start = max_prompt_len - p_len
+                    prompt_input_ids[i, p_start:] = torch.as_tensor(prompt, dtype=torch.long)
+                    prompt_attention_mask[i, p_start:] = 1
 
-            comp = completions[i]
-            c_len = len(comp)
-            completion_input_ids[i, :c_len] = torch.as_tensor(comp, dtype=torch.long)
-            # A substituted row is masked out: the pad token stands in for a completion the policy never
-            # produced, so training it would reinforce that token at this row's advantage.
-            if not substituted[i]:
-                completion_attention_mask[i, :c_len] = 1
-            if ref_logps is not None:
+        flat_completions = try_flatten_int_sequences(completions)
+        if flat_completions is not None:
+            any_substituted = any(substituted)
+            copy_flat_into_2d(
+                flat_completions,
+                completions,
+                completion_input_ids,
+                None if any_substituted else completion_attention_mask,
+                left=False,
+            )
+            if any_substituted:
+                for i in range(batch_size):
+                    # A substituted row is masked out: the pad token stands in for a completion the policy never
+                    # produced, so training it would reinforce that token at this row's advantage.
+                    if not substituted[i]:
+                        completion_attention_mask[i, : len(completions[i])] = 1
+        else:
+            for i in range(batch_size):
+                comp = completions[i]
+                c_len = len(comp)
+                completion_input_ids[i, :c_len] = torch.as_tensor(comp, dtype=torch.long)
+                if not substituted[i]:
+                    completion_attention_mask[i, :c_len] = 1
+
+        if ref_logps is not None:
+            for i in range(batch_size):
                 values = features[i][REF_PER_TOKEN_LOGPS_COLUMN]
                 if len(values):
                     ref_logps[i, : len(values)] = torch.as_tensor(values, dtype=torch.float32)

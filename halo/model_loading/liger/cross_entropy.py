@@ -3258,16 +3258,50 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         ):
             ignore_idx = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
             if transform.softcap is None and transform.vocab_size is None:
-                if shift_labels is None:
-                    shift_labels = _shift_causal_labels(labels, ignore_idx)
-                if shift_labels.is_cuda:
-                    flash_mask_check = resolve_flash_mask_check(attention_mask)
-                    flat_targets = shift_labels.reshape(-1)
-                    active_idx, n_valid = _select_active_rows(flat_targets, ignore_idx)
-                    if n_valid is not None:
-                        loss_only["_precomputed_active"] = (active_idx, n_valid, flat_targets.size(0))
-                        if flash_mask_check is not None:
-                            ensure_flash_mask_memo(*flash_mask_check)
+                src_labels = shift_labels if shift_labels is not None else labels
+                if (
+                    isinstance(src_labels, torch.Tensor)
+                    and src_labels.is_cuda
+                    and torch.cuda.is_available()
+                    and src_labels.device.type == "cuda"
+                    and torch.cuda.get_sync_debug_mode() == 0
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    if isinstance(attention_mask, torch.Tensor) and attention_mask.device == src_labels.device:
+                        dev = (
+                            src_labels.device.index
+                            if src_labels.device.index is not None
+                            else torch.cuda.current_device()
+                        )
+                        with _compact_lock:
+                            side = _compact_streams.get(dev)
+                            if side is None:
+                                side = torch.cuda.Stream(device=src_labels.device)
+                                _compact_streams[dev] = side
+                        start_async_flash_mask_check(attention_mask, side)
+                    if shift_labels is None:
+                        shift_labels = _shift_causal_labels(labels, ignore_idx)
+                    elif not shift_labels.is_contiguous():
+                        shift_labels = shift_labels.contiguous()
+                    vocab_est = int(self.lm_head.weight.shape[0]) if hasattr(self, "lm_head") else 0
+                    n_label_rows = shift_labels.numel()
+                    if (
+                        not loss_only.get("use_token_scaling")
+                        and n_label_rows >= _COMPACT_MIN_ROWS
+                        and n_label_rows * vocab_est >= _COMPACT_MIN_LOGITS
+                    ):
+                        loss_only["_precomputed_active"] = _launch_async_label_compaction(shift_labels, ignore_idx)
+                else:
+                    if shift_labels is None:
+                        shift_labels = _shift_causal_labels(labels, ignore_idx)
+                    if shift_labels.is_cuda:
+                        flash_mask_check = resolve_flash_mask_check(attention_mask)
+                        flat_targets = shift_labels.reshape(-1)
+                        active_idx, n_valid = _select_active_rows(flat_targets, ignore_idx)
+                        if n_valid is not None:
+                            loss_only["_precomputed_active"] = (active_idx, n_valid, flat_targets.size(0))
+                            if flash_mask_check is not None:
+                                ensure_flash_mask_memo(*flash_mask_check)
             else:
                 src_labels = shift_labels if shift_labels is not None else labels
                 if (

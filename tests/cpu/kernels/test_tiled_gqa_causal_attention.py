@@ -153,6 +153,11 @@ def test_resolve_tile_budget_and_should_save_probs_gates(monkeypatch):
 
     # Saved-probs gating: threshold, max bytes, headroom, docs, grad, dtype (bf16 only; fp16 underflows at 16k-32k).
     assert tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, 80_000_000, records_grad=True, has_docs=False)
+    with torch.autograd.graph.saved_tensors_hooks(lambda x: x, lambda x: x):
+        assert not tiled_attn._should_save_probs(
+            cuda_dev, torch.bfloat16, 80_000_000, records_grad=True, has_docs=False
+        )
+    assert tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, 80_000_000, records_grad=True, has_docs=False)
     assert not tiled_attn._should_save_probs(cuda_dev, torch.float16, 80_000_000, records_grad=True, has_docs=False)
     assert not tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, 40_000_000, records_grad=True, has_docs=False)
     assert not tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, 80_000_000, records_grad=False, has_docs=False)

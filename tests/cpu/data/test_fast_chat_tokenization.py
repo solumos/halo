@@ -5,15 +5,18 @@ from __future__ import annotations
 
 import os
 import warnings
+from pathlib import Path
 from types import SimpleNamespace
 
 import datasets
 import numpy as np
+import pyarrow as pa
 import pytest
 from datasets import Dataset, DatasetDict, Features, Sequence, Value
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, processors
 from transformers import PreTrainedTokenizerFast
 
+from halo.data import jinja_render_worker as jinja_worker_mod
 from halo.data.chat_render import probe_tokenizer_specials
 from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
@@ -26,7 +29,13 @@ from halo.data.completion_spans import (
 from halo.data.pipeline.coordinated_map import coordinated_pack
 from halo.data.preprocessed import bpe_encoder as bpe_encoder_mod
 from halo.data.preprocessed import tokenization as tokenization_mod
-from halo.data.preprocessed.bpe_encoder import _SUPPORTED_REGEX_MODES, build_chat_labels_array, finalize_chat_ids_array
+from halo.data.preprocessed.bpe_encoder import (
+    _SUPPORTED_REGEX_MODES,
+    build_chat_labels_array,
+    finalize_chat_ids_array,
+    finalize_chat_ids_chunks,
+    render_muse_chat_table_native,
+)
 from halo.data.preprocessed.chat_tokenization import tokenize_chat_dataset_fast
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
@@ -456,6 +465,89 @@ def test_c99_chat_labels_matches_python_spans_with_injected_blocks_and_misses() 
                     assert int(got_miss[idx]) == expected_miss, f"Miss row {idx} resp={resp} policy={eff_policy}"
 
 
+def test_c99_chat_labels_segment_closer_matches_python_bit_for_bit() -> None:
+    """C99 bpe_build_chat_labels matches Python resolve_completion_spans bit-for-bit with segment_closer (<|eom|>)."""
+    turn_opener = 10
+    seg_closer = 18
+    inj = InjectedBlock(opener=20, head=21, closer=22)
+    eos_ids = frozenset({19, 20})
+    for seg_closer in (18, 10, 19):
+        span_bounds = SpanBounds(turn_opener=turn_opener, injected_block=inj, segment_closer=seg_closer)
+        for resp in ([10, 11, 12], [10], [10, 10]):
+            base_seqs = [
+                # 2-segment assistant turn (reasoning -> <|eom|> -> final answer -> <|eot|>).
+                [10, 5, 1, 19, *resp, 3, 4, seg_closer, *resp, 6, 7, 19],
+                # 3-segment turn (reasoning -> <|eom|> -> tool call -> <|eom|> -> answer -> <|eot|>).
+                [*resp, 3, seg_closer, *resp, 4, 5, seg_closer, *resp, 6, 19],
+                # Multi-turn: turn 1 complete, turn 2 has 3 segments (exercises last_assistant_only=True chain start).
+                [10, 5, 1, 19, *resp, 2, 19, 10, 5, 2, 19, *resp, 3, seg_closer, *resp, 4, seg_closer, *resp, 7, 19],
+                # Multi-turn: turn 1 complete, turn 2 has 2 segments where segment 2 is truncated (no EOS).
+                [10, 5, 1, 19, *resp, 2, 19, 10, 5, 2, 19, *resp, 3, seg_closer, *resp, 4, 5],
+                # Marker inside text (does not open a message) must NOT merge with following segment.
+                [10, 5, 1, 2, *resp, 3, seg_closer, *resp, 6, 7, 19],
+                # Earlier segment_closer inside segment content must NOT merge.
+                [10, 5, 1, 19, *resp, 3, seg_closer, 4, seg_closer, *resp, 6, 7, 19],
+                # Segment continuation ending in an injected block that resumes.
+                [10, 5, 1, 19, *resp, 3, seg_closer, *resp, 4, 20, 40, 22, 50, 51, 19],
+                # No EOS anywhere in sequence (exercises eos_fallback_to_end=True across continued segments).
+                [*resp, 3, 4, seg_closer, *resp, 6, 7],
+                # Segment closer immediately after response marker (upper - 1 == content_start).
+                [*resp, seg_closer, *resp, 6, 19],
+                # Adjacent / overlapping markers with zero tokens between them.
+                [10, 10, 10, 6, 19],
+            ]
+            seqs = base_seqs * 30  # 300 rows exercises multi-threaded pthreads path.
+            flat_ids = np.asarray([t for s in seqs for t in s], dtype=np.int32)
+            offs = np.empty(len(seqs) + 1, dtype=np.int32)
+            offs[0] = 0
+            np.cumsum([len(s) for s in seqs], out=offs[1:])
+
+            for policy in (PADDED_SPAN_POLICY, PACKED_SPAN_POLICY):
+                for include_marker in (True, False):
+                    for last_only in (False, True):
+                        eff_policy = {**policy, "include_marker": include_marker}
+                        got_labels, got_miss = build_chat_labels_array(
+                            flat_ids,
+                            offs,
+                            response_token_ids=resp,
+                            eos_token_ids=eos_ids,
+                            include_marker=include_marker,
+                            bound_by_next_start=eff_policy["bound_by_next_start"],
+                            eos_fallback_to_end=eff_policy["eos_fallback_to_end"],
+                            train_on_last_assistant_only=last_only,
+                            turn_opener=turn_opener,
+                            inj_opener=inj.opener,
+                            inj_head=inj.head,
+                            inj_closer=inj.closer,
+                            segment_closer=seg_closer,
+                            ignore_index=LABEL_IGNORE_INDEX,
+                            num_threads=4,
+                        )
+                        for idx, seq in enumerate(seqs):
+                            s0, s1 = int(offs[idx]), int(offs[idx + 1])
+                            starts, ends = resolve_completion_spans(
+                                seq,
+                                resp,
+                                eos_ids,
+                                train_on_last_assistant_only=last_only,
+                                span_bounds=span_bounds,
+                                **eff_policy,
+                            )
+                            matched = bool(starts)
+                            if not matched or all(e == -1 for e in ends):
+                                expected_lbl = [LABEL_IGNORE_INDEX] * len(seq)
+                                expected_miss = 2 if matched else 1
+                            else:
+                                expected_lbl = build_span_labels(seq, seq, (starts, ends))
+                                expected_miss = 0
+                            assert got_labels[s0:s1].tolist() == expected_lbl, (
+                                f"Row {idx} seg={seg_closer} resp={resp} policy={eff_policy} last_only={last_only}"
+                            )
+                            assert int(got_miss[idx]) == expected_miss, (
+                                f"Miss row {idx} seg={seg_closer} resp={resp} policy={eff_policy} last_only={last_only}"
+                            )
+
+
 def test_c99_finalize_chat_ids_and_span_miss_warning() -> None:
     """finalize_chat_ids_array prepends BOS, appends closers, filters max_length, and chat path warns on misses."""
     in_ids = np.asarray([1, 2, 3, 4, 5, 6, 7], dtype=np.int32)
@@ -464,6 +556,61 @@ def test_c99_finalize_chat_ids_and_span_miss_warning() -> None:
     out_ids, out_offs = finalize_chat_ids_array(in_ids, in_offs, bos_id=100, row_closer_id=closers, max_length=4)
     assert out_offs.tolist() == [0, 2, 5]
     assert out_ids.tolist() == [100, 99, 100, 1, 2]
+
+    # Multi-chunk, multi-threaded finalize_chat_ids_chunks matches single-chunk finalize_chat_ids_array bit-for-bit,
+    # including empty chunks, sliced non-zero initial offsets, BOS prepend, per-row closers, and >max_length filtering.
+    rng = np.random.default_rng(7)
+    n_rows_mt = 3000
+    chunk_ids_list: list[np.ndarray] = []
+    chunk_offs_list: list[np.ndarray] = []
+    flat_ids_parts: list[np.ndarray] = []
+    flat_lens: list[int] = []
+    row_closers_mt = rng.choice([-1, -1, -1, 99, 88], size=n_rows_mt).astype(np.int32)
+    sizes = [0, 700, 0, 1100, 1200]
+    for c_idx, sz in enumerate(sizes):
+        if sz == 0:
+            chunk_ids_list.append(np.empty(0, dtype=np.int32))
+            chunk_offs_list.append(np.zeros(1, dtype=np.int32))
+            continue
+        lens = rng.integers(0, 14, size=sz, dtype=np.int32)
+        pad_prefix = 5 if c_idx == 1 else 0
+        c_offs = np.empty(sz + 1, dtype=np.int32)
+        c_offs[0] = pad_prefix
+        np.cumsum(lens, out=c_offs[1:])
+        c_offs[1:] += pad_prefix
+        c_vals = rng.integers(1, 500, size=int(c_offs[-1]), dtype=np.int32)
+        chunk_ids_list.append(c_vals)
+        chunk_offs_list.append(c_offs)
+        flat_ids_parts.append(c_vals[pad_prefix:])
+        flat_lens.extend(lens.tolist())
+    flat_in_ids = np.concatenate(flat_ids_parts)
+    flat_in_offs = np.empty(n_rows_mt + 1, dtype=np.int32)
+    flat_in_offs[0] = 0
+    np.cumsum(flat_lens, out=flat_in_offs[1:])
+    ref_ids, ref_offs = finalize_chat_ids_array(
+        flat_in_ids, flat_in_offs, bos_id=100, row_closer_id=row_closers_mt, max_length=10, num_threads=1
+    )
+    got_ids, got_offs = finalize_chat_ids_chunks(
+        chunk_ids_list, chunk_offs_list, bos_id=100, row_closer_id=row_closers_mt, max_length=10, num_threads=4
+    )
+    assert np.array_equal(got_ids, ref_ids)
+    assert np.array_equal(got_offs, ref_offs)
+    # Also verify no-BOS / no-closer, empty input, all-filtered, and >INT32_MAX max_length sentinel clamping.
+    ref_nb_ids, ref_nb_offs = finalize_chat_ids_array(
+        flat_in_ids, flat_in_offs, bos_id=-1, row_closer_id=None, max_length=10**18, num_threads=1
+    )
+    got_nb_ids, got_nb_offs = finalize_chat_ids_chunks(
+        chunk_ids_list, chunk_offs_list, bos_id=-1, row_closer_id=None, max_length=10**18, num_threads=4
+    )
+    assert np.array_equal(got_nb_ids, ref_nb_ids) and np.array_equal(got_nb_offs, ref_nb_offs)
+    empty_ids, empty_offs = finalize_chat_ids_chunks(
+        [], [], bos_id=-1, row_closer_id=None, max_length=16, num_threads=4
+    )
+    assert len(empty_ids) == 0 and empty_offs.tolist() == [0]
+    filt_ids, filt_offs = finalize_chat_ids_chunks(
+        chunk_ids_list, chunk_offs_list, bos_id=100, row_closer_id=None, max_length=0, num_threads=4
+    )
+    assert len(filt_ids) == 0 and filt_offs.tolist() == [0]
 
     tok = _build_chat_fast_tokenizer(adds_leading_bos=False)
     eos_ids = frozenset({int(tok.eos_token_id)})
@@ -586,6 +733,206 @@ def test_prepare_chat_text_split_fast_path_parity_caching_and_pack_chain(tmp_pat
     assert nocache_train._fingerprint != nocache_test._fingerprint
     assert nocache_train["input_ids"] == ref_train["input_ids"]
     assert nocache_test["input_ids"] == ref_test["input_ids"]
+
+
+def test_c99_muse_chat_renderer_matches_jinja_and_falls_back_on_edge_cases() -> None:
+    """Wave 22B 16-thread C99 Arrow Meta Muse renderer matches Python/Jinja bit-for-bit across Spark/Glimmer,
+    multi-chunk sliced offsets, large_list/large_string, escaping, system_prompt, and falls back on non-standard rows."""
+    repo_root = Path(__file__).resolve().parents[3]
+    spark_tpl = (repo_root / "jinja-templates/muse-spark/muse-spark-fixed-date.jinja").read_text(encoding="utf-8")
+    glimmer_tpl = (repo_root / "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja").read_text(
+        encoding="utf-8"
+    )
+    base_convs = [
+        [],
+        [{"role": "user", "content": "Hello!"}],
+        [
+            {"role": "user", "content": "Check <|eot|> <image> <video> <audio> <<image> tags."},
+            {"role": "assistant", "content": "Escaped <|start|> ok."},
+            {"role": "user", "content": ""},
+            {"role": "assistant", "content": None},
+        ],
+        [
+            {
+                "role": "system",
+                "content": "Use Reasoning effort: low. Reasoning Effort / reasoning effort / REASONING EFFORT.",
+            },
+            {"role": "user", "content": "Q1"},
+            {"role": "assistant", "content": "A1"},
+        ],
+        [
+            {"role": "system", "content": "Keep reasoning strength: medium."},
+            {"role": "user", "content": "Q2"},
+            {"role": "assistant", "content": "A2"},
+        ],
+    ]
+    rows = [base_convs[i % len(base_convs)] for i in range(320)]
+    c0 = pa.array(rows[:100])
+    c1_full = pa.array(rows[90:220])
+    c1 = c1_full.slice(10, 120)
+    c2 = pa.array(
+        rows[220:],
+        type=pa.large_list(pa.struct([("role", pa.large_string()), ("content", pa.large_string())])),
+    )
+    tbl_std = pa.Table.from_arrays([pa.chunked_array([c0, c1])], names=["messages"])
+    tbl_large = pa.Table.from_arrays([pa.chunked_array([c2])], names=["messages"])
+
+    specials = {"bos_token": "<|endoftext|>"}
+    for tpl in (spark_tpl, glimmer_tpl):
+        for sys_prompt in (None, "Be concise."):
+            for strip_bos in (None, "<|endoftext|>", "<|start|>"):
+                for tbl in (tbl_std, tbl_large):
+                    params = jinja_worker_mod.resolve_muse_fast_template_params(
+                        tpl,
+                        specials,
+                        {},
+                        system_prompt=sys_prompt,
+                        supports_system=True,
+                        strip_bos_token=strip_bos,
+                        add_generation_prompt=False,
+                    )
+                    assert params is not None
+                    got_col, got_flags = render_muse_chat_table_native(tbl, "messages", params, num_threads=4)
+                    ref_col, ref_flags = jinja_worker_mod.render_chat_table_in_process_fast(
+                        tbl,
+                        template_str=tpl,
+                        special_tokens=specials,
+                        static_kwargs={},
+                        conv_field="messages",
+                        system_prompt=sys_prompt,
+                        supports_system=True,
+                        strip_bos_token=strip_bos,
+                        wire_form_ok=True,
+                    )
+                    assert got_col.to_pylist() == ref_col.to_pylist()
+                    assert np.array_equal(got_flags, ref_flags)
+
+    dev_tbl = pa.table(
+        {"messages": [[{"role": "developer", "content": "Dev rules"}, {"role": "user", "content": "hi"}]]}
+    )
+    for sp_text in (None, "Use <|eot|> and Reasoning effort: low."):
+        spark_params = jinja_worker_mod.resolve_muse_fast_template_params(
+            spark_tpl, specials, {}, system_prompt=sp_text, strip_bos_token="<|endoftext|>"
+        )
+        assert spark_params is not None
+        got_dev, got_dev_f = render_muse_chat_table_native(dev_tbl, "messages", spark_params, num_threads=2)
+        ref_dev, ref_dev_f = jinja_worker_mod.render_chat_table_in_process_fast(
+            dev_tbl,
+            template_str=spark_tpl,
+            special_tokens=specials,
+            static_kwargs={},
+            conv_field="messages",
+            system_prompt=sp_text,
+            supports_system=True,
+            strip_bos_token="<|endoftext|>",
+            wire_form_ok=True,
+        )
+        assert got_dev.to_pylist() == ref_dev.to_pylist() and np.array_equal(got_dev_f, ref_dev_f)
+
+    # Non-ASCII system_prompt must return None from resolve_muse_fast_template_params; all-empty content chunk works.
+    assert (
+        jinja_worker_mod.resolve_muse_fast_template_params(
+            spark_tpl, specials, {}, system_prompt="Be concise café", strip_bos_token="<|endoftext|>"
+        )
+        is None
+    )
+    empty_content_tbl = pa.table(
+        {"messages": [[{"role": "user", "content": ""}, {"role": "assistant", "content": ""}]]}
+    )
+    got_ec, _ = render_muse_chat_table_native(empty_content_tbl, "messages", spark_params, num_threads=1)
+    assert got_ec is not None and len(got_ec) == 1
+
+    for bad_rows in (
+        [[{"role": "system", "content": "Non-ASCII café"}, {"role": "user", "content": "hi"}]],
+        [[{"role": "tool", "content": "out"}]],
+        [[{"role": None, "content": "hi"}]],
+        [
+            [
+                {"role": "user", "content": "q", "reasoning_content": None},
+                {"role": "assistant", "content": "a", "reasoning_content": "think"},
+            ]
+        ],
+    ):
+        bad_tbl = pa.table({"messages": bad_rows})
+        assert render_muse_chat_table_native(bad_tbl, "messages", spark_params, num_threads=2) is None
+    all_null_extra = pa.table(
+        {
+            "messages": [
+                [
+                    {"role": "user", "content": "q", "reasoning_content": None},
+                    {"role": "assistant", "content": "a", "reasoning_content": None},
+                ]
+            ]
+        }
+    )
+    got_ex, _ = render_muse_chat_table_native(all_null_extra, "messages", spark_params, num_threads=2)
+    assert got_ex is not None and len(got_ex) == 1
+
+
+def test_fused_prepare_chat_text_split_packing_matches_unfused_bit_for_bit(tmp_path, monkeypatch) -> None:
+    """Wave 22C fused prepare_chat_text_split(pack_strategy=...) matches separate tokenize + coordinated_pack
+    bit-for-bit across bfd/wrapped, pack_eval=True/False, caching, and empty splits."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    tok = _build_chat_fast_tokenizer(adds_leading_bos=True)
+    train_convs = [
+        [
+            {"role": "user", "content": f"q{i} " * (1 + (i % 5))},
+            {"role": "assistant", "content": f"a{i} " * (1 + (i % 3))},
+        ]
+        for i in range(40)
+    ]
+    train_convs.append([{"role": "user", "content": "z " * 120}, {"role": "assistant", "content": "drop"}])
+    test_convs = [
+        [{"role": "user", "content": f"eval q{i}"}, {"role": "assistant", "content": f"eval a{i}"}] for i in range(10)
+    ]
+    ds = DatasetDict(
+        {"train": Dataset.from_dict({"messages": train_convs}), "test": Dataset.from_dict({"messages": test_convs})}
+    )
+    args = SimpleNamespace(
+        conversation_field="messages",
+        system_prompt=None,
+        model_supports_system_role=True,
+        interleaved_thinking=False,
+        tools_field=None,
+        reasoning_effort_field=None,
+    )
+    cfg = SimpleNamespace(max_length=128, dataset_num_proc=2)
+
+    unfused_train, unfused_test = data_setup_mod.prepare_chat_text_split(
+        ds, tok, args, cfg, None, None, desc="fused pack ref"
+    )
+    for strategy in ("bfd", "bfd_split", "wrapped"):
+        ref_train = coordinated_pack(unfused_train, seq_length=128, strategy=strategy, split="train", num_proc=2)
+        ref_test = coordinated_pack(unfused_test, seq_length=128, strategy=strategy, split="eval", num_proc=2)
+
+        fused_train, fused_test = data_setup_mod.prepare_chat_text_split(
+            ds, tok, args, cfg, None, None, desc=f"fused {strategy}", pack_strategy=strategy, pack_eval=True
+        )
+        assert fused_train.column_names == ["input_ids", "seq_lengths"]
+        assert fused_test.column_names == ["input_ids", "seq_lengths"]
+        assert fused_train["input_ids"] == ref_train["input_ids"]
+        assert fused_train["seq_lengths"] == ref_train["seq_lengths"]
+        assert fused_test["input_ids"] == ref_test["input_ids"]
+        assert fused_test["seq_lengths"] == ref_test["seq_lengths"]
+
+        fused_t2, unpacked_e2 = data_setup_mod.prepare_chat_text_split(
+            ds, tok, args, cfg, None, None, desc=f"fused {strategy} noeval", pack_strategy=strategy, pack_eval=False
+        )
+        assert fused_t2["input_ids"] == ref_train["input_ids"]
+        assert unpacked_e2.column_names == ["input_ids", "attention_mask"]
+        assert unpacked_e2["input_ids"] == unfused_test["input_ids"]
+
+    all_long = DatasetDict(
+        {
+            "train": Dataset.from_dict({"messages": [[{"role": "user", "content": "x " * 120}]]}),
+            "test": Dataset.from_dict({"messages": [[{"role": "user", "content": "y " * 120}]]}),
+        }
+    )
+    empty_t, empty_e = data_setup_mod.prepare_chat_text_split(
+        all_long, tok, args, cfg, None, None, desc="fused empty", pack_strategy="bfd", pack_eval=True
+    )
+    assert len(empty_t) == 0 and len(empty_e) == 0
+    assert empty_t.column_names == ["input_ids", "seq_lengths"]
 
 
 if __name__ == "__main__":

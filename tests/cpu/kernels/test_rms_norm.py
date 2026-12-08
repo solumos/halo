@@ -12,8 +12,10 @@ from liger_kernel.transformers import rms_norm as liger_rms_norm_mod
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
+from halo.kernels import rms_norm as rms_norm_mod
 from halo.kernels.rms_norm import (
     _dual_llama_rms_norm_split_bwd_kernel,
+    _dual_llama_rms_norm_split_fwd_kernel,
     _residual_add_rms_norm_fwd_kernel,
     _rms_norm_bwd_1d_kernel,
     _rms_norm_bwd_2d_kernel,
@@ -374,6 +376,7 @@ def test_uses_fused_rms_norm_gates_on_l2_size_and_mixed_dtype():
         (_residual_add_rms_norm_fwd_kernel, ("n_rows", "rows_per_cta")),
         (_rms_norm_bwd_1d_kernel, ("n_rows", "rows_per_cta")),
         (_rms_norm_bwd_2d_kernel, ("n_rows", "rows_per_cta")),
+        (_dual_llama_rms_norm_split_fwd_kernel, ("n_rows", "rows_per_cta")),
         (_dual_llama_rms_norm_split_bwd_kernel, ("n_rows", "rows_per_cta")),
     ):
         params = {param.name: param for param in kernel.params}
@@ -563,6 +566,104 @@ def test_residual_add_rms_norm_fwd_sm90_sm100_sm103_zero_spills(
     )
     compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": num_warps})
     assert ".local" not in compiled.asm["ptx"], f"SM{capability} multi-row residual_add_rms_norm spilled to .local"
+
+
+@pytest.mark.parametrize("capability", [90, 100, 103])
+def test_dual_rms_fwd_one_warp_has_zero_spills_and_zero_barriers(capability):
+    """Mistral 4 ``dual_rms`` forward (1024/256/64) compiles at 1 warp with 0 ``.local`` spills and 0 ``bar.sync``."""
+    src = ASTSource(
+        fn=_dual_llama_rms_norm_split_fwd_kernel,
+        signature={
+            "x_ptr": "*bf16",
+            "wq_ptr": "*bf16",
+            "wkv_ptr": "*bf16",
+            "yq_ptr": "*bf16",
+            "ykv_ptr": "*bf16",
+            "yrot_ptr": "*bf16",
+            "rstd_q_ptr": "*fp32",
+            "rstd_kv_ptr": "*fp32",
+            "n_rows": "i32",
+            "x_row_stride": "i32",
+            "d_q": "i32",
+            "d_kv": "i32",
+            "d_rot": "i32",
+            "rows_per_cta": "i32",
+            "eps_q": "fp32",
+            "eps_kv": "fp32",
+        },
+        constexprs={
+            "BLOCK_Q": 1024,
+            "BLOCK_KV": 256,
+            "BLOCK_ROT": 64,
+            "EVEN_Q": True,
+            "EVEN_KV": True,
+            "EVEN_ROT": True,
+            "SAVE_RSTD": True,
+        },
+    )
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 1})
+    ptx = compiled.asm["ptx"]
+    assert ".local" not in ptx, f"SM{capability} 1-warp dual_rms fwd spilled to .local"
+    assert "bar.sync" not in ptx, f"SM{capability} 1-warp dual_rms fwd emitted bar.sync"
+
+
+@pytest.mark.parametrize("capability", [90, 100, 103])
+def test_residual_rms_bwd_16w_native_w_has_zero_spills(capability):
+    """Mistral 4 residual-add RMSNorm backward (``H=4096, HAS_D_RES=True, 16w``) with native-dtype ``w_raw`` compiles
+    with 0 ``.local`` spills on SM90/100/103."""
+    src = ASTSource(
+        fn=_rms_norm_bwd_1d_kernel,
+        signature={
+            "dy_ptr": "*bf16",
+            "dres_ptr": "*bf16",
+            "x_ptr": "*bf16",
+            "w_ptr": "*bf16",
+            "rstd_ptr": "*fp32",
+            "dx_ptr": "*bf16",
+            "dw_part_ptr": "*fp32",
+            "n_rows": "i32",
+            "dy_row_stride": "i32",
+            "dres_row_stride": "i32",
+            "x_row_stride": "i32",
+            "hidden": "i32",
+            "rows_per_cta": "i32",
+        },
+        constexprs={
+            "BLOCK_H": 4096,
+            "EVEN_H": True,
+            "LLAMA_CAST": True,
+            "OFFSET_ONE": False,
+            "HAS_D_RES": True,
+            "COMPUTE_DX": True,
+            "COMPUTE_DW": True,
+        },
+    )
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 16})
+    assert ".local" not in compiled.asm["ptx"], f"SM{capability} 16w residual_rms bwd spilled to .local"
+
+
+def test_dual_rms_norm_rstd_pair_keeps_16byte_alignment_for_unaligned_rows(monkeypatch):
+    """``rstd_pair`` pads row stride to 4 floats so ``rstd_kv = rstd_pair[1]`` stays 16-byte aligned when
+    ``n_rows % 4 != 0``, preserving direct C-launcher eligibility."""
+    captured = {}
+
+    def fake_launch(kernel, grid, cache_key, dev_idx, align_or, runtime_args, *args, **kwargs):
+        captured["align_or"] = align_or
+        captured["rstd_q"] = runtime_args[6]
+        captured["rstd_kv"] = runtime_args[7]
+
+    monkeypatch.setattr(rms_norm_mod, "launch_triton_kernel", fake_launch)
+    x = torch.randn(5, 16 + 8 + 4, dtype=torch.float32)
+    wq = torch.ones(16, dtype=torch.float32)
+    wkv = torch.ones(8, dtype=torch.float32)
+    _, _, _, rstd_pair = rms_norm_mod._dual_llama_rms_norm_split_fwd(
+        x, 28, (5,), wq, wkv, 16, 8, 4, 1e-6, 1e-6, save_rstd=True
+    )
+    assert rstd_pair is not None
+    assert rstd_pair.shape == (2, 8)
+    assert captured["align_or"] == 0
+    assert (captured["rstd_q"].data_ptr() & 15) == 0
+    assert (captured["rstd_kv"].data_ptr() & 15) == 0
 
 
 if __name__ == "__main__":
