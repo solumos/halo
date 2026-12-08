@@ -1709,7 +1709,7 @@ def test_chunked_rescue_accounts_for_chunk_temp_and_retries_8_chunks(monkeypatch
 def test_frozen_bank_output_replay_skips_pass2_and_matches_exact_grads():
     """Reentrant Pass-1 stash + Pass-2 replay skips Pass-2 dequantization and matches exact outputs and input grads."""
     torch.manual_seed(17)
-    bank = _make_bank("mxfp8", experts=2, out_features=16, in_features=32)
+    bank = _random_mxfp8_bank(experts=2, n=16, k=32, seed=17)
     offs = torch.tensor([3, 6], dtype=torch.int32)
     x_ref = torch.randn(6, 32, dtype=torch.bfloat16, requires_grad=True)
     x_rep = x_ref.detach().clone().requires_grad_(True)
