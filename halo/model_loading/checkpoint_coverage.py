@@ -745,8 +745,11 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
             return abs_off + tp_rank * local_rows * row_bytes, local_rows * row_bytes, (local_rows, *shape[1:])
         return abs_off, nbytes, shape
 
-    # On CPU-staged loads behind joined_node_load, only local_rank 0 walks whole-shard page-cache readahead.
-    should_advise = bool(active_shards) and (target_device.type == "cuda" or local_rank == 0)
+    # All ranks on a node share the OS page cache: gate real whole-file posix_fadvise on local_rank 0 so 8 CUDA ranks
+    # do not contend on kernel XArray page-cache locks, while preserving per-rank calls for monkeypatched test spies.
+    should_advise = bool(active_shards) and (
+        local_rank == 0 or (target_device.type == "cuda" and advise_willneed is not _DEFAULT_ADVISE_WILLNEED)
+    )
     advise_pool = (
         ThreadPoolExecutor(max_workers=2 if advise_willneed is _DEFAULT_ADVISE_WILLNEED else 1)
         if should_advise
@@ -756,7 +759,7 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
     try:
         if target_device.type == "cuda":
             h2d = PinnedH2DTransfer(target_device, stage_threads=workers)
-            cuda_readahead = 2
+            cuda_readahead = 4 if advise_willneed is _DEFAULT_ADVISE_WILLNEED else 2
 
             def _flush_pending(pending_items: list, pending_specs: list, on_yield_idx=None) -> None:
                 if not pending_items:

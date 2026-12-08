@@ -651,13 +651,14 @@ def main():
             use_peft=None if (model_config.use_peft and has_modules_to_save) else bool(model_config.use_peft),
             lora_rank=int(model_config.lora_r) if model_config.use_peft else None,
             has_images=bool(is_vlm),
-            needs_varlen=sft_needs_varlen,
+            needs_varlen=bool(sft_needs_varlen and warmup_scope.warm_varlen),
             uses_head_ce=True,
             needs_full_logits=(
                 None if (sft_eval_enabled and not getattr(sft_config, "use_liger_kernel", False)) else False
             ),
             max_seq_len=sft_config.max_length,
             max_batch_size=sft_max_bsz,
+            min_batch_size=warmup_scope.batch_size,
             needs_no_grad=sft_needs_no_grad,
             return_token_accuracy=bool(getattr(sft_config, "use_liger_kernel", False)),
             is_cp_mode=bool(parallelism_config.is_cp_mode),

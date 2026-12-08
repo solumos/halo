@@ -76,6 +76,7 @@ static inline unsigned bpe_v32_movemask(bpe_v32c v) {
 #define BPE_FLAG_SKIP_NFC        1
 #define BPE_FLAG_SKIP_ADDED      2
 #define BPE_FLAG_NO_INLINE_ADDED 4
+#define BPE_FLAG_CHAT_PREENCODE  8
 
 #define MERGE_EMPTY_KEY UINT64_MAX
 
@@ -646,7 +647,7 @@ int bpe_locate_model_fields(
     int allow_tail_fast
 );
 
-/* bpe_stack_merge.c */
+/* bpe_word.c (stack merger) */
 int bpe_merge_stack_ids(const BpeModel *m, int32_t *syms, int n);
 int bpe_merge_stack_ascii(const BpeModel *m, const uint8_t *word, int n, int32_t *syms);
 
@@ -898,6 +899,26 @@ int32_t bpe_fill_chat_ids_chunks_mt(
     int32_t bos_id, const int32_t *row_closer_id, int32_t max_length,
     int32_t num_threads, int32_t *out_ids, int32_t *out_offs
 );
+typedef struct {
+    int32_t *ids;
+    int32_t *offsets;
+    int32_t *seq_lengths;
+    int32_t *seq_offsets;
+    int64_t  num_ids;
+    int32_t  num_frags;
+    int32_t  num_bins;
+    int32_t  kept_rows;
+} BpeChatPackedResult;
+
+BpeChatPackedResult *bpe_pack_bfd_chat_chunks_mt(
+    const int32_t * const *chunk_ids, const int32_t * const *chunk_offs,
+    const int32_t *chunk_rows, int32_t num_chunks,
+    int32_t bos_id, const int32_t *row_closer_id, int32_t max_length,
+    int32_t seq_length, int32_t split_overflow, int32_t pack_batch_rows,
+    int32_t num_threads
+);
+void bpe_chat_packed_result_free(BpeChatPackedResult *res);
+
 int bpe_build_chat_labels(
     const int32_t *ids, const int32_t *offs, int32_t num_rows,
     const int32_t *resp, int32_t resp_len, const int32_t *eos, int32_t n_eos,

@@ -144,16 +144,30 @@ int bpe_encode_segment_o200k(
         int32_t *wp_end = out->data + out->cap;
         PretokLookahead8 batch[8];
         int stopped = 0;
-        while (p < end && !stopped) {
-            if (stop_at_len >= 0 && (int64_t)(wp - out->data) >= stop_at_len) break;
-            int n = 0;
-            for (; n < 8 && p < end; n++) {
-                size_t q = next_pretoken_o200k(s, p, end, has_nfc);
-                pretok8_fill_one(m, cache, s, p, q, end, use_ap, &batch[n]);
-                p = q;
+        if (__builtin_expect(stop_at_len < 0, 1)) {
+            while (p < end) {
+                int n = 0;
+                for (; n < 8 && p < end; n++) {
+                    size_t q = next_pretoken_o200k(s, p, end, has_nfc);
+                    pretok8_fill_one(m, cache, s, p, q, end, use_ap, &batch[n]);
+                    p = q;
+                }
+                if (pretok8_emit_batch(m, cache, s, end, batch, n, 0, -1, out, &wp, &wp_end, &stopped) != 0) {
+                    return -1;
+                }
             }
-            if (pretok8_emit_batch(m, cache, s, end, batch, n, 0, stop_at_len, out, &wp, &wp_end, &stopped) != 0) {
-                return -1;
+        } else {
+            while (p < end && !stopped) {
+                if ((int64_t)(wp - out->data) >= stop_at_len) break;
+                int n = 0;
+                for (; n < 8 && p < end; n++) {
+                    size_t q = next_pretoken_o200k(s, p, end, has_nfc);
+                    pretok8_fill_one(m, cache, s, p, q, end, use_ap, &batch[n]);
+                    p = q;
+                }
+                if (pretok8_emit_batch(m, cache, s, end, batch, n, 0, stop_at_len, out, &wp, &wp_end, &stopped) != 0) {
+                    return -1;
+                }
             }
         }
         out->len = (int64_t)(wp - out->data);

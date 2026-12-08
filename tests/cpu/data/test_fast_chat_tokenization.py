@@ -1019,5 +1019,101 @@ def test_fused_c99_muse_chat_render_and_encode_matches_unfused_bit_for_bit(monke
             assert fused_tbl.num_rows < len(rows) and fused_tbl.num_rows > 250
 
 
+def test_wave26_preencoded_muse_chat_tiles_and_direct_bfd_pack_bit_exact(monkeypatch) -> None:
+    """Wave 26D pre-encoded Muse boilerplate + zero-copy turn-by-turn dynamic tiling + direct C99 multi-chunk BFD pack
+    matches the two-pass render/encode + finalize + pack_arrow_table_batches path bit-for-bit across >1024 rows."""
+    repo_root = Path(__file__).resolve().parents[3]
+    spark_tpl = (repo_root / "chat-templates/muse-spark-fixed-date.jinja").read_text(encoding="utf-8")
+    glimmer_tpl = (repo_root / "chat-templates/muse-glimmer-reasoning-effort.jinja").read_text(encoding="utf-8")
+
+    rows: list[list[dict[str, str]]] = []
+    for i in range(1150):
+        if i % 97 == 3:
+            rows.append(
+                [
+                    {"role": "system", "content": f"Custom rule {i}"},
+                    {"role": "user", "content": f"u {i}"},
+                    {"role": "assistant", "content": f"a {i}"},
+                ]
+            )
+        elif i % 83 == 7:
+            rows.append(
+                [
+                    {"role": "user", "content": "long " * 260},
+                    {"role": "assistant", "content": "tail " * 260},
+                ]
+            )
+        elif i % 29 == 1:
+            rows.append(
+                [
+                    {"role": "user", "content": f"Check <|eot|> and <image> tag {i}"},
+                    {"role": "assistant", "content": f"Done {i}"},
+                ]
+            )
+        else:
+            rows.append(
+                [
+                    {"role": "user", "content": f"Prompt {i} " * (1 + (i % 4))},
+                    {"role": "assistant", "content": f"Reply {i} " * (1 + (i % 3))},
+                ]
+            )
+    ds = Dataset.from_dict({"messages": rows})
+
+    rkw = {
+        "conversation_field": "messages",
+        "system_prompt": None,
+        "model_supports_system_role": True,
+        "interleaved_thinking": False,
+        "tools_field": None,
+        "reasoning_effort_field": None,
+    }
+
+    for tpl in (spark_tpl, glimmer_tpl):
+        for add_bos in (False, True):
+            tok = _build_chat_fast_tokenizer(adds_leading_bos=add_bos, chat_template=tpl)
+            tok.add_special_tokens(
+                {"additional_special_tokens": ["<|start|>", "<|message|>", "<|eot|>", "<|endoftext|>"]}
+            )
+            eos_ids = frozenset({int(tok.eos_token_id)})
+
+            # Verify preencode flag is actually enabled on clean Muse tokenizers.
+            enc = chat_tok_mod.build_native_bpe_encoder(tok.backend_tokenizer, num_threads=2)
+            assert enc is not None and enc.supports_muse_turn_preencode is True
+            enc.close()
+
+            kept_counts: list[int] = []
+            packed_direct = tokenize_chat_split_to_table(
+                ds,
+                tok,
+                max_length=256,
+                eos_token_ids=eos_ids,
+                render_kwargs=rkw,
+                num_proc=4,
+                include_attention_mask=False,
+                pack_strategy="bfd",
+                kept_rows_out=kept_counts,
+            )
+            assert packed_direct.column_names == ["input_ids", "seq_lengths"]
+
+            # Compare bit-exact against unfused two-pass render/encode + finalize + pack_arrow_table_batches.
+            monkeypatch.setattr(chat_tok_mod, "render_and_encode_muse_chat_table_native", lambda *_a, **_kw: None)
+            ref_unpacked = tokenize_chat_split_to_table(
+                ds,
+                tok,
+                max_length=256,
+                eos_token_ids=eos_ids,
+                render_kwargs=rkw,
+                num_proc=4,
+                include_attention_mask=False,
+            )
+            monkeypatch.undo()
+            ref_packed = data_setup_mod.pack_arrow_table_batches(ref_unpacked, 256, "bfd", num_workers=4)
+
+            assert sum(kept_counts) == ref_unpacked.num_rows
+            assert 1100 < ref_unpacked.num_rows < len(rows)
+            assert packed_direct.column("input_ids").to_pylist() == ref_packed.column("input_ids").to_pylist()
+            assert packed_direct.column("seq_lengths").to_pylist() == ref_packed.column("seq_lengths").to_pylist()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

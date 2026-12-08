@@ -8,6 +8,7 @@ import copy
 import inspect
 import os
 import re
+import sys
 from types import MethodType, SimpleNamespace
 
 import pytest
@@ -28,6 +29,7 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import (
 
 from halo.checkpoint.reading import parse_safetensors_header
 from halo.data import turn_markers
+from halo.kernels import muse_spark as spark_kernels
 from halo.model_loading import checkpoint_coverage
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.lazy_safetensors import meta_shell
@@ -47,7 +49,7 @@ from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING
 from halo.models.families import muse_glimmer as family
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from halo.models.head_transform import HeadTransform
-from halo.models.kernel_warmups import current_warmup_hints, warmup_hints_scope
+from halo.models.kernel_warmups import KernelWarmupScope, current_warmup_hints, warmup_hints_scope
 from tests.common.attention_stubs import install_compile_counting_cute
 from tests.common.models import TINY_MUSE_GLIMMER_TEXT_CONFIG
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
@@ -1147,6 +1149,92 @@ def test_wave25_zero_expand_rotary_turn_marker_cache_and_fd_header(tmp_path):
     finally:
         os.close(raw_fd)
     assert hdr_path is not None and hdr_fd == hdr_path
+
+
+def test_wave26_two_phase_fa4_pack_gqa_domain_rope_min_batch_and_forward_cache(monkeypatch):
+    """Wave 26F CPU checks: two-phase FA4 warmup (unique Phase-1 fwd_units before Phase-2 bwd_units), variable-shape
+    pack_gqa domain narrowing, min_batch_size > 1 RoPE pruning, and monkeypatch-safe _layer_type_uses_raw_forward."""
+    # 1. Two-phase FA4 warmup runs unique forward units first, then backward units, with zero mid-run compiles.
+    model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).to(torch.bfloat16).train()
+    model.config._attn_implementation = "flash_attention_4"
+    for mod in model.modules():
+        if hasattr(mod, "config") and hasattr(mod.config, "_attn_implementation"):
+            mod.config._attn_implementation = "flash_attention_4"
+
+    recorded_batches: list[list[str]] = []
+    orig_coord = backend_setup.run_coordinated_warmup_units
+
+    def _spy_coord(units, **kwargs):
+        recorded_batches.append([k for k, _ in units])
+        return orig_coord(units, **kwargs)
+
+    monkeypatch.setattr(backend_setup, "run_coordinated_warmup_units", _spy_coord)
+    cute = install_compile_counting_cute(monkeypatch)
+    with warmup_hints_scope(has_images=False, needs_no_grad=False):
+        warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert len(recorded_batches) == 2
+    fwd_keys, bwd_keys = recorded_batches
+    assert fwd_keys and all(":fwd:" in k or ":ng:" in k for k in fwd_keys)
+    assert len(fwd_keys) == len(set(fwd_keys))
+    assert bwd_keys and all(":bwd:" in k for k in bwd_keys)
+    assert any(k.backward for k in cute.compiled) and any(not k.backward and k.lse for k in cute.compiled)
+
+    # 2. Variable-shape _resolve_fixed_shape_pack_gqa_choices narrows iff heuristic agrees on all reachable (b, s).
+    fake_iface = SimpleNamespace(_bwd_pack_gqa_heuristic=lambda batch_size, seqlen_q, num_heads, num_heads_kv: True)
+    fake_cute = SimpleNamespace(interface=fake_iface)
+    fake_fa = SimpleNamespace(cute=fake_cute)
+    monkeypatch.setitem(sys.modules, "flash_attn", fake_fa)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute", fake_cute)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute.interface", fake_iface)
+
+    scope_var = KernelWarmupScope(warm_short_rows=True)
+    hints_var = SimpleNamespace(max_batch_size=8, max_seq_len=2048)
+    assert backend_setup._resolve_fixed_shape_pack_gqa_choices(
+        ("0", "1"),
+        heads=32,
+        kv_heads=2,
+        head_dim=128,
+        causal=True,
+        use_varlen=False,
+        has_ulysses_cp=False,
+        scope=scope_var,
+        hints=hints_var,
+        window=None,
+        warmup_length=2056,
+    ) == ("1",)
+    # Disagreement across reachable sequence lengths keeps ("0", "1").
+    fake_iface._bwd_pack_gqa_heuristic = lambda batch_size, seqlen_q, num_heads, num_heads_kv: seqlen_q > 512
+    assert backend_setup._resolve_fixed_shape_pack_gqa_choices(
+        ("0", "1"),
+        heads=32,
+        kv_heads=2,
+        head_dim=128,
+        causal=True,
+        use_varlen=False,
+        has_ulysses_cp=False,
+        scope=scope_var,
+        hints=hints_var,
+        window=None,
+        warmup_length=2056,
+    ) == ("0", "1")
+
+    # 3. Fixed-batch min_batch_size > 1 prunes dead b=1 RoPE variant unless per_row_position_ids=True.
+    assert spark_kernels._resolve_rope_warmup_batches(4, 4, None) == (2,)
+    assert spark_kernels._resolve_rope_warmup_batches(4, 4, True) == (1,)
+    assert spark_kernels._resolve_rope_warmup_batches(4, None, None) == (1, 2)
+    assert spark_kernels._resolve_rope_warmup_batches(1, 1, None) == (1,)
+
+    # 4. _layer_type_uses_raw_forward caches dynamic FSDP subclassing and invalidates on monkeypatch.
+    layer_cls = modeling_muse_glimmer.MuseGlimmerTextDecoderLayer
+    family.apply_muse_glimmer_patches()
+
+    class _DynSub(layer_cls):
+        pass
+
+    assert family._layer_type_uses_raw_forward(_DynSub, family._RAW_DECODER_LAYER_FORWARD) is True
+    assert family._layer_type_uses_raw_forward(_DynSub, family._RAW_DECODER_LAYER_FORWARD) is True
+    _DynSub.forward = lambda self, *a, **kw: None  # type: ignore[method-assign]
+    assert family._layer_type_uses_raw_forward(_DynSub, family._RAW_DECODER_LAYER_FORWARD) is False
 
 
 if __name__ == "__main__":

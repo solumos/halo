@@ -5560,6 +5560,16 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
 
             _warm_sp_finish_gi._halo_warmup_weight = 4
 
+            def _warm_sp_finish_gi_mask(h=h_warm, dev=device, dt=dtype):
+                gi = torch.zeros((4, h), device=dev, dtype=dt)
+                w_tiny = torch.zeros((2, h), device=dev, dtype=dt)
+                y_s = torch.tensor([-100, 0, 1, -100], device=dev, dtype=torch.long)
+                inv_d = torch.ones((4,), device=dev, dtype=torch.float32)
+                dy_z = torch.full((4,), -1.0, device=dev, dtype=torch.float32)
+                _finish_single_pass_grad_input(gi, w_tiny, y_s, inv_d, dy_z, LABEL_IGNORE_INDEX, no_ignore=False)
+
+            _warm_sp_finish_gi_mask._halo_warmup_weight = 5
+
             def _warm_sp_scatter_rows(h=h_warm, dev=device, dt=dtype):
                 gi = torch.zeros((2, h), device=dev, dtype=dt)
                 full_gi = torch.empty((4, h), device=dev, dtype=dt)
@@ -5570,7 +5580,8 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
                     torch.ones((), device=dev, dtype=torch.float32),
                 )
 
-            units.extend((_warm_sp_finish_gi, _warm_sp_scatter_rows))
+            _warm_sp_scatter_rows._halo_warmup_weight = 4
+            units.extend((_warm_sp_finish_gi, _warm_sp_finish_gi_mask, _warm_sp_scatter_rows))
 
         if warm_trainable:
             v_bd_cap = (
@@ -5639,6 +5650,27 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
 
             _warm_bd_scale_dw._halo_warmup_weight = 4
 
+            def _warm_bd_finish_gi_mask(h=h_warm, dev=device, dt=dtype):
+                gi = torch.zeros((4, h), device=dev, dtype=dt)
+                w_tiny = torch.zeros((2, h), device=dev, dtype=dt)
+                y_s = torch.tensor([-100, 0, 1, -100], device=dev, dtype=torch.long)
+                inv_d = torch.ones((4,), device=dev, dtype=torch.float32)
+                dy_z = torch.full((4,), -1.0, device=dev, dtype=torch.float32)
+                _finish_single_pass_grad_input(gi, w_tiny, y_s, inv_d, dy_z, LABEL_IGNORE_INDEX, no_ignore=False)
+
+            _warm_bd_finish_gi_mask._halo_warmup_weight = 5
+
+            def _warm_bd_scale_dw_mask(h=h_warm, dev=device, dt=dtype):
+                gi = torch.zeros((4, h), device=dev, dtype=dt)
+                y_s = torch.tensor([-100, 0, 1, -100], device=dev, dtype=torch.long)
+                inv_d = torch.ones((4,), device=dev, dtype=torch.float32)
+                dy_z = torch.full((4,), -1.0, device=dev, dtype=torch.float32)
+                hs = torch.empty((4, h), device=dev, dtype=dt)
+                ht = torch.empty((4, h), device=dev, dtype=torch.float32)
+                _scale_hidden_for_single_pass_dw(gi, hs, ht, y_s, inv_d, dy_z, LABEL_IGNORE_INDEX, no_ignore=False)
+
+            _warm_bd_scale_dw_mask._halo_warmup_weight = 5
+
             def _warm_bd_scatter_rows(h=h_warm, dev=device, dt=dtype):
                 gi = torch.zeros((2, h), device=dev, dtype=dt)
                 full_gi = torch.empty((4, h), device=dev, dtype=dt)
@@ -5649,7 +5681,16 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
                     torch.ones((), device=dev, dtype=torch.float32),
                 )
 
-            units.extend((_warm_bd_finish_gi, _warm_bd_scale_dw, _warm_bd_scatter_rows))
+            _warm_bd_scatter_rows._halo_warmup_weight = 4
+            units.extend(
+                (
+                    _warm_bd_finish_gi,
+                    _warm_bd_finish_gi_mask,
+                    _warm_bd_scale_dw,
+                    _warm_bd_scale_dw_mask,
+                    _warm_bd_scatter_rows,
+                )
+            )
 
     if warm_ce:
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import weakref
 from collections.abc import Callable
 
 import torch
@@ -31,7 +32,12 @@ from halo.kernels.muse_glimmer import (
     silu_mul_bwd_lora,
     silu_mul_lora_a_fwd,
 )
-from halo.kernels.muse_spark import centered_rms_norm, qk_rms_norm_rope_bthd
+from halo.kernels.muse_spark import (
+    build_centered_norm_warmup_units,
+    build_qk_rope_warmup_units,
+    centered_rms_norm,
+    qk_rms_norm_rope_bthd,
+)
 from halo.kernels.selective_log_softmax import build_true_indices_sync_free
 from halo.models.attention.backend_setup import (
     USES_UNPAD_STATS_ATTR,
@@ -121,12 +127,18 @@ def _is_fsdp_hook(hook) -> bool:
 
 
 def _has_non_fsdp_hooks(module: nn.Module) -> bool:
+    if not (
+        module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
+    ):
+        return False
     for table in (
         module._forward_hooks,
         module._forward_pre_hooks,
         module._backward_hooks,
         module._backward_pre_hooks,
     ):
+        if not table:
+            continue
         for hook in table.values():
             if not _is_fsdp_hook(hook):
                 return True
@@ -1391,6 +1403,19 @@ def _resolve_inter_layer_chain_count(model: nn.Module, layers: nn.ModuleList, hi
     return n_chain
 
 
+_layer_fwd_raw_cache: weakref.WeakKeyDictionary[type, tuple[object, object, bool]] = weakref.WeakKeyDictionary()
+
+
+def _layer_type_uses_raw_forward(layer_type: type, raw_layer_fwd: object) -> bool:
+    cur_fwd = layer_type.forward
+    cached = _layer_fwd_raw_cache.get(layer_type)
+    if cached is not None and cached[0] is cur_fwd and cached[1] is raw_layer_fwd:
+        return cached[2]
+    val = inspect.unwrap(cur_fwd) is raw_layer_fwd
+    _layer_fwd_raw_cache[layer_type] = (cur_fwd, raw_layer_fwd, val)
+    return val
+
+
 def _same_fsdp_param_group(prev_layer: nn.Module, next_layer: nn.Module) -> bool:
     """True when ``prev_layer`` and ``next_layer`` belong to the exact same FSDP2 ``FSDPParamGroup`` (duck-typed via
     ``_get_fsdp_state``, zero ``torch.distributed`` imports) without inter-layer resharding, so both layers unshard
@@ -1407,7 +1432,11 @@ def _same_fsdp_param_group(prev_layer: nn.Module, next_layer: nn.Module) -> bool
     if group is None or getattr(group, "_reshard_after_forward", False):
         return False
     modules = getattr(group, "modules", None)
-    return isinstance(modules, (tuple, list)) and prev_layer in modules and next_layer in modules
+    return (
+        isinstance(modules, (tuple, list))
+        and any(m is prev_layer for m in modules)
+        and any(m is next_layer for m in modules)
+    )
 
 
 def _can_chain_boundary(prev_layer: nn.Module, next_layer: nn.Module, hidden_states: torch.Tensor) -> bool:
@@ -1415,12 +1444,12 @@ def _can_chain_boundary(prev_layer: nn.Module, next_layer: nn.Module, hidden_sta
     inside ``next_layer`` without crossing an FSDP2 unit boundary: allowed for unhooked frozen plain norms (LoRA /
     1-GPU) or for two layers sharing one FSDP2 ``FSDPParamGroup`` (26/51 boundaries at ``LAYERS_PER_UNIT=2``)."""
     layer_cls = modeling_muse_glimmer.MuseGlimmerTextDecoderLayer
-    raw_layer_fwd = inspect.unwrap(_decoder_layer_forward)
+    raw_layer_fwd = _RAW_DECODER_LAYER_FORWARD
     if (
         not isinstance(prev_layer, layer_cls)
         or not isinstance(next_layer, layer_cls)
-        or inspect.unwrap(type(prev_layer).forward) is not raw_layer_fwd
-        or inspect.unwrap(type(next_layer).forward) is not raw_layer_fwd
+        or not _layer_type_uses_raw_forward(type(prev_layer), raw_layer_fwd)
+        or not _layer_type_uses_raw_forward(type(next_layer), raw_layer_fwd)
         or "forward" in prev_layer.__dict__
         or "forward" in next_layer.__dict__
         or not getattr(layer_cls.forward, _PATCHED_ATTR, False)
@@ -1669,6 +1698,9 @@ def _decoder_layer_forward(
         hidden_states = post_ffn(hidden_states)
         hidden_states = residual + hidden_states
     return hidden_states
+
+
+_RAW_DECODER_LAYER_FORWARD = inspect.unwrap(_decoder_layer_forward)
 
 
 def _build_model_forward(original):
@@ -2171,83 +2203,29 @@ def _collect_muse_glimmer_warmup_units(model: nn.Module) -> list[Callable[[], No
                 warm_no_grad=warm_no_grad,
             )
         )
-        for hidden, eps in sorted(centered):
-            if hidden <= MAX_SINGLE_PASS_NORM:
-                if warm_train:
-
-                    def _warm_centered_train(h=hidden, e=eps, dev=device, dt=dtype):
-                        x = torch.zeros(1, h, device=dev, dtype=dt, requires_grad=True)
-                        w = torch.zeros(h, device=dev, dtype=dt, requires_grad=True)
-                        out = centered_rms_norm(x, w, e)
-                        torch.autograd.grad(out, (x, w), torch.ones_like(out))
-
-                    _warm_centered_train._halo_warmup_weight = 6
-                    units.append(_warm_centered_train)
-                if warm_frozen:
-
-                    def _warm_centered_frozen(h=hidden, e=eps, dev=device, dt=dtype):
-                        x = torch.zeros(1, h, device=dev, dtype=dt, requires_grad=True)
-                        w = torch.zeros(h, device=dev, dtype=dt)
-                        out_f = centered_rms_norm(x, w, e)
-                        torch.autograd.grad(out_f, (x,), torch.ones_like(out_f))
-
-                    _warm_centered_frozen._halo_warmup_weight = 6
-                    units.append(_warm_centered_frozen)
-                if warm_no_grad:
-
-                    def _warm_centered_ng(h=hidden, e=eps, dev=device, dt=dtype):
-                        x = torch.zeros(1, h, device=dev, dtype=dt)
-                        w = torch.zeros(h, device=dev, dtype=dt)
-                        with torch.no_grad():
-                            centered_rms_norm(x, w, e)
-
-                    _warm_centered_ng._halo_warmup_weight = 4
-                    units.append(_warm_centered_ng)
-        rope_batches = (1,) if (hints.max_batch_size == 1 or hints.per_row_position_ids is True) else (1, 2)
-        for n_q, n_k, hd, eps in sorted(attn_heads):
-            for batch in rope_batches:
-
-                def _warm_rope_b(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype, b=batch):
-                    cos = torch.ones(1, 1, d, device=dev, dtype=dt)
-                    sin = torch.zeros(1, 1, d, device=dev, dtype=dt)
-                    q = torch.zeros(b, 1, nq, d, device=dev, dtype=dt, requires_grad=True)
-                    k = torch.zeros(b, 1, nk, d, device=dev, dtype=dt, requires_grad=True)
-                    qo, ko = qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
-                    torch.autograd.grad((qo, ko), (q, k), (torch.ones_like(qo), torch.ones_like(ko)))
-
-                _warm_rope_b._halo_warmup_weight = 10
-                units.append(_warm_rope_b)
-                if warm_no_grad:
-
-                    def _warm_rope_b_ng(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype, b=batch):
-                        cos = torch.ones(1, 1, d, device=dev, dtype=dt)
-                        sin = torch.zeros(1, 1, d, device=dev, dtype=dt)
-                        q = torch.zeros(b, 1, nq, d, device=dev, dtype=dt)
-                        k = torch.zeros(b, 1, nk, d, device=dev, dtype=dt)
-                        with torch.no_grad():
-                            qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
-
-                    _warm_rope_b_ng._halo_warmup_weight = 6
-                    units.append(_warm_rope_b_ng)
-
-            def _warm_nope(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype):
-                q = torch.zeros(1, 1, nq, d, device=dev, dtype=dt, requires_grad=True)
-                k = torch.zeros(1, 1, nk, d, device=dev, dtype=dt, requires_grad=True)
-                qn, kn = qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
-                torch.autograd.grad((qn, kn), (q, k), (torch.ones_like(qn), torch.ones_like(kn)))
-
-            _warm_nope._halo_warmup_weight = 9
-            units.append(_warm_nope)
-            if warm_no_grad:
-
-                def _warm_nope_ng(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype):
-                    q = torch.zeros(1, 1, nq, d, device=dev, dtype=dt)
-                    k = torch.zeros(1, 1, nk, d, device=dev, dtype=dt)
-                    with torch.no_grad():
-                        qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
-
-                _warm_nope_ng._halo_warmup_weight = 5
-                units.append(_warm_nope_ng)
+        centered_single_pass = {(h, e) for (h, e) in centered if h <= MAX_SINGLE_PASS_NORM}
+        units.extend(
+            build_centered_norm_warmup_units(
+                device,
+                dtype,
+                dtype,
+                centered_single_pass,
+                warm_trainable=warm_train,
+                warm_frozen=warm_frozen,
+                warm_no_grad=warm_no_grad,
+            )
+        )
+        units.extend(
+            build_qk_rope_warmup_units(
+                device,
+                dtype,
+                attn_heads,
+                warm_no_grad=warm_no_grad,
+                max_batch_size=hints.max_batch_size,
+                min_batch_size=hints.min_batch_size,
+                per_row_position_ids=hints.per_row_position_ids,
+            )
+        )
     return units
 
 

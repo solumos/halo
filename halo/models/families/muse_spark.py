@@ -502,10 +502,10 @@ def _has_non_fsdp_hooks(module: nn.Module) -> bool:
     user, profiler or pre-forward/backward hook."""
     if module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks:
         return True
-    return any(
-        not getattr(hook, "__module__", "").startswith("torch.distributed.fsdp")
-        for hook in module._forward_hooks.values()
-    )
+    fwd_hooks = module._forward_hooks
+    if not fwd_hooks:
+        return False
+    return any(not getattr(hook, "__module__", "").startswith("torch.distributed.fsdp") for hook in fwd_hooks.values())
 
 
 def _is_plain_tensor(tensor: torch.Tensor) -> bool:
@@ -1816,6 +1816,7 @@ def _collect_muse_spark_warmup_units(model: nn.Module) -> list[Callable[[], None
                 lora_rank=hints.lora_rank or 32,
                 max_seq_len=hints.max_seq_len,
                 max_batch_size=hints.max_batch_size,
+                min_batch_size=hints.min_batch_size,
                 per_row_position_ids=hints.per_row_position_ids,
             )
         )

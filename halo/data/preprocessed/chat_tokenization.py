@@ -48,13 +48,19 @@ from halo.data.jinja_render_worker import (
     resolve_muse_fast_template_params,
     run_jinja_render_subprocesses,
 )
-from halo.data.pipeline.coordinated_map import get_scratch_cache_dir, resolve_map_num_proc, run_load_rank_first
+from halo.data.pipeline.coordinated_map import (
+    PACK_BATCH_ROWS,
+    get_scratch_cache_dir,
+    resolve_map_num_proc,
+    run_load_rank_first,
+)
 from halo.data.preprocessed.bpe_encoder import (
     NativeBpeEncoder,
     build_chat_labels_array,
     build_native_bpe_encoder,
     finalize_chat_ids_array,
     finalize_chat_ids_chunks,
+    pack_bfd_chat_chunks,
     render_and_encode_muse_chat_table_native,
     render_muse_chat_table_native,
     warm_native_chat_pack,
@@ -881,11 +887,17 @@ def tokenize_chat_split_to_table(
     response_token_ids: list[int] | None = None,
     span_bounds: SpanBounds | None = None,
     span_policy: dict[str, bool] | None = None,
+    pack_strategy: str | None = None,
+    kept_rows_out: list[int] | None = None,
 ) -> pa.Table:
-    """Render, C99-encode, length-filter, and optionally label one chat split into a ``pa.Table``."""
+    """Render, C99-encode, length-filter, and optionally label or BFD-pack one chat split into a ``pa.Table``."""
+    direct_bfd = pack_strategy in ("bfd", "bfd_split") and not include_attention_mask and not train_on_completions_only
     empty_cols: list[pa.Array] = [pa.array([], type=_IDS_TYPE)]
     empty_names = ["input_ids"]
-    if include_attention_mask:
+    if direct_bfd:
+        empty_cols.append(pa.array([], type=_IDS_TYPE))
+        empty_names.append("seq_lengths")
+    elif include_attention_mask:
         empty_cols.append(pa.array([], type=_MASK_TYPE))
         empty_names.append("attention_mask")
     if train_on_completions_only:
@@ -894,6 +906,8 @@ def tokenize_chat_split_to_table(
 
     total = len(dataset)
     if total == 0:
+        if kept_rows_out is not None:
+            kept_rows_out.append(0)
         return pa.Table.from_arrays(empty_cols, names=empty_names)
 
     specials = probe_tokenizer_specials(tokenizer)
@@ -907,6 +921,8 @@ def tokenize_chat_split_to_table(
         encoder_box: list[NativeBpeEncoder | None],
         encoder_built: list[bool],
         render_probe: dict[str, Any],
+        *,
+        use_direct_bfd: bool = False,
     ) -> pa.Table | None:
         fused_out = _try_fused_muse_chat_encode(
             sub_ds,
@@ -998,6 +1014,24 @@ def tokenize_chat_split_to_table(
             eos_token_ids,
             bos_id=bos_id,
         )
+
+        if use_direct_bfd:
+            packed_direct = pack_bfd_chat_chunks(
+                chunk_ids,
+                chunk_offs,
+                bos_id=bos_id,
+                row_closer_id=row_closers,
+                max_length=max_length,
+                seq_length=max_length,
+                split_overflow=(pack_strategy == "bfd_split"),
+                pack_batch_rows=PACK_BATCH_ROWS,
+                num_threads=num_proc,
+            )
+            if packed_direct is not None:
+                packed_tbl, kept_n = packed_direct
+                if kept_rows_out is not None:
+                    kept_rows_out.append(kept_n)
+                return packed_tbl if packed_tbl.num_rows > 0 else None
 
         # Skip finalize copy when a single contiguous chunk needs no BOS/closers and every row is in (0, max_length].
         single_chunk_lens = (
@@ -1143,7 +1177,7 @@ def tokenize_chat_split_to_table(
     render_probe: dict[str, Any] = {}
     try:
         if total <= chunk_rows:
-            tbl = _tokenize_slice(dataset, encoder_box, encoder_built, render_probe)
+            tbl = _tokenize_slice(dataset, encoder_box, encoder_built, render_probe, use_direct_bfd=direct_bfd)
             if tbl is not None:
                 tables.append(tbl)
         else:
@@ -1159,6 +1193,8 @@ def tokenize_chat_split_to_table(
             encoder_box[0].close()
 
     if not tables:
+        if direct_bfd and kept_rows_out is not None and not kept_rows_out:
+            kept_rows_out.append(0)
         return pa.Table.from_arrays(empty_cols, names=empty_names)
     return tables[0] if len(tables) == 1 else pa.concat_tables(tables)
 

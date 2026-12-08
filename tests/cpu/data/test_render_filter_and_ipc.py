@@ -23,7 +23,7 @@ from datasets import (
     load_from_disk,
 )
 from datasets.table import InMemoryTable
-from tokenizers import AddedToken, Tokenizer, models
+from tokenizers import AddedToken, Tokenizer, models, processors
 
 from halo.data.arrow_ipc import extract_fast_ipc_table, save_dataset_dict_fast, save_dataset_fast
 from halo.data.pipeline import coordinated_map as coordinated_map_mod
@@ -126,6 +126,33 @@ def test_tokenizer_content_sig_caches_repeated_parses_and_invalidates_on_mutatio
     backend.enable_truncation(max_length=16)
     sig4 = _tokenizer_content_sig(holder)
     assert sig4 == sig3
+
+    # Large BPE tokenizer (>64 KiB) hits the span-stripped fast path, canonicalizes TemplateProcessing.special_tokens,
+    # produces identical digests under padding/truncation, and detects vocab/merge mutations.
+    big_vocab = {f"tok_{i:05d}": i for i in range(4500)}
+    big_vocab["<|bos|>"] = 4500
+    big_vocab["<|eos|>"] = 4501
+    big_merges = [("tok_00000", "tok_00001"), ("tok_00002", "tok_00003")]
+    big_backend = Tokenizer(models.BPE(vocab=big_vocab, merges=big_merges))
+    big_backend.post_processor = processors.TemplateProcessing(
+        single="<|bos|> $A <|eos|>",
+        special_tokens=[("<|bos|>", 4500), ("<|eos|>", 4501)],
+    )
+    big_raw = big_backend.to_str().encode()
+    assert len(big_raw) >= map_cache_key_mod._FAST_STRIP_MIN_BYTES
+    assert map_cache_key_mod._strip_bpe_vocab_merges_spans(big_raw) is not None
+    # Trailing top-level keys after "model" (e.g. ending with `]}}`) must not be absorbed into merges_md5.
+    assert map_cache_key_mod._strip_bpe_vocab_merges_spans(big_raw[:-2] + b'},"trailing":{"k":[]}}') is None
+    big_holder = _FastHolder(big_backend)
+    map_cache_key_mod._backend_sig_cache.clear()
+    big_sig1 = _tokenizer_content_sig(big_holder)
+    big_backend.enable_padding(length=32)
+    big_backend.enable_truncation(max_length=32)
+    big_sig2 = _tokenizer_content_sig(big_holder)
+    assert big_sig1 is not None and big_sig2 == big_sig1
+    big_backend.add_tokens(["brand_new_token_xyz"])
+    big_sig3 = _tokenizer_content_sig(big_holder)
+    assert big_sig3 is not None and big_sig3 != big_sig1
 
 
 def test_extract_fast_ipc_table_handles_concatenation_and_selected_datasets() -> None:
