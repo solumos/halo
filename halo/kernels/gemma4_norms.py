@@ -3280,7 +3280,7 @@ class _FusedPostAttnNormResAdd(torch.autograd.Function):
         x_2d = attn_out.contiguous().view(n_rows, hidden)
         w_c = weight.contiguous()
         out_2d = torch.empty_like(res_2d)
-        save_rstd = torch.is_grad_enabled() and (attn_out.requires_grad or weight.requires_grad)
+        save_rstd = ctx.needs_input_grad[1] or ctx.needs_input_grad[2]
         rstd = torch.empty((n_rows,), dtype=torch.float32, device=res_2d.device) if save_rstd else out_2d
         block_h = triton.next_power_of_2(hidden)
         aligned_h = (hidden & 7) == 0
@@ -3565,7 +3565,7 @@ class _FusedPostFfnNormResScale(torch.autograd.Function):
         w3_c = w3.contiguous()
         scale_c = scale.contiguous()
         out_2d = torch.empty_like(res_2d)
-        save_rstd = torch.is_grad_enabled() and any(t.requires_grad for t in (m1, m2, w1, w2, w3))
+        save_rstd = any(ctx.needs_input_grad[i] for i in (0, 1, 3, 4, 5))
         if save_rstd:
             rstd_all = torch.empty((3, n_rows), dtype=torch.float32, device=res_2d.device)
             rstd1, rstd2, rstd3 = rstd_all[0], rstd_all[1], rstd_all[2]
