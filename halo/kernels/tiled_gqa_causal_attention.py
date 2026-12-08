@@ -1159,7 +1159,7 @@ class _TiledGQACausalAttention(torch.autograd.Function):
             kv_heads = key.shape[1]
             group = heads // kv_heads
             q_gh = query.view(batch, kv_heads, group, seq, dim).transpose(2, 3).contiguous()
-        records_grad = any(ctx.needs_input_grad[:3])
+        records_grad = torch.is_grad_enabled() and any(ctx.needs_input_grad[:3])
         wide = wide_dtype(query.dtype)
         use_tc_out_dtype = gemm_dtype(query) != torch.float32
 
