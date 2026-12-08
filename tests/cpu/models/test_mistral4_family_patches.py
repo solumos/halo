@@ -746,9 +746,7 @@ def test_mistral4_fused_and_replay_linear_grad_parity():
     assert xn.grad is not None and wn1.grad is not None and wn2.grad is None
 
     xz = torch.empty(0, 4, 16, requires_grad=True)
-    oz1, oz2 = recompute_terminal.ReplayDualLinear.apply(
-        xz, wn1, wn2, torch.empty(0, 4, 10), torch.empty(0, 4, 12)
-    )
+    oz1, oz2 = recompute_terminal.ReplayDualLinear.apply(xz, wn1, wn2, torch.empty(0, 4, 10), torch.empty(0, 4, 12))
     (oz1.sum() + oz2.sum()).backward()
     assert xz.grad is not None and xz.grad.shape == xz.shape
 
