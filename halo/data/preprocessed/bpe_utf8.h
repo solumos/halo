@@ -270,13 +270,13 @@ static inline int emit_pretoken_fast(
     return emit_pretoken_fast_cached(m, cache, s, p, q, end, out, wp_ptr);
 }
 
-static inline void bpe_prefetch_fast_slot(
+static inline __attribute__((always_inline)) void bpe_prefetch_fast_slot(
     const BpeWorkerCache *cache, const uint8_t *p, size_t wlen, size_t avail
 ) {
     if (wlen >= 2u && wlen <= 8u && avail >= 8u) {
         uint64_t a;
         memcpy(&a, p, 8);
-        __builtin_prefetch(&cache->fast[fast_cache_index(bpe_mask_low_bytes(a, wlen), wlen)], 0, 1);
+        __builtin_prefetch(&cache->fast[fast_cache_index(bpe_mask_low_bytes(a, wlen), wlen)], 0, 3);
     }
 }
 

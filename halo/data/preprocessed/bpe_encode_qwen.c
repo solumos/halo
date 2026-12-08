@@ -78,6 +78,7 @@ static inline int encode_qwen_fast_loop(
         size_t blk_safe = blk + (size_t)safe_end;
         uint8_t offs[65];
         unsigned n_tok = 0;
+        size_t overflow_q = 0;
         offs[0] = 0;
         while (p < blk_safe) {
             unsigned off = (unsigned)(p - blk);
@@ -127,16 +128,17 @@ static inline int encode_qwen_fast_loop(
                 }
             }
             if (q > blk_safe) {
-                if (n_tok > 0 && emit_pretoken_block64(m, cache, s, blk, end, offs, n_tok, out, &wp, 0) != 0) return -1;
-                n_tok = 0;
-                if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
-                p = q;
+                overflow_q = q;
                 break;
             }
             offs[++n_tok] = (uint8_t)(q - blk);
             p = q;
         }
         if (n_tok > 0 && emit_pretoken_block64(m, cache, s, blk, end, offs, n_tok, out, &wp, 0) != 0) return -1;
+        if (overflow_q != 0) {
+            if (emit_pretoken_fast(m, cache, s, p, overflow_q, end, out, &wp) != 0) return -1;
+            p = overflow_q;
+        }
         if (p < blk + 64u && (int64_t)(wp - out->data) < stop_at_len) {
             size_t q = next_pretoken_qwen3_llama3(s, p, end, max_digits, has_nfc);
             if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
