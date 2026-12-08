@@ -707,7 +707,7 @@ def test_mistral4_fused_and_replay_linear_grad_parity():
     ob_ref = torch.nn.functional.linear(xd, wb)
     oc_ref = torch.nn.functional.linear(xd, wc)
     ga, gb, gc = torch.randn_like(oa_ref), torch.randn_like(ob_ref), torch.randn_like(oc_ref)
-    torch.autograd.backward((oa_ref, ob_ref), (ga, gb))
+    torch.autograd.backward((oa_ref, ob_ref), (ga, gb), retain_graph=True)
 
     xd2 = xd.detach().clone().requires_grad_(True)
     wa2 = wa.detach().clone().requires_grad_(True)
