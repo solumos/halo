@@ -571,6 +571,9 @@ class _CausalConv1dMamba2CoreReplay(_CausalConv1dMamba2Core):
         return (*grads, None, None, None, None, None, None, None, None)
 
 
+_MAMBA2_REPLAY_MIN_TOKENS = 2048
+
+
 def _mamba2_core_replay_bytes(
     batch: int,
     seqlen: int,
@@ -673,6 +676,7 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
             and scope.grad_enabled
             and uses_mamba2_replay()
             and projected_states.is_cuda
+            and batch_size * seq_len >= _MAMBA2_REPLAY_MIN_TOKENS
             and not torch.compiler.is_compiling()
             and not torch.is_inference_mode_enabled()
         )
