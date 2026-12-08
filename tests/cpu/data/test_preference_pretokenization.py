@@ -300,7 +300,8 @@ def test_pretokenization_short_circuits_smpo_and_dpo_trainers():
     dpo_cfg = PreferencePretokenizeConfig(mode="dpo", eos_token_ids=frozenset({tok.eos_token_id}))
     dpo_train, _ = prepare_preference_datasets(ds, ds, tok, num_proc=1, pretokenize=dpo_cfg)
     dpo_stub = object.__new__(DistributedDPOTrainer)
-    assert DistributedDPOTrainer._prepare_dataset(dpo_stub, dpo_train, tok, None, "train") is dpo_train
+    dpo_args = SimpleNamespace(dataset_num_proc=1)
+    assert DistributedDPOTrainer._prepare_dataset(dpo_stub, dpo_train, tok, dpo_args, "train") is dpo_train
 
 
 def test_pretokenization_mode_literal_matches_column_map():

@@ -310,18 +310,23 @@ def test_direct_local_arrow_and_jsonl_loading_and_parallel_s3_shards(tmp_path, m
     with pa.OSFile(str(arrow_path), "wb") as sink, pa.ipc.new_stream(sink, tbl.schema) as writer:
         writer.write_table(tbl)
 
+    def _forbid_arrow_load(*a, **kw):
+        raise AssertionError("local .arrow must bypass load_dataset()")
+
     with monkeypatch.context() as mp:
-        mp.setattr(
-            loading_mod,
-            "load_dataset",
-            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("local .arrow must bypass load_dataset()")),
-        )
+        mp.setattr(loading_mod, "load_dataset", _forbid_arrow_load)
+        mp.setattr(loading_mod, "_DEFAULT_LOAD_DATASET", _forbid_arrow_load)
         loaded_arrow = load_dataset_from_source(str(arrow_path))
         loaded_arrow_proj = load_dataset_from_source(str(arrow_path), columns=["text"])
     assert loaded_arrow["train"]["text"] == ["alpha", "beta", "gamma"]
     assert loaded_arrow["train"]["score"] == [1, 2, 3]
     assert loaded_arrow_proj["train"].column_names == ["text"]
     assert loaded_arrow_proj["train"]["text"] == ["alpha", "beta", "gamma"]
+
+    # Monkeypatching load_dataset alone must still intercept load_dataset_from_source.
+    with monkeypatch.context() as mp:
+        mp.setattr(loading_mod, "load_dataset", lambda *a, **kw: "mocked")
+        assert load_dataset_from_source(str(arrow_path)) == "mocked"
 
     # 2. Local .jsonl loads directly via PyArrow with column projection, nested parity & mtime fingerprint.
     jsonl_path = tmp_path / "sample.jsonl"
@@ -330,12 +335,13 @@ def test_direct_local_arrow_and_jsonl_loading_and_parallel_s3_shards(tmp_path, m
         encoding="utf-8",
     )
     ref_jsonl = load_dataset("json", data_files=str(jsonl_path), keep_in_memory=True)
+
+    def _forbid_jsonl_load(*a, **kw):
+        raise AssertionError("local .jsonl must bypass load_dataset()")
+
     with monkeypatch.context() as mp:
-        mp.setattr(
-            loading_mod,
-            "load_dataset",
-            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("local .jsonl must bypass load_dataset()")),
-        )
+        mp.setattr(loading_mod, "load_dataset", _forbid_jsonl_load)
+        mp.setattr(loading_mod, "_DEFAULT_LOAD_DATASET", _forbid_jsonl_load)
         loaded_j_full = load_dataset_from_source(str(jsonl_path))
         loaded_j1 = load_dataset_from_source(str(jsonl_path), columns=["text"])
     assert loaded_j_full["train"].to_dict() == ref_jsonl["train"].to_dict()
