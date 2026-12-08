@@ -81,15 +81,24 @@ int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32
     return 0;
 }
 
-BpeWorkerCache *bpe_cache_create(void) {
+static BpeWorkerCache *bpe_cache_create_with_slot_mem(uint8_t *ext_slot_mem) {
     BpeWorkerCache *c = (BpeWorkerCache *)calloc(1, sizeof(BpeWorkerCache));
     if (!c) return NULL;
     size_t fast_bytes = FAST_CACHE_SLOTS * sizeof(FastWordSlot);
     size_t slots_bytes = WORD_CACHE_SLOTS * sizeof(WordCacheSlot);
-    uint8_t *slot_mem = (uint8_t *)calloc(1, fast_bytes + slots_bytes);
+    uint8_t *slot_mem;
+    int owns_slot_mem;
+    if (ext_slot_mem != NULL) {
+        slot_mem = ext_slot_mem;
+        memset(slot_mem, 0, fast_bytes + slots_bytes);
+        owns_slot_mem = 0;
+    } else {
+        slot_mem = (uint8_t *)calloc(1, fast_bytes + slots_bytes);
+        owns_slot_mem = 1;
+    }
     uint8_t *arena_mem = (uint8_t *)malloc(WORD_CACHE_KEY_CAP + WORD_CACHE_VAL_CAP * sizeof(int32_t));
     if (!slot_mem || !arena_mem) {
-        free(slot_mem);
+        if (owns_slot_mem) free(slot_mem);
         free(arena_mem);
         free(c);
         return NULL;
@@ -98,12 +107,17 @@ BpeWorkerCache *bpe_cache_create(void) {
     c->slots = (WordCacheSlot *)(slot_mem + fast_bytes);
     c->key_arena = arena_mem;
     c->val_arena = (int32_t *)(arena_mem + WORD_CACHE_KEY_CAP);
+    c->owns_slot_mem = owns_slot_mem;
     return c;
+}
+
+BpeWorkerCache *bpe_cache_create(void) {
+    return bpe_cache_create_with_slot_mem(NULL);
 }
 
 void bpe_cache_free(BpeWorkerCache *c) {
     if (!c) return;
-    free(c->fast);
+    if (c->owns_slot_mem) free(c->fast);
     free(c->key_arena);
     free(c);
 }
@@ -789,6 +803,9 @@ typedef struct {
     int32_t               next_worker_id;
     int32_t               err;
     ArrowIpcCtx          *ipc;
+    uint8_t              *slot_pool;
+    size_t                slot_stride;
+    int32_t               slot_pool_workers;
 } BatchEncodeCtx;
 
 static int cmp_batch_order_desc(const void *a, const void *b) {
@@ -1143,7 +1160,10 @@ static void *batch_encode_worker(void *arg) {
     BatchEncodeCtx *ctx = (BatchEncodeCtx *)arg;
     BpeBatchesResult *res = ctx->res;
     int32_t wid = __atomic_fetch_add(&ctx->next_worker_id, 1, __ATOMIC_RELAXED);
-    BpeWorkerCache *cache = bpe_cache_create();
+    uint8_t *ext_slot = (ctx->slot_pool != NULL && wid < ctx->slot_pool_workers)
+        ? (ctx->slot_pool + (size_t)wid * ctx->slot_stride)
+        : NULL;
+    BpeWorkerCache *cache = bpe_cache_create_with_slot_mem(ext_slot);
     if (!cache) {
         __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
         return NULL;
@@ -1513,9 +1533,12 @@ static BpeBatchesResult *bpe_encode_batches_mt_impl(
     }
     free(sched_idx);
 
+    size_t slot_stride = (FAST_CACHE_SLOTS * sizeof(FastWordSlot) + WORD_CACHE_SLOTS * sizeof(WordCacheSlot) + 63u) & ~(size_t)63u;
+    uint8_t *slot_pool = (workers >= 3) ? (uint8_t *)alloc_batch_ids((size_t)workers * slot_stride) : NULL;
     BatchEncodeCtx ctx = {
         m, chunks, num_chunks, total_rows, batch_size, encode_flags, res,
-        whole_order, num_whole, tail_batches, num_tail * TAIL_SUB_PARTS, 0, 0, 0, 0, ipc
+        whole_order, num_whole, tail_batches, num_tail * TAIL_SUB_PARTS, 0, 0, 0, 0, ipc,
+        slot_pool, slot_stride, slot_pool ? workers : 0
     };
     if (workers == 1) {
         batch_encode_worker(&ctx);
@@ -1531,6 +1554,7 @@ static BpeBatchesResult *bpe_encode_batches_mt_impl(
         batch_encode_worker(&ctx);
         for (int32_t w = 0; w < spawned; w++) pthread_join(tids[w], NULL);
     }
+    free(slot_pool);
     for (int32_t t = 0; t < num_tail; t++) {
         for (int k = 0; k < TAIL_SUB_PARTS; k++) free_tail_sub_result(&tail_batches[t].parts[k]);
     }

@@ -38,11 +38,11 @@ static inline size_t next_pretoken_sp(const BpeModel *m, const uint8_t *s, size_
 
 static inline int encode_sp_fast_loop(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t end,
-    IdVec *out, int32_t **wp_ptr
+    IdVec *out, int32_t **wp_ptr, int64_t stop_at_len
 ) {
     int32_t *wp = *wp_ptr;
 #ifdef HALO_BPE_BLOCK64
-    while (p + 64u <= end) {
+    while (p + 64u <= end && (int64_t)(wp - out->data) < stop_at_len) {
         size_t blk = p;
         uint64_t alpha_m, space_m, non_ascii_m;
         bpe_block64_alpha_space_masks(s + blk, &alpha_m, &space_m, &non_ascii_m);
@@ -101,7 +101,7 @@ static inline int encode_sp_fast_loop(
             }
             p = q;
         }
-        if (p < end) {
+        if (p < blk + 64u && (int64_t)(wp - out->data) < stop_at_len) {
             size_t q = next_pretoken_sp(m, s, p, end);
             if (q - p == 1u) {
                 uint8_t c = s[p];
@@ -113,7 +113,7 @@ static inline int encode_sp_fast_loop(
         }
     }
 #endif
-    while (p < end) {
+    while (p < end && (int64_t)(wp - out->data) < stop_at_len) {
         size_t q = next_pretoken_sp(m, s, p, end);
         if (q - p == 1u) {
             uint8_t c = s[p];
@@ -133,32 +133,21 @@ int bpe_encode_segment_sp(
 ) {
     size_t p = start;
     if (__builtin_expect(cache != NULL, 1)) {
-        if (__builtin_expect(stop_at_len < 0 || (int64_t)(end - start) <= (stop_at_len - out->len), 1)) {
-            /* SentencePiece-BPE with byte fallback emits at most 1 token per input byte. */
-            if (idvec_reserve(out, (int64_t)(end - start)) != 0) return -1;
-            int32_t *wp = out->data + out->len;
-            if (encode_sp_fast_loop(m, cache, s, p, end, out, &wp) != 0) return -1;
-            out->len = (int64_t)(wp - out->data);
-            return 0;
+        int64_t eff_stop;
+        int64_t resv;
+        if (stop_at_len < 0) {
+            eff_stop = INT64_MAX;
+            resv = (int64_t)(end - start) + 4;
+        } else {
+            int64_t need = stop_at_len - out->len;
+            if (need <= 0) return 0;
+            eff_stop = stop_at_len;
+            int64_t est = (int64_t)(end - start) + 4;
+            resv = (est < need + 128) ? est : (need + 128);
         }
-        int64_t need = stop_at_len - out->len;
-        if (need <= 0) return 0;
-        int64_t est = (int64_t)(end - start) + 4;
-        int64_t resv = (est < need + 128) ? est : (need + 128);
         if (idvec_reserve(out, resv) != 0) return -1;
         int32_t *wp = out->data + out->len;
-        int32_t *wp_stop = out->data + stop_at_len;
-        while (p < end && wp < wp_stop) {
-            size_t q = next_pretoken_sp(m, s, p, end);
-            if (q - p == 1u) {
-                uint8_t c = s[p];
-                *wp++ = (c < 0x80u) ? m->sp_ascii_to_id[c] : m->sp_byte_to_id[c];
-            } else {
-                if (emit_pretoken_fast_cached(m, cache, s, p, q, end, out, &wp) != 0) return -1;
-                wp_stop = out->data + stop_at_len;
-            }
-            p = q;
-        }
+        if (encode_sp_fast_loop(m, cache, s, p, end, out, &wp, eff_stop) != 0) return -1;
         out->len = (int64_t)(wp - out->data);
         return 0;
     }

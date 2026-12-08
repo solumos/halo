@@ -189,10 +189,13 @@ int bpe_scan_document(
             if (use_2b_prefix) {
                 while (i + 65 <= len) {
                     bpe_v64c v0 = (bpe_v64c)bpe_v64u_loadu(s + i);
-                    bpe_v64c v1 = (bpe_v64c)bpe_v64u_loadu(s + i + 1);
                     uint64_t m_hi = (uint64_t)__builtin_ia32_pcmpgtb512_mask(vzero64, v0, (uint64_t)-1);
                     uint64_t m_a0 = (uint64_t)__builtin_ia32_pcmpeqb512_mask(v0, va0_64, (uint64_t)-1);
-                    uint64_t m_2b = m_a0 ? (uint64_t)__builtin_ia32_pcmpeqb512_mask(v1, vb1_64, m_a0) : 0ULL;
+                    uint64_t m_2b = 0ULL;
+                    if (__builtin_expect(m_a0 != 0ULL, 0)) {
+                        bpe_v64c v1 = (bpe_v64c)bpe_v64u_loadu(s + i + 1);
+                        m_2b = (uint64_t)__builtin_ia32_pcmpeqb512_mask(v1, vb1_64, m_a0);
+                    }
                     uint64_t m_all = m_hi | m_2b;
                     if (__builtin_expect(m_all != 0ULL, 0)) {
                         i += (size_t)__builtin_ctzll(m_all);

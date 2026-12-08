@@ -1128,11 +1128,12 @@ def _compile_and_load_split_bpe(
     builder_replaced = False
     handed_off = False
     try:
-        builder_procs = _spawn_compile_units(
-            compiler, compiler_lean_flags, builder_unit_paths, builder_obj_paths, extra_flags
-        )
+        # Spawn runtime TUs first so the -O2 family encoder straggler starts on CPU 0 immediately.
         runtime_procs = _spawn_compile_units(
             compiler, compiler_lean_flags, runtime_only_paths, runtime_obj_paths, extra_flags
+        )
+        builder_procs = _spawn_compile_units(
+            compiler, compiler_lean_flags, builder_unit_paths, builder_obj_paths, extra_flags
         )
 
         builder_err = _wait_compile_procs(builder_procs)

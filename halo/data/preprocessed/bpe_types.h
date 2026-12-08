@@ -285,6 +285,7 @@ typedef struct {
     size_t         key_used;
     int32_t       *val_arena;
     size_t         val_used;
+    int            owns_slot_mem;
 } BpeWorkerCache;
 
 typedef struct BpeSlabNode {
