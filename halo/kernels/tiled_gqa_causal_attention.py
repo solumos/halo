@@ -1177,6 +1177,13 @@ class _TiledGQACausalAttention(torch.autograd.Function):
                     and saved_lse.shape == (batch, heads, seq)
                     and saved_lse.dtype == wide
                     and saved_lse.device == q_gh.device
+                    and not _should_save_probs(
+                        q_gh.device,
+                        q_gh.dtype,
+                        sum(saved_tile_slots),
+                        records_grad=True,
+                        has_docs=(docs_c is not None),
+                    )
                 ):
                     ctx.save_for_backward(q_gh, k_c, v_c, saved_out, saved_lse, docs_c, None)
                     ctx.tiles = saved_tiles
@@ -1247,7 +1254,14 @@ class _TiledGQACausalAttention(torch.autograd.Function):
             ctx.tile_slots = tile_slots
             ctx.scale = scale
             ctx.query_is_gh = query_is_gh
-        elif not is_recompute and replay_slot is not None and replay_headroom:
+        elif (
+            not is_recompute
+            and replay_slot is not None
+            and replay_headroom
+            and not _should_save_probs(
+                q_gh.device, q_gh.dtype, total_tile_slots, records_grad=True, has_docs=(docs_c is not None)
+            )
+        ):
             replay_slot["tiled_gqa"] = (out, lse, tiles, tile_sizes, tile_slots)
         return out
 
