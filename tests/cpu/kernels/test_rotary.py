@@ -17,6 +17,7 @@ from transformers.models.step3p7 import modeling_step3p7
 
 from halo.kernels.rotary import (
     fused_rotary_pos_emb,
+    fused_rotary_pos_emb_half,
     fused_rotary_pos_emb_interleave,
     fused_rotary_pos_emb_single,
     supports_fused_rotary,
@@ -30,6 +31,7 @@ import os
 os.environ["TRITON_INTERPRET"] = "1"
 import torch
 from transformers.models.gemma4.modeling_gemma4 import apply_rotary_pos_emb as gemma4_rope
+from transformers.models.gpt_oss.modeling_gpt_oss import apply_rotary_pos_emb as gpt_oss_rope
 from transformers.models.mistral4.modeling_mistral4 import apply_rotary_pos_emb_interleave as mistral4_interleave
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import apply_rotary_pos_emb as qwen35_rope
 
@@ -84,7 +86,7 @@ for name, b, hq, hk, s, d, r, dtype, k_grad in (
     q_got = q0.detach().clone().requires_grad_()
     k_got = k0.detach().clone().requires_grad_(k_grad)
     oq_ref, ok_ref = qwen35_rope(q_ref, k_ref, cos, sin)
-    oq_got, ok_got = _FusedRotaryQK.apply(q_got, k_got, cos, sin, 1, False)
+    oq_got, ok_got = _FusedRotaryQK.apply(q_got, k_got, cos, sin, 1, False, False)
     if not (oq_got.transpose(1, 2).is_contiguous() and ok_got.transpose(1, 2).is_contiguous()):
         findings.append(f"{{name}}: Q/K output lost BSHD layout")
     dq_out, dk_out = torch.randn_like(oq_ref), torch.randn_like(ok_ref)
@@ -124,7 +126,44 @@ for name, b, hq, hk, s, r, unsqueeze_dim, dtype, k_grad in (
     q_got = q0.detach().clone().requires_grad_()
     k_got = k0.detach().clone().requires_grad_(k_grad)
     oq_ref, ok_ref = mistral4_interleave(q_ref, k_ref, cos, sin, unsqueeze_dim=unsqueeze_dim)
-    oq_got, ok_got = _FusedRotaryQK.apply(q_got, k_got, cos, sin, unsqueeze_dim, True)
+    oq_got, ok_got = _FusedRotaryQK.apply(q_got, k_got, cos, sin, unsqueeze_dim, True, False)
+    dq_out, dk_out = torch.randn_like(oq_ref), torch.randn_like(ok_ref)
+    (oq_ref * dq_out).sum().add((ok_ref * dk_out).sum()).backward()
+    (oq_got * dq_out).sum().add((ok_got * dk_out).sum()).backward()
+    tol = (1e-5, 1e-5) if dtype == torch.float32 else (2e-2, 2e-2)
+    checks = [("oq", oq_got, oq_ref), ("ok", ok_got, ok_ref), ("dq", q_got.grad, q_ref.grad)]
+    if k_grad:
+        checks.append(("dk", k_got.grad, k_ref.grad))
+    elif k_got.grad is not None:
+        findings.append(f"{{name}}: unexpected k grad")
+    for tag, a, b_t in checks:
+        if not torch.allclose(a, b_t, rtol=tol[0], atol=tol[1]):
+            findings.append(f"{{name}} {{tag}}: max={{(a.float()-b_t.float()).abs().max().item():.3e}}")
+
+# 4. Half-width cos/sin Q/K (GptOss) in both BSHD (unsqueeze_dim=2) and BHSD (unsqueeze_dim=1) layouts.
+for name, b, hq, hk, s, d, unsqueeze_dim, dtype, k_grad in (
+    ("gptoss_bshd_bf16", 2, 8, 2, 9, 64, 2, torch.bfloat16, True),
+    ("gptoss_bhsd_fp32_frozen_k", 2, 6, 2, 7, 48, 1, torch.float32, False),
+):
+    if unsqueeze_dim == 2:
+        qkv = torch.randn(b, s, (hq + 2 * hk) * d, dtype=dtype)
+        q0 = qkv[..., : hq * d].view(b, s, hq, d)
+        k0 = qkv[..., hq * d : (hq + hk) * d].view(b, s, hk, d)
+    else:
+        q0 = torch.randn(b, s, hq, d, dtype=dtype).transpose(1, 2)
+        k0 = torch.randn(b, s, hk, d, dtype=dtype).transpose(1, 2)
+    cos = torch.randn(b, s, d // 2, dtype=dtype)
+    sin = torch.randn(b, s, d // 2, dtype=dtype)
+    q_ref = q0.detach().clone().requires_grad_()
+    k_ref = k0.detach().clone().requires_grad_(k_grad)
+    q_got = q0.detach().clone().requires_grad_()
+    k_got = k0.detach().clone().requires_grad_(k_grad)
+    oq_ref, ok_ref = gpt_oss_rope(q_ref, k_ref, cos, sin, unsqueeze_dim=unsqueeze_dim)
+    oq_got, ok_got = _FusedRotaryQK.apply(q_got, k_got, cos, sin, unsqueeze_dim, False, True)
+    if unsqueeze_dim == 2 and not (oq_got.is_contiguous() and ok_got.is_contiguous()):
+        findings.append(f"{{name}}: BSHD output is not contiguous")
+    if unsqueeze_dim == 1 and not (oq_got.transpose(1, 2).is_contiguous() and ok_got.transpose(1, 2).is_contiguous()):
+        findings.append(f"{{name}}: BHSD output lost BSHD layout")
     dq_out, dk_out = torch.randn_like(oq_ref), torch.randn_like(ok_ref)
     (oq_ref * dq_out).sum().add((ok_ref * dk_out).sum()).backward()
     (oq_got * dq_out).sum().add((ok_got * dk_out).sum()).backward()
@@ -163,6 +202,12 @@ def test_cpu_tensors_fall_back_to_eager_rotary():
     assert oqi.shape == qi.shape and oki.shape == ki.shape
     (oqi.sum() + oki.sum()).backward()
     assert qi.grad is not None and ki.grad is not None
+    qh = torch.randn(2, 8, 4, 64, requires_grad=True)
+    kh = torch.randn(2, 8, 2, 64, requires_grad=True)
+    oqh, okh = fused_rotary_pos_emb_half(qh, kh, cos, sin, unsqueeze_dim=2)
+    assert oqh.shape == qh.shape and okh.shape == kh.shape
+    (oqh.sum() + okh.sum()).backward()
+    assert qh.grad is not None and kh.grad is not None
 
 
 def test_apply_fused_rotary_patches_installs_interleaved_and_muse_families():

@@ -408,5 +408,59 @@ def test_gpt_oss_model_inter_layer_chaining_and_guards(monkeypatch):
     assert mask_builders_called == []
 
 
+@pytest.mark.parametrize("with_bias", [True, False])
+def test_fused_stacked_qkv_linear_forward_backward_parity_and_compact_v(with_bias):
+    """``_FusedStackedQKVLinear`` matches separate Q/K/V linears in forward and backward (with or without bias) and
+    returns a compact V copy that does not alias the larger combined QKV storage."""
+    torch.manual_seed(7)
+    bsz, seq_len, hidden = 2, 5, 16
+    dq, dk, dv = 32, 8, 8
+    x_ref = torch.randn(bsz, seq_len, hidden, requires_grad=True)
+    x_got = x_ref.detach().clone().requires_grad_()
+    wq_ref = torch.randn(dq, hidden, requires_grad=True)
+    wk_ref = torch.randn(dk, hidden, requires_grad=True)
+    wv_ref = torch.randn(dv, hidden, requires_grad=True)
+    wq_got = wq_ref.detach().clone().requires_grad_()
+    wk_got = wk_ref.detach().clone().requires_grad_()
+    wv_got = wv_ref.detach().clone().requires_grad_()
+    if with_bias:
+        bq_ref = torch.randn(dq, requires_grad=True)
+        bk_ref = torch.randn(dk, requires_grad=True)
+        bv_ref = torch.randn(dv, requires_grad=True)
+        bq_got = bq_ref.detach().clone().requires_grad_()
+        bk_got = bk_ref.detach().clone().requires_grad_()
+        bv_got = bv_ref.detach().clone().requires_grad_()
+    else:
+        bq_ref = bk_ref = bv_ref = bq_got = bk_got = bv_got = None
+
+    q_ref = torch.nn.functional.linear(x_ref, wq_ref, bq_ref)
+    k_ref = torch.nn.functional.linear(x_ref, wk_ref, bk_ref)
+    v_ref = torch.nn.functional.linear(x_ref, wv_ref, bv_ref)
+
+    q_got, k_got, v_got = gpt_oss_family._FusedStackedQKVLinear.apply(
+        x_got, wq_got, wk_got, wv_got, bq_got, bk_got, bv_got
+    )
+    assert v_got.is_contiguous()
+    assert v_got.untyped_storage().data_ptr() != q_got.untyped_storage().data_ptr()
+    assert v_got.untyped_storage().nbytes() == v_got.numel() * v_got.element_size()
+
+    torch.testing.assert_close(q_got, q_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(k_got, k_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(v_got, v_ref, rtol=1e-5, atol=1e-5)
+
+    gq, gk, gv = torch.randn_like(q_ref), torch.randn_like(k_ref), torch.randn_like(v_ref)
+    ((q_ref * gq).sum() + (k_ref * gk).sum() + (v_ref * gv).sum()).backward()
+    ((q_got * gq).sum() + (k_got * gk).sum() + (v_got * gv).sum()).backward()
+
+    torch.testing.assert_close(x_got.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wq_got.grad, wq_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wk_got.grad, wk_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wv_got.grad, wv_ref.grad, rtol=1e-5, atol=1e-5)
+    if with_bias:
+        torch.testing.assert_close(bq_got.grad, bq_ref.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(bk_got.grad, bk_ref.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(bv_got.grad, bv_ref.grad, rtol=1e-5, atol=1e-5)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

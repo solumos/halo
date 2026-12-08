@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
+from torch.autograd.function import once_differentiable
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations.flash_attention import flash_attention_forward
 
@@ -24,6 +25,7 @@ from halo.kernels.moe_routing import (
     supports_fused_topk_softmax,
 )
 from halo.kernels.rms_norm import residual_add_rms_norm, supports_residual_add_rms_norm
+from halo.kernels.rotary import fused_rotary_pos_emb_half, supports_fused_rotary_pair
 from halo.models.attention.backend_setup import is_memoized_all_ones_mask, mark_unpacked_position_ids
 from halo.models.attention.gpt_oss_sinks import FLASH_SINK_ATTN_IMPLEMENTATIONS, SKIP_FLASH_SINKS_ATTR
 from halo.models.attention.selection import flash_attention_deterministic
@@ -262,6 +264,103 @@ def _batched_load_balancing_loss_func(
 _batched_load_balancing_loss_func._halo_batched_aux_loss = True
 
 
+def _has_no_hooks(module: nn.Module) -> bool:
+    return not (
+        module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
+    )
+
+
+class _FusedStackedQKVLinear(torch.autograd.Function):
+    """Single stacked QKV forward GEMM saving original weights (FSDP2-reshard safe), copying only the compact V slice
+    so the combined QKV buffer frees right after RoPE, and folding ``dx`` via ``beta=1`` ``addmm``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        wq: torch.Tensor,
+        wk: torch.Tensor,
+        wv: torch.Tensor,
+        bq: torch.Tensor | None,
+        bk: torch.Tensor | None,
+        bv: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        w_cat = torch.cat((wq, wk, wv), dim=0)
+        b_cat = torch.cat((bq, bk, bv), dim=0) if bq is not None else None
+        qkv = F.linear(x, w_cat, b_cat)
+        del w_cat, b_cat
+        dq, dk = wq.shape[0], wk.shape[0]
+        q = qkv[..., :dq]
+        k = qkv[..., dq : dq + dk]
+        v = qkv[..., dq + dk :].contiguous()
+        ctx.save_for_backward(x, wq, wk, wv)
+        return q, k, v
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
+        x, wq, wk, wv = ctx.saved_tensors
+        x2d = x.reshape(-1, x.shape[-1])
+        needs = ctx.needs_input_grad
+        needs_x = needs[0]
+        dx: torch.Tensor | None = None
+        d_weights: list[torch.Tensor | None] = []
+        d_biases: list[torch.Tensor | None] = []
+        for grad, w, need_w, need_b in (
+            (grad_q, wq, needs[1], needs[4]),
+            (grad_k, wk, needs[2], needs[5]),
+            (grad_v, wv, needs[3], needs[6]),
+        ):
+            if grad is None:
+                d_weights.append(None)
+                d_biases.append(None)
+                continue
+            if grad.dtype != x.dtype:
+                grad = grad.to(x.dtype)
+            g2d = grad.reshape(-1, w.shape[0])
+            if needs_x:
+                if dx is None:
+                    dx = torch.mm(g2d, w)
+                else:
+                    torch.addmm(dx, g2d, w, out=dx)
+            d_weights.append(torch.mm(g2d.t(), x2d) if need_w else None)
+            d_biases.append(g2d.sum(dim=0) if need_b else None)
+        if dx is not None:
+            dx = dx.view_as(x)
+        return dx, d_weights[0], d_weights[1], d_weights[2], d_biases[0], d_biases[1], d_biases[2]
+
+
+def _can_use_fused_qkv(module: nn.Module, hidden_states: torch.Tensor) -> bool:
+    if not hidden_states.is_cuda or hidden_states.numel() == 0:
+        return False
+    if torch.is_autocast_enabled(hidden_states.device.type) and hidden_states.dtype != torch.get_autocast_dtype(
+        hidden_states.device.type
+    ):
+        return False
+    q_proj, k_proj, v_proj = module.q_proj, module.k_proj, module.v_proj
+    projs = (q_proj, k_proj, v_proj)
+    if not all(
+        type(p) is nn.Linear
+        and "forward" not in vars(p)
+        and _has_no_hooks(p)
+        and p.weight.dtype == hidden_states.dtype
+        and p.weight.device == hidden_states.device
+        and type(p.weight.data) is torch.Tensor
+        for p in projs
+    ):
+        return False
+    biases = (q_proj.bias, k_proj.bias, v_proj.bias)
+    if all(b is None for b in biases):
+        return True
+    return all(
+        b is not None
+        and b.dtype == hidden_states.dtype
+        and b.device == hidden_states.device
+        and type(b.data) is torch.Tensor
+        for b in biases
+    )
+
+
 def patch_gpt_oss_attention_sinks_fast_path() -> None:
     """Pass ``s_aux=None`` to FA3/FA4 when sinks are neutralized, dispatching the faster sink-less kernel and skipping
     per-layer ``s_aux.to(query.dtype)`` casts while keeping ``attn.sinks`` as a frozen parameter."""
@@ -281,24 +380,44 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
-        query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-        key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-        value_states = self.v_proj(hidden_states).view(hidden_shape)
+        if _can_use_fused_qkv(self, hidden_states):
+            wq, wk, wv = self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
+            bq, bk, bv = self.q_proj.bias, self.k_proj.bias, self.v_proj.bias
+            if torch.is_grad_enabled():
+                q_raw, k_raw, v_raw = _FusedStackedQKVLinear.apply(hidden_states, wq, wk, wv, bq, bk, bv)
+            else:
+                w_cat = torch.cat((wq, wk, wv), dim=0)
+                b_cat = torch.cat((bq, bk, bv), dim=0) if bq is not None else None
+                qkv = F.linear(hidden_states, w_cat, b_cat)
+                dq, dk = wq.shape[0], wk.shape[0]
+                q_raw, k_raw, v_raw = qkv[..., :dq], qkv[..., dq : dq + dk], qkv[..., dq + dk :].contiguous()
+        else:
+            q_raw = self.q_proj(hidden_states)
+            k_raw = self.k_proj(hidden_states)
+            v_raw = self.v_proj(hidden_states)
 
+        q_bshd = q_raw.view(hidden_shape)
+        k_bshd = k_raw.view(hidden_shape)
+        value_states = v_raw.view(hidden_shape)
         cos, sin = position_embeddings
-        query_states, key_states = gpt_oss_modeling.apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
         attn_impl = self.config._attn_implementation
         skip_sinks = getattr(self, SKIP_FLASH_SINKS_ATTR, False) and attn_impl in FLASH_SINK_ATTN_IMPLEMENTATIONS
         if cache is None and skip_sinks and len(input_shape) == 2:
             direct = _resolve_direct_flash(
-                self, attn_impl, attention_mask, input_shape[0], input_shape[1], query_states, kwargs
+                self, attn_impl, attention_mask, input_shape[0], input_shape[1], q_bshd, kwargs
             )
             if direct is not None:
                 flash_fn, call_kwargs = direct
-                attn_output = flash_fn(
-                    query_states.transpose(1, 2), key_states.transpose(1, 2), value_states, **call_kwargs
-                )
+                if supports_fused_rotary_pair(q_bshd, k_bshd, cos, sin, 2, half_cos=True):
+                    query_states, key_states = fused_rotary_pos_emb_half(q_bshd, k_bshd, cos, sin, unsqueeze_dim=2)
+                else:
+                    query_states, key_states = gpt_oss_modeling.apply_rotary_pos_emb(
+                        q_bshd.transpose(1, 2), k_bshd.transpose(1, 2), cos, sin
+                    )
+                    query_states = query_states.transpose(1, 2)
+                    key_states = key_states.transpose(1, 2)
+                attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
                 if isinstance(attn_output, tuple):
                     attn_output = attn_output[0]
                 attn_output = attn_output.reshape(*input_shape, -1)
@@ -306,6 +425,12 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                     attn_output = attn_output.contiguous()
                 return self.o_proj(attn_output), None
 
+        q_bhsd = q_bshd.transpose(1, 2)
+        k_bhsd = k_bshd.transpose(1, 2)
+        if supports_fused_rotary_pair(q_bhsd, k_bhsd, cos, sin, 1, half_cos=True):
+            query_states, key_states = fused_rotary_pos_emb_half(q_bhsd, k_bhsd, cos, sin, unsqueeze_dim=1)
+        else:
+            query_states, key_states = gpt_oss_modeling.apply_rotary_pos_emb(q_bhsd, k_bhsd, cos, sin)
         value_states = value_states.transpose(1, 2)
         if cache is not None:
             key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
@@ -348,12 +473,6 @@ def patch_gpt_oss_load_balancing_loss() -> None:
         patched = True
     if patched and is_global_main_process():
         logger.info("Patched GptOss load_balancing_loss_func (transformers + Liger) with batched sync-free kernel")
-
-
-def _has_no_hooks(module: nn.Module) -> bool:
-    return not (
-        module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
-    )
 
 
 def _is_non_chaining_hook(hook) -> bool:
