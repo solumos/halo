@@ -58,6 +58,7 @@ logger = logging.getLogger(__name__)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MIN_FUSED_QKV_A_TOKENS = 1024
 _MIN_FUSED_KV_B_TOKENS = 12288
+_MIN_MLA_REPLAY_TOKENS = 2048
 _MLA_QKV_REPLAY_RESERVE_MARGIN_BYTES = 4 * 1024**3
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _UPSTREAM_MISTRAL4_MLP_CLS = mistral4_modeling.Mistral4MLP
@@ -471,7 +472,8 @@ def _build_forward(original):
         batch_size, seq_length = hidden_states.shape[:-1]
         scope = active_recompute_scope()
         replay_active = (
-            uses_direct_flash_replay()
+            batch_size * seq_length >= _MIN_MLA_REPLAY_TOKENS
+            and uses_direct_flash_replay()
             and scope is not None
             and scope.is_reentrant
             and scope.grad_enabled

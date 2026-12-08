@@ -14,6 +14,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unicodedata
@@ -260,6 +261,16 @@ class _BatchSlot(ctypes.Structure):
         ("fb_chunk_idx", ctypes.c_void_p),
         ("fb_global_start", ctypes.c_int32),
         ("ids_from_slab", ctypes.c_int32),
+        ("ipc_state", ctypes.c_int32),
+    ]
+
+
+class _BpeIpcStreamConfig(ctypes.Structure):
+    _fields_ = [
+        ("schema_bytes", ctypes.c_void_p),
+        ("schema_len", ctypes.c_int64),
+        ("file_paths", ctypes.POINTER(ctypes.c_char_p)),
+        ("num_files", ctypes.c_int32),
     ]
 
 
@@ -279,6 +290,7 @@ class _BpeBatchesResult(ctypes.Structure):
         ("fb_byte_start", ctypes.POINTER(ctypes.c_int64)),
         ("fb_byte_end", ctypes.POINTER(ctypes.c_int64)),
         ("id_slabs", ctypes.c_void_p),
+        ("ipc_ctx", ctypes.c_void_p),
     ]
 
 
@@ -557,12 +569,37 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.bpe_encode_batches_mt.restype = ctypes.POINTER(_BpeBatchesResult)
 
+    lib.bpe_encode_batches_to_ipc_mt.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_ArrowChunkDesc),
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.POINTER(_BpeIpcStreamConfig),
+    ]
+    lib.bpe_encode_batches_to_ipc_mt.restype = ctypes.POINTER(_BpeBatchesResult)
+
     lib.bpe_finalize_batches_mt.argtypes = [
         ctypes.POINTER(_BpeBatchesResult),
         c_i32_p,
         c_i32_p,
     ]
     lib.bpe_finalize_batches_mt.restype = ctypes.c_int32
+
+    lib.bpe_finish_ipc_batches_mt.argtypes = [
+        ctypes.POINTER(_BpeBatchesResult),
+        c_i32_p,
+        c_i32_p,
+        c_i64_p,
+        c_i64_p,
+    ]
+    lib.bpe_finish_ipc_batches_mt.restype = ctypes.c_int32
 
     lib.bpe_batches_result_free.argtypes = [ctypes.POINTER(_BpeBatchesResult)]
     lib.bpe_batches_result_free.restype = None
@@ -1526,6 +1563,137 @@ class NativeBpeEncoder:
             return encoded_chunks[0]
         return pa.concat_arrays(encoded_chunks)
 
+    def encode_and_pack_to_arrow_ipc(
+        self,
+        column: pa.ChunkedArray | pa.Array,
+        backend: Any,
+        *,
+        split_dir: str,
+        schema_bytes: bytes,
+        batch_size: int,
+        eos_id: int | None,
+        append_eos: bool,
+        truncate: bool,
+        max_length: int,
+        packing_strategy: str,
+        num_threads: int,
+        min_shard_bytes: int = 8 * 1024 * 1024,
+        max_files: int = 12,
+    ) -> tuple[list[str], int, int, int] | None:
+        """Encode and BFD-pack an Arrow string column directly into Arrow IPC stream files via C99 ``writev()``.
+
+        Returns ``(filenames, kept_rows, total_packed_rows, total_arrow_bytes)`` or ``None`` if unsupported on this host.
+        """
+        if platform.system() == "Windows" or sys.byteorder != "little" or packing_strategy not in ("bfd", "bfd_split"):
+            return None
+        chunks = column.chunks if isinstance(column, pa.ChunkedArray) else [column]
+        non_empty = [c for c in chunks if len(c) > 0]
+        if not non_empty:
+            return [], 0, 0, 0
+
+        desc_arr, keep_bufs, data_views, row_start, total_input_bytes = self._build_arrow_chunk_descs(non_empty)
+        num_batches = (row_start + batch_size - 1) // batch_size
+        if num_threads > 1 and total_input_bytes >= min_shard_bytes and num_batches >= 2:
+            size_cap = max(1, total_input_bytes // max(1, min_shard_bytes))
+            num_files = min(max_files, num_threads, num_batches, size_cap)
+        else:
+            num_files = 1
+
+        os.makedirs(split_dir, exist_ok=True)
+        filenames = [f"data-{i:05d}-of-{num_files:05d}.arrow" for i in range(num_files)]
+        encoded_paths = [os.fsencode(os.path.join(split_dir, name)) for name in filenames]
+        c_paths = (ctypes.c_char_p * num_files)(*encoded_paths)
+        schema_buf = ctypes.create_string_buffer(schema_bytes, len(schema_bytes))
+        out_file_bytes = (ctypes.c_int64 * num_files)()
+        out_file_rows = (ctypes.c_int64 * num_files)()
+        ipc_cfg = _BpeIpcStreamConfig(
+            schema_bytes=ctypes.addressof(schema_buf),
+            schema_len=len(schema_bytes),
+            file_paths=c_paths,
+            num_files=num_files,
+        )
+
+        add_eos = append_eos and eos_id is not None
+        c_eos_id = int(eos_id) if add_eos else -1
+        pack_mode = 2 if packing_strategy == "bfd_split" else 1
+        if truncate:
+            c_cap = max(0, max_length - 1) if add_eos else max(0, max_length)
+        elif pack_mode == 1:
+            c_cap = max(0, max_length)
+        else:
+            c_cap = -1
+        encode_flags = _BPE_FLAG_NO_INLINE_ADDED if getattr(backend, "encode_special_tokens", False) else 0
+
+        res_ptr = self._lib.bpe_encode_batches_to_ipc_mt(
+            self._model_ptr,
+            desc_arr,
+            len(non_empty),
+            row_start,
+            int(batch_size),
+            c_eos_id,
+            c_cap,
+            pack_mode,
+            int(max_length),
+            encode_flags,
+            int(num_threads),
+            ctypes.byref(ipc_cfg),
+        )
+        if not res_ptr:
+            raise OSError(f"Native BPE Arrow IPC batch encoding failed in {split_dir}.")
+
+        try:
+            res = res_ptr.contents
+            total_fb = int(res.total_fallbacks)
+            if total_fb > 0:
+                c_idx = np.ctypeslib.as_array(res.fb_chunk_idx, shape=(total_fb,))
+                b_starts = np.ctypeslib.as_array(res.fb_byte_start, shape=(total_fb,))
+                b_ends = np.ctypeslib.as_array(res.fb_byte_end, shape=(total_fb,))
+                fb_texts = [
+                    bytes(data_views[int(c_idx[i])][int(b_starts[i]) : int(b_ends[i])]).decode("utf-8")
+                    for i in range(total_fb)
+                ]
+                fb_ids, fb_offsets = self._resolve_fallbacks(backend, fb_texts, num_threads=num_threads)
+                fb_ids_ptr = fb_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+                fb_offs_ptr = fb_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+            else:
+                fb_ids_ptr = ctypes.POINTER(ctypes.c_int32)()
+                fb_offs_ptr = ctypes.POINTER(ctypes.c_int32)()
+
+            rc = self._lib.bpe_finish_ipc_batches_mt(
+                res_ptr,
+                fb_ids_ptr,
+                fb_offs_ptr,
+                out_file_bytes,
+                out_file_rows,
+            )
+            if rc == -2:
+                raise OverflowError("Native BPE splice output exceeded int32 Arrow list offsets.")
+            if rc == -3:
+                raise OSError(f"Native BPE Arrow IPC stream write failed in {split_dir}.")
+            if rc != 0:
+                raise MemoryError("Native BPE Arrow IPC finalization failed.")
+            kept_rows = int(res_ptr.contents.kept_rows)
+        finally:
+            self._lib.bpe_batches_result_free(res_ptr)
+            del keep_bufs
+
+        non_empty_indices = [i for i in range(num_files) if int(out_file_rows[i]) > 0]
+        total_packed_rows = sum(int(out_file_rows[i]) for i in non_empty_indices)
+        total_arrow_bytes = sum(int(out_file_bytes[i]) for i in non_empty_indices)
+        if not non_empty_indices:
+            return [], kept_rows, 0, 0
+        if len(non_empty_indices) == num_files:
+            return filenames, kept_rows, total_packed_rows, total_arrow_bytes
+
+        final_names: list[str] = []
+        n_kept_files = len(non_empty_indices)
+        for new_idx, old_idx in enumerate(non_empty_indices):
+            new_name = f"data-{new_idx:05d}-of-{n_kept_files:05d}.arrow"
+            if new_name != filenames[old_idx]:
+                os.replace(os.path.join(split_dir, filenames[old_idx]), os.path.join(split_dir, new_name))
+            final_names.append(new_name)
+        return final_names, kept_rows, total_packed_rows, total_arrow_bytes
+
     def encode_column_batches_mt(
         self,
         column: pa.ChunkedArray | pa.Array,
@@ -1554,33 +1722,7 @@ class NativeBpeEncoder:
                 ), 0
             return pa.Table.from_arrays([empty_ids], names=["input_ids"]), 0
 
-        descs: list[_ArrowChunkDesc] = []
-        keep_bufs: list[Any] = []
-        data_views: list[memoryview] = []
-        row_start = 0
-        for arr in non_empty:
-            if arr.null_count != 0:
-                raise ValueError("NativeBpeEncoder requires null-free Arrow string arrays.")
-            is_large = pa.types.is_large_string(arr.type)
-            if not is_large and not pa.types.is_string(arr.type):
-                raise TypeError(f"Expected Arrow string or large_string array, got {arr.type}.")
-            bufs = arr.buffers()
-            off_buf, data_buf = bufs[1], bufs[2]
-            keep_bufs.extend((arr, off_buf, data_buf))
-            data_views.append(memoryview(data_buf) if data_buf is not None else memoryview(b""))
-            descs.append(
-                _ArrowChunkDesc(
-                    data=data_buf.address if data_buf is not None and data_buf.size > 0 else 0,
-                    offsets=off_buf.address,
-                    is_large=1 if is_large else 0,
-                    arr_offset=int(arr.offset),
-                    num_rows=len(arr),
-                    row_start=row_start,
-                )
-            )
-            row_start += len(arr)
-
-        desc_arr = (_ArrowChunkDesc * len(descs))(*descs)
+        desc_arr, keep_bufs, data_views, row_start, _ = self._build_arrow_chunk_descs(non_empty)
         add_eos = append_eos and eos_id is not None
         c_eos_id = int(eos_id) if add_eos else -1
         pack_mode = 0 if packing_strategy is None else (2 if packing_strategy == "bfd_split" else 1)
@@ -1596,7 +1738,7 @@ class NativeBpeEncoder:
         res_ptr = self._lib.bpe_encode_batches_mt(
             self._model_ptr,
             desc_arr,
-            len(descs),
+            len(non_empty),
             row_start,
             int(batch_size),
             c_eos_id,
@@ -1720,6 +1862,39 @@ class NativeBpeEncoder:
                 kept_rows,
             )
         return pa.Table.from_arrays([pa.chunked_array(id_chunks)], names=["input_ids"]), kept_rows
+
+    @staticmethod
+    def _build_arrow_chunk_descs(
+        non_empty: list[pa.Array],
+    ) -> tuple[Any, list[Any], list[memoryview], int, int]:
+        descs: list[_ArrowChunkDesc] = []
+        keep_bufs: list[Any] = []
+        data_views: list[memoryview] = []
+        row_start = 0
+        total_bytes = 0
+        for arr in non_empty:
+            if arr.null_count != 0:
+                raise ValueError("NativeBpeEncoder requires null-free Arrow string arrays.")
+            is_large = pa.types.is_large_string(arr.type)
+            if not is_large and not pa.types.is_string(arr.type):
+                raise TypeError(f"Expected Arrow string or large_string array, got {arr.type}.")
+            bufs = arr.buffers()
+            off_buf, data_buf = bufs[1], bufs[2]
+            keep_bufs.extend((arr, off_buf, data_buf))
+            data_views.append(memoryview(data_buf) if data_buf is not None else memoryview(b""))
+            descs.append(
+                _ArrowChunkDesc(
+                    data=data_buf.address if data_buf is not None and data_buf.size > 0 else 0,
+                    offsets=off_buf.address,
+                    is_large=1 if is_large else 0,
+                    arr_offset=int(arr.offset),
+                    num_rows=len(arr),
+                    row_start=row_start,
+                )
+            )
+            row_start += len(arr)
+            total_bytes += arr.nbytes
+        return (_ArrowChunkDesc * len(descs))(*descs), keep_bufs, data_views, row_start, total_bytes
 
     def _encode_native_gap_slice(
         self, gaps: list[str], cache_ptr: int | None

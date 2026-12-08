@@ -34,7 +34,7 @@ from halo.data.preprocessed.bpe_encoder import (
     warm_native_bpe_encoder,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.preparation import preprocess_dataset
+from halo.data.preprocessed.preparation import direct_ipc_bake_context, preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
 from halo.data.sources.parquet_reader import (
@@ -457,7 +457,7 @@ def bake(
     later run re-reads them."""
     logger.info(f"Processing dataset into {output_dir}")
     shutil.rmtree(scratch, ignore_errors=True)
-    with scratch_dataset_maps(scratch):
+    with scratch_dataset_maps(scratch), direct_ipc_bake_context():
         metadata = preprocess_dataset(
             dataset=dataset, tokenizer_or_processor=tokenizer_or_processor, config=config, output_dir=output_dir
         )["metadata"]

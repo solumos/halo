@@ -946,7 +946,7 @@ def _extract_varlen_bounds(kwargs: dict) -> tuple[torch.Tensor, torch.Tensor, in
 _FA_REPLAY_MIN_FREE_BYTES = 16 * 1024**3
 _FA_REPLAY_DEFAULT_MIN_SEQ_LEN = 1024
 _REPLAY_BUDGET_MIN_FREE_BYTES = 20 * 1024**3
-_REPLAY_STEP2_MARGIN_BYTES = 16 * 1024**3
+_REPLAY_STEP2_MARGIN_BYTES = 20 * 1024**3
 _FA_REPLAY_ALLOWED_KWARGS = frozenset({"causal", "softmax_scale", "deterministic", "dropout_p", "window_size"})
 _FA_REPLAY_VARLEN_ALLOWED_KWARGS = _FA_REPLAY_ALLOWED_KWARGS | frozenset(
     {"cu_seqlens_q", "cu_seqlens_k", "max_seqlen_q", "max_seqlen_k"}
@@ -1015,7 +1015,8 @@ def reserve_recompute_replay_bytes(
     reserve_margin_bytes: int = 0,
 ) -> _ReplayByteLease | None:
     """Reserve ``extra_bytes`` from a step-wide Pass-1 replay cap that accounts for backward transient peaks (Step-1
-    capped at 1/10 VRAM; Step-2+ credits frozen completed-step peak against ``memory_reserved``), or return ``None``."""
+    rejects single-layer stashes above 1/64 VRAM and caps total replay at 1/12 VRAM; Step-2+ credits frozen
+    completed-step peak against ``memory_reserved``), or return ``None``."""
     if extra_bytes <= 0 or device.type != "cuda":
         return None
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
@@ -1031,7 +1032,9 @@ def reserve_recompute_replay_bytes(
         live = _replay_live_bytes.get(dev_idx, 0)
         completed_peak = _replay_completed_peak_bytes.get(dev_idx)
         if completed_peak is None or reserved < (total_mem * 3) // 5:
-            cap = total_mem // 10
+            if extra_bytes > total_mem // 64:
+                return None
+            cap = total_mem // 12
         else:
             unreserved_budget = completed_peak + (total_mem - reserved) - _REPLAY_STEP2_MARGIN_BYTES
             cap = min(total_mem // 4, max(0, unreserved_budget))

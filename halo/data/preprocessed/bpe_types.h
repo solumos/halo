@@ -394,7 +394,15 @@ typedef struct {
     int32_t        *fb_chunk_idx;
     int32_t         fb_global_start;
     int32_t         ids_from_slab;
+    int32_t         ipc_state;
 } BatchSlot;
+
+typedef struct {
+    const uint8_t *schema_bytes;
+    int64_t        schema_len;
+    const char   **file_paths;
+    int32_t        num_files;
+} BpeIpcStreamConfig;
 
 typedef struct {
     int32_t    num_batches;
@@ -412,6 +420,7 @@ typedef struct {
     int64_t     *fb_byte_start;
     int64_t     *fb_byte_end;
     BpeSlabNode *id_slabs;
+    void        *ipc_ctx;
 } BpeBatchesResult;
 
 /* ---------------------- Inline hashing, UTF-8, cache & merge helpers ----- */
@@ -855,6 +864,29 @@ typedef struct {
 } BpeChatEncodeOps;
 
 const BpeChatEncodeOps *bpe_get_chat_encode_ops(void);
+
+/* bpe_batches.c (direct Arrow IPC streaming for packed batches) */
+BpeBatchesResult *bpe_encode_batches_to_ipc_mt(
+    const BpeModel *m,
+    const ArrowChunkDesc *chunks,
+    int32_t num_chunks,
+    int64_t total_rows,
+    int32_t batch_size,
+    int32_t eos_id,
+    int32_t cap,
+    int32_t pack_mode,
+    int32_t seq_length,
+    int32_t encode_flags,
+    int32_t num_threads,
+    const BpeIpcStreamConfig *ipc_cfg
+);
+int32_t bpe_finish_ipc_batches_mt(
+    BpeBatchesResult *res,
+    const int32_t *fb_ids,
+    const int32_t *fb_offsets,
+    int64_t *out_file_bytes,
+    int64_t *out_file_rows
+);
 
 /* bpe_pack.c */
 void bfd_scratch_free(BfdScratch *sc);

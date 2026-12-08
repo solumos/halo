@@ -22,6 +22,12 @@ from datasets import Dataset
 from datasets.table import InMemoryTable
 from transformers import PreTrainedTokenizerFast
 
+from halo.data.arrow_ipc import (
+    FAST_IPC_MAX_SHARDS,
+    FAST_IPC_MIN_SHARD_BYTES,
+    resolve_packed_text_ipc_schema,
+    write_ipc_split_sidecars,
+)
 from halo.data.pipeline.coordinated_map import (
     PACK_BATCH_ROWS,
     get_scratch_cache_dir,
@@ -709,3 +715,111 @@ def tokenize_and_pack_text_dataset(
 ) -> Dataset:
     """Fused raw-text tokenization and TRL packing per ``PACK_BATCH_ROWS`` chunk in one parallel pass."""
     return _run_text_pipeline(dataset, tokenizer, config, split_name, packing_strategy=config.packing_strategy)
+
+
+def tokenize_and_pack_text_to_ipc(
+    dataset: Dataset,
+    tokenizer: Any,
+    config: PreprocessingConfig,
+    split_name: str,
+    split_dir: str,
+) -> tuple[int, str] | None:
+    """Fused raw-text C99 BPE tokenization, BFD packing, and direct Arrow IPC ``writev()`` streaming to ``split_dir``.
+
+    Returns ``(total_packed_rows, fingerprint)`` on success, or ``None`` when the input or tokenizer requires the
+    standard in-memory PyArrow path.
+    """
+    packing_strategy = config.packing_strategy
+    if sys.platform == "win32" or packing_strategy not in ("bfd", "bfd_split"):
+        return None
+    original_len = len(dataset)
+    if original_len == 0:
+        return None
+
+    reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
+    tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
+    num_proc = resolve_map_num_proc(config.num_proc)
+    backend = find_fast_backend_tokenizer(tokenizer)
+    if isinstance(tokenizer, DirectTextTokenizer):
+        native_encoder: NativeBpeEncoder | None = tokenizer.native_encoder
+        owns_encoder = False
+    else:
+        native_encoder = build_native_bpe_encoder(
+            backend,
+            tokenizer_file=find_tokenizer_json_path(tokenizer),
+            num_threads=num_proc,
+        )
+        owns_encoder = True
+
+    if native_encoder is None:
+        return None
+
+    operation_name = f"tokenizing and packing {split_name}"
+    logger.info(f"Tokenizing {split_name} split ({original_len} examples)...")
+
+    def execute() -> tuple[int, str] | None:
+        with pause_cyclic_gc():
+            return _execute_paused()
+
+    def _execute_paused() -> tuple[int, str] | None:
+        valid_texts = _extract_valid_texts(dataset, config.text_field)
+        valid_count = len(valid_texts)
+        if valid_count == 0:
+            raise ValueError(
+                f"Every example in the '{split_name}' split was dropped during tokenization "
+                f"({original_len} → 0). The usual cause is a wrong field name (check conversation_field / "
+                f"text_field) or an assistant_message_template that does not match the rendered assistant turn, "
+                f"not max_length={config.max_length}. Inspect one raw example against the config."
+            )
+
+        schema_bytes, info_template = resolve_packed_text_ipc_schema()
+        with unpadded_untruncated(backend):
+            ipc_res = native_encoder.encode_and_pack_to_arrow_ipc(
+                valid_texts,
+                backend,
+                split_dir=split_dir,
+                schema_bytes=schema_bytes,
+                batch_size=PACK_BATCH_ROWS,
+                eos_id=tokenizer.eos_token_id,
+                append_eos=config.append_eos,
+                truncate=not config.pack_sequences,
+                max_length=config.max_length,
+                packing_strategy=packing_strategy,
+                num_threads=num_proc,
+                min_shard_bytes=FAST_IPC_MIN_SHARD_BYTES,
+                max_files=FAST_IPC_MAX_SHARDS,
+            )
+        if ipc_res is None:
+            return None
+        filenames, kept_rows, total_packed_rows, total_arrow_bytes = ipc_res
+        if kept_rows == 0 or total_packed_rows == 0:
+            raise ValueError(
+                f"Every example in the '{split_name}' split was dropped during tokenization "
+                f"({original_len} → 0). The usual cause is a wrong field name (check conversation_field / "
+                f"text_field) or an assistant_message_template that does not match the rendered assistant turn, "
+                f"not max_length={config.max_length}. Inspect one raw example against the config."
+            )
+        report_rejected_rows(
+            original_len,
+            kept_rows,
+            f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
+        )
+        fp_key = (
+            f"{dataset._fingerprint}|{config.model_name_or_path}|{config.text_field}|{config.max_length}|"
+            f"{config.append_eos}|{config.pack_sequences}|{packing_strategy}|{config.tokenizer_backend}|{kept_rows}"
+        )
+        fingerprint = hashlib.md5(fp_key.encode()).hexdigest()[:16]
+        write_ipc_split_sidecars(
+            split_dir,
+            filenames=filenames,
+            total_arrow_bytes=total_arrow_bytes,
+            fingerprint=fingerprint,
+            info_template=info_template,
+        )
+        return total_packed_rows, fingerprint
+
+    try:
+        return run_load_rank_first(execute, operation_name)
+    finally:
+        if owns_encoder and native_encoder is not None:
+            native_encoder.close()
