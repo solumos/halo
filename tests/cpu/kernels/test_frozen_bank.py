@@ -1762,6 +1762,8 @@ def test_frozen_bank_auto_replay_guards_budget_and_releases_lease(monkeypatch):
     fake_dev = SimpleNamespace(type="cuda", index=0)
     k1 = (0, 1, 2, 0, "nvfp4", (2, 4, 4), torch.bfloat16)
     monkeypatch.setattr(frozen_bank, "_has_output_replay_headroom", lambda *_a, **_kw: True)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _d: 102 << 30)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 100 << 30)
 
     clear_persistent_bank_cache()
     frozen_bank._auto_replay_live_bytes.clear()
@@ -1776,11 +1778,15 @@ def test_frozen_bank_auto_replay_guards_budget_and_releases_lease(monkeypatch):
         frozen_bank._persistent_device_budget[0] = 10 << 30
         frozen_bank._persistent_allowed_keys[0] = {k1}
         frozen_bank._persistent_cache_bytes[0] = 0
+        frozen_bank._persistent_device_usable_total[0] = 113 << 30
+        frozen_bank._persistent_device_peak_allocated[0] = 102 << 30
+        frozen_bank._persistent_device_headroom[0] = 6 << 30
         assert frozen_bank._reserve_post_budget_auto_replay(fake_dev, 1 << 30) is None
 
-        # 3. Allowed bank pinned, leaving 10 - 5 - 2 = 3 GiB spare -> admits 2 GiB, rejects +2 GiB, then admits after release.
-        frozen_bank._persistent_cache[k1] = SimpleNamespace(device_index=0, nbytes=5 << 30)  # type: ignore[assignment]
-        frozen_bank._persistent_cache_bytes[0] = 5 << 30
+        # 3. Allowed bank pinned, leaving 113 - 102 - 6 - 2 = 3 GiB post-Step-5 spare -> admits 2 GiB, rejects +2 GiB,
+        #    then admits again after release (even though budget - cached is 0!).
+        frozen_bank._persistent_cache[k1] = SimpleNamespace(device_index=0, nbytes=10 << 30)  # type: ignore[assignment]
+        frozen_bank._persistent_cache_bytes[0] = 10 << 30
         lease1 = frozen_bank._reserve_post_budget_auto_replay(fake_dev, 2 << 30)
         assert lease1 is not None
         assert frozen_bank._auto_replay_live_bytes.get(0) == (2 << 30)

@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import functools
 import logging
-import threading
 from collections.abc import Callable
 
 import torch
@@ -28,6 +27,7 @@ from halo.kernels.lowp.frozen_bank import (
     frozen_bank_output_replay,
     has_all_replayed_frozen_banks,
     register_backward_prefetch_cleanup,
+    reserve_post_budget_replay_bytes,
     resolve_post_budget_replay_spare_bytes,
     try_prefetch_frozen_banks,
     uses_frozen_bank_output_replay,
@@ -103,8 +103,6 @@ _ROTARY_CACHE_ATTR = "_halo_muse_spark_rotary_cache"
 _EXPECTED_FALLBACK = "off CUDA, empty or misshapen input"
 _warned_fallbacks: set[str] = set()
 _zero_1_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
-_spark_post_budget_replay_lock = threading.Lock()
-_spark_post_budget_replay_live_bytes: dict[int, int] = {}
 
 
 def _cached_zero_1(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -864,30 +862,6 @@ def _project_single_lora(proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
     return proj(x)
 
 
-class _SparkPostBudgetReplayLease:
-    """Tracks transient Pass-1 attention replay bytes inside post-Step-5 persistent-bank spare VRAM."""
-
-    def __init__(self, dev_idx: int, nbytes: int) -> None:
-        self._dev_idx = dev_idx
-        self._nbytes = nbytes
-
-    def release(self) -> None:
-        nbytes = self._nbytes
-        if nbytes <= 0:
-            return
-        self._nbytes = 0
-        lock = _spark_post_budget_replay_lock
-        live_map = _spark_post_budget_replay_live_bytes
-        if lock is None or live_map is None:
-            return
-        with lock:
-            cur = live_map.get(self._dev_idx, 0)
-            live_map[self._dev_idx] = max(0, cur - nbytes)
-
-    def __del__(self) -> None:
-        self.release()
-
-
 def _reserve_spark_attn_replay_bytes(device: torch.device, extra_bytes: int):
     """Protect NVFP4 persistent-bank calibration/pinning on Steps 1-5; fall back to normal replay budget on BF16."""
     if extra_bytes <= 0:
@@ -895,15 +869,7 @@ def _reserve_spark_attn_replay_bytes(device: torch.device, extra_bytes: int):
     spare = resolve_post_budget_replay_spare_bytes(device)
     if spare is None:
         return reserve_recompute_replay_bytes(device, extra_bytes)
-    if spare <= 0:
-        return None
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    with _spark_post_budget_replay_lock:
-        live = _spark_post_budget_replay_live_bytes.get(dev_idx, 0)
-        if live + extra_bytes > spare:
-            return None
-        _spark_post_budget_replay_live_bytes[dev_idx] = live + extra_bytes
-    return _SparkPostBudgetReplayLease(dev_idx, extra_bytes)
+    return reserve_post_budget_replay_bytes(device, extra_bytes)
 
 
 def _project_o_norm_gate_lora(

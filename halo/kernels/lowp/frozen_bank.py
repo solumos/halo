@@ -90,6 +90,7 @@ _OUTPUT_REPLAY_POST_PERSIST_CUSHION_BYTES = 2 << 30
 _output_replay_tls = threading.local()
 _auto_replay_warned: set[str] = set()
 _auto_replay_live_bytes: dict[int, int] = {}
+_auto_replay_high_water_bytes: dict[int, int] = {}
 
 
 class _AutoReplayLease:
@@ -937,6 +938,7 @@ def clear_persistent_bank_cache() -> None:
         _persistent_cache_bytes.clear()
         _persistent_device_peak_allocated.clear()
         _persistent_device_peak_reserved.clear()
+        _auto_replay_high_water_bytes.clear()
         _persistent_peak_stats_reset.clear()
         _persistent_peak_reset_inflight.clear()
         _persistent_device_max_act_bytes.clear()
@@ -1703,7 +1705,7 @@ def is_persistent_bank_budget_pending(device: torch.device) -> bool:
 
 def resolve_post_budget_replay_spare_bytes(device: torch.device) -> int | None:
     """Post-Step-5 safe transient Pass-1 replay headroom in bytes when frozen banks are registered on ``device``,
-    computed against settled usable VRAM, observed peak allocation, persistent headroom floor, and a 2 GiB cushion.
+    computed against settled usable VRAM, calibrated Steps 1-5 peak, persistent headroom floor, and a 2 GiB cushion.
 
     Returns ``None`` when no frozen banks are registered (or persistent caching is disabled), ``0`` while calibration
     or initial allowed-bank pinning is pending or when ``budget == 0``, and a non-negative byte cap once settled."""
@@ -1723,35 +1725,54 @@ def resolve_post_budget_replay_spare_bytes(device: torch.device) -> int | None:
             _PERSISTENT_CACHE_MIN_HEADROOM_BYTES,
         )
         steady_peak = _persistent_device_peak_allocated.get(dev, 0)
+        live = _auto_replay_live_bytes.get(dev, 0)
+        high_water = _auto_replay_high_water_bytes.get(dev, 0)
     if usable_total <= 0:
         return 0
     try:
-        peak = max(steady_peak, torch.cuda.max_memory_allocated(dev), torch.cuda.memory_allocated(dev))
+        # Subtract high-water/live replay bytes already accounted for in PyTorch peak/allocated counters so active
+        # stashes never double-count or ratchet the budget down across steps, while still reacting to real spikes.
+        peak = max(
+            steady_peak,
+            max(0, torch.cuda.max_memory_allocated(dev) - high_water),
+            max(0, torch.cuda.memory_allocated(dev) - live),
+        )
     except RuntimeError:
         return 0
     return max(0, usable_total - peak - headroom - _OUTPUT_REPLAY_POST_PERSIST_CUSHION_BYTES)
 
 
-def _reserve_post_budget_auto_replay(device: torch.device, extra_bytes: int) -> _AutoReplayLease | None:
-    """Reserve ``extra_bytes`` strictly from leftover post-Step-5 persistent bank budget on CUDA (returns ``None`` when
-    ``budget == 0``, any allowed persistent bank is unpinned, or live stashes would exceed ``budget - cached - 2 GiB``)."""
+def reserve_post_budget_replay_bytes(device: torch.device, extra_bytes: int) -> _AutoReplayLease | None:
+    """Reserve ``extra_bytes`` from the shared post-Step-5 persistent-bank spare VRAM pool on ``device``.
+
+    All post-pinning Pass-1 replay consumers (frozen-bank outputs, Inkling-2 factorized attention, Muse Spark NVFP4
+    attention) share this single pool so cumulative live stashes never exceed the settled cushion or evict banks."""
     if device.type != "cuda" or extra_bytes <= 0:
+        return None
+    spare = resolve_post_budget_replay_spare_bytes(device)
+    if spare is None or spare < extra_bytes:
         return None
     dev = _device_key(device)
     with _persistent_cache_lock:
-        budget = _persistent_device_budget.get(dev, 0)
-        allowed = _persistent_allowed_keys.get(dev)
-        if budget <= 0 or not allowed or not all(key in _persistent_cache for key in allowed):
-            return None
-        spare = budget - _persistent_cache_bytes.get(dev, 0) - _OUTPUT_REPLAY_POST_PERSIST_CUSHION_BYTES
         live = _auto_replay_live_bytes.get(dev, 0)
-        if spare <= 0 or live + extra_bytes > spare:
+        new_live = live + extra_bytes
+        if new_live > spare:
             return None
-        _auto_replay_live_bytes[dev] = live + extra_bytes
-    if not _has_output_replay_headroom(device, extra_bytes, post_persist=True):
-        _AutoReplayLease(dev, extra_bytes).release()
-        return None
+        _auto_replay_live_bytes[dev] = new_live
+        if new_live > _auto_replay_high_water_bytes.get(dev, 0):
+            _auto_replay_high_water_bytes[dev] = new_live
     return _AutoReplayLease(dev, extra_bytes)
+
+
+def _reserve_post_budget_auto_replay(device: torch.device, extra_bytes: int) -> _AutoReplayLease | None:
+    """Reserve ``extra_bytes`` from the shared post-Step-5 persistent-bank spare pool for frozen-bank outputs."""
+    lease = reserve_post_budget_replay_bytes(device, extra_bytes)
+    if lease is None:
+        return None
+    if not _has_output_replay_headroom(device, extra_bytes, post_persist=True):
+        lease.release()
+        return None
+    return lease
 
 
 def has_all_replayed_frozen_banks(

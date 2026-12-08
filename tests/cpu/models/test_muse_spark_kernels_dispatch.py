@@ -28,6 +28,7 @@ from transformers.models.muse_spark.modeling_muse_spark import (
 
 from halo.checkpoint.reading import parse_safetensors_header
 from halo.kernels import muse_spark as ms_kernels
+from halo.kernels.lowp import frozen_bank as fb
 from halo.model_loading.lazy_safetensors.materialization import (
     WeightAction,
     WeightPlan,
@@ -598,10 +599,12 @@ def test_reserve_spark_attn_replay_bytes_protects_nvfp4_persistent_banks(monkeyp
 
         # NVFP4 Steps 1-5 (uncalibrated): spare == 0 -> refuses replay to protect persistent-bank pinning.
         monkeypatch.setattr(family, "resolve_post_budget_replay_spare_bytes", lambda _d: 0)
+        monkeypatch.setattr(fb, "resolve_post_budget_replay_spare_bytes", lambda _d: 0)
         assert family._reserve_spark_attn_replay_bytes(fake_dev, 1 << 20) is None
 
-        # NVFP4 Step 6+ (calibrated): spare > 0 -> enforces live-byte cap and releases cleanly.
+        # NVFP4 Step 6+ (calibrated): spare > 0 -> enforces shared live-byte cap and releases cleanly.
         monkeypatch.setattr(family, "resolve_post_budget_replay_spare_bytes", lambda _d: 10 << 20)
+        monkeypatch.setattr(fb, "resolve_post_budget_replay_spare_bytes", lambda _d: 10 << 20)
         l1 = family._reserve_spark_attn_replay_bytes(fake_dev, 6 << 20)
         assert l1 is not None
         assert family._reserve_spark_attn_replay_bytes(fake_dev, 5 << 20) is None
@@ -609,11 +612,11 @@ def test_reserve_spark_attn_replay_bytes_protects_nvfp4_persistent_banks(monkeyp
         assert l2 is not None
         l1.release()
         l1.release()  # idempotent
-        assert family._spark_post_budget_replay_live_bytes.get(98) == 4 << 20
+        assert fb._auto_replay_live_bytes.get(98) == 4 << 20
         l2.release()
-        assert family._spark_post_budget_replay_live_bytes.get(98) == 0
+        assert fb._auto_replay_live_bytes.get(98, 0) == 0
     finally:
-        family._spark_post_budget_replay_live_bytes.pop(98, None)
+        fb._auto_replay_live_bytes.pop(98, None)
 
 
 if __name__ == "__main__":

@@ -41,7 +41,10 @@ from halo.kernels.inkling2_glu import warm_inkling2_glu_kernels
 from halo.kernels.inkling2_norm import warm_inkling2_norm_kernels
 from halo.kernels.inkling2_residual import warm_inkling2_residual_kernels
 from halo.kernels.inkling2_sink import fused_sink_scale_transpose, supports_fused_sink_scale
-from halo.kernels.lowp.frozen_bank import resolve_post_budget_replay_spare_bytes
+from halo.kernels.lowp.frozen_bank import (
+    reserve_post_budget_replay_bytes,
+    resolve_post_budget_replay_spare_bytes,
+)
 from halo.models.gradient_checkpointing import active_recompute_scope
 
 logger = logging.getLogger(__name__)
@@ -268,14 +271,7 @@ def _reserve_inkling2_replay_bytes(device: torch.device, extra_bytes: int) -> _I
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     spare = resolve_post_budget_replay_spare_bytes(device)
     if spare is not None:
-        if spare < extra_bytes:
-            return None
-        with _inkling2_replay_live_lock:
-            live = _inkling2_replay_live_bytes.get(dev_idx, 0)
-            if live + extra_bytes > spare:
-                return None
-            _inkling2_replay_live_bytes[dev_idx] = live + extra_bytes
-        return _Inkling2ReplayLease(dev_idx, extra_bytes)
+        return reserve_post_budget_replay_bytes(device, extra_bytes)
     try:
         total_mem = _inkling2_device_total_memory(dev_idx)
         allocated = torch.cuda.memory_allocated(dev_idx)
@@ -320,9 +316,10 @@ def run_triton_inkling2_attention(
     kv_heads = key.shape[1]
     valid_is_none = valid is None
 
-    scope = active_recompute_scope() if replay_module is not None else None
+    scope = active_recompute_scope() if (is_factorized and replay_module is not None) else None
     if (
-        scope is not None
+        is_factorized
+        and scope is not None
         and scope.is_reentrant
         and scope.grad_enabled
         and uses_direct_flash_replay()

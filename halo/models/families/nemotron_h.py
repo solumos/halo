@@ -19,7 +19,7 @@ from torch.autograd.function import once_differentiable
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations.flash_attention import flash_attention_forward
 
-from halo.env import uses_mamba2_replay
+from halo.env import uses_direct_flash_replay, uses_mamba2_replay
 from halo.kernels.causal_conv1d import (
     causal_conv1d,
     causal_conv1d_bwd,
@@ -36,6 +36,7 @@ from halo.kernels.grouped_gated_rmsnorm import (
     uses_grouped_gated_rmsnorm_kernel,
     warm_grouped_gated_rmsnorm_kernels,
 )
+from halo.kernels.grouped_mm import grouped_mm_output_replay
 from halo.kernels.mamba2_ssd import (
     is_mamba2_ssd_packed_supported,
     is_mamba2_ssd_supported,
@@ -92,6 +93,7 @@ _INTER_LAYER_CHAIN_STEP1_MIN_FREE_BYTES = 24 * 1024**3
 _INTER_LAYER_CHAIN_MIN_FREE_BYTES = 16 * 1024**3
 _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES = 12 * 1024**3
 _NEMOTRON_LINEAR_REPLAY_MIN_TOKENS = 2048
+_MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES = 4 * 1024**3
 _WARM_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _INERT_DIRECT_FLASH_KWARGS = frozenset(
@@ -1712,7 +1714,36 @@ def _patch_block_and_model() -> None:
                         **kwargs,
                     )
                 else:
-                    hidden_states = self.mixer(hidden_states)
+                    scope = active_recompute_scope()
+                    gmm_slot = (
+                        scope.slot(self, "gmm_replay")
+                        if (
+                            scope is not None
+                            and scope.is_reentrant
+                            and scope.grad_enabled
+                            and uses_direct_flash_replay()
+                            and hidden_states.shape[0] * hidden_states.shape[1] >= _NEMOTRON_LINEAR_REPLAY_MIN_TOKENS
+                            and getattr(self.mixer, "ep_size", 1) > 1
+                            and getattr(self.mixer, "_use_grouped_mm", False)
+                            and getattr(getattr(self.mixer, "expert_lora_dropout", None), "p", 0.0) == 0.0
+                            and not torch.compiler.is_compiling()
+                            and not torch.is_inference_mode_enabled()
+                            and not torch.cuda.is_current_stream_capturing()
+                        )
+                        else None
+                    )
+                    if gmm_slot is not None and scope is not None:
+                        with grouped_mm_output_replay(
+                            gmm_slot,
+                            is_recompute=scope.is_recompute,
+                            reserve_fn=functools.partial(
+                                reserve_recompute_replay_bytes,
+                                reserve_margin_bytes=_MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES,
+                            ),
+                        ):
+                            hidden_states = self.mixer(hidden_states)
+                    else:
+                        hidden_states = self.mixer(hidden_states)
             finally:
                 if skip_linear_id:
                     set_recompute_skip_target_id(prev_skip_id)

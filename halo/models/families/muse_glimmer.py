@@ -95,6 +95,8 @@ _LORA_FIRST_MIN_ROWS = 4096
 # MLP gate+up weights are 532 MiB combined at H=6656, M=19968; stacking only pays off once activation traffic dominates.
 _FUSED_MLP_STACK_MIN_ROWS = 16384
 _SWIGLU_LORA_FWD_MIN_ROWS = 2048
+# Below 2048 tokens, per-layer replay allocator/bookkeeping overhead exceeds the tiny Pass-2 GEMM savings.
+_MIN_PROJ_REPLAY_TOKENS = 2048
 _FLASH_EXPLICIT_KEYS = frozenset(("is_causal", "sliding_window", "dropout", "softmax_scale", "layer_idx", "head_mask"))
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _PATCHED_ATTR = "_halo_muse_glimmer_patched"
@@ -1058,9 +1060,10 @@ class _FusedSwiGLUDownProjLoRA(torch.autograd.Function):
         return dg, du, None, d_a, d_b, None
 
 
-def _can_use_glimmer_replay(scope, module: nn.Module) -> bool:
+def _can_use_glimmer_replay(scope, module: nn.Module, n_tokens: int) -> bool:
     return (
-        uses_direct_flash_replay()
+        n_tokens >= _MIN_PROJ_REPLAY_TOKENS
+        and uses_direct_flash_replay()
         and scope is not None
         and scope.grad_enabled
         and not torch.compiler.is_compiling()
@@ -1398,7 +1401,8 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
         return UPSTREAM_MLP_FORWARD(self, x)
 
     scope = active_recompute_scope()
-    mlp_slot = scope.slot(self, "mlp_proj_replay") if _can_use_glimmer_replay(scope, self) else None
+    n_tokens = x.numel() // x.shape[-1]
+    mlp_slot = scope.slot(self, "mlp_proj_replay") if _can_use_glimmer_replay(scope, self, n_tokens) else None
     term = getattr(_terminal_mlp_tls, "state", None)
     is_chained_down = term is not None and term[0] == id(self.down_proj)
     skip_lora_fwd = is_chained_down and term[2]
@@ -1608,10 +1612,11 @@ def _attention_forward(
     q_scale = float(self.qk_scale_factor)
 
     scope = active_recompute_scope()
+    n_tokens = hidden_states.shape[0] * hidden_states.shape[1]
     attn_slot = (
         scope.slot(self, "attn_proj_replay")
         if (
-            _can_use_glimmer_replay(scope, self)
+            _can_use_glimmer_replay(scope, self, n_tokens)
             and cache is None
             and q_scale != 0.0
             and not (self.training and getattr(self, "attention_dropout", 0.0) != 0.0)
