@@ -3299,9 +3299,7 @@ class _FusedInkling2AttentionReplay(_FusedInkling2Attention):
         v = value if value.stride(-1) == 1 else value.contiguous()
         pb = position_bias if position_bias.stride(-1) == 1 else position_bias.contiguous()
         gate_c = (
-            None
-            if output_gate is None
-            else (output_gate if output_gate.stride(-1) == 1 else output_gate.contiguous())
+            None if output_gate is None else (output_gate if output_gate.stride(-1) == 1 else output_gate.contiguous())
         )
         sinks_3d = sinks.squeeze(-1)
         first_c = first.contiguous()
@@ -3719,9 +3717,7 @@ class _FusedInkling2AttentionFactorizedReplay(_FusedInkling2AttentionFactorized)
         k = key if key.stride(-1) == 1 else key.contiguous()
         v = value if value.stride(-1) == 1 else value.contiguous()
         gate_c = (
-            None
-            if output_gate is None
-            else (output_gate if output_gate.stride(-1) == 1 else output_gate.contiguous())
+            None if output_gate is None else (output_gate if output_gate.stride(-1) == 1 else output_gate.contiguous())
         )
         rel_c = relative_states.contiguous()
         proj_c = proj.contiguous()
