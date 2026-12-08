@@ -88,11 +88,7 @@ def has_only_chaining_safe_hooks(module: nn.Module) -> bool:
     cached = getattr(module, _SAFE_HOOKS_CACHE_ATTR, None)
     if cached is not None and cached[0] == key:
         return cached[1]
-    safe = all(
-        not is_non_chaining_hook(hook)
-        for hook_map in (fwd, fpre, bwd, bpre)
-        for hook in hook_map.values()
-    )
+    safe = all(not is_non_chaining_hook(hook) for hook_map in (fwd, fpre, bwd, bpre) for hook in hook_map.values())
     setattr(module, _SAFE_HOOKS_CACHE_ATTR, (key, safe))
     return safe
 

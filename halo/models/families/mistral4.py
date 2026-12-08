@@ -759,9 +759,7 @@ def _resolve_synthesized_rotary(
     return position_ids, position_embeddings
 
 
-def _can_skip_recompute_terminal(
-    layer: nn.Module, cache, use_cache: bool | None, kwargs: dict
-) -> tuple[bool, int]:
+def _can_skip_recompute_terminal(layer: nn.Module, cache, use_cache: bool | None, kwargs: dict) -> tuple[bool, int]:
     """Whether ``layer`` is in a scoped reentrant checkpoint recompute whose output tensor is discarded by autograd,
     paired with the ``id()`` of the terminal ``nn.Linear`` eligible to skip its forward GEMM (or ``0``)."""
     scope = active_recompute_scope()
