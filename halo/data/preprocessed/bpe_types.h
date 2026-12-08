@@ -80,11 +80,10 @@ static inline unsigned bpe_v32_movemask(bpe_v32c v) {
 
 #define MERGE_EMPTY_KEY UINT64_MAX
 
-/* Per-worker 64B-aligned 4-way set-associative short-word cache (512 KiB) + 4-way word cache (512 KiB). */
+/* Per-worker L2-hot direct-mapped short-word cache (512 KiB) + 4-way set-associative word cache (256 KiB). */
 #define FAST_CACHE_BITS     15u
 #define FAST_CACHE_SLOTS    (1u << FAST_CACHE_BITS)
-#define FAST_CACHE_SET_MASK (FAST_CACHE_SLOTS - 4u)
-#define WORD_CACHE_SLOTS    16384u
+#define WORD_CACHE_SLOTS    8192u
 #define WORD_CACHE_MASK     (WORD_CACHE_SLOTS - 1u)
 #define WORD_CACHE_SET_MASK (WORD_CACHE_MASK & ~3u)
 #define WORD_CACHE_KEY_CAP  (1024u * 1024u)
@@ -553,8 +552,8 @@ static const uint64_t FAST_LEN_MASK[9] = {
 };
 
 static inline uint32_t fast_cache_index(uint64_t w0, size_t wlen) {
-    uint64_t mixed = (w0 ^ ((uint64_t)wlen << 56)) * 0x9e3779b97f4a7c15ULL;
-    return (uint32_t)(mixed >> (64u - FAST_CACHE_BITS)) & FAST_CACHE_SET_MASK;
+    uint64_t mixed = (w0 + (uint64_t)wlen) * 0x9e3779b97f4a7c15ULL;
+    return (uint32_t)(mixed >> (64u - FAST_CACHE_BITS));
 }
 
 static inline int merge_lookup_h(

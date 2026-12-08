@@ -78,13 +78,9 @@ int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32
 BpeWorkerCache *bpe_cache_create(void) {
     BpeWorkerCache *c = (BpeWorkerCache *)calloc(1, sizeof(BpeWorkerCache));
     if (!c) return NULL;
-    /* 64B-align fast+slots so every 4-way 64B FastWordSlot set and 2-way 64B WordCacheSlot pair fits in 1 cache line
-     * (plain calloc(1, 1 MiB) lands at addr % 64 == 16 behind glibc's mmap header). */
     size_t fast_bytes = FAST_CACHE_SLOTS * sizeof(FastWordSlot);
     size_t slots_bytes = WORD_CACHE_SLOTS * sizeof(WordCacheSlot);
-    void *raw_slot = NULL;
-    if (posix_memalign(&raw_slot, 64u, fast_bytes + slots_bytes) != 0) raw_slot = NULL;
-    uint8_t *slot_mem = (uint8_t *)raw_slot;
+    uint8_t *slot_mem = (uint8_t *)calloc(1, fast_bytes + slots_bytes);
     uint8_t *arena_mem = (uint8_t *)malloc(WORD_CACHE_KEY_CAP + WORD_CACHE_VAL_CAP * sizeof(int32_t));
     if (!slot_mem || !arena_mem) {
         free(slot_mem);
@@ -92,7 +88,6 @@ BpeWorkerCache *bpe_cache_create(void) {
         free(c);
         return NULL;
     }
-    memset(slot_mem, 0, fast_bytes + slots_bytes);
     c->fast = (FastWordSlot *)slot_mem;
     c->slots = (WordCacheSlot *)(slot_mem + fast_bytes);
     c->key_arena = arena_mem;
@@ -865,10 +860,8 @@ BpeBatchesResult *bpe_encode_batches_mt(
         qsort(ordered, (size_t)res->num_batches, sizeof(BatchSizeOrder), cmp_batch_order_desc);
     }
 
-    int32_t tail_cap = (workers + 1) / 2;
-    if (tail_cap < 2) tail_cap = 2;
     int32_t tail_want = (pack_mode != 0 && workers > 1 && res->num_batches > workers)
-        ? ((res->num_batches < tail_cap) ? res->num_batches : tail_cap)
+        ? ((res->num_batches < 2 * workers) ? res->num_batches : 2 * workers)
         : 0;
     TailBatchState *tail_batches = tail_want > 0
         ? (TailBatchState *)calloc((size_t)tail_want, sizeof(TailBatchState))

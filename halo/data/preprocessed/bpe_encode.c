@@ -139,36 +139,29 @@ int bpe_encode_segment_o200k(
 ) {
     size_t p = start;
     if (__builtin_expect(cache != NULL, 1)) {
-        int use_ap = (!m->ignore_merges && m->ascii_pair != NULL);
-        int32_t *wp = out->data + out->len;
-        int32_t *wp_end = out->data + out->cap;
-        PretokLookahead8 batch[8];
-        int stopped = 0;
         if (__builtin_expect(stop_at_len < 0, 1)) {
+            if (idvec_reserve(out, (int64_t)(end - start)) != 0) return -1;
+            int32_t *wp = out->data + out->len;
             while (p < end) {
-                int n = 0;
-                for (; n < 8 && p < end; n++) {
-                    size_t q = next_pretoken_o200k(s, p, end, has_nfc);
-                    pretok8_fill_one(m, cache, s, p, q, end, use_ap, &batch[n]);
-                    p = q;
-                }
-                if (pretok8_emit_batch(m, cache, s, end, batch, n, 0, -1, out, &wp, &wp_end, &stopped) != 0) {
-                    return -1;
-                }
+                size_t q = next_pretoken_o200k(s, p, end, has_nfc);
+                if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
+                p = q;
             }
-        } else {
-            while (p < end && !stopped) {
-                if ((int64_t)(wp - out->data) >= stop_at_len) break;
-                int n = 0;
-                for (; n < 8 && p < end; n++) {
-                    size_t q = next_pretoken_o200k(s, p, end, has_nfc);
-                    pretok8_fill_one(m, cache, s, p, q, end, use_ap, &batch[n]);
-                    p = q;
-                }
-                if (pretok8_emit_batch(m, cache, s, end, batch, n, 0, stop_at_len, out, &wp, &wp_end, &stopped) != 0) {
-                    return -1;
-                }
-            }
+            out->len = (int64_t)(wp - out->data);
+            return 0;
+        }
+        int64_t need = stop_at_len - out->len;
+        if (need <= 0) return 0;
+        int64_t est = (int64_t)(end - start) + 4;
+        int64_t resv = (est < need + 16) ? est : (need + 16);
+        if (idvec_reserve(out, resv) != 0) return -1;
+        int32_t *wp = out->data + out->len;
+        int32_t *wp_stop = out->data + stop_at_len;
+        while (p < end && wp < wp_stop) {
+            size_t q = next_pretoken_o200k(s, p, end, has_nfc);
+            if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
+            wp_stop = out->data + stop_at_len;
+            p = q;
         }
         out->len = (int64_t)(wp - out->data);
         return 0;
