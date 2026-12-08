@@ -698,6 +698,60 @@ def test_mistral4_fused_and_replay_linear_grad_parity():
     ):
         assert torch.allclose(got, exp, atol=1e-5, rtol=1e-5)
 
+    # Shared ReplayDualLinear & ReplayTripleLinear parity (including partial None grad).
+    xd = torch.randn(2, 5, 16, requires_grad=True)
+    wa = torch.randn(10, 16, requires_grad=True)
+    wb = torch.randn(12, 16, requires_grad=True)
+    wc = torch.randn(8, 16, requires_grad=True)
+    oa_ref = torch.nn.functional.linear(xd, wa)
+    ob_ref = torch.nn.functional.linear(xd, wb)
+    oc_ref = torch.nn.functional.linear(xd, wc)
+    ga, gb, gc = torch.randn_like(oa_ref), torch.randn_like(ob_ref), torch.randn_like(oc_ref)
+    torch.autograd.backward((oa_ref, ob_ref), (ga, gb))
+
+    xd2 = xd.detach().clone().requires_grad_(True)
+    wa2 = wa.detach().clone().requires_grad_(True)
+    wb2 = wb.detach().clone().requires_grad_(True)
+    oa2, ob2 = recompute_terminal.ReplayDualLinear.apply(xd2, wa2, wb2, oa_ref.detach(), ob_ref.detach())
+    torch.autograd.backward((oa2, ob2), (ga, gb))
+    assert torch.equal(oa2, oa_ref) and torch.equal(ob2, ob_ref)
+    torch.testing.assert_close(xd2.grad, xd.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wa2.grad, wa.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wb2.grad, wb.grad, rtol=1e-5, atol=1e-5)
+
+    xd.grad = wa.grad = wb.grad = None
+    torch.autograd.backward((oa_ref, ob_ref, oc_ref), (ga, gb, gc))
+    xd3 = xd.detach().clone().requires_grad_(True)
+    wa3 = wa.detach().clone().requires_grad_(True)
+    wb3 = wb.detach().clone().requires_grad_(True)
+    wc3 = wc.detach().clone().requires_grad_(True)
+    oa3, ob3, oc3 = recompute_terminal.ReplayTripleLinear.apply(
+        xd3, wa3, wb3, wc3, oa_ref.detach(), ob_ref.detach(), oc_ref.detach()
+    )
+    torch.autograd.backward((oa3, ob3, oc3), (ga, gb, gc))
+    assert torch.equal(oa3, oa_ref) and torch.equal(ob3, ob_ref) and torch.equal(oc3, oc_ref)
+    torch.testing.assert_close(xd3.grad, xd.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wa3.grad, wa.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wb3.grad, wb.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wc3.grad, wc.grad, rtol=1e-5, atol=1e-5)
+
+    # Partial None grad (only first output receives grad) + non-contiguous x + zero-length x.
+    xn = torch.randn(5, 2, 16).transpose(0, 1).requires_grad_(True)
+    wn1 = torch.randn(10, 16, requires_grad=True)
+    wn2 = torch.randn(12, 16, requires_grad=True)
+    o1_ref = torch.nn.functional.linear(xn, wn1)
+    o2_ref = torch.nn.functional.linear(xn, wn2)
+    o1_p, _ = recompute_terminal.ReplayDualLinear.apply(xn, wn1, wn2, o1_ref.detach(), o2_ref.detach())
+    o1_p.sum().backward()
+    assert xn.grad is not None and wn1.grad is not None and wn2.grad is None
+
+    xz = torch.empty(0, 4, 16, requires_grad=True)
+    oz1, oz2 = recompute_terminal.ReplayDualLinear.apply(
+        xz, wn1, wn2, torch.empty(0, 4, 10), torch.empty(0, 4, 12)
+    )
+    (oz1.sum() + oz2.sum()).backward()
+    assert xz.grad is not None and xz.grad.shape == xz.shape
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

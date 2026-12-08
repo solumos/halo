@@ -43,9 +43,11 @@ from halo.models.attention.backend_setup import (
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import active_kernel_warmup_scope, register_kernel_warmup
 from halo.models.recompute_terminal import (
+    ReplayLinear,
     add_or_skip_recompute,
     has_only_chaining_safe_hooks,
     is_non_chaining_hook,
+    is_plain_replay_linear,
     is_recompute_skip_target,
     linear_or_skip_recompute,
     set_recompute_skip_target_id,
@@ -265,51 +267,8 @@ class _ReplayStackedLinear(torch.autograd.Function):
         return dx, None, dw1, dw2
 
 
-class _ReplayLinear(torch.autograd.Function):
-    """Pass-2 recompute replay for a bias-free linear projection (zero fwd GEMM, exact bwd on live FSDP2 weight)."""
-
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, saved_out: torch.Tensor) -> torch.Tensor:
-        ctx.save_for_backward(x, weight)
-        out = saved_out.detach()
-        return out.view_as(out)
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_out: torch.Tensor):
-        x, weight = ctx.saved_tensors
-        if grad_out.dtype != x.dtype:
-            grad_out = grad_out.to(x.dtype)
-        dx = torch.matmul(grad_out, weight) if ctx.needs_input_grad[0] else None
-        dw = (
-            torch.mm(grad_out.reshape(-1, grad_out.shape[-1]).t(), x.reshape(-1, x.shape[-1]))
-            if ctx.needs_input_grad[1]
-            else None
-        )
-        return dx, dw, None
-
-
-def _is_plain_replay_linear(linear: nn.Module, x: torch.Tensor) -> bool:
-    if (
-        type(linear) is not nn.Linear
-        or linear.bias is not None
-        or "forward" in vars(linear)
-        or not _has_no_hooks(linear)
-    ):
-        return False
-    w = linear.weight
-    if (
-        type(w) not in (torch.Tensor, nn.Parameter)
-        or hasattr(w, "_local_tensor")
-        or type(w.data) is not torch.Tensor
-        or not w.is_cuda
-        or not x.is_cuda
-        or not w.is_contiguous()
-        or w.dtype != x.dtype
-        or w.dtype not in _SUPPORTED_DTYPES
-    ):
-        return False
-    return not (torch.is_autocast_enabled("cuda") and w.dtype != torch.get_autocast_dtype("cuda"))
+_ReplayLinear = ReplayLinear
+_is_plain_replay_linear = is_plain_replay_linear
 
 
 def _can_fuse_qkv_a(module: nn.Module, batch_size: int, seq_length: int) -> bool:

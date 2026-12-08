@@ -46,6 +46,189 @@ class SkipFwdLinear(torch.autograd.Function):
         return dx, dw
 
 
+class ReplayLinear(torch.autograd.Function):
+    """Pass-2 recompute replay for a bias-free linear projection (zero fwd GEMM, exact bwd on live FSDP2 weight)."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, saved_out: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(x, weight)
+        out = saved_out.detach()
+        if out.is_cuda:
+            out.record_stream(torch.cuda.current_stream(out.device))
+        return out.view_as(out)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        x, weight = ctx.saved_tensors
+        if x.numel() == 0:
+            dx = torch.empty_like(x) if ctx.needs_input_grad[0] else None
+            dw = torch.zeros_like(weight) if ctx.needs_input_grad[1] else None
+            return dx, dw, None
+        with torch.amp.autocast(weight.device.type, enabled=False):
+            g2d = grad_out.reshape(-1, weight.shape[0])
+            if g2d.dtype != weight.dtype:
+                g2d = g2d.to(weight.dtype)
+            dx = torch.mm(g2d, weight).view_as(x) if ctx.needs_input_grad[0] else None
+            dw = torch.mm(g2d.t(), x.reshape(-1, weight.shape[1])) if ctx.needs_input_grad[1] else None
+        return dx, dw, None
+
+
+class ReplayDualLinear(torch.autograd.Function):
+    """Pass-2 recompute replay for two bias-free linears sharing ``x`` (zero fwd GEMMs, fused ``mm`` + ``addmm``
+    ``dx`` and L2-hot back-to-back ``dW`` on live FSDP2 weights)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        saved_o1: torch.Tensor,
+        saved_o2: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.save_for_backward(x, w1, w2)
+        o1 = saved_o1.detach()
+        o2 = saved_o2.detach()
+        if o1.is_cuda:
+            stream = torch.cuda.current_stream(o1.device)
+            o1.record_stream(stream)
+            o2.record_stream(stream)
+        return o1.view_as(o1), o2.view_as(o2)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, g1: torch.Tensor | None, g2: torch.Tensor | None):
+        x, w1, w2 = ctx.saved_tensors
+        needs_x, needs_w1, needs_w2 = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
+        if x.numel() == 0:
+            return (
+                torch.empty_like(x) if needs_x else None,
+                torch.zeros_like(w1) if needs_w1 else None,
+                torch.zeros_like(w2) if needs_w2 else None,
+                None,
+                None,
+            )
+        with torch.amp.autocast(w1.device.type, enabled=False):
+            g1_2d = (
+                (g1.to(w1.dtype) if g1.dtype != w1.dtype else g1).reshape(-1, w1.shape[0]) if g1 is not None else None
+            )
+            g2_2d = (
+                (g2.to(w2.dtype) if g2.dtype != w2.dtype else g2).reshape(-1, w2.shape[0]) if g2 is not None else None
+            )
+            dx: torch.Tensor | None = None
+            if needs_x:
+                if g1_2d is not None:
+                    dx = torch.mm(g1_2d, w1)
+                if g2_2d is not None:
+                    if dx is None:
+                        dx = torch.mm(g2_2d, w2)
+                    else:
+                        torch.addmm(dx, g2_2d, w2, out=dx)
+                if dx is not None:
+                    dx = dx.view_as(x)
+            x2d = x.reshape(-1, x.shape[-1]) if (needs_w1 or needs_w2) else None
+            dw1 = torch.mm(g1_2d.t(), x2d) if (needs_w1 and g1_2d is not None) else None
+            dw2 = torch.mm(g2_2d.t(), x2d) if (needs_w2 and g2_2d is not None) else None
+        return dx, dw1, dw2, None, None
+
+
+class ReplayTripleLinear(torch.autograd.Function):
+    """Pass-2 recompute replay for three bias-free linears sharing ``x`` (zero fwd GEMMs, fused ``mm`` + ``addmm``
+    ``dx`` and L2-hot back-to-back ``dW`` on live FSDP2 weights)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        w3: torch.Tensor,
+        saved_o1: torch.Tensor,
+        saved_o2: torch.Tensor,
+        saved_o3: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ctx.save_for_backward(x, w1, w2, w3)
+        o1, o2, o3 = saved_o1.detach(), saved_o2.detach(), saved_o3.detach()
+        if o1.is_cuda:
+            stream = torch.cuda.current_stream(o1.device)
+            o1.record_stream(stream)
+            o2.record_stream(stream)
+            o3.record_stream(stream)
+        return o1.view_as(o1), o2.view_as(o2), o3.view_as(o3)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, g1: torch.Tensor | None, g2: torch.Tensor | None, g3: torch.Tensor | None):
+        x, w1, w2, w3 = ctx.saved_tensors
+        needs_x, needs_w1, needs_w2, needs_w3 = ctx.needs_input_grad[:4]
+        if x.numel() == 0:
+            return (
+                torch.empty_like(x) if needs_x else None,
+                torch.zeros_like(w1) if needs_w1 else None,
+                torch.zeros_like(w2) if needs_w2 else None,
+                torch.zeros_like(w3) if needs_w3 else None,
+                None,
+                None,
+                None,
+            )
+        with torch.amp.autocast(w1.device.type, enabled=False):
+            g2ds: list[torch.Tensor | None] = []
+            dx: torch.Tensor | None = None
+            for grad, w in ((g1, w1), (g2, w2), (g3, w3)):
+                if grad is None:
+                    g2ds.append(None)
+                    continue
+                g2d = (grad.to(w.dtype) if grad.dtype != w.dtype else grad).reshape(-1, w.shape[0])
+                g2ds.append(g2d)
+                if needs_x:
+                    if dx is None:
+                        dx = torch.mm(g2d, w)
+                    else:
+                        torch.addmm(dx, g2d, w, out=dx)
+            if dx is not None:
+                dx = dx.view_as(x)
+            x2d = x.reshape(-1, x.shape[-1]) if (needs_w1 or needs_w2 or needs_w3) else None
+            dw1 = torch.mm(g2ds[0].t(), x2d) if (needs_w1 and g2ds[0] is not None) else None
+            dw2 = torch.mm(g2ds[1].t(), x2d) if (needs_w2 and g2ds[1] is not None) else None
+            dw3 = torch.mm(g2ds[2].t(), x2d) if (needs_w3 and g2ds[2] is not None) else None
+        return dx, dw1, dw2, dw3, None, None, None
+
+
+def is_plain_replay_linear(linear: nn.Module, x: torch.Tensor) -> bool:
+    """True when ``linear`` is a hook-free, bias-free plain CUDA ``nn.Linear`` eligible for Pass-2 weight replay."""
+    if (
+        type(linear) is not nn.Linear
+        or type(x) is not torch.Tensor
+        or linear.bias is not None
+        or "forward" in vars(linear)
+        or linear._forward_hooks
+        or linear._forward_pre_hooks
+        or linear._backward_hooks
+        or linear._backward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_backward_hooks
+        or nn.modules.module._global_backward_pre_hooks
+    ):
+        return False
+    w = linear.weight
+    if (
+        type(w) not in (torch.Tensor, nn.Parameter)
+        or hasattr(w, "_local_tensor")
+        or type(w.data) is not torch.Tensor
+        or not w.is_cuda
+        or not x.is_cuda
+        or w.device != x.device
+        or not w.is_contiguous()
+        or w.dtype != x.dtype
+        or w.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    return not (torch.is_autocast_enabled("cuda") and w.dtype != torch.get_autocast_dtype("cuda"))
+
+
 class SkipFwdAdd(torch.autograd.Function):
     """Terminal residual add for reentrant checkpoint recompute: skips the discarded elementwise add while routing
     ``grad_output`` directly to both inputs in backward."""

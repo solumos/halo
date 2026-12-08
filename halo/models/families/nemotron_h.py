@@ -65,9 +65,12 @@ from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.recompute_terminal import (
+    ReplayLinear,
+    ReplayTripleLinear,
     add_or_skip_recompute,
     has_only_chaining_safe_hooks,
     is_non_chaining_hook,
+    is_plain_replay_linear,
     is_recompute_skip_target,
     linear_or_skip_recompute,
     set_recompute_skip_target_id,
@@ -663,13 +666,41 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
     dtype = hidden_states.dtype
     if attention_mask is not None:
         hidden_states = nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask)
-    projected_states = self.in_proj(hidden_states)
+    scope = active_recompute_scope()
+    in_proj_replay_slot = (
+        scope.slot(self, "in_proj_replay")
+        if (
+            scope is not None
+            and scope.is_reentrant
+            and scope.grad_enabled
+            and uses_mamba2_replay()
+            and is_plain_replay_linear(self.in_proj, hidden_states)
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+        )
+        else None
+    )
+    projected_states: torch.Tensor | None = None
+    if in_proj_replay_slot is not None and scope is not None and scope.is_recompute and torch.is_grad_enabled():
+        entry = in_proj_replay_slot.pop("out", None)
+        if entry is not None:
+            saved_proj, saved_lease = entry
+            if saved_lease is not None:
+                saved_lease.release()
+            expected_shape = (*hidden_states.shape[:-1], self.in_proj.weight.shape[0])
+            if (
+                saved_proj.shape == expected_shape
+                and saved_proj.dtype == hidden_states.dtype
+                and saved_proj.device == hidden_states.device
+            ):
+                projected_states = ReplayLinear.apply(hidden_states, self.in_proj.weight, saved_proj)
+    if projected_states is None:
+        projected_states = self.in_proj(hidden_states)
     seq_idx = kwargs.get("seq_idx")
 
     if _can_use_fused_mamba_core(self, projected_states, attention_mask, seq_idx):
         gate_dim = self.intermediate_size
         conv_dim = self.conv_dim
-        scope = active_recompute_scope()
         can_replay = (
             scope is not None
             and scope.is_reentrant
@@ -753,6 +784,11 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
                     )
                 elif replay_lease is not None:
                     replay_lease.release()
+                # Reserve in_proj replay AFTER mamba2_core_replay so higher-value SSD core gets first VRAM priority.
+                if in_proj_replay_slot is not None and scope is not None and not scope.is_recompute:
+                    in_proj_lease = reserve_recompute_replay_bytes(projected_states.device, projected_states.nbytes)
+                    if in_proj_lease is not None:
+                        in_proj_replay_slot["out"] = (projected_states.detach(), in_proj_lease)
             else:
                 replayed_out: torch.Tensor | None = None
                 if replay_slot is not None and scope is not None and scope.is_recompute:
@@ -1013,7 +1049,39 @@ def _patch_mlp_relu2() -> None:
             use_relu2 = is_relu2_activation(getattr(self, "act_fn", None))
             setattr(self, _IS_RELU2_ATTR, use_relu2)
         if use_relu2 and x.is_cuda:
-            return linear_or_skip_recompute(self.down_proj, fused_relu2(self.up_proj(x)))
+            scope = active_recompute_scope()
+            up_out: torch.Tensor | None = None
+            if (
+                scope is not None
+                and scope.is_reentrant
+                and scope.grad_enabled
+                and uses_mamba2_replay()
+                and is_plain_replay_linear(self.up_proj, x)
+                and not torch.compiler.is_compiling()
+                and not torch.is_inference_mode_enabled()
+            ):
+                up_slot = scope.slot(self, "up_proj_replay")
+                if not torch.is_grad_enabled() and not scope.is_recompute:
+                    up_out = self.up_proj(x)
+                    up_lease = reserve_recompute_replay_bytes(up_out.device, up_out.nbytes)
+                    if up_lease is not None:
+                        up_slot["out"] = (up_out.detach(), up_lease)
+                elif scope.is_recompute and torch.is_grad_enabled():
+                    entry = up_slot.pop("out", None)
+                    if entry is not None:
+                        saved_up, saved_lease = entry
+                        if saved_lease is not None:
+                            saved_lease.release()
+                        expected_shape = (*x.shape[:-1], self.up_proj.weight.shape[0])
+                        if (
+                            saved_up.shape == expected_shape
+                            and saved_up.dtype == x.dtype
+                            and saved_up.device == x.device
+                        ):
+                            up_out = ReplayLinear.apply(x, self.up_proj.weight, saved_up)
+            if up_out is None:
+                up_out = self.up_proj(x)
+            return linear_or_skip_recompute(self.down_proj, fused_relu2(up_out))
         if is_recompute_skip_target(self.down_proj):
             return linear_or_skip_recompute(self.down_proj, self.act_fn(self.up_proj(x)))
         return original_forward(self, x)
@@ -1275,6 +1343,22 @@ def _patch_attention_direct_flash() -> None:
                 input_shape = hidden_states.shape[:-1]
                 if _can_use_fused_qkv_linear(self, hidden_states):
                     w_q, w_k, w_v = self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
+                    scope = active_recompute_scope()
+                    qkv_slot = (
+                        scope.slot(self, "nope_qkv_replay")
+                        if (
+                            scope is not None
+                            and scope.is_reentrant
+                            and scope.grad_enabled
+                            and uses_mamba2_replay()
+                            and is_plain_replay_linear(self.q_proj, hidden_states)
+                            and is_plain_replay_linear(self.k_proj, hidden_states)
+                            and is_plain_replay_linear(self.v_proj, hidden_states)
+                            and not torch.compiler.is_compiling()
+                            and not torch.is_inference_mode_enabled()
+                        )
+                        else None
+                    )
                     if not torch.is_grad_enabled():
                         w_qkv = _try_alias_cat3_dim0_no_grad(w_q, w_k, w_v)
                         if w_qkv is not None:
@@ -1289,8 +1373,33 @@ def _patch_attention_direct_flash() -> None:
                                 F.linear(hidden_states, w_k),
                                 F.linear(hidden_states, w_v),
                             )
+                        if qkv_slot is not None and scope is not None and not scope.is_recompute:
+                            qkv_bytes = q_raw.nbytes + k_raw.nbytes + v_raw.nbytes
+                            qkv_lease = reserve_recompute_replay_bytes(hidden_states.device, qkv_bytes)
+                            if qkv_lease is not None:
+                                qkv_slot["qkv"] = (q_raw.detach(), k_raw.detach(), v_raw.detach(), qkv_lease)
                     else:
-                        q_raw, k_raw, v_raw = _FusedNoPEQKVLinear.apply(hidden_states, w_q, w_k, w_v)
+                        replayed_qkv = None
+                        if qkv_slot is not None and scope is not None and scope.is_recompute:
+                            entry = qkv_slot.pop("qkv", None)
+                            if entry is not None:
+                                q_s, k_s, v_s, qkv_lease = entry
+                                if qkv_lease is not None:
+                                    qkv_lease.release()
+                                if (
+                                    q_s.shape == (*input_shape, w_q.shape[0])
+                                    and k_s.shape == (*input_shape, w_k.shape[0])
+                                    and v_s.shape == (*input_shape, w_v.shape[0])
+                                    and q_s.dtype == hidden_states.dtype
+                                    and q_s.device == hidden_states.device
+                                ):
+                                    replayed_qkv = ReplayTripleLinear.apply(
+                                        hidden_states, w_q, w_k, w_v, q_s, k_s, v_s
+                                    )
+                        if replayed_qkv is not None:
+                            q_raw, k_raw, v_raw = replayed_qkv
+                        else:
+                            q_raw, k_raw, v_raw = _FusedNoPEQKVLinear.apply(hidden_states, w_q, w_k, w_v)
                 else:
                     q_raw, k_raw, v_raw = (
                         self.q_proj(hidden_states),

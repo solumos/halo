@@ -16,6 +16,7 @@ from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers import rms_norm as liger_rms_norm_mod
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
+from halo.env import uses_direct_flash_replay
 from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.kernels.rms_norm import (
     fused_rms_norm,
@@ -26,8 +27,13 @@ from halo.kernels.rms_norm import (
 )
 from halo.model_loading.liger.cross_entropy import build_lce_forward, build_wrapper_lce_forward
 from halo.model_loading.liger.family_specs import WRAPPER_CAUSAL_LM_HEADS, LigerFamilySpec
-from halo.models.gradient_checkpointing import patch_layer_forward
-from halo.models.recompute_terminal import linear_or_skip_recompute
+from halo.models.attention.backend_setup import reserve_recompute_replay_bytes
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
+from halo.models.recompute_terminal import (
+    ReplayDualLinear,
+    is_plain_replay_linear,
+    linear_or_skip_recompute,
+)
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
 # instead of stacking subclasses.
@@ -284,6 +290,18 @@ def _can_fuse_gate_up_weights(module: nn.Module, x: torch.Tensor) -> bool:
 
 
 def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
+    scope = active_recompute_scope()
+    can_replay_gu = (
+        scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and uses_direct_flash_replay()
+        and is_plain_replay_linear(self.gate_proj, x)
+        and is_plain_replay_linear(self.up_proj, x)
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+    )
+    gu_slot = scope.slot(self, "glu_gate_up_replay") if (can_replay_gu and scope is not None) else None
     if (
         not torch.is_grad_enabled()
         and not torch.are_deterministic_algorithms_enabled()
@@ -292,7 +310,36 @@ def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
     ):
         w_gate_up = _try_alias_cat_dim0_no_grad(self.gate_proj.weight, self.up_proj.weight)
         if w_gate_up is not None:
-            return self.down_proj(glu.packed(F.linear(x, w_gate_up)))
+            gu_packed = F.linear(x, w_gate_up)
+            if gu_slot is not None and scope is not None and not scope.is_recompute:
+                gu_lease = reserve_recompute_replay_bytes(gu_packed.device, gu_packed.nbytes)
+                if gu_lease is not None:
+                    g_s, u_s = gu_packed.detach().chunk(2, dim=-1)
+                    gu_slot["gu"] = (g_s, u_s, gu_lease)
+            return self.down_proj(glu.packed(gu_packed))
+    if gu_slot is not None and scope is not None:
+        if not torch.is_grad_enabled() and not scope.is_recompute:
+            g_out = self.gate_proj(x)
+            u_out = self.up_proj(x)
+            gu_lease = reserve_recompute_replay_bytes(g_out.device, g_out.nbytes + u_out.nbytes)
+            if gu_lease is not None:
+                gu_slot["gu"] = (g_out.detach(), u_out.detach(), gu_lease)
+            return linear_or_skip_recompute(self.down_proj, glu(g_out, u_out))
+        if scope.is_recompute and torch.is_grad_enabled():
+            entry = gu_slot.pop("gu", None)
+            if entry is not None:
+                g_s, u_s, gu_lease = entry
+                if gu_lease is not None:
+                    gu_lease.release()
+                if (
+                    g_s.shape == (*x.shape[:-1], self.gate_proj.weight.shape[0])
+                    and u_s.shape == (*x.shape[:-1], self.up_proj.weight.shape[0])
+                    and g_s.dtype == x.dtype
+                    and u_s.dtype == x.dtype
+                    and g_s.device == x.device
+                ):
+                    g_out, u_out = ReplayDualLinear.apply(x, self.gate_proj.weight, self.up_proj.weight, g_s, u_s)
+                    return linear_or_skip_recompute(self.down_proj, glu(g_out, u_out))
     return linear_or_skip_recompute(self.down_proj, glu(self.gate_proj(x), self.up_proj(x)))
 
 
