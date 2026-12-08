@@ -1041,7 +1041,7 @@ def _compile_and_load_split_bpe(
     extra_flags: tuple[str, ...],
     label: str,
 ) -> _SplitBpeLibs | None:
-    """Launch builder and runtime BPE TUs in one wave; return as soon as ``builder`` links while ``runtime`` finishes."""
+    """Launch builder and runtime BPE TUs in one wave; return once ``builder`` links while ``runtime`` finishes."""
     compiler = shutil.which("gcc") or shutil.which("cc")
     builder_only_paths = [(_C_DIR / name, opt) for name, opt in _C_BUILDER_ONLY_UNITS]
     stack_unit_path = (_C_DIR / _C_SHARED_STACK_UNIT[0], _C_SHARED_STACK_UNIT[1])
@@ -1274,7 +1274,11 @@ def _load_native_library_for(family_key: int = 0, has_nfc: bool = True) -> _Spli
         if _native_lib is False:
             return None
         for (cached_fam, cached_nfc), cached_lib in _native_libs.items():
-            if _is_usable_handle(cached_lib) and (cached_fam == 0 or cached_fam == fam) and (cached_nfc or not eff_nfc):
+            if (
+                _is_usable_handle(cached_lib)
+                and (cached_fam == 0 or cached_fam == fam)
+                and (cached_nfc or not eff_nfc)
+            ):
                 return cached_lib
         if _native_libs.get(key) is False:
             return None
