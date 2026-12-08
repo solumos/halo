@@ -874,9 +874,7 @@ def _gemma4_decoder_layer_forward(
         _, top_k_weights, top_k_index = _router_project_and_select(
             self.router, router_scaled.reshape(-1, router_scaled.shape[-1]), fused_layer=fused_layer
         )
-        hidden_states_2 = _run_gemma4_experts(
-            self, moe_in.reshape(-1, moe_in.shape[-1]), top_k_index, top_k_weights
-        )
+        hidden_states_2 = _run_gemma4_experts(self, moe_in.reshape(-1, moe_in.shape[-1]), top_k_index, top_k_weights)
         hidden_states_2 = self.post_feedforward_layernorm_2(hidden_states_2.reshape(residual.shape))
         hidden_states = hidden_states_1 + hidden_states_2
     else:
