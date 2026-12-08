@@ -918,9 +918,10 @@ def _flash_sliding_attention(
         if v.stride(-1) != 1:
             v = v.contiguous()
         with torch.autocast(query.device.type, enabled=False):
+            has_replay_scope = module is not None and active_recompute_scope() is not None
             if use_fa3:
                 window_size = (window - 1, 0) if window is not None else (-1, -1)
-                if module is not None:
+                if has_replay_scope:
                     return run_replayed_direct_flash(
                         module,
                         "flash_attention_3",
@@ -932,7 +933,7 @@ def _flash_sliding_attention(
                     )
                 out = fa3_func(q, k, v, softmax_scale=scale, causal=True, window_size=window_size)
                 return out[0] if isinstance(out, tuple) else out
-            if module is not None:
+            if has_replay_scope:
                 return run_replayed_direct_flash(
                     module,
                     "flash_attention_4",

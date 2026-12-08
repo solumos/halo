@@ -18,6 +18,8 @@ _NORM_WARPS = 8
 # Below 4k tokens, ATen's F.rms_norm launches faster; from >=4k tokens (4096x1: 1.25x, 8192: 1.52x, 10240: 1.52x on
 # H200), sharing one ATen rstd + exact-order router scaling + one 3-branch backward wins with 0-ULP forward parity.
 _TRIPLE_NORM_MIN_ROWS = 4096
+# Fused 5-op post-FFN tail beats ATen from >=4k tokens (1.23x @4k, -1.35..1.69 GiB saved s12 VRAM across 30L).
+_POST_FFN_MIN_ROWS = 4096
 _REDUCE_BLOCK_H = 128
 # Vectorized residual-add-scale beats ATen from >=8k tokens (8192: 1.04x, 10240: 1.26x on H200) with 0-ULP parity.
 _RES_SCALE_MIN_ROWS = 8192
@@ -110,26 +112,6 @@ def supports_triple_rmsnorm(
     )
 
 
-def supports_fused_post_attn_norm_res_add(
-    residual: torch.Tensor, attn_out: torch.Tensor, weight: torch.Tensor | None
-) -> bool:
-    """Whether ``residual + RMSNorm(attn_out, weight)`` qualifies for the fused CUDA kernel."""
-    if (
-        not uses_gemma4_fused_layer()
-        or weight is None
-        or not (residual.is_cuda and attn_out.is_cuda and weight.is_cuda)
-        or type(weight.data) is not torch.Tensor
-        or residual.shape != attn_out.shape
-        or residual.ndim < 1
-        or residual.dtype not in _SUPPORTED_DTYPES
-        or attn_out.dtype != residual.dtype
-        or weight.dtype != residual.dtype
-    ):
-        return False
-    hidden = residual.shape[-1]
-    return 0 < hidden <= _MAX_NORM_BLOCK_H and residual.numel() > 0 and weight.shape == (hidden,)
-
-
 def supports_fused_post_ffn_norm_res_scale(
     m1: torch.Tensor,
     m2: torch.Tensor,
@@ -155,10 +137,14 @@ def supports_fused_post_ffn_norm_res_scale(
             and w3.is_cuda
             and scale.is_cuda
         )
+        or type(m1) is not torch.Tensor
+        or type(m2) is not torch.Tensor
+        or type(residual) is not torch.Tensor
         or type(w1.data) is not torch.Tensor
         or type(w2.data) is not torch.Tensor
         or type(w3.data) is not torch.Tensor
         or type(scale.data) is not torch.Tensor
+        or not (m1.device == m2.device == residual.device == w1.device == w2.device == w3.device == scale.device)
         or scale.requires_grad
         or m1.shape != residual.shape
         or m2.shape != residual.shape
@@ -176,7 +162,7 @@ def supports_fused_post_ffn_norm_res_scale(
     hidden = residual.shape[-1]
     return (
         0 < hidden <= _MAX_NORM_BLOCK_H
-        and residual.numel() > 0
+        and residual.numel() // hidden >= _POST_FFN_MIN_ROWS
         and w1.shape == (hidden,)
         and w2.shape == (hidden,)
         and w3.shape == (hidden,)
@@ -3184,190 +3170,6 @@ def fused_qk_shared_rmsnorm_rotary(
 
 
 @triton.jit(do_not_specialize=["n_rows", "hidden"])
-def _post_attn_norm_res_add_fwd_kernel(
-    res_ptr,
-    x_ptr,
-    w_ptr,
-    out_ptr,
-    rstd_ptr,
-    n_rows,
-    hidden,
-    eps,
-    SAVE_RSTD: tl.constexpr,
-    ALIGNED_H: tl.constexpr,
-    BLOCK_H: tl.constexpr,
-):
-    """Single-pass ``(residual + RMSNorm(x, w, eps)).to(out_ty)`` matching exact bf16 rounding boundaries."""
-    row = tl.program_id(0).to(tl.int64)
-    if row >= n_rows:
-        return
-    cols = tl.arange(0, BLOCK_H)
-    mask = cols < hidden
-    base = row * hidden
-    if ALIGNED_H:
-        base = tl.multiple_of(base, 8)
-    inv_h = 1.0 / hidden.to(tl.float32)
-    out_ty = out_ptr.dtype.element_ty
-
-    x = tl.load(x_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) * inv_h + eps)
-    y = (x * rstd * w).to(out_ty)
-    res = tl.load(res_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-    out = (res + y.to(tl.float32)).to(out_ty)
-    tl.store(out_ptr + base + cols, out, mask=mask, eviction_policy="evict_first")
-    if SAVE_RSTD:
-        tl.store(rstd_ptr + row, rstd)
-
-
-@triton.jit(do_not_specialize=["n_rows", "hidden", "rows_per_cta"])
-def _post_attn_norm_res_add_bwd_kernel(
-    x_ptr,
-    rstd_ptr,
-    w_ptr,
-    dout_ptr,
-    dx_ptr,
-    dw_part_ptr,
-    n_rows,
-    hidden,
-    rows_per_cta,
-    NEEDS_DX: tl.constexpr,
-    NEEDS_DW: tl.constexpr,
-    ALIGNED_H: tl.constexpr,
-    BLOCK_H: tl.constexpr,
-):
-    """Persistent-CTA backward for ``residual + RMSNorm(x, w)``; ``d_res`` is ``dout`` zero-copy."""
-    pid = tl.program_id(0).to(tl.int64)
-    cols = tl.arange(0, BLOCK_H)
-    mask = cols < hidden
-    inv_h = 1.0 / hidden.to(tl.float32)
-    dx_ty = dx_ptr.dtype.element_ty
-    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32) if NEEDS_DX else 0.0
-    dw_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
-    row_start = pid * rows_per_cta
-    for r_idx in range(0, rows_per_cta):
-        row = row_start + r_idx
-        if row < n_rows:
-            base = row * hidden
-            if ALIGNED_H:
-                base = tl.multiple_of(base, 8)
-            x = tl.load(x_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            dy = tl.load(dout_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            rstd = tl.load(rstd_ptr + row).to(tl.float32)
-            x_hat = x * rstd
-            if NEEDS_DW:
-                dw_acc += dy * x_hat
-            if NEEDS_DX:
-                g = dy * w
-                c = tl.sum(g * x_hat, axis=0) * inv_h
-                tl.store(
-                    dx_ptr + base + cols,
-                    ((g - x_hat * c) * rstd).to(dx_ty),
-                    mask=mask,
-                    eviction_policy="evict_first",
-                )
-    if NEEDS_DW:
-        tl.store(dw_part_ptr + pid * hidden + cols, dw_acc, mask=mask)
-
-
-class _FusedPostAttnNormResAdd(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, residual: torch.Tensor, attn_out: torch.Tensor, weight: torch.Tensor, eps: float):
-        orig_shape = residual.shape
-        hidden = orig_shape[-1]
-        n_rows = residual.numel() // hidden
-        res_2d = residual.contiguous().view(n_rows, hidden)
-        x_2d = attn_out.contiguous().view(n_rows, hidden)
-        w_c = weight.contiguous()
-        out_2d = torch.empty_like(res_2d)
-        save_rstd = ctx.needs_input_grad[1] or ctx.needs_input_grad[2]
-        rstd = torch.empty((n_rows,), dtype=torch.float32, device=res_2d.device) if save_rstd else out_2d
-        block_h = triton.next_power_of_2(hidden)
-        aligned_h = (hidden & 7) == 0
-        dev_idx = res_2d.device.index
-        key = ("g4_pa_norm_res_fwd", dev_idx, res_2d.dtype, save_rstd, aligned_h, block_h)
-        align = (res_2d.data_ptr() | x_2d.data_ptr() | w_c.data_ptr() | out_2d.data_ptr() | rstd.data_ptr()) & 15
-        args = (res_2d, x_2d, w_c, out_2d, rstd, n_rows, hidden, float(eps))
-        if not try_direct_launch(_post_attn_norm_res_add_fwd_kernel, n_rows, 1, 1, key, dev_idx, align, args):
-            launch_triton_kernel(
-                _post_attn_norm_res_add_fwd_kernel,
-                (n_rows,),
-                key,
-                dev_idx,
-                align,
-                args,
-                {"SAVE_RSTD": save_rstd, "ALIGNED_H": aligned_h, "BLOCK_H": block_h, "num_warps": _NORM_WARPS},
-            )
-        if save_rstd:
-            ctx.save_for_backward(x_2d, w_c, rstd)
-        else:
-            ctx.save_for_backward()
-        ctx.orig_shape = orig_shape
-        ctx.weight_dtype = w_c.dtype
-        return out_2d.view(orig_shape)
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_out: torch.Tensor):
-        needs_res, needs_x, needs_w = ctx.needs_input_grad[:3]
-        d_res = grad_out if needs_res else None
-        if not (needs_x or needs_w):
-            return d_res, None, None, None
-        x_2d, w_c, rstd = ctx.saved_tensors
-        n_rows, hidden = x_2d.shape
-        dout_2d = grad_out.contiguous().view(n_rows, hidden)
-        dx_2d = torch.empty_like(x_2d) if needs_x else dout_2d
-        dev_idx = x_2d.device.index
-        sm_count = device_sm_count(dev_idx)
-        n_ctas = min(sm_count, max(1, triton.cdiv(n_rows, 8)))
-        rows_per_cta = triton.cdiv(n_rows, n_ctas)
-        dw_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=x_2d.device) if needs_w else rstd
-        block_h = triton.next_power_of_2(hidden)
-        aligned_h = (hidden & 7) == 0
-        bwd_warps = 16 if block_h >= 4096 else _NORM_WARPS
-        key = ("g4_pa_norm_res_bwd", dev_idx, x_2d.dtype, needs_x, needs_w, aligned_h, block_h)
-        align = (
-            x_2d.data_ptr()
-            | rstd.data_ptr()
-            | w_c.data_ptr()
-            | dout_2d.data_ptr()
-            | dx_2d.data_ptr()
-            | dw_part.data_ptr()
-        ) & 15
-        args = (x_2d, rstd, w_c, dout_2d, dx_2d, dw_part, n_rows, hidden, rows_per_cta)
-        if not try_direct_launch(_post_attn_norm_res_add_bwd_kernel, n_ctas, 1, 1, key, dev_idx, align, args):
-            launch_triton_kernel(
-                _post_attn_norm_res_add_bwd_kernel,
-                (n_ctas,),
-                key,
-                dev_idx,
-                align,
-                args,
-                {
-                    "NEEDS_DX": needs_x,
-                    "NEEDS_DW": needs_w,
-                    "ALIGNED_H": aligned_h,
-                    "BLOCK_H": block_h,
-                    "num_warps": bwd_warps,
-                },
-            )
-        dw = None
-        if needs_w:
-            dw = torch.empty((hidden,), dtype=ctx.weight_dtype, device=x_2d.device)
-            _reduce_single_partial(dw_part, dw, n_ctas, hidden, dev_idx)
-        return d_res, (dx_2d.view(ctx.orig_shape) if needs_x else None), dw, None
-
-
-def fused_post_attn_norm_res_add(
-    residual: torch.Tensor, attn_out: torch.Tensor, weight: torch.Tensor, eps: float
-) -> torch.Tensor:
-    """Compute ``residual + RMSNorm(attn_out, weight, eps)`` in one forward launch and one backward launch."""
-    if supports_fused_post_attn_norm_res_add(residual, attn_out, weight):
-        return _FusedPostAttnNormResAdd.apply(residual, attn_out, weight, float(eps))
-    return residual + torch.nn.functional.rms_norm(attn_out, (attn_out.shape[-1],), weight, float(eps))
-
-
-@triton.jit(do_not_specialize=["n_rows", "hidden"])
 def _post_ffn_norm_res_scale_fwd_kernel(
     m1_ptr,
     m2_ptr,
@@ -3567,8 +3369,9 @@ class _FusedPostFfnNormResScale(torch.autograd.Function):
         out_2d = torch.empty_like(res_2d)
         save_rstd = any(ctx.needs_input_grad[i] for i in (0, 1, 3, 4, 5))
         if save_rstd:
-            rstd_all = torch.empty((3, n_rows), dtype=torch.float32, device=res_2d.device)
-            rstd1, rstd2, rstd3 = rstd_all[0], rstd_all[1], rstd_all[2]
+            rstd_stride = (n_rows + 3) & ~3
+            rstd_all = torch.empty((3, rstd_stride), dtype=torch.float32, device=res_2d.device)
+            rstd1, rstd2, rstd3 = rstd_all[0, :n_rows], rstd_all[1, :n_rows], rstd_all[2, :n_rows]
         else:
             rstd1 = rstd2 = rstd3 = out_2d
         block_h = triton.next_power_of_2(hidden)
@@ -3614,7 +3417,7 @@ class _FusedPostFfnNormResScale(torch.autograd.Function):
                 dev_idx,
                 align,
                 args,
-                {"SAVE_RSTD": save_rstd, "ALIGNED_H": aligned_h, "BLOCK_H": block_h, "num_warps": _NORM_WARPS},
+                {"SAVE_RSTD": save_rstd, "ALIGNED_H": aligned_h, "BLOCK_H": block_h, "num_warps": 4},
             )
         if save_rstd:
             ctx.save_for_backward(m1_2d, m2_2d, w1_c, w2_c, w3_c, scale_c, rstd1, rstd2, rstd3)
@@ -3634,20 +3437,21 @@ class _FusedPostFfnNormResScale(torch.autograd.Function):
             return None, None, d_res, None, None, None, None, None, None, None
         m1_2d, m2_2d, w1_c, w2_c, w3_c, scale_c, rstd1, rstd2, rstd3 = ctx.saved_tensors
         n_rows, hidden = m1_2d.shape
-        dout_2d = grad_out.contiguous().view(n_rows, hidden)
+        dout_cast = grad_out if grad_out.dtype == m1_2d.dtype else grad_out.to(m1_2d.dtype)
+        dout_2d = dout_cast.contiguous().view(n_rows, hidden)
         dm1_2d = torch.empty_like(m1_2d) if needs_m1 else dout_2d
         dm2_2d = torch.empty_like(m2_2d) if needs_m2 else dout_2d
         dres_2d = torch.empty_like(dout_2d) if needs_res else dout_2d
         dev_idx = m1_2d.device.index
         sm_count = device_sm_count(dev_idx)
-        n_ctas = min(sm_count, max(1, triton.cdiv(n_rows, 8)))
+        n_ctas = min(sm_count * 2, max(1, triton.cdiv(n_rows, 8)))
         rows_per_cta = triton.cdiv(n_rows, n_ctas)
         dw1_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=m1_2d.device) if needs_w1 else rstd1
         dw2_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=m1_2d.device) if needs_w2 else rstd1
         dw3_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=m1_2d.device) if needs_w3 else rstd1
         block_h = triton.next_power_of_2(hidden)
         aligned_h = (hidden & 7) == 0
-        bwd_warps = 16 if block_h >= 4096 else _NORM_WARPS
+        bwd_warps = _NORM_WARPS
         key = (
             "g4_pffn_norm_res_scale_bwd",
             dev_idx,
@@ -3837,11 +3641,12 @@ def warm_gemma4_norm_kernels(
     h = torch.zeros((4, hidden_size), dtype=dtype, device=device, requires_grad=True)
     if uses_gemma4_fused_layer():
         _FusedResidualAddScale.apply(r, h, rr).sum().backward()
-        fused_post_attn_norm_res_add(r, h, w1, 1e-6).sum().backward()
         m1_w = torch.zeros((4, hidden_size), dtype=dtype, device=device, requires_grad=True)
         m2_w = torch.zeros((4, hidden_size), dtype=dtype, device=device, requires_grad=True)
         w3_w = torch.ones((hidden_size,), dtype=dtype, device=device, requires_grad=True)
-        fused_post_ffn_norm_res_scale(m1_w, m2_w, r, w1, w2, w3_w, rr, 1e-6, 1e-6, 1e-6).sum().backward()
+        with torch.no_grad():
+            _FusedPostFfnNormResScale.apply(m1_w, m2_w, r, w1, w2, w3_w, rr, 1e-6, 1e-6, 1e-6)
+        _FusedPostFfnNormResScale.apply(m1_w, m2_w, r, w1, w2, w3_w, rr, 1e-6, 1e-6, 1e-6).sum().backward()
     else:
         fused_residual_add_scale(r, h, rr).sum().backward()
     if mlp_width is not None and mlp_width > 0:

@@ -1064,6 +1064,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
     def add_param_group(self, param_group: dict[str, Any]) -> None:
         self._step_plan = None
+        self._replay_cuda_devs = None
         self._param_cache.clear()
         super().add_param_group(param_group)
 
@@ -1426,8 +1427,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             seen: list[int] = []
             for group in self.param_groups:
                 for p in group["params"]:
-                    if p.is_cuda:
-                        dev_idx = p.device.index if p.device.index is not None else torch.cuda.current_device()
+                    if p.is_cuda and p.device.index is not None:
+                        dev_idx = p.device.index
                         if dev_idx not in seen:
                             seen.append(dev_idx)
             devs = tuple(seen)

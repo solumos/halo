@@ -130,6 +130,9 @@ def _plan_query_tiles(batch: int, heads: int, seq: int, *, budget: int | None = 
     # while keeping every batched GEMM Tensor-Core saturated and the score/prob planes L2-friendly.
     if seq <= 1024 or (seq <= 2048 and batch >= 2):
         max_tile_q = min(_MAX_TILE_Q, 256)
+    elif seq == 8192 and batch == 1:
+        # Exact 16 * 1024 * 8192 == TILE_SCORE_ELEMENTS (1<<27): halves 16 -> 8 tiles (half K/V reads & dK/dV RMWs).
+        max_tile_q = min(_MAX_TILE_Q, 1024)
     elif seq <= 8192:
         max_tile_q = min(_MAX_TILE_Q, 512)
     else:
@@ -207,7 +210,8 @@ def _causal_softmax_fwd_single_pass_kernel(
     lse = m_i + tl.log(d_i)
     lse_idx = ((b_start + b_local) * heads + h_local) * seq_len + q_pos
     tl.store(lse_ptr + lse_idx, lse)
-    tl.store(probs_ptr + row_offset + ks, e / d_i, mask=in_bounds)
+    inv_d = 1.0 / d_i
+    tl.store(probs_ptr + row_offset + ks, e * inv_d, mask=in_bounds, eviction_policy="evict_last")
 
 
 @triton.jit(
@@ -492,7 +496,7 @@ def _saved_probs_d_scores_kernel(
     delta = tl.load(delta_ptr + lse_idx)
 
     if (k_start + BLOCK_K) <= (q_pos + 1):
-        probs = tl.load(probs_ptr + offsets, eviction_policy="evict_first").to(tl.float32)
+        probs = tl.load(probs_ptr + offsets).to(tl.float32)
         upstream = tl.load(upstream_ptr + offsets, eviction_policy="evict_first").to(tl.float32)
         ds = probs * (upstream - delta)
         if not SCALE_IS_ONE:
@@ -502,7 +506,7 @@ def _saved_probs_d_scores_kernel(
 
     in_bounds = ks < k_len
     valid = ks <= q_pos
-    probs = tl.load(probs_ptr + offsets, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    probs = tl.load(probs_ptr + offsets, mask=valid, other=0.0).to(tl.float32)
     upstream = tl.load(upstream_ptr + offsets, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
     ds = tl.where(valid, probs * (upstream - delta), 0.0)
     if not SCALE_IS_ONE:

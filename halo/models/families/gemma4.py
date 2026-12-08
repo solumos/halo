@@ -30,14 +30,12 @@ from halo.kernels.gemma4_norms import (
     fused_geglu_packed,
     fused_kv_packed_rmsnorm,
     fused_kv_shared_rmsnorm_bhsd,
-    fused_post_attn_norm_res_add,
     fused_post_ffn_norm_res_scale,
     fused_qk_shared_rmsnorm_rotary,
     fused_qkv_rmsnorm_rotary,
     fused_residual_add_scale,
     fused_router_norm_scale,
     fused_router_renorm_scale,
-    supports_fused_post_attn_norm_res_add,
     supports_fused_post_ffn_norm_res_scale,
     supports_triple_rmsnorm,
     supports_triple_rmsnorm_input,
@@ -895,16 +893,8 @@ def _gemma4_decoder_layer_forward(
         cache=cache,
         **kwargs,
     )
-    pa_eps = _rmsnorm_eps(self.post_attention_layernorm) if fused_layer else None
-    if pa_eps is not None and supports_fused_post_attn_norm_res_add(
-        residual, hidden_states, getattr(self.post_attention_layernorm, "weight", None)
-    ):
-        hidden_states = fused_post_attn_norm_res_add(
-            residual, hidden_states, self.post_attention_layernorm.weight, pa_eps
-        )
-    else:
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = residual + hidden_states
+    hidden_states = self.post_attention_layernorm(hidden_states)
+    hidden_states = residual + hidden_states
 
     residual = hidden_states
     if not getattr(self, "gradient_checkpointing", False):
