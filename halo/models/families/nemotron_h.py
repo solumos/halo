@@ -2034,9 +2034,9 @@ def _patch_block_and_model() -> None:
                         down_margin = margins["tier4"] if margins is not None else _MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES
 
                         def _reserve_gmm(
+                            call_idx: int,
                             dev: torch.device,
                             nbytes: int,
-                            call_idx: int,
                             _up: int = up_margin,
                             _down: int = down_margin,
                         ):

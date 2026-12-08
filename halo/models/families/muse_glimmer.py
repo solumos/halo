@@ -1093,6 +1093,17 @@ def _commit_stash_to_slot(
         slot[key] = (stash, lease)
 
 
+def _is_tp_rowwise_linear(proj: nn.Module) -> bool:
+    """O(1) symmetric check (Pass 1 & Pass 2) for a rowwise ``local_linears`` TP wrapper."""
+    fn = getattr(vars(proj).get("forward"), "__func__", None)
+    return (
+        fn is not None
+        and getattr(fn, "__module__", "") == "halo.distributed.tensor_parallel.local_linears"
+        and getattr(fn, "__name__", "") == "forward"
+        and getattr(proj, TP_OUTPUT_SHARD_SIZE_ATTR, 1) <= 1
+    )
+
+
 def _extract_tp_rowwise_probe(proj: nn.Module) -> tuple[object, object] | None:
     """Inspect a rowwise TP linear before FSDP2 unsharding (1-D ``(tp,)`` or 2-D ``(dp, tp)`` DTensor) and return
     ``(dist_mod, tp_group)`` for rank-uniform step-level replay/chain agreement."""
@@ -1599,9 +1610,7 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
     scope = active_recompute_scope()
     n_tokens = x.numel() // x.shape[-1]
     step_state = getattr(_glimmer_replay_tls, "state", None)
-    has_tp_replay = (step_state is not None and step_state["has_tp"]) or (
-        scope is not None and scope.is_recompute and "forward" in vars(self.down_proj)
-    )
+    has_tp_replay = _is_tp_rowwise_linear(self.down_proj)
     mlp_slot = (
         scope.slot(self, "mlp_proj_replay")
         if _can_use_glimmer_replay(
@@ -1836,9 +1845,7 @@ def _attention_forward(
     scope = active_recompute_scope()
     n_tokens = hidden_states.shape[0] * hidden_states.shape[1]
     step_state = getattr(_glimmer_replay_tls, "state", None)
-    has_tp_replay = (step_state is not None and step_state["has_tp"]) or (
-        scope is not None and scope.is_recompute and "forward" in vars(self.o_proj)
-    )
+    has_tp_replay = _is_tp_rowwise_linear(self.o_proj)
     attn_slot = (
         scope.slot(self, "attn_proj_replay")
         if (
@@ -2839,7 +2846,9 @@ def _build_model_forward(original):
         has_tp = tp_probe is not None
         if tp_probe is not None:
             dist_mod, tp_group = tp_probe
-            n_ckpt_layers = sum(1 for layer in layers if getattr(layer, "gradient_checkpointing", False))
+            n_ckpt_layers = sum(
+                1 for layer in layers if getattr(layer, "gradient_checkpointing", False) and layer.training
+            )
             if n_ckpt_layers > 0 and n_tokens >= _MIN_TP_ROWWISE_REPLAY_TOKENS and uses_direct_flash_replay():
                 for _ in range(2 * n_ckpt_layers):
                     lease = reserve_recompute_replay_bytes(hidden_states.device, out_bytes)
@@ -2861,7 +2870,9 @@ def _build_model_forward(original):
         if can_chain_any:
             for i in range(n_layers - 1):
                 if _can_chain_boundary(layers[i], layers[i + 1], hidden_states):
-                    next_is_ckpt = grad_enabled and getattr(layers[i + 1], "gradient_checkpointing", False)
+                    next_is_ckpt = (
+                        grad_enabled and getattr(layers[i + 1], "gradient_checkpointing", False) and layers[i + 1].training
+                    )
                     rp = (not next_is_ckpt) or (ckpt_chained < max_ckpt_chains)
                     if rp:
                         return_pair_flags[i] = True
@@ -2871,7 +2882,9 @@ def _build_model_forward(original):
         unchained_from = [0] * (n_layers + 1)
         ckpt_from = [0] * (n_layers + 1)
         for i in range(n_layers - 1, -1, -1):
-            is_ckpt_i = 1 if (grad_enabled and getattr(layers[i], "gradient_checkpointing", False)) else 0
+            is_ckpt_i = (
+                1 if (grad_enabled and getattr(layers[i], "gradient_checkpointing", False) and layers[i].training) else 0
+            )
             ckpt_from[i] = ckpt_from[i + 1] + is_ckpt_i
             unchained_from[i] = unchained_from[i + 1] + (is_ckpt_i if not return_pair_flags[i] else 0)
 
@@ -2909,7 +2922,7 @@ def _build_model_forward(original):
                     _install_rng_free_ckpt(decoder_layer)
                 rem_ckpt_layers = ckpt_from[i + 1]
                 rem_unchained = unchained_from[i]
-                down_reserve = rem_unchained * out_bytes
+                down_reserve = 0 if has_tp else rem_unchained * out_bytes
                 step_state["qkv_margin"] = down_reserve
                 tier3_margin = down_reserve + rem_ckpt_layers * (qkv_per_layer + fa_per_layer)
                 step_state["gate_up_margin"] = tier3_margin

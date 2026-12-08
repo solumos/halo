@@ -5135,6 +5135,7 @@ def warm_muse_spark_kernels(
         fused_ffn_res_layouts,
         attn_head_layouts,
         fused_attn_res_pre_ffn_layouts,
+        weighted_layouts=weighted_layouts,
         ep_unpermute_layouts=ep_unpermute_layouts,
         ep_router_layouts=ep_router_layouts,
         warm_trainable=warm_trainable,

@@ -106,9 +106,11 @@ _PATCHED_ATTR = "_halo_muse_spark_patched"
 _MODEL_FORWARD_ATTR = "_halo_muse_spark_model_forward"
 _NO_RNG_CKPT_ATTR = "_halo_muse_spark_no_rng_ckpt"
 _ROTARY_CACHE_ATTR = "_halo_muse_spark_rotary_cache"
+_LATENT_REPLAY_FWD_ATTR = "_halo_muse_spark_latent_replay_fwd"
 _EXPECTED_FALLBACK = "off CUDA, empty or misshapen input"
 _warned_fallbacks: set[str] = set()
 _zero_1_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+_latent_replay_tls = threading.local()
 
 
 def _cached_zero_1(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -977,10 +979,6 @@ def _project_single_lora(proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
     return proj(x)
 
 
-_LATENT_REPLAY_FWD_ATTR = "_halo_muse_spark_latent_replay_fwd"
-_latent_replay_tls = threading.local()
-
-
 def _proj_out_features(proj: nn.Module | None) -> int:
     if proj is None:
         return 0
@@ -1623,9 +1621,9 @@ def _decoder_layer_forward(
                 gate_up_extra = (2 << 30) if tier3_base_margin > 0 else 0
 
                 def _reserve_gmm_replay(
+                    call_idx: int,
                     dev: torch.device,
                     nbytes: int,
-                    call_idx: int,
                     _base: int = tier3_base_margin,
                     _extra: int = gate_up_extra,
                 ):
@@ -2634,7 +2632,7 @@ def _collect_muse_spark_warmup_units(model: nn.Module) -> list[Callable[[], None
                     and getattr(pre_norm, "with_scale", True)
                     and pre_norm_w is not None
                     and not pre_norm_w.is_meta
-                    and not pre_norm_w.requires_grad
+                    and (hints.use_peft is True or not pre_norm_w.requires_grad)
                     and pre_norm_w.dtype in _SUPPORTED_DTYPES
                     and _is_plain_tensor(pre_norm_w)
                     and pre_norm_w.ndim == 1
