@@ -13,11 +13,14 @@ from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 _MAX_ROTARY_DIM = 512
 _MAX_HEAD_DIM = 1024
 _TRITON_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_MULTI_TOKEN_MIN_TOKENS = 2048
+_MULTI_TOKEN_FACTOR = 4
 
 
 @triton.jit(
     do_not_specialize=[
         "seq_len",
+        "n_tokens",
         "h_q",
         "h_k",
         "q_blocks",
@@ -47,6 +50,7 @@ def _rotary_qk_kernel(
     cos_ptr,
     sin_ptr,
     seq_len,
+    n_tokens,
     h_q,
     h_k,
     q_blocks,
@@ -71,6 +75,7 @@ def _rotary_qk_kernel(
     BLOCK_HALF: tl.constexpr,
     BLOCK_PASS: tl.constexpr,
     HEADS_PER_CTA: tl.constexpr,
+    TOKENS_PER_CTA: tl.constexpr,
     HAS_K: tl.constexpr,
     HAS_PASS: tl.constexpr,
     INTERLEAVED_IN: tl.constexpr,
@@ -78,36 +83,19 @@ def _rotary_qk_kernel(
     IS_BWD: tl.constexpr,
     EVEN_HALF: tl.constexpr,
     EVEN_H: tl.constexpr,
+    EVEN_TOKENS: tl.constexpr,
+    CONTIG_FULL: tl.constexpr,
 ):
     """Applies forward or backward ``rotate_half`` (split-half or coalesced interleaved-in) over
-    ``[0, 2*rotary_half)`` and copies ``[2*rotary_half, head_dim)`` in one 2-D head-tiled pass."""
-    bs = tl.program_id(0).to(tl.int64)
+    ``[0, 2*rotary_half)`` and copies ``[2*rotary_half, head_dim)`` in one 2-D head/token-tiled pass."""
+    bs0 = tl.program_id(0).to(tl.int64) * TOKENS_PER_CTA
     pid_h = tl.program_id(1)
-    b = bs // seq_len
-    s = bs - b * seq_len
+    b = bs0 // seq_len
+    s = bs0 - b * seq_len
 
     half_cols = tl.arange(0, BLOCK_HALF)
-    cos_base = b * cos_sb + s * cos_ss
-    sin_base = b * sin_sb + s * sin_ss
-    if EVEN_HALF:
-        cos1 = tl.load(cos_ptr + cos_base + half_cols).to(tl.float32)
-        sin1 = tl.load(sin_ptr + sin_base + half_cols).to(tl.float32)
-        if INTERLEAVED_IN or HALF_COS:
-            cos2 = cos1
-            sin2 = sin1
-        else:
-            cos2 = tl.load(cos_ptr + cos_base + rotary_half + half_cols).to(tl.float32)
-            sin2 = tl.load(sin_ptr + sin_base + rotary_half + half_cols).to(tl.float32)
-    else:
+    if not EVEN_HALF:
         half_mask = half_cols < rotary_half
-        cos1 = tl.load(cos_ptr + cos_base + half_cols, mask=half_mask, other=1.0).to(tl.float32)
-        sin1 = tl.load(sin_ptr + sin_base + half_cols, mask=half_mask, other=0.0).to(tl.float32)
-        if INTERLEAVED_IN or HALF_COS:
-            cos2 = cos1
-            sin2 = sin1
-        else:
-            cos2 = tl.load(cos_ptr + cos_base + rotary_half + half_cols, mask=half_mask, other=1.0).to(tl.float32)
-            sin2 = tl.load(sin_ptr + sin_base + rotary_half + half_cols, mask=half_mask, other=0.0).to(tl.float32)
 
     is_q = (not HAS_K) or (pid_h < q_blocks)
     if is_q:
@@ -115,158 +103,221 @@ def _rotary_qk_kernel(
         out_ptr = out_q_ptr
         h_base = pid_h * HEADS_PER_CTA
         h_lim = h_q
-        in_base = b * q_sb + s * q_ss
-        out_base = b * oq_sb + s * oq_ss
+        in_sb = q_sb
         in_sh = q_sh
+        in_ss = q_ss
+        out_sb = oq_sb
         out_sh = oq_sh
+        out_ss = oq_ss
     else:
         in_ptr = k_ptr
         out_ptr = out_k_ptr
         h_base = (pid_h - q_blocks) * HEADS_PER_CTA
         h_lim = h_k
-        in_base = b * k_sb + s * k_ss
-        out_base = b * ok_sb + s * ok_ss
+        in_sb = k_sb
         in_sh = k_sh
+        in_ss = k_ss
+        out_sb = ok_sb
         out_sh = ok_sh
+        out_ss = ok_ss
 
     heads = h_base + tl.arange(0, HEADS_PER_CTA)
-    rows_in = in_base + heads[:, None] * in_sh
-    rows_out = out_base + heads[:, None] * out_sh
-
-    if INTERLEAVED_IN and (not IS_BWD):
+    heads_i64 = heads[:, None].to(tl.int64)
+    head_in_off = heads_i64 * in_sh
+    head_out_off = heads_i64 * out_sh
+    if (not EVEN_H) or (not EVEN_HALF) or HAS_PASS:
+        h_mask = heads < h_lim
+    if INTERLEAVED_IN or CONTIG_FULL:
         rot_cols = tl.arange(0, 2 * BLOCK_HALF)
-        if EVEN_HALF and EVEN_H:
-            x_pair = tl.load(in_ptr + rows_in + rot_cols[None, :], eviction_policy="evict_first").to(tl.float32)
-        elif EVEN_HALF:
-            h_mask = heads < h_lim
-            x_pair = tl.load(
-                in_ptr + rows_in + rot_cols[None, :], mask=h_mask[:, None], other=0.0, eviction_policy="evict_first"
-            ).to(tl.float32)
-        else:
-            h_mask = heads < h_lim
-            rot_mask_2d = h_mask[:, None] & (rot_cols < 2 * rotary_half)[None, :]
-            x_pair = tl.load(
-                in_ptr + rows_in + rot_cols[None, :], mask=rot_mask_2d, other=0.0, eviction_policy="evict_first"
-            ).to(tl.float32)
-        x1, x2 = tl.split(tl.reshape(x_pair, (HEADS_PER_CTA, BLOCK_HALF, 2)))
-    elif EVEN_HALF and EVEN_H:
-        x1 = tl.load(in_ptr + rows_in + half_cols[None, :], eviction_policy="evict_first").to(tl.float32)
-        x2 = tl.load(in_ptr + rows_in + rotary_half + half_cols[None, :], eviction_policy="evict_first").to(tl.float32)
-    elif EVEN_HALF:
-        h_mask = heads < h_lim
-        x1 = tl.load(
-            in_ptr + rows_in + half_cols[None, :], mask=h_mask[:, None], other=0.0, eviction_policy="evict_first"
-        ).to(tl.float32)
-        x2 = tl.load(
-            in_ptr + rows_in + rotary_half + half_cols[None, :],
-            mask=h_mask[:, None],
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
-    else:
-        h_mask = heads < h_lim
-        half_mask_2d = h_mask[:, None] & (half_cols < rotary_half)[None, :]
-        x1 = tl.load(
-            in_ptr + rows_in + half_cols[None, :], mask=half_mask_2d, other=0.0, eviction_policy="evict_first"
-        ).to(tl.float32)
-        x2 = tl.load(
-            in_ptr + rows_in + rotary_half + half_cols[None, :],
-            mask=half_mask_2d,
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
-
-    if IS_BWD:
-        y1 = x1 * cos1[None, :] + x2 * sin2[None, :]
-        y2 = x2 * cos2[None, :] - x1 * sin1[None, :]
-    else:
-        y1 = x1 * cos1[None, :] - x2 * sin1[None, :]
-        y2 = x2 * cos2[None, :] + x1 * sin2[None, :]
-
-    if INTERLEAVED_IN and IS_BWD:
-        rot_cols = tl.arange(0, 2 * BLOCK_HALF)
-        y_pair = tl.reshape(tl.join(y1, y2), (HEADS_PER_CTA, 2 * BLOCK_HALF))
-        if EVEN_HALF and EVEN_H:
-            tl.store(
-                out_ptr + rows_out + rot_cols[None, :],
-                y_pair.to(out_ptr.dtype.element_ty),
-                eviction_policy="evict_first",
-            )
-        elif EVEN_HALF:
-            h_mask = heads < h_lim
-            tl.store(
-                out_ptr + rows_out + rot_cols[None, :],
-                y_pair.to(out_ptr.dtype.element_ty),
-                mask=h_mask[:, None],
-                eviction_policy="evict_first",
-            )
-        else:
-            h_mask = heads < h_lim
-            rot_mask_2d = h_mask[:, None] & (rot_cols < 2 * rotary_half)[None, :]
-            tl.store(
-                out_ptr + rows_out + rot_cols[None, :],
-                y_pair.to(out_ptr.dtype.element_ty),
-                mask=rot_mask_2d,
-                eviction_policy="evict_first",
-            )
-    elif EVEN_HALF and EVEN_H:
-        tl.store(
-            out_ptr + rows_out + half_cols[None, :],
-            y1.to(out_ptr.dtype.element_ty),
-            eviction_policy="evict_first",
-        )
-        tl.store(
-            out_ptr + rows_out + rotary_half + half_cols[None, :],
-            y2.to(out_ptr.dtype.element_ty),
-            eviction_policy="evict_first",
-        )
-    elif EVEN_HALF:
-        h_mask = heads < h_lim
-        tl.store(
-            out_ptr + rows_out + half_cols[None, :],
-            y1.to(out_ptr.dtype.element_ty),
-            mask=h_mask[:, None],
-            eviction_policy="evict_first",
-        )
-        tl.store(
-            out_ptr + rows_out + rotary_half + half_cols[None, :],
-            y2.to(out_ptr.dtype.element_ty),
-            mask=h_mask[:, None],
-            eviction_policy="evict_first",
-        )
-    else:
-        h_mask = heads < h_lim
-        half_mask_2d = h_mask[:, None] & (half_cols < rotary_half)[None, :]
-        tl.store(
-            out_ptr + rows_out + half_cols[None, :],
-            y1.to(out_ptr.dtype.element_ty),
-            mask=half_mask_2d,
-            eviction_policy="evict_first",
-        )
-        tl.store(
-            out_ptr + rows_out + rotary_half + half_cols[None, :],
-            y2.to(out_ptr.dtype.element_ty),
-            mask=half_mask_2d,
-            eviction_policy="evict_first",
-        )
-
     if HAS_PASS:
         rot_dim = 2 * rotary_half
         pass_cols = tl.arange(0, BLOCK_PASS)
-        h_mask = heads < h_lim
         pass_mask_2d = h_mask[:, None] & (pass_cols < pass_dim)[None, :]
-        xp = tl.load(
-            in_ptr + rows_in + rot_dim + pass_cols[None, :],
-            mask=pass_mask_2d,
-            other=0.0,
-            eviction_policy="evict_first",
-        )
-        tl.store(
-            out_ptr + rows_out + rot_dim + pass_cols[None, :],
-            xp.to(out_ptr.dtype.element_ty),
-            mask=pass_mask_2d,
-            eviction_policy="evict_first",
-        )
+
+    for t in tl.static_range(TOKENS_PER_CTA):
+        bs = bs0 + t
+        if EVEN_TOKENS or (bs < n_tokens):
+            cos_base = b * cos_sb + s * cos_ss
+            sin_base = b * sin_sb + s * sin_ss
+            if EVEN_HALF:
+                cos1 = tl.load(cos_ptr + cos_base + half_cols).to(tl.float32)
+                sin1 = tl.load(sin_ptr + sin_base + half_cols).to(tl.float32)
+                if INTERLEAVED_IN or HALF_COS:
+                    cos2 = cos1
+                    sin2 = sin1
+                else:
+                    cos2 = tl.load(cos_ptr + cos_base + rotary_half + half_cols).to(tl.float32)
+                    sin2 = tl.load(sin_ptr + sin_base + rotary_half + half_cols).to(tl.float32)
+            else:
+                cos1 = tl.load(cos_ptr + cos_base + half_cols, mask=half_mask, other=1.0).to(tl.float32)
+                sin1 = tl.load(sin_ptr + sin_base + half_cols, mask=half_mask, other=0.0).to(tl.float32)
+                if INTERLEAVED_IN or HALF_COS:
+                    cos2 = cos1
+                    sin2 = sin1
+                else:
+                    cos2 = tl.load(cos_ptr + cos_base + rotary_half + half_cols, mask=half_mask, other=1.0).to(
+                        tl.float32
+                    )
+                    sin2 = tl.load(sin_ptr + sin_base + rotary_half + half_cols, mask=half_mask, other=0.0).to(
+                        tl.float32
+                    )
+
+            rows_in = (b * in_sb + s * in_ss) + head_in_off
+            rows_out = (b * out_sb + s * out_ss) + head_out_off
+
+            if INTERLEAVED_IN and (not IS_BWD):
+                if EVEN_HALF and EVEN_H:
+                    x_pair = tl.load(in_ptr + rows_in + rot_cols[None, :], eviction_policy="evict_first")
+                elif EVEN_HALF:
+                    x_pair = tl.load(
+                        in_ptr + rows_in + rot_cols[None, :],
+                        mask=h_mask[:, None],
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    )
+                else:
+                    rot_mask_2d = h_mask[:, None] & (rot_cols < 2 * rotary_half)[None, :]
+                    x_pair = tl.load(
+                        in_ptr + rows_in + rot_cols[None, :],
+                        mask=rot_mask_2d,
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    )
+                x1_raw, x2_raw = tl.split(tl.reshape(x_pair, (HEADS_PER_CTA, BLOCK_HALF, 2)))
+                x1 = x1_raw.to(tl.float32)
+                x2 = x2_raw.to(tl.float32)
+            elif CONTIG_FULL:
+                if EVEN_H:
+                    x_full = tl.load(in_ptr + rows_in + rot_cols[None, :], eviction_policy="evict_first")
+                else:
+                    x_full = tl.load(
+                        in_ptr + rows_in + rot_cols[None, :],
+                        mask=h_mask[:, None],
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    )
+                x1_raw, x2_raw = tl.split(tl.permute(tl.reshape(x_full, (HEADS_PER_CTA, 2, BLOCK_HALF)), (0, 2, 1)))
+                x1 = x1_raw.to(tl.float32)
+                x2 = x2_raw.to(tl.float32)
+            elif EVEN_HALF and EVEN_H:
+                x1 = tl.load(in_ptr + rows_in + half_cols[None, :], eviction_policy="evict_first").to(tl.float32)
+                x2 = tl.load(in_ptr + rows_in + rotary_half + half_cols[None, :], eviction_policy="evict_first").to(
+                    tl.float32
+                )
+            elif EVEN_HALF:
+                x1 = tl.load(
+                    in_ptr + rows_in + half_cols[None, :],
+                    mask=h_mask[:, None],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+                x2 = tl.load(
+                    in_ptr + rows_in + rotary_half + half_cols[None, :],
+                    mask=h_mask[:, None],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+            else:
+                half_mask_2d = h_mask[:, None] & (half_cols < rotary_half)[None, :]
+                x1 = tl.load(
+                    in_ptr + rows_in + half_cols[None, :], mask=half_mask_2d, other=0.0, eviction_policy="evict_first"
+                ).to(tl.float32)
+                x2 = tl.load(
+                    in_ptr + rows_in + rotary_half + half_cols[None, :],
+                    mask=half_mask_2d,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+
+            if IS_BWD:
+                y1 = x1 * cos1[None, :] + x2 * sin2[None, :]
+                y2 = x2 * cos2[None, :] - x1 * sin1[None, :]
+            else:
+                y1 = x1 * cos1[None, :] - x2 * sin1[None, :]
+                y2 = x2 * cos2[None, :] + x1 * sin2[None, :]
+
+            y1_out = y1.to(out_ptr.dtype.element_ty)
+            y2_out = y2.to(out_ptr.dtype.element_ty)
+            if INTERLEAVED_IN and IS_BWD:
+                y_pair = tl.reshape(tl.join(y1_out, y2_out), (HEADS_PER_CTA, 2 * BLOCK_HALF))
+                if EVEN_HALF and EVEN_H:
+                    tl.store(out_ptr + rows_out + rot_cols[None, :], y_pair, eviction_policy="evict_first")
+                elif EVEN_HALF:
+                    tl.store(
+                        out_ptr + rows_out + rot_cols[None, :],
+                        y_pair,
+                        mask=h_mask[:, None],
+                        eviction_policy="evict_first",
+                    )
+                else:
+                    rot_mask_2d = h_mask[:, None] & (rot_cols < 2 * rotary_half)[None, :]
+                    tl.store(
+                        out_ptr + rows_out + rot_cols[None, :],
+                        y_pair,
+                        mask=rot_mask_2d,
+                        eviction_policy="evict_first",
+                    )
+            elif CONTIG_FULL:
+                y_full = tl.reshape(tl.permute(tl.join(y1_out, y2_out), (0, 2, 1)), (HEADS_PER_CTA, 2 * BLOCK_HALF))
+                if EVEN_H:
+                    tl.store(out_ptr + rows_out + rot_cols[None, :], y_full, eviction_policy="evict_first")
+                else:
+                    tl.store(
+                        out_ptr + rows_out + rot_cols[None, :],
+                        y_full,
+                        mask=h_mask[:, None],
+                        eviction_policy="evict_first",
+                    )
+            elif EVEN_HALF and EVEN_H:
+                tl.store(out_ptr + rows_out + half_cols[None, :], y1_out, eviction_policy="evict_first")
+                tl.store(out_ptr + rows_out + rotary_half + half_cols[None, :], y2_out, eviction_policy="evict_first")
+            elif EVEN_HALF:
+                tl.store(
+                    out_ptr + rows_out + half_cols[None, :],
+                    y1_out,
+                    mask=h_mask[:, None],
+                    eviction_policy="evict_first",
+                )
+                tl.store(
+                    out_ptr + rows_out + rotary_half + half_cols[None, :],
+                    y2_out,
+                    mask=h_mask[:, None],
+                    eviction_policy="evict_first",
+                )
+            else:
+                half_mask_2d = h_mask[:, None] & (half_cols < rotary_half)[None, :]
+                tl.store(
+                    out_ptr + rows_out + half_cols[None, :],
+                    y1_out,
+                    mask=half_mask_2d,
+                    eviction_policy="evict_first",
+                )
+                tl.store(
+                    out_ptr + rows_out + rotary_half + half_cols[None, :],
+                    y2_out,
+                    mask=half_mask_2d,
+                    eviction_policy="evict_first",
+                )
+
+            if HAS_PASS:
+                xp = tl.load(
+                    in_ptr + rows_in + rot_dim + pass_cols[None, :],
+                    mask=pass_mask_2d,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+                tl.store(
+                    out_ptr + rows_out + rot_dim + pass_cols[None, :],
+                    xp.to(out_ptr.dtype.element_ty),
+                    mask=pass_mask_2d,
+                    eviction_policy="evict_first",
+                )
+
+        if t + 1 < TOKENS_PER_CTA:
+            next_s = s + 1
+            wrap_i = (next_s == seq_len).to(tl.int64)
+            b = b + wrap_i
+            s = next_s - wrap_i * seq_len
 
 
 def _rotate_half_eager(x: torch.Tensor) -> torch.Tensor:
@@ -335,6 +386,8 @@ def _launch_rotary(
     is_bwd: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     bsz, h_q, seq_len, head_dim = q.shape
+    has_k = k is not None
+    h_k = k.shape[1] if has_k else 0
     rotary_half = cos.shape[-1] if half_cos else cos.shape[-1] // 2
     rot_dim = 2 * rotary_half
     pass_dim = head_dim - rot_dim
@@ -342,33 +395,43 @@ def _launch_rotary(
     block_half = max(16, triton.next_power_of_2(rotary_half))
     block_pass = max(16, triton.next_power_of_2(pass_dim)) if has_pass else 16
     tile_cols = max(block_half, block_pass)
-    # Target ~512 elements per CTA (4 warps x 128-bit vectorized loads) so narrow head_dim (D=64/128) reuses cos/sin
-    # across 8-16 heads instead of launching 4x-8x tiny CTAs per token.
+    # Target ~512 elements per CTA so narrow head_dim (D=64/128) reuses cos/sin across 8-16 heads; drop to 8 when
+    # h_q or h_k is an odd multiple of 8 (e.g. GptOss h_q=64, h_k=8) so EVEN_H stays unmasked with zero wasted lanes.
     if tile_cols <= 32:
-        heads_per_cta = 16
+        if (h_q % 16 != 0 or (has_k and h_k % 16 != 0)) and h_q % 8 == 0 and (not has_k or h_k % 8 == 0):
+            heads_per_cta = 8
+        else:
+            heads_per_cta = 16
     elif tile_cols <= 64:
         heads_per_cta = 8
     elif tile_cols <= 128:
         heads_per_cta = 4
     else:
         heads_per_cta = 2
-    num_warps = 4 if heads_per_cta * tile_cols <= 512 else 8
+    even_half = rotary_half == block_half
+    even_h = (h_q % heads_per_cta == 0) and (not has_k or h_k % heads_per_cta == 0)
+    contig_full = even_half and (not interleaved_in) and (block_half <= 64)
+    n_tokens = bsz * seq_len
+    tokens_per_cta = _MULTI_TOKEN_FACTOR if n_tokens >= _MULTI_TOKEN_MIN_TOKENS else 1
+    even_tokens = (n_tokens % tokens_per_cta) == 0
+    if heads_per_cta * tile_cols <= 256:
+        num_warps = 2
+    elif heads_per_cta * tile_cols <= 512:
+        num_warps = 4
+    else:
+        num_warps = 8
 
     out_q = _alloc_matching_4d(q, out_q_dtype)
     q_blocks = triton.cdiv(h_q, heads_per_cta)
-    if k is not None:
-        h_k = k.shape[1]
+    if has_k:
         out_k = _alloc_matching_4d(k, out_k_dtype)
         k_blocks = triton.cdiv(h_k, heads_per_cta)
         k_sb, k_sh, k_ss, _ = k.stride()
         ok_sb, ok_sh, ok_ss, _ = out_k.stride()
-        has_k = True
     else:
-        h_k = 0
         out_k = out_q
         k_blocks = 0
         k_sb = k_sh = k_ss = ok_sb = ok_sh = ok_ss = 0
-        has_k = False
 
     cos_c = cos if cos.stride(-1) == 1 else cos.contiguous()
     sin_c = sin if sin.stride(-1) == 1 else sin.contiguous()
@@ -379,11 +442,12 @@ def _launch_rotary(
     k_arg = k if has_k else q
     q_sb, q_sh, q_ss = q.stride(0), q.stride(1), q.stride(2)
     oq_sb, oq_sh, oq_ss = out_q.stride(0), out_q.stride(1), out_q.stride(2)
-    gx = bsz * seq_len
+    gx = triton.cdiv(n_tokens, tokens_per_cta)
     gy = q_blocks + k_blocks
     dev_idx = q.device.index if q.is_cuda and q.device.index is not None else -1
     max_int = max(
         seq_len,
+        n_tokens,
         h_q,
         h_k,
         q_blocks,
@@ -408,8 +472,6 @@ def _launch_rotary(
         (q.data_ptr() | k_arg.data_ptr() | out_q.data_ptr() | out_k.data_ptr() | cos_c.data_ptr() | sin_c.data_ptr())
         & 15
     ) | (max_int >> 31)
-    even_half = rotary_half == block_half
-    even_h = (h_q % heads_per_cta == 0) and (not has_k or h_k % heads_per_cta == 0)
     cache_key = (
         "rotary_qk",
         dev_idx,
@@ -424,6 +486,7 @@ def _launch_rotary(
         block_half,
         block_pass,
         heads_per_cta,
+        tokens_per_cta,
         has_k,
         has_pass,
         interleaved_in,
@@ -431,6 +494,8 @@ def _launch_rotary(
         is_bwd,
         even_half,
         even_h,
+        even_tokens,
+        contig_full,
         num_warps,
     )
     runtime_args = (
@@ -441,6 +506,7 @@ def _launch_rotary(
         cos_c,
         sin_c,
         seq_len,
+        n_tokens,
         h_q,
         h_k,
         q_blocks,
@@ -475,6 +541,7 @@ def _launch_rotary(
                 "BLOCK_HALF": block_half,
                 "BLOCK_PASS": block_pass,
                 "HEADS_PER_CTA": heads_per_cta,
+                "TOKENS_PER_CTA": tokens_per_cta,
                 "HAS_K": has_k,
                 "HAS_PASS": has_pass,
                 "INTERLEAVED_IN": interleaved_in,
@@ -482,6 +549,8 @@ def _launch_rotary(
                 "IS_BWD": is_bwd,
                 "EVEN_HALF": even_half,
                 "EVEN_H": even_h,
+                "EVEN_TOKENS": even_tokens,
+                "CONTIG_FULL": contig_full,
                 "num_warps": num_warps,
             },
         )
