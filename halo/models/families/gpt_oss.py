@@ -684,7 +684,7 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
             and uses_direct_flash_replay()
             and not torch.compiler.is_compiling()
             and not torch.is_inference_mode_enabled()
-            and not torch.cuda.is_current_stream_capturing()
+            and not (hidden_states.is_cuda and torch.cuda.is_current_stream_capturing())
         )
 
         # Short-row fast path (T < 8192): collapse 3 nn.Linears + half-cos RoPE into 1 autograd node with fused d_bias
@@ -1050,7 +1050,7 @@ def patch_gpt_oss_decoder_layer() -> None:
             and getattr(getattr(self.mlp, "expert_lora_dropout", None), "p", 0.0) == 0.0
             and not torch.compiler.is_compiling()
             and not torch.is_inference_mode_enabled()
-            and not torch.cuda.is_current_stream_capturing()
+            and not (hidden_states.is_cuda and torch.cuda.is_current_stream_capturing())
         ):
             with grouped_mm_output_replay(
                 scope.slot(self, "gpt_oss_gmm_replay"),
