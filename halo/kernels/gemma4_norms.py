@@ -2361,108 +2361,175 @@ def _qkv_norm_rotary_bwd_kernel(
     NEEDS_DWK: tl.constexpr,
     ALIGNED: tl.constexpr,
 ):
-    """Fused inverse-RoPE + Q/K/V RMSNorm backward writing directly into packed ``dqkv_out`` + per-CTA ``dwq/dwk``."""
+    """Fused inverse-RoPE + Q/K/V RMSNorm backward writing directly into packed ``dqkv_out`` + per-CTA ``dwq/dwk``.
+    2-D grid ``(n_ctas, 2)`` separates Q (``pid_y == 0``) from K/V (``pid_y == 1``) so live fp32 weight/grad register
+    ranges stay disjoint and never spill across ``D=256/512``."""
     pid = tl.program_id(0).to(tl.int64)
+    is_kv = tl.program_id(1) == 1
     cols = tl.arange(0, HALF_DIM)
     dim = 2 * HALF_DIM
     inv_d = 1.0 / dim
     total_heads = (q_heads + kv_heads) if IS_SHARED_KV else (q_heads + 2 * kv_heads)
     out_ty = dqkv_out_ptr.dtype.element_ty
-
-    wq1 = tl.load(wq_ptr + cols).to(tl.float32) if (HAS_DQ and NEEDS_DQKV) else 0.0
-    wq2 = tl.load(wq_ptr + HALF_DIM + cols).to(tl.float32) if (HAS_DQ and NEEDS_DQKV) else 0.0
-    wk1 = tl.load(wk_ptr + cols).to(tl.float32) if (HAS_DK and NEEDS_DQKV) else 0.0
-    wk2 = tl.load(wk_ptr + HALF_DIM + cols).to(tl.float32) if (HAS_DK and NEEDS_DQKV) else 0.0
-    dwq1 = tl.zeros((HALF_DIM,), dtype=tl.float32)
-    dwq2 = tl.zeros((HALF_DIM,), dtype=tl.float32)
-    dwk1 = tl.zeros((HALF_DIM,), dtype=tl.float32)
-    dwk2 = tl.zeros((HALF_DIM,), dtype=tl.float32)
     zero_half = tl.zeros((HALF_DIM,), dtype=out_ty)
 
     t0 = pid * toks_per_cta
     t1 = tl.minimum(t0 + toks_per_cta, n_tokens)
-    for tok in range(t0, t1):
-        s = tok % seq_len
-        b = tok // seq_len
-        if HAS_DQ or HAS_DK:
-            cs_off = (s * cs_ss) if COS_B_IS_ONE else (b * cs_sb + s * cs_ss)
-            if ALIGNED:
-                cs_off = tl.multiple_of(cs_off, 8)
-            c1 = tl.load(cos_ptr + cs_off + cols).to(tl.float32)
-            c2 = tl.load(cos_ptr + cs_off + HALF_DIM + cols).to(tl.float32)
-            s1 = tl.load(sin_ptr + cs_off + cols).to(tl.float32)
-            s2 = tl.load(sin_ptr + cs_off + HALF_DIM + cols).to(tl.float32)
-        else:
-            c1 = 0.0
-            c2 = 0.0
-            s1 = 0.0
-            s2 = 0.0
-
-        dq_tok = b * dq_sb + s * dq_ss
-        for h in range(0, q_heads):
-            row_id = tok * total_heads + h
-            raw_off = row_id * dim
-            if ALIGNED:
-                raw_off = tl.multiple_of(raw_off, 8)
+    if not is_kv:
+        wq1 = tl.load(wq_ptr + cols).to(tl.float32) if (HAS_DQ and NEEDS_DQKV) else 0.0
+        wq2 = tl.load(wq_ptr + HALF_DIM + cols).to(tl.float32) if (HAS_DQ and NEEDS_DQKV) else 0.0
+        dwq1 = tl.zeros((HALF_DIM,), dtype=tl.float32)
+        dwq2 = tl.zeros((HALF_DIM,), dtype=tl.float32)
+        for tok in range(t0, t1):
+            s = tok % seq_len
+            b = tok // seq_len
             if HAS_DQ:
-                if IS_GH:
-                    kv_h = (h // group).to(tl.int64)
-                    g = (h - (h // group) * group).to(tl.int64)
-                    dq_off = dq_tok + kv_h * dq_skv + g * dq_sg
-                else:
-                    dq_off = dq_tok + h.to(tl.int64) * dq_sg
+                cs_off = (s * cs_ss) if COS_B_IS_ONE else (b * cs_sb + s * cs_ss)
                 if ALIGNED:
-                    dq_off = tl.multiple_of(dq_off, 8)
-                dy1 = tl.load(dq_in_ptr + dq_off + cols, eviction_policy="evict_first").to(tl.float32)
-                dy2 = tl.load(dq_in_ptr + dq_off + HALF_DIM + cols, eviction_policy="evict_first").to(tl.float32)
-                p1 = _mul_rn(dy1, c1).to(out_ty)
-                q1 = _mul_rn(dy2, s2).to(out_ty)
-                dn1 = _add_rn(p1.to(tl.float32), q1.to(tl.float32)).to(out_ty).to(tl.float32)
-                p2 = _mul_rn(dy2, c2).to(out_ty)
-                q2 = (-_mul_rn(dy1, s1)).to(out_ty)
-                dn2 = _add_rn(p2.to(tl.float32), q2.to(tl.float32)).to(out_ty).to(tl.float32)
-                r1 = tl.load(qkv_ptr + raw_off + cols, eviction_policy="evict_first").to(tl.float32)
-                r2 = tl.load(qkv_ptr + raw_off + HALF_DIM + cols, eviction_policy="evict_first").to(tl.float32)
-                rstd = tl.load(rstd_ptr + row_id).to(tl.float32)
-                xh1 = r1 * rstd
-                xh2 = r2 * rstd
-                if NEEDS_DWQ:
-                    dwq1 += dn1 * xh1
-                    dwq2 += dn2 * xh2
-                if NEEDS_DQKV:
-                    gq1 = dn1 * wq1
-                    gq2 = dn2 * wq2
-                    dot = (tl.sum(gq1 * xh1, axis=0) + tl.sum(gq2 * xh2, axis=0)) * inv_d
-                    tl.store(
-                        dqkv_out_ptr + raw_off + cols,
-                        ((gq1 - xh1 * dot) * rstd).to(out_ty),
-                        eviction_policy="evict_first",
-                    )
-                    tl.store(
-                        dqkv_out_ptr + raw_off + HALF_DIM + cols,
-                        ((gq2 - xh2 * dot) * rstd).to(out_ty),
-                        eviction_policy="evict_first",
-                    )
-            elif NEEDS_DQKV:
-                tl.store(dqkv_out_ptr + raw_off + cols, zero_half, eviction_policy="evict_first")
-                tl.store(dqkv_out_ptr + raw_off + HALF_DIM + cols, zero_half, eviction_policy="evict_first")
+                    cs_off = tl.multiple_of(cs_off, 8)
+                c1 = tl.load(cos_ptr + cs_off + cols).to(tl.float32)
+                c2 = tl.load(cos_ptr + cs_off + HALF_DIM + cols).to(tl.float32)
+                s1 = tl.load(sin_ptr + cs_off + cols).to(tl.float32)
+                s2 = tl.load(sin_ptr + cs_off + HALF_DIM + cols).to(tl.float32)
+            else:
+                c1 = 0.0
+                c2 = 0.0
+                s1 = 0.0
+                s2 = 0.0
 
-        dk_tok = b * dk_sb + s * dk_ss
-        dv_tok = b * dv_sb + s * dv_ss
-        for h in range(0, kv_heads):
-            k_row_id = tok * total_heads + q_heads + h
-            k_off = k_row_id * dim
-            if ALIGNED:
-                k_off = tl.multiple_of(k_off, 8)
-            if IS_SHARED_KV:
-                if HAS_DK or HAS_DV:
-                    r1 = tl.load(qkv_ptr + k_off + cols, eviction_policy="evict_first").to(tl.float32)
-                    r2 = tl.load(qkv_ptr + k_off + HALF_DIM + cols, eviction_policy="evict_first").to(tl.float32)
-                    rstd = tl.load(rstd_ptr + k_row_id).to(tl.float32)
+            dq_tok = b * dq_sb + s * dq_ss
+            for h in range(0, q_heads):
+                row_id = tok * total_heads + h
+                raw_off = row_id * dim
+                if ALIGNED:
+                    raw_off = tl.multiple_of(raw_off, 8)
+                if HAS_DQ:
+                    if IS_GH:
+                        kv_h = (h // group).to(tl.int64)
+                        g = (h - (h // group) * group).to(tl.int64)
+                        dq_off = dq_tok + kv_h * dq_skv + g * dq_sg
+                    else:
+                        dq_off = dq_tok + h.to(tl.int64) * dq_sg
+                    if ALIGNED:
+                        dq_off = tl.multiple_of(dq_off, 8)
+                    dy1 = tl.load(dq_in_ptr + dq_off + cols, eviction_policy="evict_first").to(tl.float32)
+                    dy2 = tl.load(dq_in_ptr + dq_off + HALF_DIM + cols, eviction_policy="evict_first").to(tl.float32)
+                    p1 = _mul_rn(dy1, c1).to(out_ty)
+                    q1 = _mul_rn(dy2, s2).to(out_ty)
+                    dn1 = _add_rn(p1.to(tl.float32), q1.to(tl.float32)).to(out_ty).to(tl.float32)
+                    p2 = _mul_rn(dy2, c2).to(out_ty)
+                    q2 = (-_mul_rn(dy1, s1)).to(out_ty)
+                    dn2 = _add_rn(p2.to(tl.float32), q2.to(tl.float32)).to(out_ty).to(tl.float32)
+                    r1 = tl.load(qkv_ptr + raw_off + cols, eviction_policy="evict_first").to(tl.float32)
+                    r2 = tl.load(qkv_ptr + raw_off + HALF_DIM + cols, eviction_policy="evict_first").to(tl.float32)
+                    rstd = tl.load(rstd_ptr + row_id).to(tl.float32)
                     xh1 = r1 * rstd
                     xh2 = r2 * rstd
-                    gk1 = tl.zeros((HALF_DIM,), dtype=tl.float32)
-                    gk2 = tl.zeros((HALF_DIM,), dtype=tl.float32)
+                    if NEEDS_DWQ:
+                        dwq1 += dn1 * xh1
+                        dwq2 += dn2 * xh2
+                    if NEEDS_DQKV:
+                        gq1 = dn1 * wq1
+                        gq2 = dn2 * wq2
+                        dot = (tl.sum(gq1 * xh1, axis=0) + tl.sum(gq2 * xh2, axis=0)) * inv_d
+                        tl.store(
+                            dqkv_out_ptr + raw_off + cols,
+                            ((gq1 - xh1 * dot) * rstd).to(out_ty),
+                            eviction_policy="evict_first",
+                        )
+                        tl.store(
+                            dqkv_out_ptr + raw_off + HALF_DIM + cols,
+                            ((gq2 - xh2 * dot) * rstd).to(out_ty),
+                            eviction_policy="evict_first",
+                        )
+                elif NEEDS_DQKV:
+                    tl.store(dqkv_out_ptr + raw_off + cols, zero_half, eviction_policy="evict_first")
+                    tl.store(dqkv_out_ptr + raw_off + HALF_DIM + cols, zero_half, eviction_policy="evict_first")
+        if NEEDS_DWQ:
+            tl.store(dwq_part_ptr + pid * dim + cols, dwq1)
+            tl.store(dwq_part_ptr + pid * dim + HALF_DIM + cols, dwq2)
+    else:
+        wk1 = tl.load(wk_ptr + cols).to(tl.float32) if (HAS_DK and NEEDS_DQKV) else 0.0
+        wk2 = tl.load(wk_ptr + HALF_DIM + cols).to(tl.float32) if (HAS_DK and NEEDS_DQKV) else 0.0
+        dwk1 = tl.zeros((HALF_DIM,), dtype=tl.float32)
+        dwk2 = tl.zeros((HALF_DIM,), dtype=tl.float32)
+        for tok in range(t0, t1):
+            s = tok % seq_len
+            b = tok // seq_len
+            if HAS_DK:
+                cs_off = (s * cs_ss) if COS_B_IS_ONE else (b * cs_sb + s * cs_ss)
+                if ALIGNED:
+                    cs_off = tl.multiple_of(cs_off, 8)
+                c1 = tl.load(cos_ptr + cs_off + cols).to(tl.float32)
+                c2 = tl.load(cos_ptr + cs_off + HALF_DIM + cols).to(tl.float32)
+                s1 = tl.load(sin_ptr + cs_off + cols).to(tl.float32)
+                s2 = tl.load(sin_ptr + cs_off + HALF_DIM + cols).to(tl.float32)
+            else:
+                c1 = 0.0
+                c2 = 0.0
+                s1 = 0.0
+                s2 = 0.0
+
+            dk_tok = b * dk_sb + s * dk_ss
+            dv_tok = b * dv_sb + s * dv_ss
+            for h in range(0, kv_heads):
+                k_row_id = tok * total_heads + q_heads + h
+                k_off = k_row_id * dim
+                if ALIGNED:
+                    k_off = tl.multiple_of(k_off, 8)
+                if IS_SHARED_KV:
+                    if HAS_DK or HAS_DV:
+                        r1 = tl.load(qkv_ptr + k_off + cols, eviction_policy="evict_first").to(tl.float32)
+                        r2 = tl.load(qkv_ptr + k_off + HALF_DIM + cols, eviction_policy="evict_first").to(tl.float32)
+                        rstd = tl.load(rstd_ptr + k_row_id).to(tl.float32)
+                        xh1 = r1 * rstd
+                        xh2 = r2 * rstd
+                        gk1 = tl.zeros((HALF_DIM,), dtype=tl.float32)
+                        gk2 = tl.zeros((HALF_DIM,), dtype=tl.float32)
+                        if HAS_DK:
+                            dk_in_off = dk_tok + h.to(tl.int64) * dk_sh
+                            if ALIGNED:
+                                dk_in_off = tl.multiple_of(dk_in_off, 8)
+                            dy1 = tl.load(dk_in_ptr + dk_in_off + cols, eviction_policy="evict_first").to(tl.float32)
+                            dy2 = tl.load(dk_in_ptr + dk_in_off + HALF_DIM + cols, eviction_policy="evict_first").to(
+                                tl.float32
+                            )
+                            p1 = _mul_rn(dy1, c1).to(out_ty)
+                            q1 = _mul_rn(dy2, s2).to(out_ty)
+                            dn1 = _add_rn(p1.to(tl.float32), q1.to(tl.float32)).to(out_ty).to(tl.float32)
+                            p2 = _mul_rn(dy2, c2).to(out_ty)
+                            q2 = (-_mul_rn(dy1, s1)).to(out_ty)
+                            dn2 = _add_rn(p2.to(tl.float32), q2.to(tl.float32)).to(out_ty).to(tl.float32)
+                            if NEEDS_DWK:
+                                dwk1 += dn1 * xh1
+                                dwk2 += dn2 * xh2
+                            if NEEDS_DQKV:
+                                gk1 += dn1 * wk1
+                                gk2 += dn2 * wk2
+                        if HAS_DV and NEEDS_DQKV:
+                            dv_in_off = dv_tok + h.to(tl.int64) * dv_sh
+                            if ALIGNED:
+                                dv_in_off = tl.multiple_of(dv_in_off, 8)
+                            gk1 += tl.load(dv_in_ptr + dv_in_off + cols, eviction_policy="evict_first").to(tl.float32)
+                            gk2 += tl.load(dv_in_ptr + dv_in_off + HALF_DIM + cols, eviction_policy="evict_first").to(
+                                tl.float32
+                            )
+                        if NEEDS_DQKV:
+                            dot = (tl.sum(gk1 * xh1, axis=0) + tl.sum(gk2 * xh2, axis=0)) * inv_d
+                            tl.store(
+                                dqkv_out_ptr + k_off + cols,
+                                ((gk1 - xh1 * dot) * rstd).to(out_ty),
+                                eviction_policy="evict_first",
+                            )
+                            tl.store(
+                                dqkv_out_ptr + k_off + HALF_DIM + cols,
+                                ((gk2 - xh2 * dot) * rstd).to(out_ty),
+                                eviction_policy="evict_first",
+                            )
+                    elif NEEDS_DQKV:
+                        tl.store(dqkv_out_ptr + k_off + cols, zero_half, eviction_policy="evict_first")
+                        tl.store(dqkv_out_ptr + k_off + HALF_DIM + cols, zero_half, eviction_policy="evict_first")
+                else:
                     if HAS_DK:
                         dk_in_off = dk_tok + h.to(tl.int64) * dk_sh
                         if ALIGNED:
@@ -2477,115 +2544,69 @@ def _qkv_norm_rotary_bwd_kernel(
                         p2 = _mul_rn(dy2, c2).to(out_ty)
                         q2 = (-_mul_rn(dy1, s1)).to(out_ty)
                         dn2 = _add_rn(p2.to(tl.float32), q2.to(tl.float32)).to(out_ty).to(tl.float32)
+                        r1 = tl.load(qkv_ptr + k_off + cols, eviction_policy="evict_first").to(tl.float32)
+                        r2 = tl.load(qkv_ptr + k_off + HALF_DIM + cols, eviction_policy="evict_first").to(tl.float32)
+                        rstd_k = tl.load(rstd_ptr + k_row_id).to(tl.float32)
+                        xh1 = r1 * rstd_k
+                        xh2 = r2 * rstd_k
                         if NEEDS_DWK:
                             dwk1 += dn1 * xh1
                             dwk2 += dn2 * xh2
                         if NEEDS_DQKV:
-                            gk1 += dn1 * wk1
-                            gk2 += dn2 * wk2
-                    if HAS_DV and NEEDS_DQKV:
-                        dv_in_off = dv_tok + h.to(tl.int64) * dv_sh
-                        if ALIGNED:
-                            dv_in_off = tl.multiple_of(dv_in_off, 8)
-                        gk1 += tl.load(dv_in_ptr + dv_in_off + cols, eviction_policy="evict_first").to(tl.float32)
-                        gk2 += tl.load(dv_in_ptr + dv_in_off + HALF_DIM + cols, eviction_policy="evict_first").to(
-                            tl.float32
-                        )
-                    if NEEDS_DQKV:
-                        dot = (tl.sum(gk1 * xh1, axis=0) + tl.sum(gk2 * xh2, axis=0)) * inv_d
-                        tl.store(
-                            dqkv_out_ptr + k_off + cols,
-                            ((gk1 - xh1 * dot) * rstd).to(out_ty),
-                            eviction_policy="evict_first",
-                        )
-                        tl.store(
-                            dqkv_out_ptr + k_off + HALF_DIM + cols,
-                            ((gk2 - xh2 * dot) * rstd).to(out_ty),
-                            eviction_policy="evict_first",
-                        )
-                elif NEEDS_DQKV:
-                    tl.store(dqkv_out_ptr + k_off + cols, zero_half, eviction_policy="evict_first")
-                    tl.store(dqkv_out_ptr + k_off + HALF_DIM + cols, zero_half, eviction_policy="evict_first")
-            else:
-                if HAS_DK:
-                    dk_in_off = dk_tok + h.to(tl.int64) * dk_sh
-                    if ALIGNED:
-                        dk_in_off = tl.multiple_of(dk_in_off, 8)
-                    dy1 = tl.load(dk_in_ptr + dk_in_off + cols, eviction_policy="evict_first").to(tl.float32)
-                    dy2 = tl.load(dk_in_ptr + dk_in_off + HALF_DIM + cols, eviction_policy="evict_first").to(
-                        tl.float32
-                    )
-                    p1 = _mul_rn(dy1, c1).to(out_ty)
-                    q1 = _mul_rn(dy2, s2).to(out_ty)
-                    dn1 = _add_rn(p1.to(tl.float32), q1.to(tl.float32)).to(out_ty).to(tl.float32)
-                    p2 = _mul_rn(dy2, c2).to(out_ty)
-                    q2 = (-_mul_rn(dy1, s1)).to(out_ty)
-                    dn2 = _add_rn(p2.to(tl.float32), q2.to(tl.float32)).to(out_ty).to(tl.float32)
-                    r1 = tl.load(qkv_ptr + k_off + cols, eviction_policy="evict_first").to(tl.float32)
-                    r2 = tl.load(qkv_ptr + k_off + HALF_DIM + cols, eviction_policy="evict_first").to(tl.float32)
-                    rstd_k = tl.load(rstd_ptr + k_row_id).to(tl.float32)
-                    xh1 = r1 * rstd_k
-                    xh2 = r2 * rstd_k
-                    if NEEDS_DWK:
-                        dwk1 += dn1 * xh1
-                        dwk2 += dn2 * xh2
-                    if NEEDS_DQKV:
-                        gk1 = dn1 * wk1
-                        gk2 = dn2 * wk2
-                        dot_k = (tl.sum(gk1 * xh1, axis=0) + tl.sum(gk2 * xh2, axis=0)) * inv_d
-                        tl.store(
-                            dqkv_out_ptr + k_off + cols,
-                            ((gk1 - xh1 * dot_k) * rstd_k).to(out_ty),
-                            eviction_policy="evict_first",
-                        )
-                        tl.store(
-                            dqkv_out_ptr + k_off + HALF_DIM + cols,
-                            ((gk2 - xh2 * dot_k) * rstd_k).to(out_ty),
-                            eviction_policy="evict_first",
-                        )
-                elif NEEDS_DQKV:
-                    tl.store(dqkv_out_ptr + k_off + cols, zero_half, eviction_policy="evict_first")
-                    tl.store(dqkv_out_ptr + k_off + HALF_DIM + cols, zero_half, eviction_policy="evict_first")
+                            gk1 = dn1 * wk1
+                            gk2 = dn2 * wk2
+                            dot_k = (tl.sum(gk1 * xh1, axis=0) + tl.sum(gk2 * xh2, axis=0)) * inv_d
+                            tl.store(
+                                dqkv_out_ptr + k_off + cols,
+                                ((gk1 - xh1 * dot_k) * rstd_k).to(out_ty),
+                                eviction_policy="evict_first",
+                            )
+                            tl.store(
+                                dqkv_out_ptr + k_off + HALF_DIM + cols,
+                                ((gk2 - xh2 * dot_k) * rstd_k).to(out_ty),
+                                eviction_policy="evict_first",
+                            )
+                    elif NEEDS_DQKV:
+                        tl.store(dqkv_out_ptr + k_off + cols, zero_half, eviction_policy="evict_first")
+                        tl.store(dqkv_out_ptr + k_off + HALF_DIM + cols, zero_half, eviction_policy="evict_first")
 
-                if NEEDS_DQKV:
-                    v_row_id = k_row_id + kv_heads
-                    v_off = v_row_id * dim
-                    if ALIGNED:
-                        v_off = tl.multiple_of(v_off, 8)
-                    if HAS_DV:
-                        dv_in_off = dv_tok + h.to(tl.int64) * dv_sh
+                    if NEEDS_DQKV:
+                        v_row_id = k_row_id + kv_heads
+                        v_off = v_row_id * dim
                         if ALIGNED:
-                            dv_in_off = tl.multiple_of(dv_in_off, 8)
-                        v1 = tl.load(qkv_ptr + v_off + cols, eviction_policy="evict_first").to(tl.float32)
-                        v2 = tl.load(qkv_ptr + v_off + HALF_DIM + cols, eviction_policy="evict_first").to(tl.float32)
-                        rstd_v = tl.load(rstd_ptr + v_row_id).to(tl.float32)
-                        vh1 = v1 * rstd_v
-                        vh2 = v2 * rstd_v
-                        dv1 = tl.load(dv_in_ptr + dv_in_off + cols, eviction_policy="evict_first").to(tl.float32)
-                        dv2 = tl.load(dv_in_ptr + dv_in_off + HALF_DIM + cols, eviction_policy="evict_first").to(
-                            tl.float32
-                        )
-                        dot_v = (tl.sum(dv1 * vh1, axis=0) + tl.sum(dv2 * vh2, axis=0)) * inv_d
-                        tl.store(
-                            dqkv_out_ptr + v_off + cols,
-                            ((dv1 - vh1 * dot_v) * rstd_v).to(out_ty),
-                            eviction_policy="evict_first",
-                        )
-                        tl.store(
-                            dqkv_out_ptr + v_off + HALF_DIM + cols,
-                            ((dv2 - vh2 * dot_v) * rstd_v).to(out_ty),
-                            eviction_policy="evict_first",
-                        )
-                    else:
-                        tl.store(dqkv_out_ptr + v_off + cols, zero_half, eviction_policy="evict_first")
-                        tl.store(dqkv_out_ptr + v_off + HALF_DIM + cols, zero_half, eviction_policy="evict_first")
-
-    if NEEDS_DWQ:
-        tl.store(dwq_part_ptr + pid * dim + cols, dwq1)
-        tl.store(dwq_part_ptr + pid * dim + HALF_DIM + cols, dwq2)
-    if NEEDS_DWK:
-        tl.store(dwk_part_ptr + pid * dim + cols, dwk1)
-        tl.store(dwk_part_ptr + pid * dim + HALF_DIM + cols, dwk2)
+                            v_off = tl.multiple_of(v_off, 8)
+                        if HAS_DV:
+                            dv_in_off = dv_tok + h.to(tl.int64) * dv_sh
+                            if ALIGNED:
+                                dv_in_off = tl.multiple_of(dv_in_off, 8)
+                            v1 = tl.load(qkv_ptr + v_off + cols, eviction_policy="evict_first").to(tl.float32)
+                            v2 = tl.load(qkv_ptr + v_off + HALF_DIM + cols, eviction_policy="evict_first").to(
+                                tl.float32
+                            )
+                            rstd_v = tl.load(rstd_ptr + v_row_id).to(tl.float32)
+                            vh1 = v1 * rstd_v
+                            vh2 = v2 * rstd_v
+                            dv1 = tl.load(dv_in_ptr + dv_in_off + cols, eviction_policy="evict_first").to(tl.float32)
+                            dv2 = tl.load(dv_in_ptr + dv_in_off + HALF_DIM + cols, eviction_policy="evict_first").to(
+                                tl.float32
+                            )
+                            dot_v = (tl.sum(dv1 * vh1, axis=0) + tl.sum(dv2 * vh2, axis=0)) * inv_d
+                            tl.store(
+                                dqkv_out_ptr + v_off + cols,
+                                ((dv1 - vh1 * dot_v) * rstd_v).to(out_ty),
+                                eviction_policy="evict_first",
+                            )
+                            tl.store(
+                                dqkv_out_ptr + v_off + HALF_DIM + cols,
+                                ((dv2 - vh2 * dot_v) * rstd_v).to(out_ty),
+                                eviction_policy="evict_first",
+                            )
+                        else:
+                            tl.store(dqkv_out_ptr + v_off + cols, zero_half, eviction_policy="evict_first")
+                            tl.store(dqkv_out_ptr + v_off + HALF_DIM + cols, zero_half, eviction_policy="evict_first")
+        if NEEDS_DWK:
+            tl.store(dwk_part_ptr + pid * dim + cols, dwk1)
+            tl.store(dwk_part_ptr + pid * dim + HALF_DIM + cols, dwk2)
 
 
 def _qkv_rotary_num_warps(half_dim: int) -> int:
@@ -2947,11 +2968,11 @@ class _FusedQKVNormRotary(torch.autograd.Function):
             cs_ss,
         )
         if not try_direct_launch(
-            _qkv_norm_rotary_bwd_kernel, n_ctas, 1, 1, cache_key, bwd_dev_idx, ptr_align, runtime_args
+            _qkv_norm_rotary_bwd_kernel, n_ctas, 2, 1, cache_key, bwd_dev_idx, ptr_align, runtime_args
         ):
             launch_triton_kernel(
                 _qkv_norm_rotary_bwd_kernel,
-                (n_ctas,),
+                (n_ctas, 2),
                 cache_key,
                 bwd_dev_idx,
                 ptr_align,

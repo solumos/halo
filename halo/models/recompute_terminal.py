@@ -74,6 +74,46 @@ class SkipFwdLinear(torch.autograd.Function):
         return dx, dw
 
 
+class SkipFwdLinearZeroAlloc(torch.autograd.Function):
+    """Zero-allocation bias-free linear skip for Pass-2 recompute when the downstream op replays a Pass-1 output and
+    never reads this op's forward buffer (e.g. ``o_proj`` feeding replayed ``post_attention_layernorm``)."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        save_x = ctx.needs_input_grad[1]
+        if save_x:
+            ctx.save_for_backward(x, weight)
+        else:
+            ctx.save_for_backward(weight)
+        ctx.saved_x = save_x
+        ctx.x_shape = x.shape
+        ctx.x_numel = x.numel()
+        ctx.x_dtype = x.dtype
+        ctx.x_device = x.device
+        return torch.empty((1,), dtype=x.dtype, device=x.device).expand(*x.shape[:-1], weight.shape[0])
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        if ctx.saved_x:
+            return SkipFwdLinear.backward(ctx, grad_output)
+        (weight,) = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None, None
+        if ctx.x_numel == 0:
+            return torch.empty(ctx.x_shape, dtype=ctx.x_dtype, device=ctx.x_device), None
+        with torch.amp.autocast(weight.device.type, enabled=False):
+            g2d = grad_output.reshape(-1, weight.shape[0])
+            if 0 in g2d.stride():
+                g2d = g2d.contiguous()
+            if g2d.dtype != weight.dtype:
+                g2d = g2d.to(weight.dtype)
+            dx = torch.mm(g2d, weight).view(ctx.x_shape)
+            if dx.dtype != ctx.x_dtype:
+                dx = dx.to(ctx.x_dtype)
+        return dx, None
+
+
 class NonReentrantSkipFwdLinear(torch.autograd.Function):
     """Same-arity terminal bias-free linear for non-reentrant checkpoint recompute: Pass 1 runs ``F.linear`` while
     Pass 2 skips the discarded forward GEMM, saving the identical ``(x, weight)`` pair in both passes."""

@@ -560,6 +560,608 @@ class _ReplayQKVLinearAndHalfRoPE(_FusedQKVLinearAndHalfRoPE):
 _GPT_OSS_QKV_REPLAY_MARGIN_BYTES = 1 << 30
 _GPT_OSS_GMM_DOWN_REPLAY_MARGIN_BYTES = 3 << 30
 _GPT_OSS_GMM_GATE_UP_REPLAY_MARGIN_BYTES = 4 << 30
+_LORA_BASE_DTYPES = (torch.bfloat16, torch.float16)
+_LORA_ADAPTER_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_zero_1_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _cached_zero_1(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = (device, dtype)
+    z = _zero_1_cache.get(key)
+    if z is None:
+        z = torch.zeros((1, 1), device=device, dtype=dtype)
+        _zero_1_cache[key] = z
+    return z
+
+
+@functools.cache
+def _device_is_sm80_plus(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index)[0] >= 8
+
+
+def _resolve_lora_dtype(x: torch.Tensor, adapter_dtype: torch.dtype) -> torch.dtype:
+    """Under CUDA autocast, cast low-rank adapter weights to the autocast dtype so ``addmm_`` stays on Tensor Cores."""
+    if x.is_cuda and torch.is_autocast_enabled("cuda"):
+        ac = torch.get_autocast_dtype("cuda")
+        if ac in _LORA_BASE_DTYPES:
+            return ac
+    return adapter_dtype
+
+
+def _supports_fp32_out_mm(device: torch.device, compute_dtype: torch.dtype, target_dtype: torch.dtype) -> bool:
+    return (
+        device.type == "cuda"
+        and getattr(torch.version, "hip", None) is None
+        and target_dtype == torch.float32
+        and compute_dtype in _LORA_BASE_DTYPES
+        and _device_is_sm80_plus(device.index or 0)
+    )
+
+
+def _has_non_fsdp_hooks(module: nn.Module) -> bool:
+    if module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks:
+        return True
+    fwd_hooks = module._forward_hooks
+    if not fwd_hooks:
+        return False
+    return any(
+        not (getattr(hook, "__module__", None) or "").startswith("torch.distributed.fsdp")
+        for hook in fwd_hooks.values()
+    )
+
+
+def _is_plain_tensor(tensor: torch.Tensor) -> bool:
+    return (
+        type(tensor) in (nn.Parameter, torch.Tensor)
+        and not hasattr(tensor, "_local_tensor")
+        and type(tensor.data) is torch.Tensor
+    )
+
+
+def _extract_fusable_lora_proj(
+    proj: nn.Module, x: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, float] | None:
+    """Return ``(base_w, base_b, lora_a_w, lora_b_w, scaling)`` when ``proj`` is a plain single-adapter frozen-base
+    LoRA linear with zero dropout, else ``None``."""
+    if (
+        not x.is_cuda
+        or x.numel() == 0
+        or type(x) is not torch.Tensor
+        or torch.compiler.is_compiling()
+        or torch.cuda.is_current_stream_capturing()
+        or nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_backward_hooks
+        or nn.modules.module._global_backward_pre_hooks
+        or getattr(proj, "disable_adapters", False)
+        or getattr(proj, "merged", False)
+    ):
+        return None
+    active = getattr(proj, "active_adapters", None)
+    if not isinstance(active, (list, tuple)) or len(active) != 1:
+        return None
+    adapter = active[0]
+    base_layer = getattr(proj, "base_layer", None)
+    lora_a_map = getattr(proj, "lora_A", None)
+    lora_b_map = getattr(proj, "lora_B", None)
+    dropout_map = getattr(proj, "lora_dropout", None)
+    scaling_map = getattr(proj, "scaling", None)
+    if (
+        not isinstance(base_layer, nn.Linear)
+        or type(base_layer).forward is not nn.Linear.forward
+        or "forward" in vars(base_layer)
+        or not isinstance(lora_a_map, nn.ModuleDict)
+        or not isinstance(lora_b_map, nn.ModuleDict)
+        or adapter not in lora_a_map
+        or adapter not in lora_b_map
+        or dropout_map is None
+        or scaling_map is None
+        or adapter not in dropout_map
+        or adapter not in scaling_map
+    ):
+        return None
+    dropout_mod = dropout_map[adapter]
+    zero_dropout = type(dropout_mod) is nn.Identity or (type(dropout_mod) is nn.Dropout and dropout_mod.p == 0.0)
+    if (
+        getattr(proj, "fan_in_fan_out", False)
+        or getattr(proj, "use_alora", False)
+        or (getattr(proj, "use_dora", None) or {}).get(adapter, False)
+        or (getattr(proj, "lora_variant", None) or {}).get(adapter) is not None
+        or adapter in (getattr(proj, "lora_magnitude_vector", None) or {})
+        or not zero_dropout
+        or not _has_no_hooks(dropout_mod)
+    ):
+        return None
+    lora_a = lora_a_map[adapter]
+    lora_b = lora_b_map[adapter]
+    if (
+        type(lora_a) is not nn.Linear
+        or type(lora_b) is not nn.Linear
+        or "forward" in vars(lora_a)
+        or "forward" in vars(lora_b)
+        or lora_a.bias is not None
+        or lora_b.bias is not None
+        or "forward" in vars(proj)
+        or not _has_no_hooks(proj)
+        or _has_non_fsdp_hooks(base_layer)
+        or not _has_no_hooks(lora_a)
+        or not _has_no_hooks(lora_b)
+    ):
+        return None
+    base_w, base_b = base_layer.weight, base_layer.bias
+    a_w, b_w = lora_a.weight, lora_b.weight
+    if (
+        base_w.requires_grad
+        or (base_b is not None and base_b.requires_grad)
+        or not (_is_plain_tensor(base_w) and _is_plain_tensor(a_w) and _is_plain_tensor(b_w))
+        or (base_b is not None and not _is_plain_tensor(base_b))
+        or base_w.device != x.device
+        or a_w.device != x.device
+        or b_w.device != x.device
+        or (base_b is not None and (base_b.device != x.device or base_b.dtype != base_w.dtype))
+        or base_w.dtype != x.dtype
+        or base_w.dtype not in _LORA_BASE_DTYPES
+        or a_w.dtype != b_w.dtype
+        or a_w.dtype not in _LORA_ADAPTER_DTYPES
+    ):
+        return None
+    if torch.is_autocast_enabled("cuda") and base_w.dtype != torch.get_autocast_dtype("cuda"):
+        return None
+    return base_w, base_b, a_w, b_w, float(scaling_map[adapter])
+
+
+def _extract_qkv_lora_args(module: nn.Module, hidden_states: torch.Tensor) -> tuple | None:
+    parts = tuple(_extract_fusable_lora_proj(p, hidden_states) for p in (module.q_proj, module.k_proj, module.v_proj))
+    if all(p is not None for p in parts):
+        q_p, k_p, v_p = parts  # type: ignore[misc]
+        if q_p[2].dtype == k_p[2].dtype == v_p[2].dtype:
+            return (
+                q_p[0],
+                k_p[0],
+                v_p[0],
+                q_p[1],
+                k_p[1],
+                v_p[1],
+                q_p[2],
+                k_p[2],
+                v_p[2],
+                q_p[3],
+                k_p[3],
+                v_p[3],
+                (q_p[4], k_p[4], v_p[4]),
+            )
+    return None
+
+
+def _fused_biased_qkv_lora_fwd_impl(
+    x: torch.Tensor,
+    wq: torch.Tensor,
+    wk: torch.Tensor,
+    wv: torch.Tensor,
+    bq: torch.Tensor | None,
+    bk: torch.Tensor | None,
+    bv: torch.Tensor | None,
+    qa: torch.Tensor,
+    ka: torch.Tensor,
+    va: torch.Tensor,
+    qb: torch.Tensor,
+    kb: torch.Tensor,
+    vb: torch.Tensor,
+    scales: tuple[float, float, float],
+):
+    x_shape = x.shape
+    x_2d = x.reshape(-1, x_shape[-1])
+    if 0 in x_2d.stride():
+        x_2d = x_2d.contiguous()
+    a_param_dtype = qa.dtype
+    compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
+    x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
+    ranks = (qa.shape[0], ka.shape[0], va.shape[0])
+    if a_param_dtype != compute_dtype:
+        a_cat = torch.empty((sum(ranks), qa.shape[1]), device=qa.device, dtype=compute_dtype)
+        torch.cat((qa, ka, va), dim=0, out=a_cat)
+    else:
+        a_cat = torch.cat((qa, ka, va), dim=0)
+    h_all = F.linear(x_lora, a_cat)
+    h_parts = h_all.split(ranks, dim=-1)
+
+    outs = []
+    b_cast = []
+    out_prefix = x_shape[:-1]
+    for w_base, b_base, h_i, b_w, scale_i in zip(
+        (wq, wk, wv), (bq, bk, bv), h_parts, (qb, kb, vb), scales, strict=True
+    ):
+        b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
+        b_cast.append(b_c)
+        out_i = F.linear(x_2d, w_base, b_base)
+        if b_c.dtype == out_i.dtype:
+            out_i.addmm_(h_i, b_c.t(), beta=1.0, alpha=scale_i)
+        else:
+            out_i = out_i + (F.linear(h_i, b_c) * scale_i).to(out_i.dtype)
+        outs.append(out_i.view(*out_prefix, w_base.shape[0]))
+    return (
+        (outs[0], outs[1], outs[2]),
+        x_lora,
+        h_all,
+        a_cat,
+        b_cast,
+        x_shape,
+        a_param_dtype,
+        compute_dtype,
+        ranks,
+    )
+
+
+class _FusedBiasedQKVLoRA(torch.autograd.Function):
+    """Fused biased Q/K/V linear + single-adapter LoRA sharing one ``[3*r, H]`` ``lora_A`` GEMM and in-place
+    ``addmm_`` forward/backward epilogues."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        wq: torch.Tensor,
+        wk: torch.Tensor,
+        wv: torch.Tensor,
+        bq: torch.Tensor | None,
+        bk: torch.Tensor | None,
+        bv: torch.Tensor | None,
+        qa: torch.Tensor,
+        ka: torch.Tensor,
+        va: torch.Tensor,
+        qb: torch.Tensor,
+        kb: torch.Tensor,
+        vb: torch.Tensor,
+        scales: tuple[float, float, float],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        outs, x_lora, h_all, a_cat, b_cast, x_shape, a_param_dtype, compute_dtype, ranks = (
+            _fused_biased_qkv_lora_fwd_impl(x, wq, wk, wv, bq, bk, bv, qa, ka, va, qb, kb, vb, scales)
+        )
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(x_lora, h_all, a_cat, wq, wk, wv, *b_cast)
+        ctx.x_shape = x_shape
+        ctx.x_dtype = x.dtype
+        ctx.a_param_dtype = a_param_dtype
+        ctx.compute_dtype = compute_dtype
+        ctx.ranks = ranks
+        ctx.scales = scales
+        return outs
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
+        x_lora, h_all, a_cat, wq, wk, wv, qb_c, kb_c, vb_c = ctx.saved_tensors
+        ranks = ctx.ranks
+        scales = ctx.scales
+        compute_dtype = ctx.compute_dtype
+        a_param_dtype = ctx.a_param_dtype
+        base_weights = (wq, wk, wv)
+        b_weights = (qb_c, kb_c, vb_c)
+        raw_grads = (grad_q, grad_k, grad_v)
+        grads_2d = tuple(
+            None if g is None else (g_2d.contiguous() if 0 in (g_2d := g.reshape(-1, w.shape[0])).stride() else g_2d)
+            for g, w in zip(raw_grads, base_weights, strict=True)
+        )
+        grads_lora = tuple(
+            None if g is None else (g if g.dtype == compute_dtype else g.to(compute_dtype)) for g in grads_2d
+        )
+
+        need_x = ctx.needs_input_grad[0]
+        need_a = ctx.needs_input_grad[7:10]
+        need_b = ctx.needs_input_grad[10:13]
+        need_dh = need_x or any(need_a)
+        h_parts = h_all.split(ranks, dim=-1)
+
+        dh_cat = torch.empty_like(h_all) if need_dh else None
+        d_bs: list[torch.Tensor | None] = [None, None, None]
+        any_scaled = any(s != 1.0 for s in scales)
+        fp32_out = _supports_fp32_out_mm(x_lora.device, compute_dtype, a_param_dtype)
+        zero_1 = _cached_zero_1(x_lora.device, x_lora.dtype) if any_scaled else None
+        zero_fp32 = _cached_zero_1(x_lora.device, torch.float32) if (any_scaled and fp32_out) else None
+        offset = 0
+        for idx, (g_lora, b_c, h_i, r_i, scale_i) in enumerate(
+            zip(grads_lora, b_weights, h_parts, ranks, scales, strict=True)
+        ):
+            if dh_cat is not None:
+                dh_slice = dh_cat[:, offset : offset + r_i]
+                if g_lora is None:
+                    dh_slice.zero_()
+                elif scale_i == 1.0:
+                    torch.mm(g_lora, b_c, out=dh_slice)
+                else:
+                    torch.addmm(zero_1, g_lora, b_c, beta=0.0, alpha=scale_i, out=dh_slice)
+            offset += r_i
+            if need_b[idx] and g_lora is not None:
+                if fp32_out:
+                    if scale_i == 1.0:
+                        d_b = torch.mm(g_lora.t(), h_i, out_dtype=torch.float32)
+                    else:
+                        d_b = torch.addmm(zero_fp32, g_lora.t(), h_i, beta=0.0, alpha=scale_i, out_dtype=torch.float32)
+                    d_bs[idx] = d_b
+                else:
+                    if scale_i == 1.0:
+                        d_b = torch.mm(g_lora.t(), h_i)
+                    else:
+                        d_b = torch.addmm(zero_1, g_lora.t(), h_i, beta=0.0, alpha=scale_i)
+                    d_bs[idx] = d_b if d_b.dtype == a_param_dtype else d_b.to(a_param_dtype)
+
+        d_as: list[torch.Tensor | None] = [None, None, None]
+        if any(need_a) and dh_cat is not None:
+            d_a_all = (
+                torch.mm(dh_cat.t(), x_lora, out_dtype=torch.float32) if fp32_out else torch.mm(dh_cat.t(), x_lora)
+            )
+            d_a_parts = d_a_all.split(ranks, dim=0)
+            for idx, req in enumerate(need_a):
+                if req:
+                    part = d_a_parts[idx]
+                    d_as[idx] = part if part.dtype == a_param_dtype else part.to(a_param_dtype)
+
+        d_x = None
+        if need_x:
+            lora_first = dh_cat is not None and x_lora.shape[0] >= 4096 and compute_dtype == ctx.x_dtype
+            if lora_first:
+                d_x = torch.mm(dh_cat, a_cat)
+            for g_i, w_i in zip(grads_2d, base_weights, strict=True):
+                if g_i is None:
+                    continue
+                w_m = w_i if w_i.dtype == g_i.dtype else w_i.to(g_i.dtype)
+                if d_x is None:
+                    d_x = torch.mm(g_i, w_m)
+                elif d_x.dtype == g_i.dtype:
+                    d_x.addmm_(g_i, w_m)
+                else:
+                    d_x.add_(torch.mm(g_i, w_m).to(d_x.dtype))
+            if dh_cat is not None and not lora_first:
+                if d_x is None:
+                    d_x = torch.mm(dh_cat, a_cat).to(ctx.x_dtype)
+                elif compute_dtype == d_x.dtype:
+                    d_x.addmm_(dh_cat, a_cat)
+                else:
+                    d_x.add_(torch.mm(dh_cat, a_cat).to(d_x.dtype))
+            if d_x is not None:
+                if d_x.dtype != ctx.x_dtype:
+                    d_x = d_x.to(ctx.x_dtype)
+                d_x = d_x.view(ctx.x_shape)
+
+        return (
+            d_x,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            d_as[0],
+            d_as[1],
+            d_as[2],
+            d_bs[0],
+            d_bs[1],
+            d_bs[2],
+            None,
+        )
+
+
+class _ReplayBiasedQKVLoRA(torch.autograd.Function):
+    """Pass-2 zero-GEMM replay for :class:`_FusedBiasedQKVLoRA` reusing Pass-1 ``(h_all, q, k, v)``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        wq: torch.Tensor,
+        wk: torch.Tensor,
+        wv: torch.Tensor,
+        bq: torch.Tensor | None,
+        bk: torch.Tensor | None,
+        bv: torch.Tensor | None,
+        qa: torch.Tensor,
+        ka: torch.Tensor,
+        va: torch.Tensor,
+        qb: torch.Tensor,
+        kb: torch.Tensor,
+        vb: torch.Tensor,
+        scales: tuple[float, float, float],
+        saved_h_all: torch.Tensor,
+        saved_q: torch.Tensor,
+        saved_k: torch.Tensor,
+        saved_v: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        del bq, bk, bv
+        x_shape = x.shape
+        x_2d = x.reshape(-1, x_shape[-1])
+        if 0 in x_2d.stride():
+            x_2d = x_2d.contiguous()
+        a_param_dtype = qa.dtype
+        compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
+        x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
+        ranks = (qa.shape[0], ka.shape[0], va.shape[0])
+        if a_param_dtype != compute_dtype:
+            a_cat = torch.empty((sum(ranks), qa.shape[1]), device=qa.device, dtype=compute_dtype)
+            torch.cat((qa, ka, va), dim=0, out=a_cat)
+        else:
+            a_cat = torch.cat((qa, ka, va), dim=0)
+        b_cast = tuple(b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype) for b_w in (qb, kb, vb))
+        h_d, q_d, k_d, v_d = saved_h_all.detach(), saved_q.detach(), saved_k.detach(), saved_v.detach()
+        if x.is_cuda:
+            stream = torch.cuda.current_stream(x.device)
+            h_d.record_stream(stream)
+            q_d.record_stream(stream)
+            k_d.record_stream(stream)
+            v_d.record_stream(stream)
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(x_lora, h_d, a_cat, wq, wk, wv, *b_cast)
+        ctx.x_shape = x_shape
+        ctx.x_dtype = x.dtype
+        ctx.a_param_dtype = a_param_dtype
+        ctx.compute_dtype = compute_dtype
+        ctx.ranks = ranks
+        ctx.scales = scales
+        return q_d.view_as(q_d), k_d.view_as(k_d), v_d.view_as(v_d)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
+        return (*_FusedBiasedQKVLoRA.backward(ctx, grad_q, grad_k, grad_v), None, None, None, None)
+
+
+def _fused_biased_single_proj_lora_fwd_impl(
+    x: torch.Tensor,
+    w_base: torch.Tensor,
+    b_base: torch.Tensor | None,
+    a_w: torch.Tensor,
+    b_w: torch.Tensor,
+    scale: float,
+):
+    x_shape = x.shape
+    x_2d = x.reshape(-1, x_shape[-1])
+    if 0 in x_2d.stride():
+        x_2d = x_2d.contiguous()
+    a_param_dtype = a_w.dtype
+    compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
+    x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
+    a_c = a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)
+    b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
+    h = F.linear(x_lora, a_c)
+    out = F.linear(x_2d, w_base, b_base)
+    if b_c.dtype == out.dtype:
+        out.addmm_(h, b_c.t(), beta=1.0, alpha=scale)
+    else:
+        out = out + (F.linear(h, b_c) * scale).to(out.dtype)
+    return out.view(*x_shape[:-1], w_base.shape[0]), x_lora, h, a_c, b_c, x_shape, a_param_dtype, compute_dtype
+
+
+class _FusedBiasedSingleProjLoRA(torch.autograd.Function):
+    """Fused biased single linear + LoRA (``o_proj``) with in-place ``addmm_`` forward/backward epilogues."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_base: torch.Tensor,
+        b_base: torch.Tensor | None,
+        a_w: torch.Tensor,
+        b_w: torch.Tensor,
+        scale: float,
+    ) -> torch.Tensor:
+        out, x_lora, h, a_c, b_c, x_shape, a_param_dtype, compute_dtype = _fused_biased_single_proj_lora_fwd_impl(
+            x, w_base, b_base, a_w, b_w, scale
+        )
+        ctx.save_for_backward(x_lora, h, w_base, a_c, b_c)
+        ctx.x_shape = x_shape
+        ctx.x_dtype = x.dtype
+        ctx.a_param_dtype = a_param_dtype
+        ctx.compute_dtype = compute_dtype
+        ctx.scale = scale
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        x_lora, h, w_base, a_c, b_c = ctx.saved_tensors
+        compute_dtype = ctx.compute_dtype
+        a_param_dtype = ctx.a_param_dtype
+        scale = ctx.scale
+        g_2d = grad_out.reshape(-1, w_base.shape[0])
+        if 0 in g_2d.stride():
+            g_2d = g_2d.contiguous()
+        g_lora = g_2d if g_2d.dtype == compute_dtype else g_2d.to(compute_dtype)
+        need_x = ctx.needs_input_grad[0]
+        need_a = ctx.needs_input_grad[3]
+        need_b = ctx.needs_input_grad[4]
+
+        fp32_out = _supports_fp32_out_mm(g_lora.device, compute_dtype, a_param_dtype)
+        zero_1 = _cached_zero_1(g_lora.device, g_lora.dtype) if scale != 1.0 else None
+        zero_fp32 = _cached_zero_1(g_lora.device, torch.float32) if (scale != 1.0 and fp32_out) else None
+        dh = None
+        if need_x or need_a:
+            dh = torch.mm(g_lora, b_c) if scale == 1.0 else torch.addmm(zero_1, g_lora, b_c, beta=0.0, alpha=scale)
+
+        d_b = None
+        if need_b:
+            if fp32_out:
+                if scale == 1.0:
+                    d_b = torch.mm(g_lora.t(), h, out_dtype=torch.float32)
+                else:
+                    d_b = torch.addmm(zero_fp32, g_lora.t(), h, beta=0.0, alpha=scale, out_dtype=torch.float32)
+            else:
+                if scale == 1.0:
+                    d_b = torch.mm(g_lora.t(), h)
+                else:
+                    d_b = torch.addmm(zero_1, g_lora.t(), h, beta=0.0, alpha=scale)
+                if d_b.dtype != a_param_dtype:
+                    d_b = d_b.to(a_param_dtype)
+
+        d_a = None
+        if need_a and dh is not None:
+            if fp32_out:
+                d_a = torch.mm(dh.t(), x_lora, out_dtype=torch.float32)
+            else:
+                d_a = torch.mm(dh.t(), x_lora)
+                if d_a.dtype != a_param_dtype:
+                    d_a = d_a.to(a_param_dtype)
+
+        d_x = None
+        if need_x:
+            w_m = w_base if w_base.dtype == g_2d.dtype else w_base.to(g_2d.dtype)
+            if dh is not None and g_2d.shape[0] >= 4096 and compute_dtype == g_2d.dtype == ctx.x_dtype:
+                d_x = torch.mm(dh, a_c)
+                d_x.addmm_(g_2d, w_m)
+            else:
+                d_x = torch.mm(g_2d, w_m)
+                if dh is not None:
+                    if compute_dtype == d_x.dtype:
+                        d_x.addmm_(dh, a_c)
+                    else:
+                        d_x.add_(torch.mm(dh, a_c).to(d_x.dtype))
+            if d_x.dtype != ctx.x_dtype:
+                d_x = d_x.to(ctx.x_dtype)
+            d_x = d_x.view(ctx.x_shape)
+
+        return d_x, None, None, d_a, d_b, None
+
+
+class _ReplayBiasedSingleProjLoRA(torch.autograd.Function):
+    """Pass-2 zero-GEMM replay for :class:`_FusedBiasedSingleProjLoRA` reusing Pass-1 ``(h, out)``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_base: torch.Tensor,
+        b_base: torch.Tensor | None,
+        a_w: torch.Tensor,
+        b_w: torch.Tensor,
+        scale: float,
+        saved_h: torch.Tensor,
+        saved_out: torch.Tensor,
+    ) -> torch.Tensor:
+        del b_base
+        x_shape = x.shape
+        x_2d = x.reshape(-1, x_shape[-1])
+        if 0 in x_2d.stride():
+            x_2d = x_2d.contiguous()
+        a_param_dtype = a_w.dtype
+        compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
+        x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
+        a_c = a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)
+        b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
+        h_d, out_d = saved_h.detach(), saved_out.detach()
+        if x.is_cuda:
+            stream = torch.cuda.current_stream(x.device)
+            h_d.record_stream(stream)
+            out_d.record_stream(stream)
+        ctx.save_for_backward(x_lora, h_d, w_base, a_c, b_c)
+        ctx.x_shape = x_shape
+        ctx.x_dtype = x.dtype
+        ctx.a_param_dtype = a_param_dtype
+        ctx.compute_dtype = compute_dtype
+        ctx.scale = scale
+        return out_d.view_as(out_d)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        return (*_FusedBiasedSingleProjLoRA.backward(ctx, grad_out), None, None)
 
 
 def _reserve_gpt_oss_gmm_replay(call_idx: int, device: torch.device, nbytes: int):
@@ -569,17 +1171,17 @@ def _reserve_gpt_oss_gmm_replay(call_idx: int, device: torch.device, nbytes: int
 
 
 def _o_proj_with_replay(module: nn.Module, attn_output: torch.Tensor, scope) -> torch.Tensor:
-    """Run ``module.o_proj(attn_output)`` with Tier-1 (0 GiB margin) Pass-1->Pass-2 biased-linear replay."""
+    """Run ``module.o_proj(attn_output)`` with Tier-1 (0 GiB margin) Pass-1->Pass-2 biased-linear or LoRA replay."""
     o_proj = module.o_proj
-    if (
+    can_replay_scope = (
         scope is not None
         and scope.is_reentrant
         and scope.grad_enabled
         and uses_direct_flash_replay()
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
-        and is_plain_replay_biased_linear(o_proj, attn_output)
-    ):
+    )
+    if can_replay_scope and is_plain_replay_biased_linear(o_proj, attn_output):
         slot = scope.slot(module, "gpt_oss_o_proj_replay")
         if not scope.is_recompute:
             out = o_proj(attn_output)
@@ -605,6 +1207,37 @@ def _o_proj_with_replay(module: nn.Module, attn_output: torch.Tensor, scope) -> 
                 and saved_out.device == attn_output.device
             ):
                 return ReplayBiasedLinear.apply(attn_output, o_proj.weight, o_proj.bias, saved_out)
+    o_lora = _extract_fusable_lora_proj(o_proj, attn_output)
+    if o_lora is not None:
+        w_base, b_base, a_w, b_w, scale = o_lora
+        if torch.is_grad_enabled():
+            if can_replay_scope and scope.is_recompute:
+                slot = scope.slot(module, "gpt_oss_o_proj_replay")
+                entry = slot.pop("o_proj_lora", None)
+                if entry is not None:
+                    saved_out, saved_h, lease = entry
+                    lease.release()
+                    n_tokens = attn_output.numel() // attn_output.shape[-1]
+                    compute_dtype = _resolve_lora_dtype(attn_output, a_w.dtype)
+                    if (
+                        saved_out.shape == (*attn_output.shape[:-1], w_base.shape[0])
+                        and saved_out.dtype == attn_output.dtype
+                        and saved_out.device == attn_output.device
+                        and saved_h.shape == (n_tokens, a_w.shape[0])
+                        and saved_h.dtype == compute_dtype
+                        and saved_h.device == attn_output.device
+                    ):
+                        return _ReplayBiasedSingleProjLoRA.apply(
+                            attn_output, w_base, b_base, a_w, b_w, scale, saved_h, saved_out
+                        )
+            return _FusedBiasedSingleProjLoRA.apply(attn_output, w_base, b_base, a_w, b_w, scale)
+        out, _, h, *_ = _fused_biased_single_proj_lora_fwd_impl(attn_output, w_base, b_base, a_w, b_w, scale)
+        if can_replay_scope and not scope.is_recompute:
+            slot = scope.slot(module, "gpt_oss_o_proj_replay")
+            lease = reserve_recompute_replay_bytes(attn_output.device, out.nbytes + h.nbytes, reserve_margin_bytes=0)
+            if lease is not None:
+                slot["o_proj_lora"] = (out.detach(), h.detach(), lease)
+        return out
     return o_proj(attn_output)
 
 
@@ -816,9 +1449,77 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                     if lease is not None:
                         stacked_slot["qkv"] = (qkv.detach(), lease)
         else:
-            q_raw = self.q_proj(hidden_states)
-            k_raw = self.k_proj(hidden_states)
-            v_raw = self.v_proj(hidden_states)
+            qkv_lora = _extract_qkv_lora_args(self, hidden_states)
+            if qkv_lora is not None:
+                wq, wk, wv, bq, bk, bv, qa, ka, va, qb, kb, vb, scales = qkv_lora
+                lora_slot = scope.slot(self, "gpt_oss_qkv_lora_replay") if can_replay else None
+                if torch.is_grad_enabled():
+                    replayed_lora = False
+                    if lora_slot is not None and scope.is_recompute:
+                        entry = lora_slot.pop("qkv_lora", None)
+                        if entry is not None:
+                            sq, sk, sv, sh, lease = entry
+                            lease.release()
+                            n_tokens = hidden_states.numel() // hidden_states.shape[-1]
+                            compute_dtype = _resolve_lora_dtype(hidden_states, qa.dtype)
+                            if (
+                                sq.shape == (*input_shape, wq.shape[0])
+                                and sk.shape == (*input_shape, wk.shape[0])
+                                and sv.shape == (*input_shape, wv.shape[0])
+                                and sq.dtype == hidden_states.dtype
+                                and sq.device == hidden_states.device
+                                and sh.shape == (n_tokens, qa.shape[0] + ka.shape[0] + va.shape[0])
+                                and sh.dtype == compute_dtype
+                                and sh.device == hidden_states.device
+                            ):
+                                q_raw, k_raw, v_raw = _ReplayBiasedQKVLoRA.apply(
+                                    hidden_states,
+                                    wq,
+                                    wk,
+                                    wv,
+                                    bq,
+                                    bk,
+                                    bv,
+                                    qa,
+                                    ka,
+                                    va,
+                                    qb,
+                                    kb,
+                                    vb,
+                                    scales,
+                                    sh,
+                                    sq,
+                                    sk,
+                                    sv,
+                                )
+                                replayed_lora = True
+                    if not replayed_lora:
+                        q_raw, k_raw, v_raw = _FusedBiasedQKVLoRA.apply(
+                            hidden_states, wq, wk, wv, bq, bk, bv, qa, ka, va, qb, kb, vb, scales
+                        )
+                else:
+                    (q_raw, k_raw, v_raw), _, h_all, *_ = _fused_biased_qkv_lora_fwd_impl(
+                        hidden_states, wq, wk, wv, bq, bk, bv, qa, ka, va, qb, kb, vb, scales
+                    )
+                    if lora_slot is not None and not scope.is_recompute:
+                        stash_bytes = q_raw.nbytes + k_raw.nbytes + v_raw.nbytes + h_all.nbytes
+                        lease = reserve_recompute_replay_bytes(
+                            hidden_states.device,
+                            stash_bytes,
+                            reserve_margin_bytes=_GPT_OSS_QKV_REPLAY_MARGIN_BYTES,
+                        )
+                        if lease is not None:
+                            lora_slot["qkv_lora"] = (
+                                q_raw.detach(),
+                                k_raw.detach(),
+                                v_raw.detach(),
+                                h_all.detach(),
+                                lease,
+                            )
+            else:
+                q_raw = self.q_proj(hidden_states)
+                k_raw = self.k_proj(hidden_states)
+                v_raw = self.v_proj(hidden_states)
 
         q_bshd = q_raw.view(hidden_shape)
         k_bshd = k_raw.view(hidden_shape)

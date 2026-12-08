@@ -22,12 +22,15 @@ from halo.kernels.grouped_mm import grouped_mm_output_replay
 from halo.kernels.mla_rotary import (
     mla_kv_proj_qkv_rope_scale_expand,
     mla_pre_attn_replay,
+    mla_q_replay_kv_proj_rope_expand,
     mla_qkv_rope_scale_expand,
     warm_mla_rotary_kernels,
 )
 from halo.kernels.rms_norm import (
     fused_dual_llama_rms_norm_split,
+    replay_residual_add_llama_rms_norm,
     residual_add_llama_rms_norm,
+    residual_add_llama_rms_norm_with_rstd,
     supports_fused_rms_norm,
     supports_residual_add_llama_rms_norm,
     uses_triton_llama_rms_norm,
@@ -47,6 +50,7 @@ from halo.models.kernel_warmups import active_kernel_warmup_scope, register_kern
 from halo.models.recompute_terminal import (
     ReplayDualLinear,
     ReplayLinear,
+    SkipFwdLinearZeroAlloc,
     add_or_skip_recompute,
     has_only_chaining_safe_hooks,
     is_non_chaining_hook,
@@ -68,8 +72,9 @@ _MIN_MLA_REPLAY_TOKENS = 2048
 _MIN_SHARED_MLP_REPLAY_TOKENS = 2048
 # Fallback margins when Mistral4Attention / Mistral4DecoderLayer runs standalone outside Mistral4Model.forward:
 # strictly descending ROI: Tier 1 (qkv_a/o_proj/shared_gu/gmm_gate_up, 4096 FLOP/B -> 0 GiB) > Tier 2 (gmm_down,
-# 2048 FLOP/B -> 2 GiB) > Tier 3 (mla_qkv, 469 FLOP/B -> 6 GiB).
+# 2048 FLOP/B -> 2 GiB) > Tier 3a (lean mla_q, 1024 FLOP/B -> 4 GiB) > Tier 3b (full mla_qkv, 469 FLOP/B -> 6 GiB).
 _MLA_QKV_FALLBACK_MARGIN_BYTES = 6 * 1024**3
+_MLA_Q_FALLBACK_MARGIN_BYTES = 4 * 1024**3
 _GMM_DOWN_FALLBACK_MARGIN_BYTES = 2 * 1024**3
 _MISTRAL4_REPLAY_CAP_RATIO = (3, 8)
 _mistral4_replay_tls = threading.local()
@@ -523,6 +528,12 @@ def _build_forward(original):
         interleave = bool(self.config.rope_interleave)
         direct_flash = _resolve_direct_flash(self, attention_mask, position_ids, batch_size, seq_length, q_in, kwargs)
         is_varlen = direct_flash is not None and direct_flash[2]
+        can_zero_copy_v = (
+            direct_flash is not None
+            and (not is_varlen or batch_size == 1)
+            and self.qk_nope_head_dim % 8 == 0
+            and self.v_head_dim % 8 == 0
+        )
 
         mla_qkv_replayed = False
         if (
@@ -532,10 +543,13 @@ def _build_forward(original):
             and _can_replay_mla_pre_attn(self, q_proj_mod, q_in, kv_normed)
         ):
             saved_qkv = slot.pop("mla_qkv", None)
+            saved_q_only = slot.pop("mla_q_only", None)
             if saved_qkv is not None:
                 saved_q, saved_k, saved_v, qkv_lease = saved_qkv
                 if qkv_lease is not None:
                     qkv_lease.release()
+                if saved_q_only is not None and saved_q_only[1] is not None:
+                    saved_q_only[1].release()
                 num_heads = q_proj_mod.weight.shape[0] // self.qk_head_dim
                 if (
                     saved_q.shape == (batch_size, seq_length, num_heads, self.qk_head_dim)
@@ -571,6 +585,42 @@ def _build_forward(original):
                         interleave=interleave,
                     )
                     mla_qkv_replayed = True
+            elif saved_q_only is not None:
+                saved_q, q_only_lease = saved_q_only
+                if q_only_lease is not None:
+                    q_only_lease.release()
+                num_heads = q_proj_mod.weight.shape[0] // self.qk_head_dim
+                if (
+                    saved_q.shape == (batch_size, seq_length, num_heads, self.qk_head_dim)
+                    and saved_q.dtype == q_in.dtype
+                    and saved_q.device == q_in.device
+                    and (
+                        q_in.requires_grad
+                        or q_proj_mod.weight.requires_grad
+                        or kv_normed.requires_grad
+                        or self.kv_b_proj.weight.requires_grad
+                        or k_rot.requires_grad
+                    )
+                ):
+                    query_states, key_states, value_states = mla_q_replay_kv_proj_rope_expand(
+                        q_in,
+                        q_proj_mod.weight,
+                        kv_normed,
+                        self.kv_b_proj.weight,
+                        k_rot,
+                        cos,
+                        sin,
+                        position_ids,
+                        saved_q,
+                        d_nope=self.qk_nope_head_dim,
+                        d_rope=self.qk_rope_head_dim,
+                        d_v=self.v_head_dim,
+                        beta=beta,
+                        orig_max_pe=orig_max_pe,
+                        interleave=interleave,
+                        zero_copy_v=can_zero_copy_v,
+                    )
+                    mla_qkv_replayed = True
 
         if not mla_qkv_replayed:
             q_states = q_proj_mod(q_in)
@@ -583,13 +633,8 @@ def _build_forward(original):
                 and q_states._base is None
                 and not (q_states.requires_grad and q_states.is_leaf)
             )
-            can_zero_copy_v = (
-                direct_flash is not None
-                and (not is_varlen or batch_size == 1)
-                and self.qk_nope_head_dim % 8 == 0
-                and self.v_head_dim % 8 == 0
-            )
             qkv_lease = None
+            q_only_lease = None
             if (
                 slot is not None
                 and not scope.is_recompute
@@ -597,6 +642,7 @@ def _build_forward(original):
                 and _can_replay_mla_pre_attn(self, q_proj_mod, q_in, kv_normed)
             ):
                 num_heads = q_proj_mod.weight.shape[0] // self.qk_head_dim
+                q_bytes = batch_size * seq_length * num_heads * self.qk_head_dim * q_in.element_size()
                 qkv_bytes = (
                     batch_size
                     * seq_length
@@ -605,15 +651,22 @@ def _build_forward(original):
                     * q_in.element_size()
                 )
                 margins = getattr(_mistral4_replay_tls, "margins", None)
-                mla_margin = _MLA_QKV_FALLBACK_MARGIN_BYTES if margins is None else margins[1]
+                mla_q_margin = _MLA_Q_FALLBACK_MARGIN_BYTES if margins is None else margins[1]
+                mla_qkv_margin = _MLA_QKV_FALLBACK_MARGIN_BYTES if margins is None else margins[2]
                 qkv_lease = reserve_recompute_replay_bytes(
                     q_in.device,
                     qkv_bytes,
-                    reserve_margin_bytes=mla_margin,
+                    reserve_margin_bytes=mla_qkv_margin,
                     max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO,
                 )
-            # When stashing V for Pass-2 replay, emit contiguous V directly inside the Triton kernel to avoid a
-            # redundant post-kernel v_saved.contiguous() copy while still keeping kv_b L2-hot.
+                if qkv_lease is None:
+                    q_only_lease = reserve_recompute_replay_bytes(
+                        q_in.device,
+                        q_bytes,
+                        reserve_margin_bytes=mla_q_margin,
+                        max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO,
+                    )
+            # Full (Q,K,V) replay emits contiguous V in Triton; lean Q-only replay keeps zero_copy_v=True in Pass 1.
             use_zero_copy_v = can_zero_copy_v and qkv_lease is None
             try:
                 if _can_fuse_kv_b_proj(self, kv_normed, q_states, batch_size, seq_length):
@@ -661,9 +714,13 @@ def _build_forward(original):
                     if v_saved._base is not None:
                         v_saved = v_saved.contiguous()
                     slot["mla_qkv"] = (query_states.detach(), key_states.detach(), v_saved, qkv_lease)
+                elif q_only_lease is not None:
+                    slot["mla_q_only"] = (query_states.detach(), q_only_lease)
             except BaseException:
                 if qkv_lease is not None:
                     qkv_lease.release()
+                if q_only_lease is not None:
+                    q_only_lease.release()
                 raise
 
         if direct_flash is not None:
@@ -722,7 +779,16 @@ def _build_forward(original):
 
         o_proj_replayed = False
         can_replay_o = slot is not None and _is_plain_replay_linear(self.o_proj, attn_output)
-        if can_replay_o and scope.is_recompute and torch.is_grad_enabled():
+        if (
+            can_replay_o
+            and scope.is_recompute
+            and torch.is_grad_enabled()
+            and getattr(_mistral4_replay_tls, "zero_alloc_o_proj_attn_id", 0) == id(self)
+            and (attn_output.requires_grad or self.o_proj.weight.requires_grad)
+        ):
+            attn_output = SkipFwdLinearZeroAlloc.apply(attn_output, self.o_proj.weight)
+            o_proj_replayed = True
+        elif can_replay_o and scope.is_recompute and torch.is_grad_enabled():
             saved_o_entry = slot.pop("o_proj_out", None)
             if saved_o_entry is not None:
                 saved_o, o_lease = saved_o_entry
@@ -738,7 +804,12 @@ def _build_forward(original):
                     o_proj_replayed = True
         if not o_proj_replayed:
             attn_output = self.o_proj(attn_output)
-            if can_replay_o and not scope.is_recompute and not torch.is_grad_enabled():
+            if (
+                can_replay_o
+                and not scope.is_recompute
+                and not torch.is_grad_enabled()
+                and getattr(_mistral4_replay_tls, "skip_o_proj_stash_attn_id", 0) != id(self)
+            ):
                 o_lease = reserve_recompute_replay_bytes(
                     attn_output.device, attn_output.nbytes, max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO
                 )
@@ -1117,27 +1188,112 @@ def _build_decoder_forward(original):
         else:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
-        hidden_states, _ = self.self_attn(
-            hidden_states=hidden_states,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            cache=cache,
-            use_cache=use_cache,
-            position_embeddings=position_embeddings,
-            **kwargs,
-        )
         post_norm = self.post_attention_layernorm
-        if _can_fuse_residual_norm(post_norm, residual, hidden_states):
-            residual, hidden_states = residual_add_llama_rms_norm(
-                residual, hidden_states, post_norm.weight, _norm_eps(post_norm)
+        scope = active_recompute_scope()
+        n_tokens_layer = residual.numel() // residual.shape[-1] if residual.ndim >= 2 and residual.shape[-1] > 0 else 0
+        o_proj_mod = getattr(self.self_attn, "o_proj", None)
+        can_replay_post_norm = (
+            scope is not None
+            and scope.is_reentrant
+            and scope.grad_enabled
+            and uses_direct_flash_replay()
+            and cache is None
+            and not use_cache
+            and n_tokens_layer >= _MIN_MLA_REPLAY_TOKENS
+            and o_proj_mod is not None
+            and is_plain_replay_linear(o_proj_mod, residual)
+            and o_proj_mod.weight.shape[0] == residual.shape[-1]
+            and _can_fuse_residual_norm(post_norm, residual, residual)
+            and has_only_chaining_safe_hooks(self)
+            and _has_no_hooks(self.self_attn)
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+            and not torch.is_anomaly_enabled()
+            and (not residual.is_cuda or not torch.cuda.is_current_stream_capturing())
+        )
+        post_slot = (
+            scope.slot(self, "post_attn_res_norm_replay") if (can_replay_post_norm and scope is not None) else None
+        )
+        post_pass1 = post_slot is not None and not scope.is_recompute and not torch.is_grad_enabled()
+        saved_post_res: torch.Tensor | None = None
+        saved_post_rstd: torch.Tensor | None = None
+        if post_slot is not None and scope.is_recompute and torch.is_grad_enabled():
+            saved_post_entry = post_slot.pop("post_attn_res_norm", None)
+            if saved_post_entry is not None:
+                cand_res, cand_rstd, post_lease = saved_post_entry
+                if post_lease is not None:
+                    post_lease.release()
+                if (
+                    cand_res.shape == residual.shape
+                    and cand_res.dtype == residual.dtype
+                    and cand_res.device == residual.device
+                    and cand_rstd.shape == (n_tokens_layer,)
+                    and cand_rstd.dtype == torch.float32
+                    and cand_rstd.device == residual.device
+                    and (
+                        residual.requires_grad
+                        or hidden_states.requires_grad
+                        or o_proj_mod.weight.requires_grad
+                        or post_norm.weight.requires_grad
+                    )
+                ):
+                    saved_post_res = cand_res
+                    saved_post_rstd = cand_rstd
+        prev_skip_o_stash = getattr(_mistral4_replay_tls, "skip_o_proj_stash_attn_id", 0)
+        prev_zero_o = getattr(_mistral4_replay_tls, "zero_alloc_o_proj_attn_id", 0)
+        if post_pass1:
+            _mistral4_replay_tls.skip_o_proj_stash_attn_id = id(self.self_attn)
+        if saved_post_res is not None:
+            _mistral4_replay_tls.zero_alloc_o_proj_attn_id = id(self.self_attn)
+        try:
+            hidden_states, _ = self.self_attn(
+                hidden_states=hidden_states,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                use_cache=use_cache,
+                position_embeddings=position_embeddings,
+                **kwargs,
             )
+        finally:
+            if post_pass1:
+                _mistral4_replay_tls.skip_o_proj_stash_attn_id = prev_skip_o_stash
+            if saved_post_res is not None:
+                _mistral4_replay_tls.zero_alloc_o_proj_attn_id = prev_zero_o
+        if saved_post_res is not None and saved_post_rstd is not None:
+            residual, hidden_states = replay_residual_add_llama_rms_norm(
+                residual, hidden_states, post_norm.weight, saved_post_res, saved_post_rstd
+            )
+        elif _can_fuse_residual_norm(post_norm, residual, hidden_states):
+            post_lease = (
+                reserve_recompute_replay_bytes(
+                    residual.device,
+                    residual.nbytes + n_tokens_layer * 4,
+                    reserve_margin_bytes=0,
+                    max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO,
+                )
+                if post_pass1
+                else None
+            )
+            if post_lease is not None and post_slot is not None:
+                try:
+                    residual, hidden_states, post_rstd = residual_add_llama_rms_norm_with_rstd(
+                        residual, hidden_states, post_norm.weight, _norm_eps(post_norm)
+                    )
+                    post_slot["post_attn_res_norm"] = (residual.detach(), post_rstd.detach(), post_lease)
+                except BaseException:
+                    post_lease.release()
+                    raise
+            else:
+                residual, hidden_states = residual_add_llama_rms_norm(
+                    residual, hidden_states, post_norm.weight, _norm_eps(post_norm)
+                )
         else:
             hidden_states = residual + hidden_states
             residual = hidden_states
             hidden_states = post_norm(hidden_states)
         skip_terminal, skip_linear_id = _can_skip_recompute_terminal(self, cache, use_cache, kwargs)
         prev_skip_id = set_recompute_skip_target_id(skip_linear_id) if skip_linear_id else 0
-        scope = active_recompute_scope()
         gmm_replay_slot = (
             scope.slot(self, "gmm_replay")
             if (
@@ -1367,14 +1523,17 @@ def _build_model_forward(original):
         kv_lora = int(getattr(cfg, "kv_lora_rank", 0) or 0)
         d_rope = int(getattr(cfg, "qk_rope_head_dim", 0) or 0)
         qkv_a_b = n_tokens_model * elem_b * (q_lora + kv_lora + d_rope) if q_lora > 0 else 0
-        o_b = n_tokens_model * elem_b * h_dim
+        o_b = n_tokens_model * (elem_b * h_dim + 4)
         moe_inter = int(getattr(cfg, "moe_intermediate_size", 0) or 0)
         shared_inter = int(getattr(cfg, "shared_expert_intermediate_size", moe_inter) or moe_inter)
         top_k = int(getattr(cfg, "num_experts_per_tok", 1) or 1)
+        num_heads_cfg = int(getattr(cfg, "num_attention_heads", 0) or 0)
+        d_qk_cfg = int(getattr(cfg, "qk_nope_head_dim", 0) or 0) + d_rope
         shared_b_full = n_tokens_model * elem_b * 2 * shared_inter
         shared_b_per_layer: list[int] = []
         gmm_gu_b_per_layer: list[int] = []
         gmm_dn_b_per_layer: list[int] = []
+        mla_q_b_per_layer: list[int] = []
         for dec in layers:
             mlp_mod = getattr(dec, "mlp", None)
             has_shared = getattr(mlp_mod, "shared_experts", None) is not None or hasattr(mlp_mod, "gate_proj")
@@ -1383,12 +1542,19 @@ def _build_model_forward(original):
             etp = max(1, int(getattr(mlp_mod, "expert_tp_size", 1) or 1)) if has_gmm else 1
             gmm_gu_b_per_layer.append(n_tokens_model * elem_b * top_k * ((2 * moe_inter) // etp) if has_gmm else 0)
             gmm_dn_b_per_layer.append(n_tokens_model * elem_b * top_k * h_dim if has_gmm else 0)
+            attn_mod = getattr(dec, "self_attn", None)
+            q_proj_m = getattr(attn_mod, "q_b_proj", None) or getattr(attn_mod, "q_proj", None)
+            q_proj_w = getattr(q_proj_m, "weight", None)
+            q_out_dim = int(q_proj_w.shape[0]) if q_proj_w is not None else num_heads_cfg * d_qk_cfg
+            mla_q_b_per_layer.append(n_tokens_model * elem_b * q_out_dim)
         t1_suffix = [0] * (n_layers + 1)
         t2_suffix = [0] * (n_layers + 1)
+        t3a_suffix = [0] * (n_layers + 1)
         for idx in range(n_layers - 1, -1, -1):
             t1_i = qkv_a_b + o_b + shared_b_per_layer[idx] + gmm_gu_b_per_layer[idx]
             t1_suffix[idx] = t1_suffix[idx + 1] + t1_i
             t2_suffix[idx] = t2_suffix[idx + 1] + gmm_dn_b_per_layer[idx]
+            t3a_suffix[idx] = t3a_suffix[idx + 1] + mla_q_b_per_layer[idx]
         prev_replay_margins = getattr(_mistral4_replay_tls, "margins", None)
         try:
             for layer_idx, decoder_layer in enumerate(layers):
@@ -1396,14 +1562,17 @@ def _build_model_forward(original):
                     _install_rng_free_ckpt(decoder_layer)
                 rem_t1 = t1_suffix[layer_idx + 1]
                 rem_t2 = t2_suffix[layer_idx + 1]
+                rem_t3a = t3a_suffix[layer_idx + 1]
                 cur_shared = shared_b_per_layer[layer_idx]
                 cur_gu = gmm_gu_b_per_layer[layer_idx]
                 cur_dn = gmm_dn_b_per_layer[layer_idx]
                 # Tier 2 (gmm_down) protects remaining layers' Tier 1 + current layer's shared_gu (runs after/beside).
                 gmm_down_margin = rem_t1 + cur_shared
-                # Tier 3 (mla_qkv) protects remaining layers' Tier 1+2 + current layer's o_proj + shared_gu + MoE.
-                mla_qkv_margin = rem_t1 + rem_t2 + o_b + cur_shared + cur_gu + cur_dn
-                _mistral4_replay_tls.margins = (gmm_down_margin, mla_qkv_margin)
+                # Tier 3a (lean mla_q) protects remaining layers' Tier 1+2 + current layer's o_proj + shared_gu + MoE.
+                mla_q_margin = rem_t1 + rem_t2 + o_b + cur_shared + cur_gu + cur_dn
+                # Tier 3b (full mla_qkv) also protects remaining layers' Tier 3a lean mla_q.
+                mla_qkv_margin = mla_q_margin + rem_t3a
+                _mistral4_replay_tls.margins = (gmm_down_margin, mla_q_margin, mla_qkv_margin)
                 is_last = layer_idx == n_layers - 1
                 if is_last:
                     return_pair = chain_final

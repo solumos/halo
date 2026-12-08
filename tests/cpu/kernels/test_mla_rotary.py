@@ -509,9 +509,10 @@ def test_mla_unified_bwd_sm90_sm100_sm103_zero_spills(capability, skip_dv_copy):
 
 @pytest.mark.parametrize("capability", [90, 100, 103])
 @pytest.mark.parametrize("zero_copy_v", [True, False], ids=["zero_v", "copy_v"])
-def test_mla_unified_fwd_sm90_sm100_sm103_zero_spills(capability, zero_copy_v):
+@pytest.mark.parametrize("skip_q", [False, True], ids=["full_qkv", "skip_q"])
+def test_mla_unified_fwd_sm90_sm100_sm103_zero_spills(capability, zero_copy_v, skip_q):
     """Mistral 4 unified 1-CTA/token forward (``H=32, 8w``) with coalesced 128-bit rotary stores compiles with 0
-    ``.local`` spills on SM90/100/103."""
+    ``.local`` spills on SM90/100/103 for both full QKV and lean ``SKIP_Q=True`` modes."""
     src = ASTSource(
         fn=_mla_qkv_rope_scale_expand_fwd_kernel,
         signature={
@@ -543,7 +544,7 @@ def test_mla_unified_fwd_sm90_sm100_sm103_zero_spills(capability, zero_copy_v):
             "D_ROPE": 64,
             "D_V": 128,
             "INTERLEAVE": True,
-            "IN_PLACE_Q": True,
+            "IN_PLACE_Q": not skip_q,
             "ZERO_COPY_V": zero_copy_v,
             "SINGLE_BATCH": True,
             "EVEN_DIMS": True,
@@ -553,6 +554,7 @@ def test_mla_unified_fwd_sm90_sm100_sm103_zero_spills(capability, zero_copy_v):
             "BLOCK_ROPE_HALF": 32,
             "BLOCK_V": 128,
             "POW2_SEQ": False,
+            "SKIP_Q": skip_q,
         },
     )
     compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 8})
