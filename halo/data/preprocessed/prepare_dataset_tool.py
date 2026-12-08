@@ -245,7 +245,8 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
             )
             if direct is not None:
                 logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-                logger.info(f"Tokenizer vocab size: {len(direct)}")
+                if not direct.is_native_encoder_pending:
+                    logger.info(f"Tokenizer vocab size: {len(direct)}")
                 logger.info(f"Pad token: {direct.pad_token}")
                 logger.info(f"EOS token: {direct.eos_token}")
                 return direct

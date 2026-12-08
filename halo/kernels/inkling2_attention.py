@@ -3271,6 +3271,68 @@ class _FusedInkling2Attention(torch.autograd.Function):
         )
 
 
+class _FusedInkling2AttentionReplay(_FusedInkling2Attention):
+    """Pass-2 recompute replay reusing Pass-1 ``(out, lse_log2, meta)`` and running only the backward kernels."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        position_bias: torch.Tensor,
+        sinks: torch.Tensor,
+        first: torch.Tensor,
+        valid: torch.Tensor | None,
+        kv_q_end: torch.Tensor,
+        scaling: float,
+        output_gate: torch.Tensor | None,
+        has_far: bool,
+        overwrite_bias: bool,
+        overwrite_gate: bool,
+        saved_out: torch.Tensor,
+        saved_lse: torch.Tensor,
+        saved_meta: tuple,
+    ) -> torch.Tensor:
+        q = query if query.stride(-1) == 1 else query.contiguous()
+        k = key if key.stride(-1) == 1 else key.contiguous()
+        v = value if value.stride(-1) == 1 else value.contiguous()
+        pb = position_bias if position_bias.stride(-1) == 1 else position_bias.contiguous()
+        gate_c = (
+            None
+            if output_gate is None
+            else (output_gate if output_gate.stride(-1) == 1 else output_gate.contiguous())
+        )
+        sinks_3d = sinks.squeeze(-1)
+        first_c = first.contiguous()
+        valid_c = None if valid is None else valid.contiguous()
+        ctx.save_for_backward(
+            q,
+            k,
+            v,
+            pb,
+            sinks_3d,
+            saved_out,
+            saved_lse,
+            first_c,
+            kv_q_end if kv_q_end.is_contiguous() else kv_q_end.contiguous(),
+            valid_c,
+            gate_c,
+        )
+        ctx.scaling = float(scaling)
+        ctx.meta = saved_meta
+        ctx.overwrite_bias = bool(overwrite_bias) and pb is position_bias
+        ctx.overwrite_gate = (
+            bool(overwrite_gate) and output_gate is not None and gate_c is output_gate and gate_c.is_contiguous()
+        )
+        return saved_out.view_as(saved_out)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        return (*_FusedInkling2Attention.backward(ctx, grad_out), None, None, None)
+
+
 def _run_inkling2_attention_factorized_fwd(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -3630,6 +3692,69 @@ class _FusedInkling2AttentionFactorized(torch.autograd.Function):
         )
 
 
+class _FusedInkling2AttentionFactorizedReplay(_FusedInkling2AttentionFactorized):
+    """Pass-2 recompute replay for factorized relative-bias attention reusing Pass-1 ``(out, lse_log2, meta)``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        relative_states: torch.Tensor,
+        proj: torch.Tensor,
+        sinks: torch.Tensor,
+        first: torch.Tensor,
+        valid: torch.Tensor | None,
+        kv_q_end: torch.Tensor,
+        scaling: float,
+        output_gate: torch.Tensor | None,
+        has_far: bool,
+        overwrite_gate: bool,
+        saved_out: torch.Tensor,
+        saved_lse: torch.Tensor,
+        saved_meta: tuple,
+    ) -> torch.Tensor:
+        q = query if query.stride(-1) == 1 else query.contiguous()
+        k = key if key.stride(-1) == 1 else key.contiguous()
+        v = value if value.stride(-1) == 1 else value.contiguous()
+        gate_c = (
+            None
+            if output_gate is None
+            else (output_gate if output_gate.stride(-1) == 1 else output_gate.contiguous())
+        )
+        rel_c = relative_states.contiguous()
+        proj_c = proj.contiguous()
+        sinks_3d = sinks.squeeze(-1)
+        first_c = first.contiguous()
+        valid_c = None if valid is None else valid.contiguous()
+        ctx.save_for_backward(
+            q,
+            k,
+            v,
+            rel_c,
+            proj_c,
+            sinks_3d,
+            saved_out,
+            saved_lse,
+            first_c,
+            kv_q_end if kv_q_end.is_contiguous() else kv_q_end.contiguous(),
+            valid_c,
+            gate_c,
+        )
+        ctx.scaling = float(scaling)
+        ctx.meta = saved_meta
+        ctx.overwrite_gate = (
+            bool(overwrite_gate) and output_gate is not None and gate_c is output_gate and gate_c.is_contiguous()
+        )
+        return saved_out.view_as(saved_out)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        return (*_FusedInkling2AttentionFactorized.backward(ctx, grad_out), None, None, None)
+
+
 def fused_inkling2_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -3714,6 +3839,123 @@ def fused_inkling2_attention_factorized(
         output_gate,
         has_far,
         overwrite_gate,
+    )
+
+
+def fused_inkling2_attention_with_lse(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    position_bias: torch.Tensor,
+    sinks: torch.Tensor,
+    first: torch.Tensor,
+    valid: torch.Tensor | None,
+    scaling: float,
+    output_gate: torch.Tensor | None = None,
+    has_far: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, tuple]:
+    """No-grad Pass-1 forward computing ``(out, lse_log2, meta)`` for Pass-2 reentrant checkpoint replay."""
+    out, tensors, meta = _run_inkling2_attention_fwd(
+        query, key, value, position_bias, sinks, first, valid, scaling, output_gate, has_far, save_lse=True
+    )
+    return out, tensors[6], meta
+
+
+def replay_inkling2_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    position_bias: torch.Tensor,
+    sinks: torch.Tensor,
+    first: torch.Tensor,
+    valid: torch.Tensor | None,
+    kv_q_end: torch.Tensor,
+    scaling: float,
+    saved_out: torch.Tensor,
+    saved_lse: torch.Tensor,
+    saved_meta: tuple,
+    output_gate: torch.Tensor | None = None,
+    has_far: bool = True,
+    overwrite_bias: bool = False,
+    overwrite_gate: bool = False,
+) -> torch.Tensor:
+    """Attach Pass-1 ``(saved_out, saved_lse, saved_meta)`` to Pass-2 autograd inputs, skipping the forward kernel."""
+    return _FusedInkling2AttentionReplay.apply(
+        query,
+        key,
+        value,
+        position_bias,
+        sinks,
+        first,
+        valid,
+        kv_q_end,
+        scaling,
+        output_gate,
+        has_far,
+        overwrite_bias,
+        overwrite_gate,
+        saved_out,
+        saved_lse,
+        saved_meta,
+    )
+
+
+def fused_inkling2_attention_factorized_with_lse(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    relative_states: torch.Tensor,
+    proj: torch.Tensor,
+    sinks: torch.Tensor,
+    first: torch.Tensor,
+    valid: torch.Tensor | None,
+    scaling: float,
+    output_gate: torch.Tensor | None = None,
+    has_far: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, tuple]:
+    """No-grad Pass-1 factorized forward computing ``(out, lse_log2, meta)`` for Pass-2 checkpoint replay."""
+    out, tensors, meta = _run_inkling2_attention_factorized_fwd(
+        query, key, value, relative_states, proj, sinks, first, valid, scaling, output_gate, has_far, save_lse=True
+    )
+    return out, tensors[7], meta
+
+
+def replay_inkling2_attention_factorized(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    relative_states: torch.Tensor,
+    proj: torch.Tensor,
+    sinks: torch.Tensor,
+    first: torch.Tensor,
+    valid: torch.Tensor | None,
+    kv_q_end: torch.Tensor,
+    scaling: float,
+    saved_out: torch.Tensor,
+    saved_lse: torch.Tensor,
+    saved_meta: tuple,
+    output_gate: torch.Tensor | None = None,
+    has_far: bool = True,
+    overwrite_gate: bool = False,
+) -> torch.Tensor:
+    """Attach Pass-1 factorized ``(saved_out, saved_lse, saved_meta)`` to Pass-2 autograd inputs."""
+    return _FusedInkling2AttentionFactorizedReplay.apply(
+        query,
+        key,
+        value,
+        relative_states,
+        proj,
+        sinks,
+        first,
+        valid,
+        kv_q_end,
+        scaling,
+        output_gate,
+        has_far,
+        overwrite_gate,
+        saved_out,
+        saved_lse,
+        saved_meta,
     )
 
 
@@ -3868,24 +4110,25 @@ def warm_inkling2_attention_kernels(
                         grad_gate=g_ip,
                     )
                 for gated_nf in (False, True):
-                    _launch_fwd_chunk(
-                        q0,
-                        k0,
-                        v0,
-                        b0,
-                        s0,
-                        first_sliding,
-                        valid,
-                        out0,
-                        None,
-                        float(scaling),
-                        padded,
-                        even_d,
-                        input_precision,
-                        gate=go0 if gated_nf else None,
-                        has_far=False,
-                        use_wide_far=False,
-                    )
+                    for lse_nf in (None, lse0):
+                        _launch_fwd_chunk(
+                            q0,
+                            k0,
+                            v0,
+                            b0,
+                            s0,
+                            first_sliding,
+                            valid,
+                            out0,
+                            lse_nf,
+                            float(scaling),
+                            padded,
+                            even_d,
+                            input_precision,
+                            gate=go0 if gated_nf else None,
+                            has_far=False,
+                            use_wide_far=False,
+                        )
                 _launch_bwd_dq_chunk(
                     q0,
                     k0,

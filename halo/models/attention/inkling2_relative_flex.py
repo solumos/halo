@@ -6,6 +6,7 @@ KV-cache decode step runs the eager attention."""
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 import threading
 from collections import OrderedDict
@@ -19,10 +20,15 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, flex_attent
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.env import uses_direct_flash_replay
 from halo.kernels.inkling2_attention import (
     FactorizedRelativeBias,
     fused_inkling2_attention,
     fused_inkling2_attention_factorized,
+    fused_inkling2_attention_factorized_with_lse,
+    fused_inkling2_attention_with_lse,
+    replay_inkling2_attention,
+    replay_inkling2_attention_factorized,
     resolve_inkling2_attention_block_n,
     resolve_kv_q_end,
     supports_factorized_inkling2_attention,
@@ -35,6 +41,7 @@ from halo.kernels.inkling2_glu import warm_inkling2_glu_kernels
 from halo.kernels.inkling2_norm import warm_inkling2_norm_kernels
 from halo.kernels.inkling2_residual import warm_inkling2_residual_kernels
 from halo.kernels.inkling2_sink import fused_sink_scale_transpose, supports_fused_sink_scale
+from halo.models.gradient_checkpointing import active_recompute_scope
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +55,9 @@ _TRITON_SCHEDULE_ATTR = "_inkling2_triton_attn_schedule"
 POSITION_RESTARTS_ATTR = "_inkling2_restarts"
 POSITION_IS_ARANGE_ATTR = "_inkling2_is_arange"
 _MAX_STATIC_TRITON_SCHEDULES = 32
+# Keep at least 20 GiB free above allocated CUDA memory so Inkling 2's 48-layer Pass-1 replay cache never crowds
+# max-batch (1024x4 / 4096x1 / 8192x1) H200 backward peaks.
+_INKLING2_REPLAY_MIN_FREE_BYTES = 20 * 1024**3
 _static_triton_schedules_lock = threading.Lock()
 _static_triton_schedules: OrderedDict[
     tuple[torch.device, int | None, int, int, int], tuple[torch.Tensor, torch.Tensor]
@@ -215,6 +225,24 @@ def _triton_attention_schedule(
     return first, valid, kv_q_end
 
 
+@functools.cache
+def _inkling2_device_total_memory(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).total_memory
+
+
+def _has_inkling2_replay_headroom(device: torch.device, extra_bytes: int) -> bool:
+    """True when stashing one layer's Pass-1 ``(out, lse)`` keeps at least 20 GiB above allocated CUDA memory."""
+    if extra_bytes <= 0 or device.type != "cuda":
+        return False
+    dev_idx = device.index or 0
+    try:
+        total_mem = _inkling2_device_total_memory(dev_idx)
+        allocated = torch.cuda.memory_allocated(dev_idx)
+    except RuntimeError:
+        return False
+    return (total_mem - allocated - _INKLING2_REPLAY_MIN_FREE_BYTES) >= extra_bytes
+
+
 def run_triton_inkling2_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -229,15 +257,158 @@ def run_triton_inkling2_attention(
     output_gate: torch.Tensor | None = None,
     overwrite_bias: bool = False,
     overwrite_gate: bool = False,
+    replay_module: torch.nn.Module | None = None,
 ) -> torch.Tensor:
     """Direct Triton attention dispatch for callers that already verified shapes, dtypes, and ``uses_fused_inkling2_attention``."""
-    batch, _, length, head_dim = query.shape
+    batch, heads, length, head_dim = query.shape
     block_n = resolve_inkling2_attention_block_n(query.dtype, head_dim)
     first, valid, kv_q_end = _triton_attention_schedule(
         position_ids, attention_mask, sliding_window, batch, length, block_n
     )
-    if isinstance(position_bias, FactorizedRelativeBias):
+    is_factorized = isinstance(position_bias, FactorizedRelativeBias)
+    if is_factorized:
         relative_states, proj = position_bias
+        extent = proj.shape[1]
+    else:
+        extent = position_bias.shape[-1]
+    has_far = sliding_window is None or sliding_window > extent
+    kv_heads = key.shape[1]
+    valid_is_none = valid is None
+
+    scope = active_recompute_scope() if replay_module is not None else None
+    if (
+        scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and uses_direct_flash_replay()
+        and query.is_cuda
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+    ):
+        slot = scope.slot(replay_module, "inkling2_attn_replay")
+        if not scope.is_recompute:
+            extra_bytes = query.numel() * query.element_size() + batch * heads * length * 4
+            if not torch.is_grad_enabled() and _has_inkling2_replay_headroom(query.device, extra_bytes):
+                if is_factorized:
+                    out, lse_log2, meta = fused_inkling2_attention_factorized_with_lse(
+                        query,
+                        key,
+                        value,
+                        relative_states,
+                        proj,
+                        sinks,
+                        first,
+                        valid,
+                        scaling,
+                        output_gate=output_gate,
+                        has_far=has_far,
+                    )
+                else:
+                    out, lse_log2, meta = fused_inkling2_attention_with_lse(
+                        query,
+                        key,
+                        value,
+                        position_bias,
+                        sinks,
+                        first,
+                        valid,
+                        scaling,
+                        output_gate=output_gate,
+                        has_far=has_far,
+                    )
+                slot["replay"] = (
+                    is_factorized,
+                    out,
+                    lse_log2,
+                    meta,
+                    has_far,
+                    float(scaling),
+                    output_gate is not None,
+                    extent,
+                    kv_heads,
+                    valid_is_none,
+                )
+                return out
+        else:
+            entry = slot.pop("replay", None)
+            if entry is not None and torch.is_grad_enabled():
+                (
+                    saved_fac,
+                    saved_out,
+                    saved_lse,
+                    saved_meta,
+                    saved_has_far,
+                    saved_scale,
+                    saved_gated,
+                    saved_extent,
+                    saved_kv_heads,
+                    saved_valid_is_none,
+                ) = entry
+                needs_any_grad = (
+                    query.requires_grad
+                    or key.requires_grad
+                    or value.requires_grad
+                    or sinks.requires_grad
+                    or (output_gate is not None and output_gate.requires_grad)
+                    or (
+                        (relative_states.requires_grad or proj.requires_grad)
+                        if is_factorized
+                        else position_bias.requires_grad
+                    )
+                )
+                if (
+                    needs_any_grad
+                    and saved_fac == is_factorized
+                    and saved_has_far == has_far
+                    and saved_scale == float(scaling)
+                    and saved_gated == (output_gate is not None)
+                    and saved_extent == extent
+                    and saved_kv_heads == kv_heads
+                    and saved_valid_is_none == valid_is_none
+                    and saved_out.shape == (batch, length, heads, head_dim)
+                    and saved_out.dtype == query.dtype
+                    and saved_out.device == query.device
+                    and saved_lse.shape == (batch, heads, length)
+                ):
+                    if is_factorized:
+                        return replay_inkling2_attention_factorized(
+                            query,
+                            key,
+                            value,
+                            relative_states,
+                            proj,
+                            sinks,
+                            first,
+                            valid,
+                            kv_q_end,
+                            scaling,
+                            saved_out,
+                            saved_lse,
+                            saved_meta,
+                            output_gate=output_gate,
+                            has_far=has_far,
+                            overwrite_gate=overwrite_gate,
+                        )
+                    return replay_inkling2_attention(
+                        query,
+                        key,
+                        value,
+                        position_bias,
+                        sinks,
+                        first,
+                        valid,
+                        kv_q_end,
+                        scaling,
+                        saved_out,
+                        saved_lse,
+                        saved_meta,
+                        output_gate=output_gate,
+                        has_far=has_far,
+                        overwrite_bias=overwrite_bias,
+                        overwrite_gate=overwrite_gate,
+                    )
+
+    if is_factorized:
         return fused_inkling2_attention_factorized(
             query,
             key,
@@ -250,7 +421,7 @@ def run_triton_inkling2_attention(
             kv_q_end,
             scaling,
             output_gate=output_gate,
-            has_far=sliding_window is None or sliding_window > proj.shape[1],
+            has_far=has_far,
             overwrite_gate=overwrite_gate,
         )
     return fused_inkling2_attention(
@@ -264,7 +435,7 @@ def run_triton_inkling2_attention(
         kv_q_end,
         scaling,
         output_gate=output_gate,
-        has_far=sliding_window is None or sliding_window > position_bias.shape[-1],
+        has_far=has_far,
         overwrite_bias=overwrite_bias,
         overwrite_gate=overwrite_gate,
     )

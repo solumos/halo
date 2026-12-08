@@ -2846,9 +2846,10 @@ def _build_from_parsed(
     num_threads: int,
     *,
     precomputed_spec: tuple[int, bool, bool, list[bytes], list[int], int, int] | None = None,
+    pause_gc: bool = True,
 ) -> NativeBpeEncoder | None:
     """Construct :class:`NativeBpeEncoder` from already-located JSON spans and parsed metadata."""
-    with pause_cyclic_gc():
+    with pause_cyclic_gc() if pause_gc else contextlib.nullcontext():
         spec = precomputed_spec if precomputed_spec is not None else _detect_spec(meta)
         if spec is None:
             return None
@@ -2953,6 +2954,7 @@ def _build_with_tail_fallback(
     snapshot: tuple[dict[int, Any], bool] | None = None,
     preparsed: tuple[int, int, int, int, dict[str, Any]] | None = None,
     precomputed_spec: tuple[int, bool, bool, list[bytes], list[int], int, int] | None = None,
+    pause_gc: bool = True,
 ) -> tuple[NativeBpeEncoder, dict[str, Any]] | None:
     """Build from ``raw_json`` using the O(1) merges tail fast path, falling back to full scan if spans differ."""
     prev_spans: tuple[int, int, int, int] | None = None
@@ -2982,6 +2984,7 @@ def _build_with_tail_fallback(
             meta,
             threads,
             precomputed_spec=precomputed_spec if (allow_tail_fast and preparsed is not None) else None,
+            pause_gc=pause_gc,
         )
         if encoder is not None:
             return encoder, meta
@@ -3109,9 +3112,16 @@ class _FullTokenizerHolder:
 class _LazyRustBackend:
     """Thread-safe lazy ``tokenizers.Tokenizer`` materialized from raw JSON bytes only on a rare fallback."""
 
-    def __init__(self, raw_json: bytes | mmap.mmap, *, full_holder: _FullTokenizerHolder | None = None) -> None:
+    def __init__(
+        self,
+        raw_json: bytes | mmap.mmap,
+        *,
+        full_holder: _FullTokenizerHolder | None = None,
+        before_close_raw: Callable[[], Any] | None = None,
+    ) -> None:
         self._raw_json: bytes | mmap.mmap = raw_json
         self._full_holder = full_holder
+        self._before_close_raw = before_close_raw
         self._backend: Any | None = None
         self._lock = threading.Lock()
         self.padding = None
@@ -3119,10 +3129,15 @@ class _LazyRustBackend:
         self.encode_special_tokens = False
 
     def close(self) -> None:
+        if self._before_close_raw is not None:
+            self._before_close_raw()
         with self._lock:
             buf = self._raw_json
             self._raw_json = b""
             _close_json_buffer(buf)
+
+    def get_vocab_size(self, with_added_tokens: bool = True) -> int:
+        return self._materialize().get_vocab_size(with_added_tokens=with_added_tokens)
 
     def encode_batch_fast(self, texts: list[str], *, add_special_tokens: bool = False) -> Any:
         tok = self._materialize()
@@ -3144,6 +3159,8 @@ class _LazyRustBackend:
     def _materialize(self) -> Any:
         if self._backend is not None:
             return self._backend
+        if self._before_close_raw is not None:
+            self._before_close_raw()
         with self._lock:
             if self._backend is None:
                 raw_bytes = bytes(self._raw_json) if isinstance(self._raw_json, mmap.mmap) else self._raw_json
@@ -3161,6 +3178,55 @@ class _LazyRustBackend:
             return self._backend
 
 
+class _PendingDirectEncoder:
+    """Background holder joining cold C99 BPE compilation and table construction off the main thread."""
+
+    def __init__(
+        self,
+        lib_future: Any,
+        lib_pool: ThreadPoolExecutor,
+        raw_json: bytes | mmap.mmap,
+        threads: int,
+        preparsed: tuple[int, int, int, int, dict[str, Any]],
+        pre_spec: tuple[int, bool, bool, list[bytes], list[int], int, int],
+    ) -> None:
+        self._result: NativeBpeEncoder | None = None
+        self._done = False
+        self._lock = threading.Lock()
+
+        def _worker() -> None:
+            enc: NativeBpeEncoder | None = None
+            try:
+                lib = lib_future.result()
+                if lib is not None:
+                    built = _build_with_tail_fallback(
+                        lib,
+                        raw_json,
+                        threads,
+                        preparsed=preparsed,
+                        precomputed_spec=pre_spec,
+                        pause_gc=False,
+                    )
+                    if built is not None:
+                        enc = built[0]
+            except Exception:
+                enc = None
+            finally:
+                with contextlib.suppress(Exception):
+                    lib_pool.shutdown(wait=True)
+                self._result = enc
+
+        self._thread = threading.Thread(target=_worker, name="halo-bpe-init", daemon=True)
+        self._thread.start()
+
+    def resolve(self) -> NativeBpeEncoder | None:
+        with self._lock:
+            if not self._done:
+                self._thread.join()
+                self._done = True
+            return self._result
+
+
 class DirectTextTokenizer:
     """Lightweight text-only tokenizer backed by :class:`NativeBpeEncoder` and a lazy Rust fallback."""
 
@@ -3168,7 +3234,7 @@ class DirectTextTokenizer:
         self,
         *,
         name_or_path: str,
-        native_encoder: NativeBpeEncoder,
+        native_encoder: NativeBpeEncoder | None,
         raw_json: bytes | mmap.mmap,
         eos_token: str,
         eos_token_id: int,
@@ -3177,11 +3243,18 @@ class DirectTextTokenizer:
         pad_token_id: int | None = None,
         bos_token_id: int | None = None,
         full_tokenizer_loader: Callable[[], Any] | None = None,
+        pending_encoder: _PendingDirectEncoder | None = None,
     ) -> None:
         self.name_or_path = name_or_path
-        self.native_encoder = native_encoder
+        self._native_encoder: NativeBpeEncoder | None = native_encoder
+        self._pending_encoder: _PendingDirectEncoder | None = pending_encoder
+        self._encoder_lock = threading.Lock()
         self._full_holder = _FullTokenizerHolder(full_tokenizer_loader) if full_tokenizer_loader is not None else None
-        self.backend_tokenizer = _LazyRustBackend(raw_json, full_holder=self._full_holder)
+        self.backend_tokenizer = _LazyRustBackend(
+            raw_json,
+            full_holder=self._full_holder,
+            before_close_raw=pending_encoder.resolve if pending_encoder is not None else None,
+        )
         self.eos_token = eos_token
         self.eos_token_id = eos_token_id
         self.pad_token = pad_token
@@ -3192,8 +3265,24 @@ class DirectTextTokenizer:
             self.chat_template = None
         self.split_special_tokens = False
 
+    @property
+    def is_native_encoder_pending(self) -> bool:
+        return self._pending_encoder is not None
+
+    @property
+    def native_encoder(self) -> NativeBpeEncoder | None:
+        with self._encoder_lock:
+            pending = self._pending_encoder
+            if pending is not None:
+                self._native_encoder = pending.resolve()
+                self._pending_encoder = None
+            return self._native_encoder
+
     def __len__(self) -> int:
-        return self.native_encoder.vocab_size
+        enc = self.native_encoder
+        if enc is not None:
+            return enc.vocab_size
+        return self.backend_tokenizer.get_vocab_size()
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         if self._full_holder is None:
@@ -3208,7 +3297,9 @@ class DirectTextTokenizer:
         return getattr(self._full_holder.get(), name)
 
     def close(self) -> None:
-        self.native_encoder.close()
+        enc = self.native_encoder
+        if enc is not None:
+            enc.close()
         self.backend_tokenizer.close()
 
 
@@ -3354,6 +3445,41 @@ def load_direct_text_tokenizer(
                         preparsed = None
                         pre_spec = None
 
+        threads = num_threads if num_threads is not None else max(1, min(16, available_cpu_count()))
+        # Overlap remaining cold C99 compile + native BPE table build with Parquet dataset decode on the main thread.
+        if (
+            lib_future is not None
+            and lib_pool is not None
+            and pre_validated is not None
+            and preparsed is not None
+            and pre_spec is not None
+        ):
+            eos_token_id, pad_token_id, bos_token_id = pre_validated
+            pending = _PendingDirectEncoder(lib_future, lib_pool, raw_json, threads, preparsed, pre_spec)
+            lib_future = None
+            lib_pool = None
+            try:
+                direct_tok = DirectTextTokenizer(
+                    name_or_path=model_dir,
+                    native_encoder=None,
+                    raw_json=raw_json,
+                    eos_token=eos_token,
+                    eos_token_id=eos_token_id,
+                    pad_token=pad_token,
+                    bos_token=bos_token,
+                    pad_token_id=pad_token_id,
+                    bos_token_id=bos_token_id,
+                    full_tokenizer_loader=full_tokenizer_loader,
+                    pending_encoder=pending,
+                )
+            except Exception:
+                enc = pending.resolve()
+                if enc is not None:
+                    enc.close()
+                raise
+            transfer_raw_json = True
+            return direct_tok
+
         if lib_future is not None:
             lib = lib_future.result()
             lib_future = None
@@ -3361,7 +3487,6 @@ def load_direct_text_tokenizer(
             lib = _load_native_library_for(family_key=fam, has_nfc=nfc)
         if lib is None:
             return None
-        threads = num_threads if num_threads is not None else max(1, min(16, available_cpu_count()))
         built = _build_with_tail_fallback(
             lib,
             raw_json,

@@ -3288,6 +3288,7 @@ def _run_fused_gated_attention(
             output_gate=output_gate,
             overwrite_bias=fresh_internal_bias,
             overwrite_gate=fresh_output_gate,
+            replay_module=attn_mod,
         )
         attn_weights = None
     else:
