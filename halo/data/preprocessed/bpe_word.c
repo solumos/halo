@@ -1,9 +1,7 @@
 /*
- * Out-of-line BPE / SentencePiece-BPE word encoder (cache-miss merge, secondary 4-way word cache)
- * plus Unicode 15.0.0 General Category tables.
+ * Out-of-line BPE / SentencePiece-BPE word encoder (cache-miss merge, secondary 4-way word cache).
  */
 #include "bpe_types.h"
-#include "bpe_unicode_table.h"
 
 /* ---------------------- Inline L2-resident word-cache helpers ------------ */
 

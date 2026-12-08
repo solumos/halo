@@ -72,6 +72,9 @@ static inline int encode_tekken_fast_loop(
         bpe_block64_case_space_masks(s + blk, &upper_m, &lower_m, &space_m, &non_ascii_m);
         unsigned safe_end = (non_ascii_m == 0ULL) ? 64u : (unsigned)__builtin_ctzll(non_ascii_m);
         size_t blk_safe = blk + (size_t)safe_end;
+        uint8_t offs[65];
+        unsigned n_tok = 0;
+        offs[0] = 0;
         while (p < blk_safe) {
             unsigned off = (unsigned)(p - blk);
             size_t q;
@@ -124,9 +127,17 @@ static inline int encode_tekken_fast_loop(
             } else {
                 q = next_pretoken_tekken(s, p, end, has_nfc);
             }
-            if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
+            if (q > blk_safe) {
+                if (n_tok > 0 && emit_pretoken_block64(m, cache, s, blk, end, offs, n_tok, out, &wp, 0) != 0) return -1;
+                n_tok = 0;
+                if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
+                p = q;
+                break;
+            }
+            offs[++n_tok] = (uint8_t)(q - blk);
             p = q;
         }
+        if (n_tok > 0 && emit_pretoken_block64(m, cache, s, blk, end, offs, n_tok, out, &wp, 0) != 0) return -1;
         if (p < blk + 64u && (int64_t)(wp - out->data) < stop_at_len) {
             size_t q = next_pretoken_tekken(s, p, end, has_nfc);
             if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;

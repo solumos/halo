@@ -270,4 +270,40 @@ static inline int emit_pretoken_fast(
     return emit_pretoken_fast_cached(m, cache, s, p, q, end, out, wp_ptr);
 }
 
+static inline void bpe_prefetch_fast_slot(
+    const BpeWorkerCache *cache, const uint8_t *p, size_t wlen, size_t avail
+) {
+    if (wlen >= 2u && wlen <= 8u && avail >= 8u) {
+        uint64_t a;
+        memcpy(&a, p, 8);
+        __builtin_prefetch(&cache->fast[fast_cache_index(bpe_mask_low_bytes(a, wlen), wlen)], 0, 1);
+    }
+}
+
+static inline int emit_pretoken_block64(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t blk, size_t end,
+    const uint8_t *offs, unsigned n_tok, IdVec *out, int32_t **wp_ptr, int is_sp
+) {
+    unsigned pf_init = n_tok < 4u ? n_tok : 4u;
+    for (unsigned i = 0; i < pf_init; i++) {
+        size_t p_pf = blk + (size_t)offs[i];
+        bpe_prefetch_fast_slot(cache, s + p_pf, (size_t)(offs[i + 1u] - offs[i]), end - p_pf);
+    }
+    for (unsigned i = 0; i < n_tok; i++) {
+        if (i + 4u < n_tok) {
+            size_t p_pf = blk + (size_t)offs[i + 4u];
+            bpe_prefetch_fast_slot(cache, s + p_pf, (size_t)(offs[i + 5u] - offs[i + 4u]), end - p_pf);
+        }
+        size_t p = blk + (size_t)offs[i];
+        size_t q = blk + (size_t)offs[i + 1u];
+        if (q - p == 1u) {
+            uint8_t c = s[p];
+            *(*wp_ptr)++ = is_sp ? ((c < 0x80u) ? m->sp_ascii_to_id[c] : m->sp_byte_to_id[c]) : m->byte_to_id[c];
+        } else if (emit_pretoken_fast_cached(m, cache, s, p, q, end, out, wp_ptr) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 #endif
