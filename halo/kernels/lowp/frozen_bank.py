@@ -6,6 +6,7 @@ weight no gradient: a bank is the frozen base under LoRA."""
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import weakref
@@ -81,6 +82,10 @@ _CHUNKED_RESCUE_DEFAULT_CHUNKS = 4
 _CHUNKED_RESCUE_ULTRA_CHUNKS = 8
 _CHUNKED_RESCUE_HEADROOM_FLOOR_BYTES = 512 * 1024 * 1024
 _CHUNKED_RESCUE_CHUNK_FLOOR_BYTES = 256 * 1024 * 1024
+# Minimum free VRAM reserved above Pass-1 stashed frozen-bank outputs (skipped cleanly when VRAM is tight).
+_OUTPUT_REPLAY_MIN_FREE_BYTES = 24 << 30
+
+_output_replay_tls = threading.local()
 
 # (format, K) of the CUDA banks already reported on the eager path.
 _eager_cuda_banks_warned: set[tuple[QuantFormat, int]] = set()
@@ -91,6 +96,7 @@ _recompute_cache: dict[
     tuple[int, int, int, QuantFormat, tuple[int, ...]], tuple[weakref.ReferenceType, torch.Tensor]
 ] = {}
 _recompute_callbacks_queued: set[int] = set()
+_recompute_prefetch_cleanup_devices: dict[int, set[torch.device]] = {}
 _recompute_fwd_depth: dict[int, int] = {}
 _recompute_fwd_task_id: dict[int, int] = {}
 # Pinned VRAM-budgeted cache of immutable dequantized banks across steps (suffix/late-layer admission, evicts lowest
@@ -298,9 +304,29 @@ def _recompute_cache_key(bank: FrozenExpertBank) -> tuple[int, int, int, QuantFo
 def _clear_recompute_cache_for_task(task_id: int) -> None:
     with _recompute_cache_lock:
         _recompute_callbacks_queued.discard(task_id)
+        cleanup_devices = _recompute_prefetch_cleanup_devices.pop(task_id, ())
         _recompute_cache.clear()
         _recompute_fwd_depth.clear()
         _recompute_fwd_task_id.clear()
+    for dev in cleanup_devices:
+        clear_prefetched_frozen_bank(dev)
+
+
+def register_backward_prefetch_cleanup(device: torch.device) -> None:
+    """Clear any Pass-2 backward-prefetched frozen banks when the current autograd backward task exits."""
+    task_id = _current_graph_task_id()
+    if task_id == -1:
+        return
+    need_callback = False
+    with _recompute_cache_lock:
+        _recompute_prefetch_cleanup_devices.setdefault(task_id, set()).add(device)
+        if task_id not in _recompute_callbacks_queued:
+            _recompute_callbacks_queued.add(task_id)
+            need_callback = True
+    if need_callback:
+        torch.autograd.Variable._execution_engine.queue_callback(
+            lambda tid=task_id: _clear_recompute_cache_for_task(tid)
+        )
 
 
 def _note_recompute_fwd_proj(device: torch.device) -> None:
@@ -1486,66 +1512,78 @@ class _FrozenBankGroupedMM(Function):
             return None, None, None
         completed_before = _record_bank_backward_step(ctx.bank, grad_output.dtype)
         observe_peak = completed_before == _PERSISTENT_CACHE_MIN_COMPLETED_STEPS - 1
-        extra_alloc = (
-            ctx.bank.num_experts * ctx.bank.out_features * ctx.bank.in_features * grad_output.element_size()
-            if (observe_peak and recompute_weight is None)
-            else 0
-        )
+        # Look up cached/prefetched weight BEFORE peak observation so an already-allocated prefetch buffer is never
+        # double-counted in extra_alloc_bytes, and drop any duplicate prefetch slot when recompute_weight hits.
+        if recompute_weight is not None:
+            weight: torch.Tensor | None = recompute_weight.to(grad_output.dtype)
+            _pop_prefetched_weight(ctx.bank, grad_output.dtype)
+        else:
+            weight = _lookup_persistent_weight(ctx.bank, grad_output.dtype)
+            if weight is None:
+                weight = _pop_prefetched_weight(ctx.bank, grad_output.dtype)
+        bank_bytes = ctx.bank.num_experts * ctx.bank.out_features * ctx.bank.in_features * grad_output.element_size()
+        bwd_out_bytes = grad_output.shape[0] * ctx.bank.in_features * grad_output.element_size()
+        extra_alloc = bank_bytes if (observe_peak and weight is None) else 0
         _observe_and_evict_persistent(
             ctx.bank.data.device,
             observe_peak=observe_peak,
             extra_alloc_bytes=extra_alloc,
             act_bytes=grad_output.nbytes,
-            out_bytes=grad_output.shape[0] * ctx.bank.in_features * grad_output.element_size(),
+            out_bytes=bwd_out_bytes,
         )
-        bank_bytes = ctx.bank.num_experts * ctx.bank.out_features * ctx.bank.in_features * grad_output.element_size()
-        bwd_out_bytes = grad_output.shape[0] * ctx.bank.in_features * grad_output.element_size()
         can_chunk = _can_chunk_frozen_bank_mm(grad_output, offs, ctx.bank)
-        if recompute_weight is not None:
-            weight = recompute_weight.to(grad_output.dtype)
-        else:
-            weight = _lookup_persistent_weight(ctx.bank, grad_output.dtype)
-            if weight is None:
-                if can_chunk:
-                    need_full = bank_bytes + bwd_out_bytes + _CHUNKED_RESCUE_HEADROOM_FLOOR_BYTES
+        if weight is None:
+            if can_chunk:
+                need_full = bank_bytes + bwd_out_bytes + _CHUNKED_RESCUE_HEADROOM_FLOOR_BYTES
+                if not _has_cuda_headroom(ctx.bank.data.device, need_full):
+                    evict_persistent_for_headroom(ctx.bank.data.device, need_full)
                     if not _has_cuda_headroom(ctx.bank.data.device, need_full):
-                        evict_persistent_for_headroom(ctx.bank.data.device, need_full)
-                        if not _has_cuda_headroom(ctx.bank.data.device, need_full):
-                            clear_prefetched_frozen_bank(ctx.bank.data.device)
-                        if not _has_cuda_headroom(ctx.bank.data.device, need_full):
-                            grad_a = _run_chunked_rescue_grouped_mm(
-                                grad_output,
-                                offs,
-                                ctx.bank,
-                                transpose_weight=False,
-                                bank_bytes=bank_bytes,
-                                out_bytes=bwd_out_bytes,
-                            )
-                            return grad_a, None, None
-                dequant_offs = offs if (offs is not None and ctx.bank.data.is_cuda) else None
-                raw_bwd: torch.Tensor | None = None
-                try:
-                    raw_bwd = (
-                        ctx.bank.dequantize_linear(offs=dequant_offs)
-                        if dequant_offs is not None
-                        else ctx.bank.dequantize_linear()
-                    )
-                    weight = raw_bwd.to(grad_output.dtype).transpose(1, 2)
-                    raw_bwd = None
-                except torch.cuda.OutOfMemoryError:
-                    raw_bwd = None
-                    if not can_chunk:
-                        raise
-                    _release_caches_for_oom(ctx.bank.data.device)
-                    grad_a = _run_chunked_rescue_grouped_mm(
-                        grad_output,
-                        offs,
-                        ctx.bank,
-                        transpose_weight=False,
-                        bank_bytes=bank_bytes,
-                        out_bytes=bwd_out_bytes,
-                    )
-                    return grad_a, None, None
+                        clear_prefetched_frozen_bank(ctx.bank.data.device)
+                    if not _has_cuda_headroom(ctx.bank.data.device, need_full):
+                        _pop_chained_prefetch_bank(ctx.bank, grad_output.dtype)
+                        grad_a = _run_chunked_rescue_grouped_mm(
+                            grad_output,
+                            offs,
+                            ctx.bank,
+                            transpose_weight=False,
+                            bank_bytes=bank_bytes,
+                            out_bytes=bwd_out_bytes,
+                        )
+                        return grad_a, None, None
+            dequant_offs = offs if (offs is not None and ctx.bank.data.is_cuda) else None
+            raw_bwd: torch.Tensor | None = None
+            try:
+                raw_bwd = (
+                    ctx.bank.dequantize_linear(offs=dequant_offs)
+                    if dequant_offs is not None
+                    else ctx.bank.dequantize_linear()
+                )
+                weight = raw_bwd.to(grad_output.dtype).transpose(1, 2)
+                raw_bwd = None
+            except torch.cuda.OutOfMemoryError:
+                raw_bwd = None
+                if not can_chunk:
+                    raise
+                _release_caches_for_oom(ctx.bank.data.device)
+                _pop_chained_prefetch_bank(ctx.bank, grad_output.dtype)
+                grad_a = _run_chunked_rescue_grouped_mm(
+                    grad_output,
+                    offs,
+                    ctx.bank,
+                    transpose_weight=False,
+                    bank_bytes=bank_bytes,
+                    out_bytes=bwd_out_bytes,
+                )
+                return grad_a, None, None
+        next_bank = _pop_chained_prefetch_bank(ctx.bank, grad_output.dtype)
+        if (
+            next_bank is not None
+            and grad_output.shape[0] >= next_bank.num_experts * _CHAINED_PREFETCH_MIN_TOKENS_PER_EXPERT
+            and not _has_recompute_weight(next_bank)
+        ):
+            prefetch_frozen_bank(
+                next_bank, grad_output.dtype, n_tokens=grad_output.shape[0], extra_headroom_bytes=4 * bwd_out_bytes
+            )
         try:
             grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=True, needs_b=False)
         except torch.cuda.OutOfMemoryError:
@@ -1564,9 +1602,135 @@ class _FrozenBankGroupedMM(Function):
         return grad_a, None, None
 
 
+class _ReplayFrozenBankGroupedMM(Function):
+    """Pass-2 recompute replay reusing Pass-1 frozen-bank output; backward reads only ``(grad_output, offs, bank)``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        mat_a: torch.Tensor,
+        offs: torch.Tensor | None,
+        bank: FrozenExpertBank,
+        saved_out: torch.Tensor,
+    ) -> torch.Tensor:
+        offs_i32 = None if offs is None else offs.to(torch.int32)
+        ctx.bank = bank
+        ctx.save_for_backward(offs_i32)
+        out = saved_out.detach()
+        return out.view_as(out)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        grad_a, _, _ = _FrozenBankGroupedMM.backward(ctx, grad_output)
+        return grad_a, None, None, None
+
+
+def uses_frozen_bank_output_replay() -> bool:
+    """Whether Pass-1 frozen-bank GEMM outputs may be stashed and replayed during Pass-2 checkpoint recompute."""
+    return env_flag("HALO_FROZEN_BANK_REPLAY", default=True)
+
+
+def has_all_replayed_frozen_banks(
+    slot: dict | None, banks: Sequence[FrozenExpertBank], out_dtype: torch.dtype
+) -> bool:
+    """True when ``slot`` holds a Pass-1 stashed output for every bank in ``banks``."""
+    if not slot or not banks:
+        return False
+    return all(bool(slot.get(_persistent_cache_key(bank, out_dtype))) for bank in banks)
+
+
+@contextlib.contextmanager
+def frozen_bank_output_replay(slot: dict, *, is_recompute: bool):
+    """Activate Pass-1 stash or Pass-2 replay for :func:`frozen_bank_grouped_mm` inside a reentrant checkpoint."""
+    prev = getattr(_output_replay_tls, "state", None)
+    _output_replay_tls.state = (slot, is_recompute)
+    try:
+        yield
+    finally:
+        _output_replay_tls.state = prev
+
+
+def _has_recompute_weight(bank: FrozenExpertBank) -> bool:
+    key = _recompute_cache_key(bank)
+    with _recompute_cache_lock:
+        entry = _recompute_cache.get(key)
+    return entry is not None and entry[0]() is bank.data
+
+
+def _has_output_replay_headroom(device: torch.device, extra_bytes: int) -> bool:
+    if extra_bytes <= 0:
+        return False
+    if device.type != "cuda":
+        return True
+    dev = _device_key(device)
+    if _persistent_cache_bytes.get(dev, 0) == 0:
+        return _has_cuda_headroom(device, extra_bytes + _OUTPUT_REPLAY_MIN_FREE_BYTES)
+    # Once the persistent bank cache has budgeted spare VRAM around steady-state Pass-1 replay peaks, check against
+    # its headroom floor so Pass-1 replay does not evict persistent banks down to the 24 GiB warmup floor.
+    floor = _persistent_device_headroom.get(dev, _PERSISTENT_CACHE_MAX_HEADROOM_BYTES)
+    return _has_cuda_headroom(device, extra_bytes + floor)
+
+
 def frozen_bank_grouped_mm(mat_a: torch.Tensor, bank: FrozenExpertBank, *, offs: torch.Tensor | None) -> torch.Tensor:
     """``[total_tokens, K]`` activations stacked by expert times the bank's ``[E, K, N]`` weights."""
+    replay_state = getattr(_output_replay_tls, "state", None)
     if not torch.is_grad_enabled():
         offs_i32 = None if offs is None else offs.to(torch.int32)
-        return _run_frozen_bank_grouped_mm_fwd(mat_a, offs_i32, bank, need_input_grad=False)
+        out = _run_frozen_bank_grouped_mm_fwd(mat_a, offs_i32, bank, need_input_grad=False)
+        if (
+            replay_state is not None
+            and not replay_state[1]
+            and uses_frozen_bank_output_replay()
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+            and (not bank.data.is_cuda or not torch.cuda.is_current_stream_capturing())
+            and _has_output_replay_headroom(bank.data.device, out.nbytes)
+        ):
+            key = _persistent_cache_key(bank, mat_a.dtype)
+            global_ver = 0 if bank.global_scale is None else bank.global_scale._version
+            replay_state[0].setdefault(key, []).append(
+                (
+                    id(bank.data),
+                    bank.data._version,
+                    bank.scales._version,
+                    global_ver,
+                    out.shape,
+                    out.dtype,
+                    out.device,
+                    out.detach(),
+                )
+            )
+        return out
+    if (
+        replay_state is not None
+        and replay_state[1]
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+    ):
+        key = _persistent_cache_key(bank, mat_a.dtype)
+        entries = replay_state[0].get(key)
+        if entries:
+            (
+                bank_id,
+                data_ver,
+                scales_ver,
+                global_ver,
+                saved_shape,
+                saved_dtype,
+                saved_device,
+                saved_out,
+            ) = entries.pop(0)
+            cur_global_ver = 0 if bank.global_scale is None else bank.global_scale._version
+            if (
+                bank_id == id(bank.data)
+                and data_ver == bank.data._version
+                and scales_ver == bank.scales._version
+                and global_ver == cur_global_ver
+                and saved_shape == (mat_a.shape[0], bank.out_features)
+                and saved_dtype == mat_a.dtype
+                and saved_device == mat_a.device
+            ):
+                if mat_a.requires_grad:
+                    return _ReplayFrozenBankGroupedMM.apply(mat_a, offs, bank, saved_out)
+                return saved_out.detach()
     return _FrozenBankGroupedMM.apply(mat_a, offs, bank)

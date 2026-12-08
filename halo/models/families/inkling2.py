@@ -58,7 +58,11 @@ from halo.kernels.inkling2_residual import (
 from halo.kernels.lowp.frozen_bank import (
     clear_prefetched_frozen_bank,
     evict_persistent_for_headroom,
+    frozen_bank_output_replay,
+    has_all_replayed_frozen_banks,
+    register_backward_prefetch_cleanup,
     try_prefetch_frozen_banks,
+    uses_frozen_bank_output_replay,
 )
 from halo.kernels.rms_norm import fused_rms_norm, supports_fused_rms_norm
 from halo.models.attention.inkling2_relative_flex import (
@@ -1421,6 +1425,23 @@ def _cached_mlp_frozen_banks(mlp: nn.Module) -> tuple[object, ...]:
     return banks
 
 
+def _can_replay_mlp_frozen_banks(mlp: nn.Module) -> bool:
+    """True when ``mlp`` uses EP>1 grouped frozen banks with zero dropout so Pass-2 inputs match Pass-1 exactly."""
+    if not (
+        uses_frozen_bank_output_replay()
+        and getattr(mlp, "has_frozen_banks", False)
+        and getattr(mlp, "_use_grouped_mm", False)
+        and getattr(mlp, "ep_size", 1) > 1
+    ):
+        return False
+    dropout = getattr(mlp, "expert_lora_dropout", None)
+    return (
+        dropout is None
+        or isinstance(dropout, nn.Identity)
+        or (isinstance(dropout, nn.modules.dropout._DropoutNd) and dropout.p == 0.0)
+    )
+
+
 def _maybe_prefetch_mlp_frozen_banks(
     mlp: nn.Module,
     dtype: torch.dtype,
@@ -1716,16 +1737,49 @@ def _decoder_layer_blocks_forward(
     prefetch_device = hidden_states.device
     prefetched = False
     retry_banks: tuple[object, ...] = ()
+    scope = active_recompute_scope()
+    replay_slot: dict | None = None
+    if (
+        cache is None
+        and scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and _can_replay_mlp_frozen_banks(self.mlp)
+    ):
+        replay_slot = scope.slot(self.mlp, "frozen_bank_output_replay")
+    mlp_banks = (
+        _cached_mlp_frozen_banks(self.mlp)
+        if (replay_slot is not None and scope is not None and scope.is_recompute)
+        else ()
+    )
+    bwd_replay_active = bool(mlp_banks) and has_all_replayed_frozen_banks(replay_slot, mlp_banks, dtype)
+    keep_prefetch_for_bwd = False
     try:
         if cache is None:
             evict_persistent_for_headroom(prefetch_device, early_attn_headroom)
-            prefetched, retry_banks, _ = _maybe_prefetch_mlp_frozen_banks(
-                self.mlp,
-                dtype,
-                n_tokens,
-                extra_headroom_bytes=dispatch_headroom + early_attn_headroom,
-                dual_extra_headroom_bytes=dispatch_headroom,
-            )
+            if bwd_replay_active:
+                bwd_banks = tuple(reversed(mlp_banks))
+                prefetched, retry_banks, _ = _maybe_prefetch_mlp_frozen_banks(
+                    self.mlp,
+                    dtype,
+                    n_tokens,
+                    extra_headroom_bytes=dispatch_headroom + early_attn_headroom,
+                    dual_extra_headroom_bytes=dispatch_headroom,
+                    banks=bwd_banks,
+                    fallback_smaller=False,
+                )
+                keep_prefetch_for_bwd = True
+                register_backward_prefetch_cleanup(prefetch_device)
+            else:
+                prefetched, retry_banks, _ = _maybe_prefetch_mlp_frozen_banks(
+                    self.mlp,
+                    dtype,
+                    n_tokens,
+                    extra_headroom_bytes=dispatch_headroom + early_attn_headroom,
+                    dual_extra_headroom_bytes=dispatch_headroom,
+                )
         if isinstance(self, inkling2_modeling.Inkling2FullDecoderLayer):
             if self.attention_input is None:
                 q_in = _apply_rms_norm_cast(self.q_input_layernorm, hidden_states, dtype)
@@ -1830,7 +1884,7 @@ def _decoder_layer_blocks_forward(
                 dual_extra_headroom_bytes=dispatch_headroom,
                 banks=retry_banks,
                 clear_existing=not prefetched,
-                fallback_smaller=False,
+                fallback_smaller=bwd_replay_active,
                 chain_from_bank=None,
             )
             prefetched = prefetched or retry_launched
@@ -1895,14 +1949,22 @@ def _decoder_layer_blocks_forward(
         del mlp_in
         if cache is None:
             evict_persistent_for_headroom(prefetch_device, dispatch_headroom)
-        hidden_states = self.mlp(mlp_in_ref.pop())
+        if replay_slot is not None and scope is not None:
+            with frozen_bank_output_replay(replay_slot, is_recompute=scope.is_recompute):
+                hidden_states = self.mlp(mlp_in_ref.pop())
+        else:
+            hidden_states = self.mlp(mlp_in_ref.pop())
         if use_cross and not (fused_mlp_in and mlp_in_needs_grad and hidden_states.requires_grad):
             raise RuntimeError(
                 "Cross-layer dx_blocks accumulation expected fused mlp_input and active MLP output gradients; "
                 "falling back mid-forward would drop detached block gradients."
             )
-    finally:
-        if prefetched or retry_banks:
+    except BaseException:
+        if prefetched or retry_banks or keep_prefetch_for_bwd:
+            clear_prefetched_frozen_bank(prefetch_device)
+        raise
+    else:
+        if (prefetched or retry_banks) and not keep_prefetch_for_bwd:
             clear_prefetched_frozen_bank(prefetch_device)
     defer_res_grad = (
         fused_mlp_in
@@ -1914,7 +1976,8 @@ def _decoder_layer_blocks_forward(
     # In Pass-2 reentrant checkpoint recompute of a single decoder layer, torch.utils.checkpoint discards the layer
     # output's data immediately (keeping only grad_fn/shape/dtype), and frozen post_mlp_convolution saves neither x
     # nor out for backward: skip the dead forward Triton kernel.
-    scope = active_recompute_scope() if grad_enabled else None
+    if not grad_enabled:
+        scope = None
     skip_terminal_conv_fwd = (
         scope is not None
         and scope.is_recompute

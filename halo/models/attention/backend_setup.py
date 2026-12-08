@@ -1170,7 +1170,7 @@ def run_replayed_direct_flash(
                         and isinstance(res[1], torch.Tensor)
                     ):
                         attn_output, softmax_lse = res[0], res[1]
-                        slot["replay"] = (impl, attn_output, softmax_lse, window)
+                        slot["replay"] = (impl, attn_output.detach(), softmax_lse.detach(), window)
                         return attn_output
                     return res[0] if isinstance(res, tuple) else res
             else:

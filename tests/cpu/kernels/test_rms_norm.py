@@ -458,15 +458,15 @@ def test_dual_rms_bwd_hoisted_loads_has_zero_spills(capability):
 
 
 def test_supports_residual_add_rms_norm_gemma_threshold(monkeypatch):
-    """Same-dtype Gemma residual+RMSNorm engages at >= 20 MiB (T=4096 @ H=2880) and skips T<=2048."""
+    """Same-dtype Gemma residual+RMSNorm engages at >= 52 MiB (T=10240 @ H=2880) and skips T<=8192."""
     monkeypatch.setattr("halo.kernels.rms_norm.supports_fused_rms_norm", lambda x, w: True)
     w_bf16 = torch.empty(2880, dtype=torch.bfloat16, device="meta")
     w_fp32 = torch.empty(2880, dtype=torch.float32, device="meta")
-    x_2k = torch.empty(1, 2048, 2880, dtype=torch.bfloat16, device="meta")
-    x_4k = torch.empty(1, 4096, 2880, dtype=torch.bfloat16, device="meta")
-    assert not supports_residual_add_rms_norm(x_2k, w_bf16, casting_mode="gemma")
-    assert supports_residual_add_rms_norm(x_4k, w_bf16, casting_mode="gemma")
-    assert supports_residual_add_rms_norm(x_2k, w_fp32, casting_mode="gemma")
+    x_8k = torch.empty(1, 8192, 2880, dtype=torch.bfloat16, device="meta")
+    x_10k = torch.empty(1, 10240, 2880, dtype=torch.bfloat16, device="meta")
+    assert not supports_residual_add_rms_norm(x_8k, w_bf16, casting_mode="gemma")
+    assert supports_residual_add_rms_norm(x_10k, w_bf16, casting_mode="gemma")
+    assert supports_residual_add_rms_norm(x_8k, w_fp32, casting_mode="gemma")
 
 
 def test_residual_add_rms_norm_multi_row_matches_eager_interpreted():

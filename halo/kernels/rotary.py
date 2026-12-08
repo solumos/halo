@@ -237,7 +237,16 @@ def _launch_rotary(
     block_half = max(16, triton.next_power_of_2(rotary_half))
     block_pass = max(16, triton.next_power_of_2(pass_dim)) if has_pass else 16
     tile_cols = max(block_half, block_pass)
-    heads_per_cta = 4 if tile_cols <= 128 else 2
+    # Target ~512 elements per CTA (4 warps x 128-bit vectorized loads) so narrow head_dim (D=64/128) reuses cos/sin
+    # across 8-16 heads instead of launching 4x-8x tiny CTAs per token.
+    if tile_cols <= 32:
+        heads_per_cta = 16
+    elif tile_cols <= 64:
+        heads_per_cta = 8
+    elif tile_cols <= 128:
+        heads_per_cta = 4
+    else:
+        heads_per_cta = 2
     num_warps = 4 if heads_per_cta * tile_cols <= 512 else 8
 
     out_q = _alloc_matching_4d(q, out_q_dtype)
