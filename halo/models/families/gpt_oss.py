@@ -42,6 +42,7 @@ from halo.kernels.rotary import (
     fused_rotary_pos_emb_half,
     packed_qkv_half_rope_bwd,
     rotary_qk_half_bwd_with_db,
+    rotary_qkv_half_bwd_inplace_dq_packed_dkv,
     supports_fused_rotary_pair,
     supports_packed_qkv_half_rope,
 )
@@ -442,9 +443,173 @@ class _ReplayStackedQKVLinear(_FusedStackedQKVLinear):
         return (*_FusedStackedQKVLinear.backward(ctx, grad_q, grad_k, grad_v), None, None, None)
 
 
+def _qkv_half_rope_packed_kv_backward(
+    x: torch.Tensor,
+    wq: torch.Tensor,
+    wk: torch.Tensor,
+    wv: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    head_dim: int,
+    grad_q: torch.Tensor | None,
+    grad_k: torch.Tensor | None,
+    grad_v: torch.Tensor | None,
+    needs: tuple[bool, ...],
+    q_bias_dtype: torch.dtype,
+    k_bias_dtype: torch.dtype,
+    v_bias_dtype: torch.dtype,
+):
+    """Shared backward for ``_FusedStackedQKVAndHalfRoPE`` and ``_ReplayStackedQKVAndHalfRoPE``: in-place ``dq``,
+    compact packed ``dkv = [dk, dv]``, fused ``(db_q, db_k, db_v)``, and 2-GEMM ``dx`` / ``dW``."""
+    need_x = needs[0]
+    need_wq, need_wk, need_wv = needs[1], needs[2], needs[3]
+    need_bq, need_bk, need_bv = needs[4], needs[5], needs[6]
+    if not (need_x or need_wq or need_wk or need_wv or need_bq or need_bk or need_bv):
+        return None, None, None, None, None, None, None
+    q_heads = wq.shape[0] // head_dim
+    kv_heads = wk.shape[0] // head_dim
+    dk_dim = wk.shape[0]
+    dv_dim = wv.shape[0]
+    if dv_dim != dk_dim:
+        raise ValueError(
+            f"_qkv_half_rope_packed_kv_backward requires wv.shape[0] == wk.shape[0], got {dv_dim} vs {dk_dim}"
+        )
+    need_dq = need_x or need_wq
+    need_dk = need_x or need_wk
+    need_dv = need_x or need_wv
+    dq_2d, dkv_2d, db_q, db_k, db_v = rotary_qkv_half_bwd_inplace_dq_packed_dkv(
+        grad_q,
+        grad_k,
+        grad_v,
+        cos,
+        sin,
+        q_heads,
+        kv_heads,
+        head_dim,
+        out_dtype=x.dtype,
+        need_dq=need_dq,
+        need_dk=need_dk,
+        need_dv=need_dv,
+        need_db_q=need_bq,
+        need_db_k=need_bk,
+        need_db_v=need_bv,
+        q_bias_dtype=q_bias_dtype,
+        k_bias_dtype=k_bias_dtype,
+        v_bias_dtype=v_bias_dtype,
+        inplace_dq=True,
+    )
+    has_dk = dkv_2d is not None and grad_k is not None and need_dk
+    has_dv = dkv_2d is not None and grad_v is not None and need_dv
+    dx: torch.Tensor | None = None
+    dwq = dwk = dwv = None
+    with torch.amp.autocast(x.device.type, enabled=False):
+        if need_x:
+            if dq_2d is not None:
+                dx = torch.mm(dq_2d, wq)
+            if has_dk and has_dv:
+                w_kv = torch.cat((wk, wv), dim=0)
+                if dx is None:
+                    dx = torch.mm(dkv_2d, w_kv)
+                else:
+                    torch.addmm(dx, dkv_2d, w_kv, out=dx)
+                del w_kv
+            elif has_dk:
+                dk_2d = dkv_2d[:, :dk_dim]
+                if dx is None:
+                    dx = torch.mm(dk_2d, wk)
+                else:
+                    torch.addmm(dx, dk_2d, wk, out=dx)
+            elif has_dv:
+                dv_2d = dkv_2d[:, dk_dim:]
+                if dx is None:
+                    dx = torch.mm(dv_2d, wv)
+                else:
+                    torch.addmm(dx, dv_2d, wv, out=dx)
+            if dx is not None:
+                dx = dx.view_as(x)
+        if need_wq or need_wk or need_wv:
+            x2d = x.reshape(-1, x.shape[-1])
+            if 0 in x2d.stride():
+                x2d = x2d.contiguous()
+            if need_wq and dq_2d is not None:
+                dwq = torch.mm(dq_2d.t(), x2d)
+            if need_wk and need_wv and has_dk and has_dv:
+                dw_kv = torch.mm(dkv_2d.t(), x2d)
+                dwk, dwv = dw_kv.split((dk_dim, dv_dim), dim=0)
+            else:
+                if need_wk and has_dk:
+                    dwk = torch.mm(dkv_2d[:, :dk_dim].t(), x2d)
+                if need_wv and has_dv:
+                    dwv = torch.mm(dkv_2d[:, dk_dim:].t(), x2d)
+    return dx, dwq, dwk, dwv, db_q, db_k, db_v
+
+
+class _FusedStackedQKVAndHalfRoPE(torch.autograd.Function):
+    """Single-node stacked QKV + half-cos BSHD RoPE for long rows (``T >= _FUSED_QKV_MIN_ROWS``): saves original
+    weights (FSDP2-safe), frees ``qkv`` immediately after RoPE, and runs in-place ``dq`` + 2-GEMM ``dx``/``dW``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        wq: torch.Tensor,
+        wk: torch.Tensor,
+        wv: torch.Tensor,
+        bq: torch.Tensor | None,
+        bk: torch.Tensor | None,
+        bv: torch.Tensor | None,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        head_dim: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
+        if (bq is None) != (bk is None) or (bq is None) != (bv is None):
+            raise ValueError("_FusedStackedQKVAndHalfRoPE requires biases to be all present or all None")
+        with torch.amp.autocast(x.device.type, enabled=False):
+            w_cat = torch.cat((wq, wk, wv), dim=0)
+            b_cat = torch.cat((bq, bk, bv), dim=0) if bq is not None else None
+            qkv = F.linear(x, w_cat, b_cat)
+            del w_cat, b_cat
+        dq, dk = wq.shape[0], wk.shape[0]
+        hidden_shape = (*x.shape[:-1], -1, head_dim)
+        q_raw = qkv[..., :dq].view(hidden_shape)
+        k_raw = qkv[..., dq : dq + dk].view(hidden_shape)
+        v_out = qkv[..., dq + dk :].contiguous().view(hidden_shape)
+        q_out, k_out = fused_rotary_pos_emb_half(q_raw, k_raw, cos, sin, unsqueeze_dim=2)
+        del qkv
+        ctx.save_for_backward(x, wq, wk, wv, cos, sin)
+        ctx.head_dim = head_dim
+        ctx.q_bias_dtype = bq.dtype if bq is not None else x.dtype
+        ctx.k_bias_dtype = bk.dtype if bk is not None else x.dtype
+        ctx.v_bias_dtype = bv.dtype if bv is not None else x.dtype
+        return q_out, k_out, v_out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
+        x, wq, wk, wv, cos, sin = ctx.saved_tensors
+        dx, dwq, dwk, dwv, db_q, db_k, db_v = _qkv_half_rope_packed_kv_backward(
+            x,
+            wq,
+            wk,
+            wv,
+            cos,
+            sin,
+            ctx.head_dim,
+            grad_q,
+            grad_k,
+            grad_v,
+            ctx.needs_input_grad,
+            ctx.q_bias_dtype,
+            ctx.k_bias_dtype,
+            ctx.v_bias_dtype,
+        )
+        return dx, dwq, dwk, dwv, db_q, db_k, db_v, None, None, None
+
+
 class _ReplayStackedQKVAndHalfRoPE(torch.autograd.Function):
     """Pass-2 zero-GEMM, zero-RoPE replay for long-row (``T >= 8192``) stacked QKV + half-cos BSHD RoPE:
-    backward uses separate-output persistent RoPE+``db_q``/``db_k`` without allocating ``dqkv`` or copying ``grad_v``."""
+    backward uses in-place ``dq`` + compact packed ``dkv`` + 2-GEMM ``dx``/``dW``."""
 
     @staticmethod
     def forward(
@@ -481,38 +646,22 @@ class _ReplayStackedQKVAndHalfRoPE(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
         x, wq, wk, wv, cos, sin = ctx.saved_tensors
-        needs = ctx.needs_input_grad
-        need_x = needs[0]
-        need_wq, need_wk, need_wv = needs[1], needs[2], needs[3]
-        need_bq, need_bk, need_bv = needs[4], needs[5], needs[6]
-        if not (need_x or need_wq or need_wk or need_wv or need_bq or need_bk or need_bv):
-            return (None,) * 13
-        q_heads = wq.shape[0] // ctx.head_dim
-        kv_heads = wk.shape[0] // ctx.head_dim
-        dq_4d, dk_4d, db_q, db_k = rotary_qk_half_bwd_with_db(
-            grad_q,
-            grad_k,
+        dx, dwq, dwk, dwv, db_q, db_k, db_v = _qkv_half_rope_packed_kv_backward(
+            x,
+            wq,
+            wk,
+            wv,
             cos,
             sin,
-            q_heads,
-            kv_heads,
             ctx.head_dim,
-            out_dtype=x.dtype,
-            need_dq=need_x or need_wq,
-            need_dk=need_x or need_wk,
-            need_db_q=need_bq,
-            need_db_k=need_bk,
-            q_bias_dtype=ctx.q_bias_dtype,
-            k_bias_dtype=ctx.k_bias_dtype,
+            grad_q,
+            grad_k,
+            grad_v,
+            ctx.needs_input_grad,
+            ctx.q_bias_dtype,
+            ctx.k_bias_dtype,
+            ctx.v_bias_dtype,
         )
-        dx, dwq, dwk, dwv, _, _, db_v = _qkv_backward_core(
-            x,
-            (wq, wk, wv),
-            (dq_4d, dk_4d, grad_v),
-            (need_x, need_wq, need_wk, need_wv, False, False, need_bv),
-        )
-        if db_v is not None and db_v.dtype != ctx.v_bias_dtype:
-            db_v = db_v.to(ctx.v_bias_dtype)
         return dx, dwq, dwk, dwv, db_q, db_k, db_v, None, None, None, None, None, None
 
 
@@ -1669,7 +1818,6 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
             bq, bk, bv = self.q_proj.bias, self.k_proj.bias, self.v_proj.bias
             stacked_slot = scope.slot(self, "gpt_oss_qkv_stacked_replay") if can_replay else None
             direct_long = None
-            can_half_rope_db = False
             if cache is None and can_direct_sinks and len(input_shape) == 2:
                 q_heads_l = wq.shape[0] // self.head_dim
                 kv_heads_l = wk.shape[0] // self.head_dim
@@ -1689,7 +1837,6 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                         kwargs,
                         skip_sinks=skip_sinks,
                     )
-                    can_half_rope_db = direct_long is not None
             if direct_long is not None:
                 flash_fn, call_kwargs = direct_long
                 replayed_post = False
@@ -1712,31 +1859,9 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                                 )
                                 replayed_post = True
                     if not replayed_post:
-                        if (
-                            can_half_rope_db
-                            and bq is not None
-                            and bk is not None
-                            and (bq.requires_grad or bk.requires_grad)
-                        ):
-                            q_raw, k_raw, v_raw = _FusedStackedQKVLinear.apply(
-                                hidden_states, wq, wk, wv, bq.detach(), bk.detach(), bv
-                            )
-                            query_states, key_states = fused_rotary_pos_emb_half(
-                                q_raw.view(hidden_shape),
-                                k_raw.view(hidden_shape),
-                                cos,
-                                sin,
-                                unsqueeze_dim=2,
-                                q_bias=bq,
-                                k_bias=bk,
-                            )
-                            value_states = v_raw.view(hidden_shape)
-                        else:
-                            q_raw, k_raw, v_raw = _FusedStackedQKVLinear.apply(hidden_states, wq, wk, wv, bq, bk, bv)
-                            query_states, key_states = fused_rotary_pos_emb_half(
-                                q_raw.view(hidden_shape), k_raw.view(hidden_shape), cos, sin, unsqueeze_dim=2
-                            )
-                            value_states = v_raw.view(hidden_shape)
+                        query_states, key_states, value_states = _FusedStackedQKVAndHalfRoPE.apply(
+                            hidden_states, wq, wk, wv, bq, bk, bv, cos, sin, self.head_dim
+                        )
                 else:
                     w_cat = torch.cat((wq, wk, wv), dim=0)
                     b_cat = torch.cat((bq, bk, bv), dim=0) if bq is not None else None
@@ -2661,6 +2786,30 @@ def _warm_gpt_oss_kernels(model: nn.Module) -> None:
             v = torch.zeros((1, 16, n_kv, hd), device=device, dtype=dtype)
             packed_qkv_half_rope_bwd(q, k, v, cos, sin, n_q, n_kv, hd, out_dtype=dtype, need_dqkv=True, need_db=True)
             packed_qkv_half_rope_bwd(q, k, v, cos, sin, n_q, n_kv, hd, out_dtype=dtype, need_dqkv=True, need_db=False)
+            for b_warm, s_warm in ((1, 16), (2, 16), (2, 12)):
+                qw = torch.zeros((b_warm, s_warm, n_q, hd), device=device, dtype=dtype)
+                kw = torch.zeros((b_warm, s_warm, n_kv, hd), device=device, dtype=dtype)
+                vw = torch.zeros((b_warm, s_warm, n_kv, hd), device=device, dtype=dtype)
+                cw = torch.ones((b_warm, s_warm, hd // 2), device=device, dtype=dtype)
+                sw = torch.zeros((b_warm, s_warm, hd // 2), device=device, dtype=dtype)
+                for need_db_w in (True, False):
+                    rotary_qkv_half_bwd_inplace_dq_packed_dkv(
+                        qw,
+                        kw,
+                        vw,
+                        cw,
+                        sw,
+                        n_q,
+                        n_kv,
+                        hd,
+                        out_dtype=dtype,
+                        need_dq=True,
+                        need_dk=True,
+                        need_dv=True,
+                        need_db_q=need_db_w,
+                        need_db_k=need_db_w,
+                        need_db_v=need_db_w,
+                    )
             rotary_qk_half_bwd_with_db(
                 q,
                 k,

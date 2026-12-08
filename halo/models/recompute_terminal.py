@@ -298,6 +298,143 @@ class FusedDualLinear(torch.autograd.Function):
         return dx, dw1, dw2
 
 
+def can_alias_cat_dim0(w1: torch.Tensor, w2: torch.Tensor) -> bool:
+    """True when two 2-D plain weights sit back-to-back in one storage so dim-0 concat needs no copy."""
+    if (
+        type(w1.data) is not torch.Tensor
+        or type(w2.data) is not torch.Tensor
+        or hasattr(w1, "_local_tensor")
+        or hasattr(w2, "_local_tensor")
+        or not (w1.is_contiguous() and w2.is_contiguous())
+        or w1.ndim != 2
+        or w2.ndim != 2
+        or w1.numel() <= 0
+        or w2.numel() <= 0
+        or w1.shape[1] != w2.shape[1]
+        or w1.dtype != w2.dtype
+        or w1.device != w2.device
+    ):
+        return False
+    storage = w1.untyped_storage()
+    if storage.data_ptr() != w2.untyped_storage().data_ptr() or w1.data_ptr() + w1.nbytes != w2.data_ptr():
+        return False
+    needed_bytes = (w1.storage_offset() + w1.numel() + w2.numel()) * w1.element_size()
+    return storage.nbytes() >= needed_bytes
+
+
+def try_alias_cat_dim0_no_grad(w1: torch.Tensor, w2: torch.Tensor) -> torch.Tensor | None:
+    """Zero-copy dim-0 concatenation view under ``no_grad`` when two 2-D weights sit back-to-back."""
+    if torch.is_grad_enabled() or not can_alias_cat_dim0(w1, w2):
+        return None
+    out = torch.empty((0,), dtype=w1.dtype, device=w1.device)
+    out.set_(
+        w1.untyped_storage(),
+        w1.storage_offset(),
+        (w1.shape[0] + w2.shape[0], w1.shape[1]),
+        (w1.shape[1], 1),
+    )
+    return out
+
+
+def _packed_dual_linear_backward(
+    x: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    grad_out: torch.Tensor | None,
+    needs_x: bool,
+    needs_w1: bool,
+    needs_w2: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    if grad_out is None or not (needs_x or needs_w1 or needs_w2):
+        return None, None, None
+    if x.numel() == 0:
+        return (
+            torch.empty_like(x) if needs_x else None,
+            torch.zeros_like(w1) if needs_w1 else None,
+            torch.zeros_like(w2) if needs_w2 else None,
+        )
+    d1, d2 = w1.shape[0], w2.shape[0]
+    with torch.amp.autocast(w1.device.type, enabled=False):
+        go_2d = (grad_out.to(w1.dtype) if grad_out.dtype != w1.dtype else grad_out).reshape(-1, d1 + d2)
+        if 0 in go_2d.stride():
+            go_2d = go_2d.contiguous()
+        dx: torch.Tensor | None = None
+        if needs_x:
+            w_cat = try_alias_cat_dim0_no_grad(w1, w2)
+            if w_cat is None and x.nbytes > 2 * (w1.nbytes + w2.nbytes):
+                w_cat = torch.cat((w1, w2), dim=0)
+            if w_cat is not None:
+                dx = torch.mm(go_2d, w_cat).view_as(x)
+                del w_cat
+            else:
+                g1, g2 = go_2d.split((d1, d2), dim=-1)
+                dx_2d = torch.mm(g1, w1)
+                torch.addmm(dx_2d, g2, w2, out=dx_2d)
+                dx = dx_2d.view_as(x)
+        dw1: torch.Tensor | None = None
+        dw2: torch.Tensor | None = None
+        if needs_w1 or needs_w2:
+            x_c = x.to(w1.dtype) if x.dtype != w1.dtype else x
+            x2d = x_c.reshape(-1, x_c.shape[-1])
+            if 0 in x2d.stride():
+                x2d = x2d.contiguous()
+            if needs_w1 and needs_w2:
+                dw_cat = torch.mm(go_2d.t(), x2d)
+                dw1, dw2 = dw_cat.split((d1, d2), dim=0)
+            elif needs_w1:
+                dw1 = torch.mm(go_2d[:, :d1].t(), x2d)
+            else:
+                dw2 = torch.mm(go_2d[:, d1:].t(), x2d)
+    return dx, dw1, dw2
+
+
+class FusedPackedDualLinear(torch.autograd.Function):
+    """Fused packed forward+backward for two bias-free linears sharing ``x``, emitting one ``[..., d1 + d2]`` tensor
+    for packed GLU kernels while saving only original ``(x, w1, w2)`` (FSDP2-reshard safe)."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor) -> torch.Tensor:
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(x, w1, w2)
+        with torch.amp.autocast(w1.device.type, enabled=False):
+            w_cat = try_alias_cat_dim0_no_grad(w1, w2)
+            if w_cat is None:
+                w_cat = torch.cat((w1, w2), dim=0)
+            out = torch.nn.functional.linear(x, w_cat)
+            del w_cat
+            return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor | None):
+        x, w1, w2 = ctx.saved_tensors
+        return _packed_dual_linear_backward(
+            x, w1, w2, grad_out, ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
+        )
+
+
+class ReplayPackedDualLinear(torch.autograd.Function):
+    """Pass-2 zero-GEMM replay for packed ``[gate, up]`` feeding ``glu.packed`` with single-GEMM ``dx`` and ``dW``."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor, saved_gu: torch.Tensor) -> torch.Tensor:
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(x, w1, w2)
+        gu = saved_gu.detach()
+        if gu.is_cuda:
+            gu.record_stream(torch.cuda.current_stream(gu.device))
+        return gu.view_as(gu)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor | None):
+        x, w1, w2 = ctx.saved_tensors
+        dx, dw1, dw2 = _packed_dual_linear_backward(
+            x, w1, w2, grad_out, ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
+        )
+        return dx, dw1, dw2, None
+
+
 class ReplayDualLinear(torch.autograd.Function):
     """Pass-2 recompute replay for two bias-free linears sharing ``x`` (zero fwd GEMMs, fused ``mm`` + ``addmm``
     ``dx`` and L2-hot back-to-back ``dW`` on live FSDP2 weights)."""

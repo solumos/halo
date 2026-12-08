@@ -5,15 +5,8 @@
 
 /* ---------------------- Inline L2-resident word-cache helpers ------------ */
 
-static inline void fast_cache_put(
-    BpeWorkerCache *cache, uint64_t w0, size_t wlen, int32_t val0, int32_t val1, int n
-) {
-    if (wlen < 2u || wlen > 8u || (unsigned)(n - 1) > 1u) return;
-    if (val0 < 0 || (uint32_t)val0 > FAST_META_VAL0_MASK) return;
-    FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
-    fsl->k0 = w0;
-    fsl->meta = ((uint32_t)wlen << FAST_META_LEN_SHIFT) | (n == 2 ? FAST_META_PAIR_BIT : 0u) | (uint32_t)val0;
-    fsl->val1 = (n == 2) ? val1 : 0;
+static inline int is_slot_way01_hot(const WordCacheSlot *sl) {
+    return sl->key_len > 8u && sl->key_len <= 16u && (unsigned)(sl->val_len - 1u) <= 2u;
 }
 
 static inline void load_short_key16(
@@ -45,24 +38,44 @@ static inline void word_cache_put_short(
     if (n > 3 && cache->val_used + (size_t)n > WORD_CACHE_VAL_CAP) {
         bpe_cache_reset(cache);
     }
-    uint32_t target = slot_idx + 1u + ((h32 >> 1) % 3u);
-    int is_way0_hot = (wlen > 8u && (unsigned)(n - 1) <= 2u);
-    WordCacheSlot *w0_sl = &cache->slots[slot_idx];
-    if (is_way0_hot && w0_sl->key_len != 0u &&
-        (w0_sl->key_len <= 8u || w0_sl->key_len > 16u || (unsigned)(w0_sl->val_len - 1u) > 2u)) {
-        /* Evict non-9..16B occupant out of way 0 into ways 1..3 so hot 9..16B words never starve. */
-        uint32_t demote = target;
-        for (uint32_t probe = 1u; probe < 4u; probe++) {
-            uint32_t cand = slot_idx + probe;
-            if (cache->slots[cand].key_len == 0u) { demote = cand; break; }
+    int is_hot = (wlen > 8u && (unsigned)(n - 1) <= 2u);
+    /* Preserve prefix-packed invariant for short-word slots (no empty holes before filled short-word slots). */
+    uint32_t first_empty = 4u;
+    for (uint32_t probe = 0u; probe < 4u; probe++) {
+        WordCacheSlot *cand = &cache->slots[slot_idx + probe];
+        if (cand->key_len == 0u) {
+            first_empty = probe;
+            break;
         }
-        cache->slots[demote] = *w0_sl;
-        target = slot_idx;
+        if (cand->k0 == w0 && cand->k1 == w1 && cand->key_len == (uint16_t)wlen) {
+            return;
+        }
+    }
+    uint32_t target;
+    if (is_hot) {
+        if (first_empty < 2u) {
+            /* Directly fills empty way 0 or way 1 on prefetched cache line 0. */
+            target = slot_idx + first_empty;
+        } else {
+            uint32_t pick = 0u;
+            if (!is_slot_way01_hot(&cache->slots[slot_idx])) {
+                pick = 0u;
+            } else if (!is_slot_way01_hot(&cache->slots[slot_idx + 1u])) {
+                pick = 1u;
+            } else {
+                pick = h32 & 1u;
+            }
+            uint32_t demote = (first_empty < 4u)
+                ? (slot_idx + first_empty)
+                : (slot_idx + 2u + ((h32 >> 1) & 1u));
+            cache->slots[demote] = cache->slots[slot_idx + pick];
+            target = slot_idx + pick;
+        }
+    } else if (first_empty < 4u) {
+        target = slot_idx + first_empty;
     } else {
-        for (uint32_t probe = 0u; probe < 4u; probe++) {
-            uint32_t cand = slot_idx + probe;
-            if (cache->slots[cand].key_len == 0u) { target = cand; break; }
-        }
+        /* Cold / victim entries only evict ways 2..3, protecting 9..16B hot entries in ways 0..1. */
+        target = slot_idx + 2u + ((h32 >> 1) & 1u);
     }
     WordCacheSlot *sl = &cache->slots[target];
     sl->k0 = w0;
@@ -88,6 +101,31 @@ static inline void word_cache_put_short(
         memcpy(cache->val_arena + cache->val_used, syms, (size_t)n * sizeof(int32_t));
         cache->val_used += (size_t)n;
     }
+}
+
+static inline int fast_cache_put_with_victim(
+    BpeWorkerCache *cache, uint64_t w0, size_t wlen, int32_t val0, int32_t val1, int n
+) {
+    if (wlen < 2u || wlen > 8u || (unsigned)(n - 1) > 1u) return 0;
+    if (val0 < 0 || (uint32_t)val0 > FAST_META_VAL0_MASK) return 0;
+    FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
+    FastWordSlot prev = *fsl;
+    uint32_t new_meta = ((uint32_t)wlen << FAST_META_LEN_SHIFT) | (n == 2 ? FAST_META_PAIR_BIT : 0u) | (uint32_t)val0;
+    fsl->k0 = w0;
+    fsl->meta = new_meta;
+    fsl->val1 = (n == 2) ? val1 : 0;
+    if (prev.meta != 0u) {
+        size_t plen = (size_t)(prev.meta >> FAST_META_LEN_SHIFT);
+        if (prev.k0 != w0 || plen != wlen) {
+            int pn = (prev.meta & FAST_META_PAIR_BIT) ? 2 : 1;
+            int32_t psyms[2] = {(int32_t)(prev.meta & FAST_META_VAL0_MASK), prev.val1};
+            uint64_t ph = hash_u64(prev.k0 ^ ((uint64_t)plen << 56));
+            uint32_t ph32 = (uint32_t)(ph >> 32) | 1u;
+            uint32_t pslot = (uint32_t)ph & WORD_CACHE_SET_MASK;
+            word_cache_put_short(cache, prev.k0, 0ULL, ph32, pslot, plen, psyms, pn);
+        }
+    }
+    return 1;
 }
 
 /* ---------------------- Cold direct-vocab lookup & long-word encoder ----- */
@@ -297,8 +335,14 @@ int bpe_encode_word_slow(
             if (sl->key_len == 0u) break;
             if (sl->k0 == w0 && sl->k1 == w1 && sl->key_len == (uint16_t)wlen) {
                 if (wlen <= 8u && (unsigned)(sl->val_len - 1u) <= 1u) {
-                    fast_cache_put(cache, w0, wlen, sl->val0, sl->val1, (int)sl->val_len);
-                } else if (wlen > 8u && probe > 0u && (unsigned)(sl->val_len - 1u) <= 2u) {
+                    int32_t v0 = sl->val0;
+                    int32_t v1 = sl->val1;
+                    int vn = (int)sl->val_len;
+                    int rc = bpe_emit_cache_slot(cache, sl, out);
+                    fast_cache_put_with_victim(cache, w0, wlen, v0, v1, vn);
+                    return rc;
+                }
+                if (wlen > 8u && probe >= 2u && (unsigned)(sl->val_len - 1u) <= 2u) {
                     WordCacheSlot tmp = cache->slots[slot_idx];
                     cache->slots[slot_idx] = *sl;
                     *sl = tmp;
@@ -349,10 +393,9 @@ int bpe_encode_word_slow(
     memcpy(out->data + out->len, syms, (size_t)n * sizeof(int32_t));
     out->len += (int64_t)n;
     if (cache != NULL) {
-        if (wlen <= 8u && (unsigned)(n - 1) <= 1u) {
-            fast_cache_put(cache, w0, wlen, syms[0], n == 2 ? syms[1] : 0, n);
+        if (!fast_cache_put_with_victim(cache, w0, wlen, syms[0], n == 2 ? syms[1] : 0, n)) {
+            word_cache_put_short(cache, w0, w1, h32, slot_idx, wlen, syms, n);
         }
-        word_cache_put_short(cache, w0, w1, h32, slot_idx, wlen, syms, n);
     }
     return 0;
 }

@@ -279,7 +279,12 @@ void *bpe_vocab_insert_worker(void *arg) {
         uint32_t base_off = sl->arena_base;
         size_t i0 = sl->seg_off[seg];
         size_t i1 = sl->seg_off[seg + 1];
+        size_t seg_base = (size_t)seg << t->seg_shift;
         for (size_t i = i0; i < i1; i++) {
+            if (i + 8u < i1) {
+                uint32_t ppos = (uint32_t)sl->recs[i + 8u].hash & t->seg_mask;
+                __builtin_prefetch(&t->v_map[seg_base + ppos], 1, 0);
+            }
             uniq += (size_t)bpe_vocab_seg_insert(
                 t->v_map, t->seg_mask, t->seg_shift, t->seg_and,
                 t->arena, base_off + sl->recs[i].off, sl->recs[i].len, sl->recs[i].id, sl->recs[i].hash

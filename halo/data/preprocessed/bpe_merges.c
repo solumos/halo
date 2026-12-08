@@ -250,6 +250,10 @@ void *bpe_merge_insert_worker(void *arg) {
         size_t i0 = segmented ? sl->seg_off[seg] : 0u;
         size_t i1 = segmented ? sl->seg_off[seg + 1] : sl->count;
         for (size_t i = i0; i < i1; i++) {
+            if (i + 8u < i1) {
+                uint32_t ppos = (uint32_t)sl->recs[i + 8u].hash & t->seg_mask;
+                __builtin_prefetch(&t->merges[base + ppos], 1, 0);
+            }
             uint64_t k = sl->recs[i].key;
             uint32_t pos = (uint32_t)sl->recs[i].hash & t->seg_mask;
             uint32_t rank = rbase + sl->recs[i].rank;

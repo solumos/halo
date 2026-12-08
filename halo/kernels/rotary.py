@@ -9,6 +9,7 @@ import triton
 import triton.language as tl
 
 from halo.hardware import device_sm_count
+from halo.kernels.rms_norm import reduce_dw_part
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _MAX_ROTARY_DIM = 512
@@ -1390,3 +1391,388 @@ class _FusedRotaryQKHalfWithBiasGrad(torch.autograd.Function):
             k_bias_dtype=ctx.k_bias_dtype,
         )
         return dq, dk, None, None, db_q, db_k
+
+
+@triton.jit(
+    do_not_specialize=[
+        "n_tokens",
+        "seq_len",
+        "seq_shift",
+        "seq_mask",
+        "rows_per_cta",
+        "q_blocks",
+        "kv_blocks",
+        "dq",
+        "dk",
+        "dkv",
+        "db_dim",
+        "cos_sb",
+        "cos_ss",
+        "sin_sb",
+        "sin_ss",
+    ]
+)
+def _rotary_qkv_half_bwd_packed_kv_kernel(
+    gq_ptr,
+    gk_ptr,
+    gv_ptr,
+    cos_ptr,
+    sin_ptr,
+    dq_ptr,
+    dkv_ptr,
+    db_part_ptr,
+    n_tokens,
+    seq_len,
+    seq_shift,
+    seq_mask,
+    rows_per_cta,
+    q_blocks,
+    kv_blocks,
+    dq,
+    dk,
+    dkv,
+    db_dim,
+    cos_sb,
+    cos_ss,
+    sin_sb,
+    sin_ss,
+    BLOCK_HALF: tl.constexpr,
+    HEADS_PER_CTA: tl.constexpr,
+    SINGLE_BATCH: tl.constexpr,
+    POW2_SEQ: tl.constexpr,
+    HAS_GQ: tl.constexpr,
+    HAS_GK: tl.constexpr,
+    HAS_GV: tl.constexpr,
+    NEEDS_DQ: tl.constexpr,
+    NEEDS_DK: tl.constexpr,
+    NEEDS_DV: tl.constexpr,
+    NEEDS_DB_Q: tl.constexpr,
+    NEEDS_DB_K: tl.constexpr,
+    NEEDS_DB_V: tl.constexpr,
+):
+    """2-D column-tiled persistent inverse half-cos RoPE writing ``dq`` (in-place when safe) and compact packed
+    ``dkv = [dk, dv]`` while accumulating ``(db_q, db_k, db_v)`` in registers."""
+    pid_t = tl.program_id(0).to(tl.int64)
+    pid_h = tl.program_id(1)
+    head_dim = 2 * BLOCK_HALF
+    half_cols = tl.arange(0, BLOCK_HALF)
+    heads = tl.arange(0, HEADS_PER_CTA)
+    out_ty = dq_ptr.dtype.element_ty
+
+    is_q = pid_h < q_blocks
+    is_k = (pid_h >= q_blocks) & (pid_h < q_blocks + kv_blocks)
+    if is_q:
+        has_grad = HAS_GQ
+        need_out = NEEDS_DQ
+        need_db = NEEDS_DB_Q
+        h_base = pid_h * HEADS_PER_CTA
+        col_base = h_base * head_dim
+        in_stride = dq
+        out_stride = dq
+        out_col_off = col_base
+        in_ptr = gq_ptr
+        out_ptr = dq_ptr
+    elif is_k:
+        has_grad = HAS_GK
+        need_out = NEEDS_DK
+        need_db = NEEDS_DB_K
+        h_base = (pid_h - q_blocks) * HEADS_PER_CTA
+        col_base = dq + h_base * head_dim
+        in_stride = dk
+        out_stride = dkv
+        out_col_off = h_base * head_dim
+        in_ptr = gk_ptr
+        out_ptr = dkv_ptr
+    else:
+        has_grad = HAS_GV
+        need_out = NEEDS_DV
+        need_db = NEEDS_DB_V
+        h_base = (pid_h - q_blocks - kv_blocks) * HEADS_PER_CTA
+        col_base = dq + dk + h_base * head_dim
+        in_stride = dk
+        out_stride = dkv
+        out_col_off = dk + h_base * head_dim
+        in_ptr = gv_ptr
+        out_ptr = dkv_ptr
+
+    in_h_offs = (h_base + heads[:, None]) * head_dim
+    out_h_offs = out_col_off + heads[:, None] * head_dim
+    db_col_offs = col_base + heads[:, None] * head_dim
+    db1 = tl.zeros((HEADS_PER_CTA, BLOCK_HALF), dtype=tl.float32)
+    db2 = tl.zeros((HEADS_PER_CTA, BLOCK_HALF), dtype=tl.float32)
+    t_start = pid_t * rows_per_cta
+
+    for r_idx in range(0, rows_per_cta):
+        t = t_start + r_idx
+        if t < n_tokens and has_grad and (need_out or need_db):
+            in_rows = t * in_stride + in_h_offs
+            out_rows = t * out_stride + out_h_offs
+            g1 = tl.load(in_ptr + in_rows + half_cols[None, :], eviction_policy="evict_first").to(tl.float32)
+            g2 = tl.load(in_ptr + in_rows + BLOCK_HALF + half_cols[None, :], eviction_policy="evict_first").to(
+                tl.float32
+            )
+            if is_q or is_k:
+                if SINGLE_BATCH:
+                    b = 0
+                    s = t
+                elif POW2_SEQ:
+                    b = t >> seq_shift
+                    s = t & seq_mask
+                else:
+                    b = t // seq_len
+                    s = t - b * seq_len
+                cos1 = tl.load(cos_ptr + b * cos_sb + s * cos_ss + half_cols).to(tl.float32)
+                sin1 = tl.load(sin_ptr + b * sin_sb + s * sin_ss + half_cols).to(tl.float32)
+                dx1 = (g1 * cos1[None, :] + g2 * sin1[None, :]).to(out_ty)
+                dx2 = (g2 * cos1[None, :] - g1 * sin1[None, :]).to(out_ty)
+            else:
+                dx1 = g1.to(out_ty)
+                dx2 = g2.to(out_ty)
+            if need_out:
+                tl.store(out_ptr + out_rows + half_cols[None, :], dx1)
+                tl.store(out_ptr + out_rows + BLOCK_HALF + half_cols[None, :], dx2)
+            if need_db:
+                db1 += dx1.to(tl.float32)
+                db2 += dx2.to(tl.float32)
+
+    if need_db:
+        db_rows = pid_t * db_dim + db_col_offs
+        tl.store(db_part_ptr + db_rows + half_cols[None, :], db1)
+        tl.store(db_part_ptr + db_rows + BLOCK_HALF + half_cols[None, :], db2)
+
+
+def rotary_qkv_half_bwd_inplace_dq_packed_dkv(
+    grad_q: torch.Tensor | None,
+    grad_k: torch.Tensor | None,
+    grad_v: torch.Tensor | None,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    *,
+    out_dtype: torch.dtype,
+    need_dq: bool,
+    need_dk: bool,
+    need_dv: bool,
+    need_db_q: bool,
+    need_db_k: bool,
+    need_db_v: bool,
+    q_bias_dtype: torch.dtype | None = None,
+    k_bias_dtype: torch.dtype | None = None,
+    v_bias_dtype: torch.dtype | None = None,
+    inplace_dq: bool = False,
+) -> tuple[
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    """Inverse half-cos BSHD RoPE producing 2-D ``dq`` (optionally in-place on ``grad_q`` when ``inplace_dq=True``
+    and uniquely owned), compact packed 2-D ``dkv = [dk, dv]`` (only halves whose ``need_dk``/``need_dv`` and input
+    grad are both present are populated), and fused ``(db_q, db_k, db_v)``."""
+    if (
+        q_heads <= 0
+        or kv_heads <= 0
+        or q_heads % _PACKED_QKV_HEADS_PER_CTA != 0
+        or kv_heads % _PACKED_QKV_HEADS_PER_CTA != 0
+        or head_dim <= 0
+        or head_dim % 2 != 0
+        or (head_dim & (head_dim - 1)) != 0
+    ):
+        raise ValueError(
+            f"rotary_qkv_half_bwd_inplace_dq_packed_dkv requires head counts divisible by "
+            f"{_PACKED_QKV_HEADS_PER_CTA} and power-of-2 even head_dim; got "
+            f"q_heads={q_heads}, kv_heads={kv_heads}, head_dim={head_dim}"
+        )
+    ref = grad_q if grad_q is not None else (grad_k if grad_k is not None else grad_v)
+    if ref is None or not (need_dq or need_dk or need_dv or need_db_q or need_db_k or need_db_v):
+        return None, None, None, None, None
+    batch, seq_len = ref.shape[0], ref.shape[1]
+    n_tokens = batch * seq_len
+    dq_dim = q_heads * head_dim
+    dk_dim = kv_heads * head_dim
+    dkv_dim = 2 * dk_dim
+    db_dim = dq_dim + dkv_dim
+    device = ref.device
+    gq_stor = grad_q.untyped_storage().data_ptr() if grad_q is not None else 0
+    can_inplace_q = (
+        inplace_dq
+        and not torch.is_anomaly_enabled()
+        and grad_q is not None
+        and type(grad_q) is torch.Tensor
+        and grad_q.dtype == out_dtype
+        and grad_q.is_contiguous()
+        and grad_q._base is None
+        and not grad_q.requires_grad
+        and (grad_k is None or gq_stor != grad_k.untyped_storage().data_ptr())
+        and (grad_v is None or gq_stor != grad_v.untyped_storage().data_ptr())
+        and gq_stor != cos.untyped_storage().data_ptr()
+        and gq_stor != sin.untyped_storage().data_ptr()
+    )
+    gq = (
+        grad_q
+        if can_inplace_q
+        else (
+            (grad_q if grad_q.dtype == out_dtype else grad_q.to(out_dtype)).contiguous()
+            if grad_q is not None
+            else None
+        )
+    )
+    gk = (grad_k if grad_k.dtype == out_dtype else grad_k.to(out_dtype)).contiguous() if grad_k is not None else None
+    gv = (grad_v if grad_v.dtype == out_dtype else grad_v.to(out_dtype)).contiguous() if grad_v is not None else None
+    dummy_g = gq if gq is not None else (gk if gk is not None else gv)
+    assert dummy_g is not None
+    has_gq, has_gk, has_gv = gq is not None, gk is not None, gv is not None
+    eff_need_dq = need_dq and has_gq
+    eff_need_dk = need_dk and has_gk
+    eff_need_dv = need_dv and has_gv
+    eff_need_db_q = need_db_q and has_gq
+    eff_need_db_k = need_db_k and has_gk
+    eff_need_db_v = need_db_v and has_gv
+    need_any_dkv = eff_need_dk or eff_need_dv
+    need_any_db = eff_need_db_q or eff_need_db_k or eff_need_db_v
+    if not (eff_need_dq or need_any_dkv or need_any_db):
+        return None, None, None, None, None
+    dt_q = out_dtype if q_bias_dtype is None else q_bias_dtype
+    dt_k = out_dtype if k_bias_dtype is None else k_bias_dtype
+    dt_v = out_dtype if v_bias_dtype is None else v_bias_dtype
+    if n_tokens == 0:
+        return (
+            torch.empty((0, dq_dim), dtype=out_dtype, device=device) if eff_need_dq else None,
+            torch.empty((0, dkv_dim), dtype=out_dtype, device=device) if need_any_dkv else None,
+            torch.zeros((dq_dim,), dtype=dt_q, device=device) if eff_need_db_q else None,
+            torch.zeros((dk_dim,), dtype=dt_k, device=device) if eff_need_db_k else None,
+            torch.zeros((dk_dim,), dtype=dt_v, device=device) if eff_need_db_v else None,
+        )
+    gq_p = gq if has_gq else dummy_g
+    gk_p = gk if has_gk else dummy_g
+    gv_p = gv if has_gv else dummy_g
+    cos_c = cos if cos.stride(-1) == 1 else cos.contiguous()
+    sin_c = sin if sin.stride(-1) == 1 else sin.contiguous()
+    q_blocks = q_heads // _PACKED_QKV_HEADS_PER_CTA
+    kv_blocks = kv_heads // _PACKED_QKV_HEADS_PER_CTA
+    total_blocks = q_blocks + 2 * kv_blocks
+    dev_idx = device.index
+    sm_count = device_sm_count(dev_idx)
+    n_tok_ctas = min(n_tokens, max(1, triton.cdiv(sm_count * 4, total_blocks)))
+    rows_per_cta = triton.cdiv(n_tokens, n_tok_ctas)
+    if eff_need_dq:
+        dq_out = (
+            gq.view(n_tokens, dq_dim)
+            if can_inplace_q
+            else torch.empty((n_tokens, dq_dim), dtype=out_dtype, device=device)
+        )
+    else:
+        dq_out = dummy_g
+    dkv_out = torch.empty((n_tokens, dkv_dim), dtype=out_dtype, device=device) if need_any_dkv else dummy_g
+    db_part = torch.empty((n_tok_ctas, db_dim), dtype=torch.float32, device=device) if need_any_db else cos_c
+    cos_sb = 0 if cos_c.shape[0] == 1 else cos_c.stride(0)
+    sin_sb = 0 if sin_c.shape[0] == 1 else sin_c.stride(0)
+    block_half = head_dim // 2
+    single_batch = batch == 1
+    pow2_seq = not single_batch and seq_len > 0 and (seq_len & (seq_len - 1)) == 0
+    seq_shift = seq_len.bit_length() - 1 if pow2_seq else 0
+    seq_mask = seq_len - 1 if pow2_seq else 0
+    key = (
+        "rotary_qkv_half_bwd_packed_kv",
+        dev_idx,
+        out_dtype,
+        cos_c.dtype,
+        sin_c.dtype,
+        block_half,
+        single_batch,
+        pow2_seq,
+        has_gq,
+        has_gk,
+        has_gv,
+        eff_need_dq,
+        eff_need_dk,
+        eff_need_dv,
+        eff_need_db_q,
+        eff_need_db_k,
+        eff_need_db_v,
+    )
+    max_int = max(n_tokens, seq_len, rows_per_cta, db_dim, cos_sb, cos_c.stride(1), sin_sb, sin_c.stride(1))
+    align = (
+        (
+            gq_p.data_ptr()
+            | gk_p.data_ptr()
+            | gv_p.data_ptr()
+            | cos_c.data_ptr()
+            | sin_c.data_ptr()
+            | dq_out.data_ptr()
+            | dkv_out.data_ptr()
+            | db_part.data_ptr()
+        )
+        & 15
+    ) | (max_int >> 31)
+    args = (
+        gq_p,
+        gk_p,
+        gv_p,
+        cos_c,
+        sin_c,
+        dq_out,
+        dkv_out,
+        db_part,
+        n_tokens,
+        seq_len,
+        seq_shift,
+        seq_mask,
+        rows_per_cta,
+        q_blocks,
+        kv_blocks,
+        dq_dim,
+        dk_dim,
+        dkv_dim,
+        db_dim,
+        cos_sb,
+        cos_c.stride(1),
+        sin_sb,
+        sin_c.stride(1),
+    )
+    if not try_direct_launch(
+        _rotary_qkv_half_bwd_packed_kv_kernel, n_tok_ctas, total_blocks, 1, key, dev_idx, align, args
+    ):
+        launch_triton_kernel(
+            _rotary_qkv_half_bwd_packed_kv_kernel,
+            (n_tok_ctas, total_blocks),
+            key,
+            dev_idx,
+            align,
+            args,
+            {
+                "BLOCK_HALF": block_half,
+                "HEADS_PER_CTA": _PACKED_QKV_HEADS_PER_CTA,
+                "SINGLE_BATCH": single_batch,
+                "POW2_SEQ": pow2_seq,
+                "HAS_GQ": has_gq,
+                "HAS_GK": has_gk,
+                "HAS_GV": has_gv,
+                "NEEDS_DQ": eff_need_dq,
+                "NEEDS_DK": eff_need_dk,
+                "NEEDS_DV": eff_need_dv,
+                "NEEDS_DB_Q": eff_need_db_q,
+                "NEEDS_DB_K": eff_need_db_k,
+                "NEEDS_DB_V": eff_need_db_v,
+                "num_warps": 4,
+            },
+        )
+    db_q = db_k = db_v = None
+    if need_any_db:
+        if eff_need_db_q and eff_need_db_k and eff_need_db_v and dt_q == dt_k == dt_v:
+            db_all = reduce_dw_part(db_part, dt_q)
+            db_q, db_k, db_v = db_all.split((dq_dim, dk_dim, dk_dim), dim=0)
+        else:
+            if eff_need_db_q:
+                s_q = db_part[:, :dq_dim].sum(dim=0)
+                db_q = s_q.to(dt_q) if dt_q != torch.float32 else s_q
+            if eff_need_db_k:
+                s_k = db_part[:, dq_dim : dq_dim + dk_dim].sum(dim=0)
+                db_k = s_k.to(dt_k) if dt_k != torch.float32 else s_k
+            if eff_need_db_v:
+                s_v = db_part[:, dq_dim + dk_dim :].sum(dim=0)
+                db_v = s_v.to(dt_v) if dt_v != torch.float32 else s_v
+    return (dq_out if eff_need_dq else None), (dkv_out if need_any_dkv else None), db_q, db_k, db_v

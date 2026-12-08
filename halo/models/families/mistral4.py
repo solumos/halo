@@ -213,27 +213,41 @@ def _stacked_linear_backward(
     need_w1: bool,
     need_w2: bool,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-    if grad_out.dtype != x.dtype:
-        grad_out = grad_out.to(x.dtype)
-    go_2d = grad_out.reshape(-1, grad_out.shape[-1])
-    dx: torch.Tensor | None = None
-    if need_x:
-        w_cat = _try_alias_cat2_dim0_no_grad(w1, w2)
-        if w_cat is not None:
-            dx = torch.mm(go_2d, w_cat).view_as(x)
-        else:
-            g1, g2 = go_2d.split((w1.shape[0], w2.shape[0]), dim=-1)
-            dx_2d = torch.mm(g1, w1)
-            torch.addmm(dx_2d, g2, w2, out=dx_2d)
-            dx = dx_2d.view_as(x)
-    dw1: torch.Tensor | None = None
-    dw2: torch.Tensor | None = None
-    if need_w1 or need_w2:
-        x_2d = x.reshape(-1, x.shape[-1])
-        dw_cat = torch.mm(go_2d.t(), x_2d)
-        p1, p2 = dw_cat.split((w1.shape[0], w2.shape[0]), dim=0)
-        dw1 = p1 if need_w1 else None
-        dw2 = p2 if need_w2 else None
+    if x.numel() == 0:
+        return (
+            torch.empty_like(x) if need_x else None,
+            torch.zeros_like(w1) if need_w1 else None,
+            torch.zeros_like(w2) if need_w2 else None,
+        )
+    with torch.amp.autocast(w1.device.type, enabled=False):
+        if grad_out.dtype != x.dtype:
+            grad_out = grad_out.to(x.dtype)
+        go_2d = grad_out.reshape(-1, grad_out.shape[-1])
+        if 0 in go_2d.stride():
+            go_2d = go_2d.contiguous()
+        dx: torch.Tensor | None = None
+        if need_x:
+            w_cat = _try_alias_cat2_dim0_no_grad(w1, w2)
+            if w_cat is None and x.nbytes > 2 * (w1.nbytes + w2.nbytes):
+                w_cat = torch.cat((w1, w2), dim=0)
+            if w_cat is not None:
+                dx = torch.mm(go_2d, w_cat).view_as(x)
+                del w_cat
+            else:
+                g1, g2 = go_2d.split((w1.shape[0], w2.shape[0]), dim=-1)
+                dx_2d = torch.mm(g1, w1)
+                torch.addmm(dx_2d, g2, w2, out=dx_2d)
+                dx = dx_2d.view_as(x)
+        dw1: torch.Tensor | None = None
+        dw2: torch.Tensor | None = None
+        if need_w1 or need_w2:
+            x_2d = x.reshape(-1, x.shape[-1])
+            if 0 in x_2d.stride():
+                x_2d = x_2d.contiguous()
+            dw_cat = torch.mm(go_2d.t(), x_2d)
+            p1, p2 = dw_cat.split((w1.shape[0], w2.shape[0]), dim=0)
+            dw1 = p1 if need_w1 else None
+            dw2 = p2 if need_w2 else None
     return dx, dw1, dw2
 
 
