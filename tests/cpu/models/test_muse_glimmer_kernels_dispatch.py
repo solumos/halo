@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import os
 import re
 from types import MethodType, SimpleNamespace
 
@@ -25,6 +26,8 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerTextModel,
 )
 
+from halo.checkpoint.reading import parse_safetensors_header
+from halo.data import turn_markers
 from halo.model_loading import checkpoint_coverage
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.lazy_safetensors import meta_shell
@@ -1030,6 +1033,18 @@ def test_wave24_intra_fsdp_chain_unpad_hooks_and_inkling_probe_gate():
             assert family._can_chain_boundary(l0, l1, fake_cuda) is False
             shared_group._reshard_after_forward = False
 
+            # Custom forward override on subclass refuses chaining.
+            custom_cls = type(
+                "CustomMuseGlimmerLayer",
+                (MuseGlimmerTextDecoderLayer,),
+                {"forward": lambda self, *a, **k: a[0]},
+            )
+            l0.__class__ = custom_cls
+            try:
+                assert family._can_chain_boundary(l0, l1, fake_cuda) is False
+            finally:
+                l0.__class__ = fsdp_layer_cls
+
             # Non-FSDP user hook refuses chaining.
             def _user_hook(*_a, **_k):
                 return None
@@ -1067,6 +1082,71 @@ def test_wave24_intra_fsdp_chain_unpad_hooks_and_inkling_probe_gate():
     )
     assert liger_ce._uses_async_mask_probe(fake_ink) is True
     assert liger_ce._uses_async_mask_probe(fake_gemma) is True
+
+
+def test_wave25_zero_expand_rotary_turn_marker_cache_and_fd_header(tmp_path):
+    """Wave 25 CPU checks: zero-expand gather_unpad_rotary bit-exactness, bounded per-tokenizer whitespace cache
+    in ends_with_terminator (with vocab-size invalidation), and fd-based parse_safetensors_header parity."""
+    # 1. Zero-expand gather_unpad_rotary matches expand+reshape+index_select bit-for-bit for both [1, S, D] and [B, S, D].
+    torch.manual_seed(25)
+    bsz, seq, dim = 4, 16, 8
+    indices = torch.tensor([0, 3, 15, 17, 31, 32, 48, 63], dtype=torch.int64)
+    cos_b1 = torch.randn(1, seq, dim)
+    sin_b1 = torch.randn(1, seq, dim)
+    g_cos, g_sin = backend_setup.gather_unpad_rotary((cos_b1, sin_b1), indices, bsz, seq)
+    ref_cos = cos_b1.expand(bsz, seq, dim).reshape(bsz * seq, dim).index_select(0, indices).unsqueeze(0)
+    ref_sin = sin_b1.expand(bsz, seq, dim).reshape(bsz * seq, dim).index_select(0, indices).unsqueeze(0)
+    assert torch.equal(g_cos, ref_cos)
+    assert torch.equal(g_sin, ref_sin)
+
+    cos_full = torch.randn(bsz, seq, dim)
+    sin_full = torch.randn(bsz, seq, dim)
+    g_cos2, g_sin2 = backend_setup.gather_unpad_rotary((cos_full, sin_full), indices, bsz, seq)
+    assert torch.equal(g_cos2, cos_full.reshape(bsz * seq, dim).index_select(0, indices).unsqueeze(0))
+    assert torch.equal(g_sin2, sin_full.reshape(bsz * seq, dim).index_select(0, indices).unsqueeze(0))
+
+    # 2. ends_with_terminator caches per (id(backend), vocab_size) and invalidates when vocab_size grows.
+    class _FakeBackend:
+        def __init__(self, n: int):
+            self.n = n
+
+        def get_vocab_size(self, with_added_tokens: bool = True) -> int:
+            return self.n
+
+    class _FakeTok:
+        def __init__(self):
+            self.backend_tokenizer = _FakeBackend(100)
+            self.calls = 0
+            self.ws_ids = {9}
+
+        def decode(self, ids):
+            self.calls += 1
+            return "\n" if ids[0] in self.ws_ids else "x"
+
+    tok = _FakeTok()
+    eos = frozenset({2})
+    assert turn_markers.ends_with_terminator([5, 2, 9, 9], tok, eos) is True
+    assert tok.calls == 1
+    assert turn_markers.ends_with_terminator([5, 2, 9], tok, eos) is True
+    assert tok.calls == 1  # cached whitespace hit
+    assert turn_markers.ends_with_terminator([5, 7, 9], tok, eos) is False
+    assert tok.calls == 2
+    # Growing vocab invalidates the cache key.
+    tok.backend_tokenizer.n = 101
+    tok.ws_ids.clear()
+    assert turn_markers.ends_with_terminator([5, 2, 9], tok, eos) is False
+    assert tok.calls == 3
+
+    # 3. parse_safetensors_header(path, fd=raw_fd) matches path-based parse bit-for-bit.
+    shard = tmp_path / "w.safetensors"
+    save_file({"a": torch.arange(12, dtype=torch.float32), "b": torch.zeros((2, 3), dtype=torch.bfloat16)}, str(shard))
+    hdr_path = parse_safetensors_header(str(shard))
+    raw_fd = os.open(str(shard), os.O_RDONLY)
+    try:
+        hdr_fd = parse_safetensors_header(str(shard), fd=raw_fd)
+    finally:
+        os.close(raw_fd)
+    assert hdr_path is not None and hdr_fd == hdr_path
 
 
 if __name__ == "__main__":

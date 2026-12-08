@@ -293,3 +293,89 @@ int bpe_encode_one_doc_flags(
     doc_offs[doc_idx + 1] = (int32_t)ids->len;
     return 0;
 }
+
+int bpe_encode_span_for_chat(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t dlen,
+    int32_t cap, int32_t flags, IdVec *ids, int *out_fallback
+) {
+    *out_fallback = 0;
+    if (dlen == 0) return 0;
+    int64_t doc_id_start = ids->len;
+    int eff_nfc = (flags & BPE_FLAG_SKIP_NFC) ? 0 : m->has_nfc;
+    int skip_added = (flags & BPE_FLAG_SKIP_ADDED) ? 1 : 0;
+
+    size_t first_uh = dlen, add_pos = 0, add_len = 0;
+    int32_t add_id = -1;
+    if (bpe_scan_document(m, s, dlen, eff_nfc, skip_added, &first_uh, &add_pos, &add_len, &add_id)) {
+        if (!m->inline_simple_added || (flags & BPE_FLAG_NO_INLINE_ADDED) || add_id < 0) {
+            *out_fallback = 1;
+            return 0;
+        }
+        int64_t stop_at = (cap >= 0 && m->inline_simple_added == 1) ? (doc_id_start + (int64_t)cap) : -1;
+        size_t piece_start = 0;
+        size_t piece_uh = first_uh;
+        int hit_unhandled = 0;
+        for (;;) {
+            size_t plen = add_pos - piece_start;
+            size_t rel_uh = (piece_uh < add_pos) ? (piece_uh - piece_start) : plen;
+            if (encode_piece_no_added(
+                    m, cache, s + piece_start, plen, rel_uh, eff_nfc, stop_at, ids, &hit_unhandled
+                ) != 0) {
+                return -1;
+            }
+            if (hit_unhandled) {
+                ids->len = doc_id_start;
+                *out_fallback = 1;
+                return 0;
+            }
+            if (stop_at >= 0 && ids->len >= stop_at) break;
+            if (idvec_reserve(ids, 1) != 0) return -1;
+            ids->data[ids->len++] = add_id;
+            piece_start = add_pos + add_len;
+            if (piece_start >= dlen || (stop_at >= 0 && ids->len >= stop_at)) break;
+            size_t next_uh = dlen - piece_start, next_apos = 0, next_alen = 0;
+            int32_t next_aid = -1;
+            if (!bpe_scan_document(
+                    m, s + piece_start, dlen - piece_start, eff_nfc, 0,
+                    &next_uh, &next_apos, &next_alen, &next_aid
+                )) {
+                if (encode_piece_no_added(
+                        m, cache, s + piece_start, dlen - piece_start, next_uh, eff_nfc, stop_at, ids, &hit_unhandled
+                    ) != 0) {
+                    return -1;
+                }
+                if (hit_unhandled) {
+                    ids->len = doc_id_start;
+                    *out_fallback = 1;
+                    return 0;
+                }
+                break;
+            }
+            if (next_aid < 0) {
+                ids->len = doc_id_start;
+                *out_fallback = 1;
+                return 0;
+            }
+            piece_uh = (next_uh < dlen - piece_start) ? (piece_start + next_uh) : dlen;
+            add_pos = piece_start + next_apos;
+            add_len = next_alen;
+            add_id = next_aid;
+        }
+    } else {
+        int64_t stop_at = (cap >= 0) ? (doc_id_start + (int64_t)cap) : -1;
+        int hit_unhandled = 0;
+        if (encode_piece_no_added(m, cache, s, dlen, first_uh, eff_nfc, stop_at, ids, &hit_unhandled) != 0) {
+            return -1;
+        }
+        if (hit_unhandled) {
+            ids->len = doc_id_start;
+            *out_fallback = 1;
+            return 0;
+        }
+    }
+    if (cap >= 0 && ids->len > doc_id_start + (int64_t)cap) {
+        ids->len = doc_id_start + (int64_t)cap;
+    }
+    if (ids->len > INT32_MAX - 16) return -1;
+    return 0;
+}

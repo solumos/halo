@@ -6,6 +6,7 @@ LoRA. Unsupported calls fall back cleanly to upstream's forwards."""
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 from collections.abc import Callable
 
@@ -39,10 +40,10 @@ from halo.models.attention.backend_setup import (
     gather_unpad_rotary,
     get_unpad_logits_to_keep,
     has_only_unpad_safe_subtree_hooks,
+    has_pending_async_unpad_stats,
     is_memoized_all_ones_mask,
     is_packed_unpad_tail_allowed,
     is_unpad_subtree_hooks_verified,
-    mark_all_ones_mask,
     mark_unpacked_position_ids,
     record_unpad_result,
     resolve_direct_flash_call,
@@ -1414,11 +1415,14 @@ def _can_chain_boundary(prev_layer: nn.Module, next_layer: nn.Module, hidden_sta
     inside ``next_layer`` without crossing an FSDP2 unit boundary: allowed for unhooked frozen plain norms (LoRA /
     1-GPU) or for two layers sharing one FSDP2 ``FSDPParamGroup`` (26/51 boundaries at ``LAYERS_PER_UNIT=2``)."""
     layer_cls = modeling_muse_glimmer.MuseGlimmerTextDecoderLayer
+    raw_layer_fwd = inspect.unwrap(_decoder_layer_forward)
     if (
         not isinstance(prev_layer, layer_cls)
         or not isinstance(next_layer, layer_cls)
-        or type(prev_layer).forward is not layer_cls.forward
-        or type(next_layer).forward is not layer_cls.forward
+        or inspect.unwrap(type(prev_layer).forward) is not raw_layer_fwd
+        or inspect.unwrap(type(next_layer).forward) is not raw_layer_fwd
+        or "forward" in prev_layer.__dict__
+        or "forward" in next_layer.__dict__
         or not getattr(layer_cls.forward, _PATCHED_ATTR, False)
         or nn.modules.module._global_forward_pre_hooks
         or nn.modules.module._global_forward_hooks
@@ -1468,11 +1472,11 @@ def _can_chain_boundary(prev_layer: nn.Module, next_layer: nn.Module, hidden_sta
 
 
 def _resolve_synthesized_rotary(
-    model: nn.Module, inputs_embeds: torch.Tensor
+    model: nn.Module, inputs_embeds: torch.Tensor, *, seq_len: int | None = None
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
     """Return ``(position_ids, (cos, sin))`` for ``position_ids=None``, caching the high-water ``(max_seq_len,
     device, dtype)`` entry and slicing ``[:, :seq_len]`` for shorter variable-length batches (e.g. Offline GRPO)."""
-    seq_len = inputs_embeds.shape[1]
+    seq_len = inputs_embeds.shape[1] if seq_len is None else seq_len
     device = inputs_embeds.device
     dtype = inputs_embeds.dtype
     rotary_emb = model.rotary_emb
@@ -1707,58 +1711,49 @@ def _build_model_forward(original):
         for key in ("return_dict", "output_hidden_states", "output_attentions"):
             kwargs.pop(key, None)
 
-        if inputs_embeds is None:
-            inputs_embeds = self.embed_tokens(input_ids)
-
-        position_ids_was_none = position_ids is None
-        if position_ids_was_none:
-            position_ids, position_embeddings = _resolve_synthesized_rotary(self, inputs_embeds)
-        else:
-            position_embeddings = None
-
-        hidden_states = inputs_embeds
         layers = self.layers[: self.config.num_hidden_layers]
         n_layers = len(layers)
         grad_enabled = torch.is_grad_enabled()
+        position_ids_was_none = position_ids is None
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None
 
         unpad_indices: torch.Tensor | None = None
         unpad_mask_bool: torch.Tensor | None = None
         unpad_keep_tail = 0
         unpad_kept_active = 0
-        orig_bsz, orig_seq = hidden_states.shape[0], hidden_states.shape[1]
         layer_kwargs = kwargs
         layer_position_ids = position_ids
-
         hooks_preverified = is_unpad_subtree_hooks_verified(self)
-        if isinstance(attention_mask, dict):
-            causal_mask_mapping = attention_mask
-        elif self.config._attn_implementation in _DIRECT_FLASH_IMPLS and (
-            attention_mask is None
-            or (
-                torch.is_tensor(attention_mask)
-                and attention_mask.ndim == 2
-                and attention_mask.shape == hidden_states.shape[:2]
-                and is_memoized_all_ones_mask(attention_mask)
-            )
-        ):
-            causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
-        elif (
-            self.config._attn_implementation in _DIRECT_FLASH_IMPLS
+
+        # Pre-embed whole-backbone Flash unpadding: when input_ids arrive on CUDA and embed_tokens is a hook-free
+        # nn.Embedding, resolve padding stats BEFORE embed_tokens so dead padding tokens skip embed fwd/bwd and the
+        # [B, S, H] intermediate embedding tensor is never allocated.
+        pre_embed_done = False
+        if (
+            inputs_embeds is None
+            and input_ids is not None
+            and input_ids.is_cuda
+            and input_ids.ndim == 2
+            and not isinstance(attention_mask, dict)
+            and self.config._attn_implementation in _DIRECT_FLASH_IMPLS
             and self.training
             and grad_enabled
             and not torch.compiler.is_compiling()
-            and hidden_states.is_cuda
-            and hidden_states.ndim == 3
-            and orig_bsz * orig_seq >= WHOLE_BACKBONE_UNPAD_MIN_TOKENS
+            and input_ids.numel() >= WHOLE_BACKBONE_UNPAD_MIN_TOKENS
             and torch.is_tensor(attention_mask)
             and attention_mask.is_cuda
             and attention_mask.ndim == 2
             and not attention_mask.is_floating_point()
-            and attention_mask.shape == (orig_bsz, orig_seq)
+            and attention_mask.shape == input_ids.shape
+            and (has_pending_async_unpad_stats(attention_mask) or not is_memoized_all_ones_mask(attention_mask))
             and "cu_seq_lens_q" not in kwargs
             and "cu_seq_lens_k" not in kwargs
             and not torch.cuda.is_current_stream_capturing()
             and n_layers > 0
+            and isinstance(self.embed_tokens, nn.Embedding)
+            and getattr(self.embed_tokens, "weight", None) is not None
+            and self.embed_tokens.weight.is_cuda
+            and (hooks_preverified or not _has_non_fsdp_hooks(self.embed_tokens))
             and isinstance(self.norm, (modeling_muse_glimmer.MuseGlimmerRMSNorm, nn.Identity))
             and (hooks_preverified or not _has_non_fsdp_hooks(self.norm))
             and all(
@@ -1768,33 +1763,45 @@ def _build_model_forward(original):
             )
             and (
                 position_ids_was_none
-                or (position_ids.ndim == 2 and not flash_utils._is_packed_sequence(position_ids, orig_bsz))
+                or (position_ids.ndim == 2 and not flash_utils._is_packed_sequence(position_ids, input_ids.shape[0]))
             )
         ):
-            # One 20-byte D2H read (pre-launched on side stream by lce_forward when available) checks all-ones (dense
-            # bypass), padding ratio, left-pad safety, and active row count within the kept tail for head compaction.
+            orig_bsz, orig_seq = input_ids.shape[0], input_ids.shape[1]
             keep_tail = get_unpad_logits_to_keep()
             mask_bool, seqlens, n_real, max_seqlen, min_seqlen, safe_pad, n_kept_active = resolve_unpad_stats(
                 attention_mask, keep_tail
             )
             total_tokens = orig_bsz * orig_seq
             if n_real == total_tokens:
-                mark_all_ones_mask(attention_mask)
+                inputs_embeds = self.embed_tokens(input_ids)
+                if position_ids_was_none:
+                    position_ids, position_embeddings = _resolve_synthesized_rotary(self, inputs_embeds)
+                    layer_position_ids = position_ids
+                hidden_states = inputs_embeds
                 causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
+                pre_embed_done = True
             elif safe_pad and min_seqlen > 0 and 0 < n_real <= int(WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO * total_tokens):
-                if position_embeddings is None:
-                    position_embeddings = self.rotary_emb(hidden_states, position_ids)
                 unpad_indices = build_true_indices_sync_free(mask_bool, n_real)
                 unpad_mask_bool = mask_bool
                 unpad_keep_tail = keep_tail
                 unpad_kept_active = n_kept_active
                 cu_seqlens = F.pad(torch.cumsum(seqlens, dim=0, dtype=torch.int32), (1, 0))
-                hidden_states = (
-                    hidden_states.reshape(total_tokens, hidden_states.shape[-1])
-                    .index_select(0, unpad_indices)
-                    .unsqueeze(0)
-                )
-                position_embeddings = gather_unpad_rotary(position_embeddings, unpad_indices, orig_bsz, orig_seq)
+                packed_ids = input_ids.reshape(total_tokens).index_select(0, unpad_indices).unsqueeze(0)
+                hidden_states = self.embed_tokens(packed_ids)
+                if position_ids_was_none:
+                    _, synth_rotary = _resolve_synthesized_rotary(self, hidden_states, seq_len=orig_seq)
+                    position_embeddings = gather_unpad_rotary(synth_rotary, unpad_indices, orig_bsz, orig_seq)
+                elif getattr(self.rotary_emb, "rope_type", "default") != "dynamic":
+                    unpad_pos_ids = (
+                        position_ids[0].index_select(0, unpad_indices.remainder(orig_seq))
+                        if position_ids.shape[0] == 1
+                        else position_ids.reshape(total_tokens).index_select(0, unpad_indices)
+                    ).unsqueeze(0)
+                    position_embeddings = self.rotary_emb(hidden_states, unpad_pos_ids)
+                else:
+                    position_embeddings = gather_unpad_rotary(
+                        self.rotary_emb(hidden_states, position_ids), unpad_indices, orig_bsz, orig_seq
+                    )
                 layer_position_ids = None
                 layer_kwargs = {
                     **kwargs,
@@ -1804,6 +1811,137 @@ def _build_model_forward(original):
                     "max_length_k": max_seqlen,
                 }
                 causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
+                pre_embed_done = True
+            else:
+                inputs_embeds = self.embed_tokens(input_ids)
+                if position_ids_was_none:
+                    position_ids, position_embeddings = _resolve_synthesized_rotary(self, inputs_embeds)
+                    layer_position_ids = position_ids
+                hidden_states = inputs_embeds
+                mask_kwargs = {
+                    "config": self.config,
+                    "inputs_embeds": inputs_embeds,
+                    "attention_mask": attention_mask,
+                    "cache": cache,
+                    "position_ids": position_ids,
+                }
+                causal_mask_mapping = {
+                    "full_attention": modeling_muse_glimmer.create_causal_mask(**mask_kwargs),
+                    "sliding_attention": modeling_muse_glimmer.create_sliding_window_causal_mask(**mask_kwargs),
+                }
+                pre_embed_done = True
+
+        if not pre_embed_done:
+            if inputs_embeds is None:
+                inputs_embeds = self.embed_tokens(input_ids)
+            if position_ids_was_none:
+                position_ids, position_embeddings = _resolve_synthesized_rotary(self, inputs_embeds)
+                layer_position_ids = position_ids
+            hidden_states = inputs_embeds
+            orig_bsz, orig_seq = hidden_states.shape[0], hidden_states.shape[1]
+            unpad_candidate = (
+                self.config._attn_implementation in _DIRECT_FLASH_IMPLS
+                and self.training
+                and grad_enabled
+                and not torch.compiler.is_compiling()
+                and hidden_states.is_cuda
+                and hidden_states.ndim == 3
+                and orig_bsz * orig_seq >= WHOLE_BACKBONE_UNPAD_MIN_TOKENS
+                and torch.is_tensor(attention_mask)
+                and attention_mask.is_cuda
+                and attention_mask.ndim == 2
+                and not attention_mask.is_floating_point()
+                and attention_mask.shape == (orig_bsz, orig_seq)
+                and "cu_seq_lens_q" not in kwargs
+                and "cu_seq_lens_k" not in kwargs
+                and not torch.cuda.is_current_stream_capturing()
+                and n_layers > 0
+                and isinstance(self.norm, (modeling_muse_glimmer.MuseGlimmerRMSNorm, nn.Identity))
+                and (hooks_preverified or not _has_non_fsdp_hooks(self.norm))
+                and all(
+                    type(layer.self_attn) is modeling_muse_glimmer.MuseGlimmerTextAttention
+                    and (hooks_preverified or has_only_unpad_safe_subtree_hooks(layer))
+                    for layer in layers
+                )
+                and (
+                    position_ids_was_none
+                    or (position_ids.ndim == 2 and not flash_utils._is_packed_sequence(position_ids, orig_bsz))
+                )
+            )
+            if isinstance(attention_mask, dict):
+                causal_mask_mapping = attention_mask
+            elif self.config._attn_implementation in _DIRECT_FLASH_IMPLS and (
+                attention_mask is None
+                or (
+                    not (unpad_candidate and has_pending_async_unpad_stats(attention_mask))
+                    and torch.is_tensor(attention_mask)
+                    and attention_mask.ndim == 2
+                    and attention_mask.shape == hidden_states.shape[:2]
+                    and is_memoized_all_ones_mask(attention_mask)
+                )
+            ):
+                causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
+            elif unpad_candidate:
+                # One 24-byte D2H read (pre-launched on side stream by lce_forward when available) checks all-ones
+                # (dense bypass), padding ratio, left-pad safety, and active row count within the kept tail.
+                keep_tail = get_unpad_logits_to_keep()
+                mask_bool, seqlens, n_real, max_seqlen, min_seqlen, safe_pad, n_kept_active = resolve_unpad_stats(
+                    attention_mask, keep_tail
+                )
+                total_tokens = orig_bsz * orig_seq
+                if n_real == total_tokens:
+                    causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
+                elif (
+                    safe_pad
+                    and min_seqlen > 0
+                    and 0 < n_real <= int(WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO * total_tokens)
+                ):
+                    unpad_indices = build_true_indices_sync_free(mask_bool, n_real)
+                    unpad_mask_bool = mask_bool
+                    unpad_keep_tail = keep_tail
+                    unpad_kept_active = n_kept_active
+                    cu_seqlens = F.pad(torch.cumsum(seqlens, dim=0, dtype=torch.int32), (1, 0))
+                    hidden_states = (
+                        hidden_states.reshape(total_tokens, hidden_states.shape[-1])
+                        .index_select(0, unpad_indices)
+                        .unsqueeze(0)
+                    )
+                    if position_embeddings is not None:
+                        position_embeddings = gather_unpad_rotary(
+                            position_embeddings, unpad_indices, orig_bsz, orig_seq
+                        )
+                    elif getattr(self.rotary_emb, "rope_type", "default") != "dynamic":
+                        unpad_pos_ids = (
+                            position_ids[0].index_select(0, unpad_indices.remainder(orig_seq))
+                            if position_ids.shape[0] == 1
+                            else position_ids.reshape(total_tokens).index_select(0, unpad_indices)
+                        ).unsqueeze(0)
+                        position_embeddings = self.rotary_emb(hidden_states, unpad_pos_ids)
+                    else:
+                        position_embeddings = gather_unpad_rotary(
+                            self.rotary_emb(hidden_states, position_ids), unpad_indices, orig_bsz, orig_seq
+                        )
+                    layer_position_ids = None
+                    layer_kwargs = {
+                        **kwargs,
+                        "cu_seq_lens_q": cu_seqlens,
+                        "cu_seq_lens_k": cu_seqlens,
+                        "max_length_q": max_seqlen,
+                        "max_length_k": max_seqlen,
+                    }
+                    causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
+                else:
+                    mask_kwargs = {
+                        "config": self.config,
+                        "inputs_embeds": inputs_embeds,
+                        "attention_mask": attention_mask,
+                        "cache": cache,
+                        "position_ids": position_ids,
+                    }
+                    causal_mask_mapping = {
+                        "full_attention": modeling_muse_glimmer.create_causal_mask(**mask_kwargs),
+                        "sliding_attention": modeling_muse_glimmer.create_sliding_window_causal_mask(**mask_kwargs),
+                    }
             else:
                 mask_kwargs = {
                     "config": self.config,
@@ -1816,18 +1954,6 @@ def _build_model_forward(original):
                     "full_attention": modeling_muse_glimmer.create_causal_mask(**mask_kwargs),
                     "sliding_attention": modeling_muse_glimmer.create_sliding_window_causal_mask(**mask_kwargs),
                 }
-        else:
-            mask_kwargs = {
-                "config": self.config,
-                "inputs_embeds": inputs_embeds,
-                "attention_mask": attention_mask,
-                "cache": cache,
-                "position_ids": position_ids,
-            }
-            causal_mask_mapping = {
-                "full_attention": modeling_muse_glimmer.create_causal_mask(**mask_kwargs),
-                "sliding_attention": modeling_muse_glimmer.create_sliding_window_causal_mask(**mask_kwargs),
-            }
 
         if position_embeddings is None:
             position_embeddings = self.rotary_emb(hidden_states, position_ids)

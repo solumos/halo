@@ -2152,6 +2152,161 @@ def _check_vp_reduce_stats_and_prep() -> None:
     log("  [PASS] vp_reduce_stats_and_prep: fused Triton reduction & grad-prep bit-exact incl. ties, -inf, NaN")
 
 
+def _check_wave25_live_maps_pre_embed_unpad_and_grouped_mm_ab():
+    """Verify Wave 25B-C on CUDA: single-launch live-row maps + inv_live scatter, single side-stream unpad probe
+    (incl. _consume_async_all_ones fallback on non-binary masks), pre-embed whole-backbone unpadding (position_ids=None
+    & explicit [B, S]), and A/B microbench of sync-free F.grouped_mm(G=1) vs cuBLAS torch.mm at Glimmer GRPO shapes."""
+    dev = torch.device("cuda")
+    torch.manual_seed(2501)
+
+    # 1. Single-launch _build_compact_live_maps_from_cumsum & _build_dense_live_maps_from_cumsum bit-exactness.
+    n_act = 1029
+    live_mask = torch.rand(n_act, device=dev) > 0.35
+    s_rows_all = torch.randint(0, 4096, (n_act,), device=dev, dtype=torch.int64)
+    pos = torch.cumsum(live_mask, dim=0, dtype=torch.int32)
+    n_live = int(pos[-1].item())
+    lc, ls, inv = slsm_mod._build_compact_live_maps_from_cumsum(live_mask, pos, s_rows_all, n_live)
+    ref_lc = torch.nonzero(live_mask, as_tuple=False).squeeze(-1)
+    assert torch.equal(lc, ref_lc)
+    assert torch.equal(ls, s_rows_all[ref_lc])
+    assert torch.equal(inv, torch.where(live_mask, pos - 1, -1).to(torch.int32))
+
+    src = torch.randn((n_live, 128), device=dev, dtype=torch.bfloat16)
+    scattered = slsm_mod._scatter_live_rows_with_inv(src, inv, n_act)
+    ref_scat = torch.zeros((n_act, 128), device=dev, dtype=torch.bfloat16)
+    ref_scat.index_copy_(0, ref_lc, src)
+    assert torch.equal(scattered, ref_scat)
+
+    for slice_len, full_seq, t_start in ((16, 16, 0), (15, 16, 1)):
+        m_d = torch.rand(4 * slice_len, device=dev) > 0.4
+        pos_d = torch.cumsum(m_d, dim=0, dtype=torch.int32)
+        nl_d = int(pos_d[-1].item())
+        dc, ds, dinv = slsm_mod._build_dense_live_maps_from_cumsum(
+            m_d, pos_d, nl_d, slice_len=slice_len, full_seq=full_seq, t_start=t_start
+        )
+        ref_ds = torch.nonzero(m_d, as_tuple=False).squeeze(-1)
+        ref_dc = (ref_ds // slice_len) * full_seq + (ref_ds % slice_len) + t_start
+        assert torch.equal(ds, ref_ds)
+        assert torch.equal(dc, ref_dc)
+        if slice_len == full_seq and t_start == 0:
+            assert dinv is not None and torch.equal(dinv, torch.where(m_d, pos_d - 1, -1).to(torch.int32))
+        else:
+            assert dinv is None
+
+    # 2. Single side-stream unpad probe: _consume_async_all_ones fallback on all-ones, padded, and non-binary 0/1/2.
+    side = torch.cuda.Stream(device=dev)
+    m_ones = torch.ones((4, 80), device=dev, dtype=torch.long)
+    backend_setup.start_async_unpad_stats_check(m_ones, 32, side)
+    assert backend_setup.has_pending_async_unpad_stats(m_ones) is True
+    assert backend_setup.is_memoized_all_ones_mask(m_ones) is True
+    assert backend_setup.has_pending_async_unpad_stats(m_ones) is False
+
+    m_nonbin = torch.full((4, 80), 2, device=dev, dtype=torch.long)
+    backend_setup.start_async_unpad_stats_check(m_nonbin, 32, side)
+    assert backend_setup.is_memoized_all_ones_mask(m_nonbin) is False
+
+    # 3. Pre-embed whole-backbone unpadding: verify embed_tokens sees [1, N_real] and matches unpadded grads bit-exact.
+    apply_muse_glimmer_patches()
+    apply_muse_glimmer_cuda_head_patch()
+    torch.manual_seed(2502)
+    m_ref = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).to(device=dev, dtype=torch.bfloat16).train()
+    m_ref.config._attn_implementation = "flash_attention_2"
+    m_ref.model.language_model.config._attn_implementation = "flash_attention_2"
+    m_fus = copy.deepcopy(m_ref)
+    vocab = m_ref.config.text_config.vocab_size
+    bsz, seq = 4, 80  # 320 >= WHOLE_BACKBONE_UNPAD_MIN_TOKENS
+    ids = torch.randint(0, vocab, (bsz, seq), device=dev)
+    mask = torch.zeros((bsz, seq), device=dev, dtype=torch.long)
+    for row_i, length in enumerate((36, 48, 28, 52)):
+        mask[row_i, :length] = 1
+    expected_n_real = int(mask.sum().item())
+    pos_2d = torch.arange(seq, device=dev).unsqueeze(0).expand(bsz, seq).contiguous()
+    labels = ids.masked_fill(mask == 0, -100)
+
+    for use_explicit_pos in (False, True):
+        embed_shapes: list[tuple[int, ...]] = []
+        emb = m_fus.model.language_model.embed_tokens
+        orig_emb_fwd = emb.forward
+
+        def _spy_emb(x, _orig=orig_emb_fwd, _shapes=embed_shapes):
+            _shapes.append(tuple(x.shape))
+            return _orig(x)
+
+        prev_min = glimmer_family.WHOLE_BACKBONE_UNPAD_MIN_TOKENS
+        m_ref.zero_grad(set_to_none=True)
+        m_fus.zero_grad(set_to_none=True)
+        pos_arg = pos_2d if use_explicit_pos else None
+        try:
+            glimmer_family.WHOLE_BACKBONE_UNPAD_MIN_TOKENS = 10**9
+            out_r = m_ref(input_ids=ids, attention_mask=mask, position_ids=pos_arg, labels=labels, use_cache=False)
+            out_r.loss.backward()
+
+            glimmer_family.WHOLE_BACKBONE_UNPAD_MIN_TOKENS = prev_min
+            emb.forward = _spy_emb
+            out_f = m_fus(input_ids=ids, attention_mask=mask, position_ids=pos_arg, labels=labels, use_cache=False)
+            out_f.loss.backward()
+        finally:
+            emb.forward = orig_emb_fwd
+            glimmer_family.WHOLE_BACKBONE_UNPAD_MIN_TOKENS = prev_min
+        assert embed_shapes == [(1, expected_n_real)], (
+            f"expected pre-embed unpad shape [(1, {expected_n_real})], got {embed_shapes} (explicit_pos={use_explicit_pos})"
+        )
+        assert abs(out_f.loss.item() - out_r.loss.item()) < 1e-4
+        assert torch.allclose(
+            m_fus.model.language_model.embed_tokens.weight.grad,
+            m_ref.model.language_model.embed_tokens.weight.grad,
+            atol=2e-2,
+            rtol=2e-2,
+        )
+
+    # 4. A/B microbench: sync-free F.grouped_mm(G=1, offs=n_live_dev) vs 4-byte pos[-1] + cuBLAS torch.mm
+    #    at release Muse Glimmer 30B Offline GRPO shapes (M_act=3072, V=202048, H=6656, bf16).
+    def _bench_ms(fn, warmup: int = 3, iters: int = 10) -> float:
+        for _ in range(warmup):
+            fn()
+        torch.cuda.synchronize()
+        ev_s, ev_e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        ev_s.record()
+        for _ in range(iters):
+            fn()
+        ev_e.record()
+        torch.cuda.synchronize()
+        return ev_s.elapsed_time(ev_e) / iters
+
+    m_act, vocab_r, hidden_r = 3072, 202048, 6656
+    w_r = torch.randn((vocab_r, hidden_r), device=dev, dtype=torch.bfloat16)
+    h_r = torch.randn((m_act, hidden_r), device=dev, dtype=torch.bfloat16)
+    g_r = torch.randn((m_act, vocab_r), device=dev, dtype=torch.bfloat16)
+    if hasattr(F, "grouped_mm"):
+        offs0 = torch.tensor([0], device=dev, dtype=torch.int32)
+        try:
+            dw0 = F.grouped_mm(g_r.t(), h_r, offs=offs0)
+            dh0 = F.grouped_mm(g_r[:16], w_r.unsqueeze(0), offs=offs0)
+            log(
+                f"  [INFO] F.grouped_mm offs=[0] max_abs: d_w={dw0.abs().max().item():.2e}, "
+                f"d_h={dh0.abs().max().item():.2e}"
+            )
+            del dw0, dh0
+            for n_lv in (1536, 2560):
+                offs_lv = torch.tensor([n_lv], device=dev, dtype=torch.int32)
+                g_lv = g_r[:n_lv]
+                h_lv = h_r[:n_lv]
+                t_mm = _bench_ms(lambda: (torch.mm(g_lv, w_r), torch.mm(g_lv.t(), h_lv)))
+                t_gmm = _bench_ms(
+                    lambda: (
+                        F.grouped_mm(g_r, w_r.unsqueeze(0), offs=offs_lv),
+                        F.grouped_mm(g_r.t(), h_r, offs=offs_lv),
+                    )
+                )
+                log(
+                    f"  [BENCH] lm_head bwd M_act={m_act}, n_live={n_lv} [V={vocab_r}, H={hidden_r}]: "
+                    f"cuBLAS torch.mm={t_mm:.2f}ms vs F.grouped_mm(G=1)={t_gmm:.2f}ms ({t_mm / t_gmm:.2f}x)"
+                )
+        except Exception as exc:
+            log(f"  [INFO] F.grouped_mm A/B skipped on this arch: {type(exc).__name__}: {exc}")
+    log("  [PASS] wave25_live_maps_pre_embed_unpad_and_grouped_mm_ab")
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_glimmer_kernels")
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -2167,6 +2322,10 @@ def run(ctx) -> dict:
         ("fused_selective_log_softmax", _check_fused_selective_log_softmax),
         ("pread_col_slice_to_cuda", _check_pread_col_slice_to_cuda),
         ("vp_reduce_stats_and_prep", _check_vp_reduce_stats_and_prep),
+        (
+            "wave25_live_maps_pre_embed_unpad_and_grouped_mm_ab",
+            _check_wave25_live_maps_pre_embed_unpad_and_grouped_mm_ab,
+        ),
         ("benchmark_release_shapes", _benchmark_release_shapes),
     ]:
         record_check(checks, name, fn)

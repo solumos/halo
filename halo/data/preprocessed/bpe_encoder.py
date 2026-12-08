@@ -303,6 +303,30 @@ class _ChatRenderResult(ctypes.Structure):
     ]
 
 
+class _ChatEncodeOutChunk(ctypes.Structure):
+    _fields_ = [
+        ("ids", ctypes.c_void_p),
+        ("offsets", ctypes.c_void_p),
+        ("flags", ctypes.c_void_p),
+        ("num_rows", ctypes.c_int64),
+        ("total_ids", ctypes.c_int64),
+        ("fb_local_row", ctypes.c_void_p),
+        ("fb_text_offs", ctypes.c_void_p),
+        ("fb_text_data", ctypes.c_void_p),
+        ("fb_count", ctypes.c_int32),
+        ("fb_text_bytes", ctypes.c_int64),
+    ]
+
+
+class _ChatEncodeResult(ctypes.Structure):
+    _fields_ = [
+        ("num_out_chunks", ctypes.c_int32),
+        ("total_fallbacks", ctypes.c_int32),
+        ("status", ctypes.c_int32),
+        ("chunks", ctypes.POINTER(_ChatEncodeOutChunk)),
+    ]
+
+
 class _ChatRenderOwner:
     """Lifetime anchor freeing C chat-render output buffers when Arrow releases all references."""
 
@@ -313,6 +337,19 @@ class _ChatRenderOwner:
     def __del__(self) -> None:
         if self._res_ptr:
             self._lib.bpe_chat_render_result_free(self._res_ptr)
+            self._res_ptr = None
+
+
+class _ChatEncodeOwner:
+    """Lifetime anchor freeing C fused chat-encode output buffers when NumPy/Arrow releases all references."""
+
+    def __init__(self, lib: ctypes.CDLL, res_ptr: ctypes.POINTER(_ChatEncodeResult)) -> None:
+        self._lib = lib
+        self._res_ptr = res_ptr
+
+    def __del__(self) -> None:
+        if self._res_ptr:
+            self._lib.bpe_chat_encode_result_free(self._res_ptr)
             self._res_ptr = None
 
 
@@ -480,6 +517,9 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     lib.bpe_batches_result_free.argtypes = [ctypes.POINTER(_BpeBatchesResult)]
     lib.bpe_batches_result_free.restype = None
 
+    lib.bpe_get_chat_encode_ops.argtypes = []
+    lib.bpe_get_chat_encode_ops.restype = ctypes.c_void_p
+
 
 def _configure_chat_pack_signatures(lib: ctypes.CDLL) -> None:
     c_i32_p = ctypes.POINTER(ctypes.c_int32)
@@ -573,6 +613,21 @@ def _configure_chat_pack_signatures(lib: ctypes.CDLL) -> None:
 
     lib.bpe_chat_render_result_free.argtypes = [ctypes.POINTER(_ChatRenderResult)]
     lib.bpe_chat_render_result_free.restype = None
+
+    lib.bpe_render_and_encode_muse_chat_arrow.argtypes = [
+        ctypes.POINTER(_ChatArrowChunkDesc),
+        ctypes.c_int32,
+        ctypes.POINTER(_ChatRenderTemplateParams),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+    ]
+    lib.bpe_render_and_encode_muse_chat_arrow.restype = ctypes.POINTER(_ChatEncodeResult)
+
+    lib.bpe_chat_encode_result_free.argtypes = [ctypes.POINTER(_ChatEncodeResult)]
+    lib.bpe_chat_encode_result_free.restype = None
 
 
 def _compile_and_load_so(
@@ -1226,6 +1281,15 @@ class NativeBpeEncoder:
     @property
     def vocab_size(self) -> int:
         return self._vocab_size
+
+    def chat_encode_ops_and_model(self) -> tuple[int, int] | None:
+        """Return ``(ops_ptr, model_ptr)`` for fused C99 Arrow-chat encoding, or ``None`` if closed."""
+        if not self._model_ptr:
+            return None
+        ops_ptr = int(self._lib.bpe_get_chat_encode_ops() or 0)
+        if not ops_ptr:
+            return None
+        return ops_ptr, int(self._model_ptr)
 
     def close(self) -> None:
         if self._model_ptr and self._getpid() == self._owner_pid:
@@ -2163,21 +2227,11 @@ def _bytes_ptr(buf: bytes, keep_alive: list[Any]) -> tuple[int, int]:
     return int(arr.ctypes.data), len(buf)
 
 
-def render_muse_chat_table_native(
+def _extract_muse_chat_arrow_descs_and_params(
     table: pa.Table,
     conv_field: str,
     template_params: dict[str, Any],
-    *,
-    num_threads: int = 1,
-) -> tuple[pa.ChunkedArray, np.ndarray] | None:
-    """Render plain Arrow ``list<struct<role, content>>`` Meta Muse chats across C99 pthreads, or return ``None``."""
-    n_rows = table.num_rows
-    if n_rows == 0:
-        return pa.chunked_array([], type=pa.large_string()), np.empty(0, dtype=np.uint8)
-    lib = _load_native_chat_pack_library()
-    if lib is None:
-        return None
-
+) -> tuple[list[_ChatArrowChunkDesc], _ChatRenderTemplateParams, list[Any]] | None:
     col = table.column(conv_field)
     descs: list[_ChatArrowChunkDesc] = []
     keep_alive: list[Any] = [col]
@@ -2254,9 +2308,6 @@ def render_muse_chat_table_native(
             )
         )
 
-    if not descs:
-        return pa.chunked_array([], type=pa.large_string()), np.empty(0, dtype=np.uint8)
-
     bos_p, bos_l = _bytes_ptr(template_params["bos"], keep_alive)
     sbo_p, sbo_l = _bytes_ptr(template_params["strip_bos"], keep_alive)
     dsb_p, dsb_l = _bytes_ptr(template_params["default_sys_block"], keep_alive)
@@ -2283,6 +2334,31 @@ def render_muse_chat_table_native(
         system_prompt=spr_p,
         system_prompt_len=spr_l,
     )
+    return descs, c_params, keep_alive
+
+
+def render_muse_chat_table_native(
+    table: pa.Table,
+    conv_field: str,
+    template_params: dict[str, Any],
+    *,
+    num_threads: int = 1,
+) -> tuple[pa.ChunkedArray, np.ndarray] | None:
+    """Render plain Arrow ``list<struct<role, content>>`` Meta Muse chats across C99 pthreads, or return ``None``."""
+    n_rows = table.num_rows
+    if n_rows == 0:
+        return pa.chunked_array([], type=pa.large_string()), np.empty(0, dtype=np.uint8)
+    lib = _load_native_chat_pack_library()
+    if lib is None:
+        return None
+
+    extracted = _extract_muse_chat_arrow_descs_and_params(table, conv_field, template_params)
+    if extracted is None:
+        return None
+    descs, c_params, _keep_alive = extracted
+    if not descs:
+        return pa.chunked_array([], type=pa.large_string()), np.empty(0, dtype=np.uint8)
+
     desc_arr = (_ChatArrowChunkDesc * len(descs))(*descs)
     res_ptr = lib.bpe_render_muse_chat_arrow(desc_arr, len(descs), ctypes.byref(c_params), int(num_threads))
     if not res_ptr:
@@ -2316,6 +2392,157 @@ def render_muse_chat_table_native(
         flag_pos += oc_rows
 
     return pa.chunked_array(text_chunks, type=pa.large_string()), flags_out
+
+
+def render_and_encode_muse_chat_table_native(
+    table: pa.Table,
+    conv_field: str,
+    template_params: dict[str, Any],
+    encoder: NativeBpeEncoder,
+    backend: Any,
+    *,
+    max_length: int,
+    num_threads: int = 1,
+) -> tuple[list[np.ndarray], list[np.ndarray], np.ndarray] | None:
+    """Fused 1-pass C99 Arrow Meta Muse chat render + BPE encode directly to per-worker ``int32`` token chunks
+    (zero intermediate UTF-8 allocation and early stop past ``max_length``), or return ``None`` on template fallback."""
+    n_rows = table.num_rows
+    if n_rows == 0:
+        return [], [], np.empty(0, dtype=np.uint8)
+    lib = _load_native_chat_pack_library()
+    ops_and_model = encoder.chat_encode_ops_and_model()
+    if lib is None or ops_and_model is None:
+        return None
+    ops_ptr, model_ptr = ops_and_model
+
+    extracted = _extract_muse_chat_arrow_descs_and_params(table, conv_field, template_params)
+    if extracted is None:
+        return None
+    descs, c_params, _keep_alive = extracted
+    if not descs:
+        return [], [], np.empty(0, dtype=np.uint8)
+
+    encode_flags = _BPE_FLAG_NO_INLINE_ADDED if getattr(backend, "encode_special_tokens", False) else 0
+    c_max_len = int(max_length) if (0 < max_length < (1 << 30)) else 0
+    desc_arr = (_ChatArrowChunkDesc * len(descs))(*descs)
+    res_ptr = lib.bpe_render_and_encode_muse_chat_arrow(
+        desc_arr,
+        len(descs),
+        ctypes.byref(c_params),
+        ops_ptr,
+        model_ptr,
+        c_max_len,
+        encode_flags,
+        int(num_threads),
+    )
+    if not res_ptr:
+        raise MemoryError("Native C99 fused Meta Muse chat encode failed to allocate result.")
+    status = int(res_ptr.contents.status)
+    if status != 0:
+        lib.bpe_chat_encode_result_free(res_ptr)
+        if status == -1:
+            raise MemoryError("Native C99 fused Meta Muse chat encode ran out of memory.")
+        if status == -3:
+            raise OverflowError("Native C99 fused Meta Muse chat encode exceeded 32-bit chunk offset limit.")
+        return None
+
+    owner = _ChatEncodeOwner(lib, res_ptr)
+    num_out = int(res_ptr.contents.num_out_chunks)
+    total_fallbacks = int(res_ptr.contents.total_fallbacks)
+
+    fb_encoded: list[list[int]] = []
+    if total_fallbacks > 0:
+        fb_texts: list[str] = []
+        for idx in range(num_out):
+            oc = res_ptr.contents.chunks[idx]
+            fb_n = int(oc.fb_count)
+            if fb_n <= 0:
+                continue
+            fb_offs = np.ctypeslib.as_array((ctypes.c_int64 * (fb_n + 1)).from_address(int(oc.fb_text_offs)))
+            fb_bytes = (
+                ctypes.string_at(int(oc.fb_text_data), int(oc.fb_text_bytes)) if int(oc.fb_text_bytes) > 0 else b""
+            )
+            for j in range(fb_n):
+                fb_texts.append(fb_bytes[int(fb_offs[j]) : int(fb_offs[j + 1])].decode("utf-8"))
+        encode_fn = getattr(backend, "encode_batch_fast", backend.encode_batch)
+        fb_encoded = [enc.ids for enc in encode_fn(fb_texts, add_special_tokens=False)]
+
+    chunk_ids: list[np.ndarray] = []
+    chunk_offs: list[np.ndarray] = []
+    flags_out = np.empty(n_rows, dtype=np.uint8)
+    flag_pos = 0
+    fb_cursor = 0
+    total_tokens = 0
+    for idx in range(num_out):
+        oc = res_ptr.contents.chunks[idx]
+        oc_rows = int(oc.num_rows)
+        if oc_rows <= 0:
+            continue
+        flag_view = np.ctypeslib.as_array((ctypes.c_uint8 * oc_rows).from_address(int(oc.flags)))
+        flags_out[flag_pos : flag_pos + oc_rows] = flag_view
+
+        offs_buf = pa.foreign_buffer(int(oc.offsets), (oc_rows + 1) * 4, base=owner)
+        offs_arr = np.frombuffer(offs_buf, dtype=np.int32)
+        oc_total_ids = int(oc.total_ids)
+        ids_arr = (
+            np.frombuffer(pa.foreign_buffer(int(oc.ids), oc_total_ids * 4, base=owner), dtype=np.int32)
+            if oc_total_ids > 0
+            else np.empty(0, dtype=np.int32)
+        )
+
+        fb_n = int(oc.fb_count)
+        if fb_n == 0:
+            total_tokens += oc_total_ids
+            chunk_ids.append(ids_arr)
+            chunk_offs.append(offs_arr)
+        else:
+            fb_rows_arr = np.ctypeslib.as_array((ctypes.c_int32 * fb_n).from_address(int(oc.fb_local_row)))
+            fb_slice = fb_encoded[fb_cursor : fb_cursor + fb_n]
+            fb_cursor += fb_n
+            extra = sum(len(t) for t in fb_slice)
+            new_total = oc_total_ids + extra
+            if new_total > (1 << 31) - 16:
+                raise OverflowError("Encoded chat slice exceeded int32 Arrow list offsets.")
+            spliced_ids = np.empty(new_total, dtype=np.int32)
+            spliced_offs = np.empty(oc_rows + 1, dtype=np.int32)
+            spliced_offs[0] = 0
+            prev_r = 0
+            w_pos = 0
+            for j in range(fb_n):
+                r = int(fb_rows_arr[j])
+                if r > prev_r:
+                    s0 = int(offs_arr[prev_r])
+                    s1 = int(offs_arr[r])
+                    span = s1 - s0
+                    if span > 0:
+                        spliced_ids[w_pos : w_pos + span] = ids_arr[s0:s1]
+                    spliced_offs[prev_r + 1 : r + 1] = offs_arr[prev_r + 1 : r + 1] + (w_pos - s0)
+                    w_pos += span
+                toks = fb_slice[j]
+                tlen = len(toks)
+                if tlen > 0:
+                    spliced_ids[w_pos : w_pos + tlen] = np.asarray(toks, dtype=np.int32)
+                    w_pos += tlen
+                if c_max_len > 0 and tlen > c_max_len:
+                    flags_out[flag_pos + r] = 0
+                spliced_offs[r + 1] = w_pos
+                prev_r = r + 1
+            if prev_r < oc_rows:
+                s0 = int(offs_arr[prev_r])
+                s1 = int(offs_arr[oc_rows])
+                span = s1 - s0
+                if span > 0:
+                    spliced_ids[w_pos : w_pos + span] = ids_arr[s0:s1]
+                spliced_offs[prev_r + 1 : oc_rows + 1] = offs_arr[prev_r + 1 : oc_rows + 1] + (w_pos - s0)
+                w_pos += span
+            total_tokens += w_pos
+            chunk_ids.append(spliced_ids)
+            chunk_offs.append(spliced_offs)
+        flag_pos += oc_rows
+
+    if total_tokens > (1 << 31) - 16:
+        raise OverflowError("Encoded chat slice exceeded int32 Arrow list offsets.")
+    return chunk_ids, chunk_offs, flags_out
 
 
 def _parse_json_metadata(

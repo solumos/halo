@@ -59,6 +59,7 @@ from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 from halo.models.attention.backend_setup import (
     USES_UNPAD_STATS_ATTR,
     WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO,
+    WHOLE_BACKBONE_UNPAD_MIN_TOKENS,
     ensure_flash_mask_memo,
     has_only_unpad_safe_subtree_hooks,
     resolve_flash_mask_check,
@@ -4665,8 +4666,14 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                 if side is None:
                     side = torch.cuda.Stream(device=attention_mask.device)
                     _compact_streams[dev] = side
-            start_async_flash_mask_check(attention_mask, side)
-            if self.training and torch.is_grad_enabled() and _uses_unpad_stats(self.model):
+            if (
+                self.training
+                and torch.is_grad_enabled()
+                and _uses_unpad_stats(self.model)
+                and attention_mask.ndim == 2
+                and not attention_mask.is_floating_point()
+                and attention_mask.numel() >= WHOLE_BACKBONE_UNPAD_MIN_TOKENS
+            ):
                 unpad_keep_probe = (
                     logits_to_keep
                     if (
@@ -4678,6 +4685,8 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                     else 0
                 )
                 start_async_unpad_stats_check(attention_mask, unpad_keep_probe, side)
+            else:
+                start_async_flash_mask_check(attention_mask, side)
             if _uses_async_mask_probe(self):
                 mask_probe = _launch_async_mask_probe(attention_mask, position_ids)
 

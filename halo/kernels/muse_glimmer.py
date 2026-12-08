@@ -624,6 +624,69 @@ def _centered_norm_res_add_fwd_impl(
     return x_2d, w_1d, out.view(x_shape), rstd
 
 
+def _launch_centered_norm_res_add_bwd(
+    dy_2d: torch.Tensor,
+    x_2d: torch.Tensor,
+    w_1d: torch.Tensor,
+    rstd: torch.Tensor,
+    dx: torch.Tensor,
+    *,
+    need_x: bool,
+    need_w: bool,
+) -> torch.Tensor | None:
+    n_rows, hidden = x_2d.shape
+    block, even_h, num_warps = _norm_launch(hidden)
+    dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
+    if need_w:
+        n_blocks = max(1, min(triton.cdiv(n_rows, 16), _MAX_WEIGHT_GRAD_BLOCKS, n_rows))
+        rows_per_block = triton.cdiv(n_rows, n_blocks)
+        n_blocks = triton.cdiv(n_rows, rows_per_block)
+        dw_part = torch.empty((n_blocks, hidden), device=x_2d.device, dtype=torch.float32)
+        grid_x = n_blocks
+    else:
+        rows_per_block = 1
+        dw_part = x_2d
+        grid_x = n_rows
+    align_or = (
+        (dy_2d.data_ptr() | x_2d.data_ptr() | w_1d.data_ptr() | rstd.data_ptr() | dx.data_ptr() | dw_part.data_ptr())
+        & 15
+    ) | ((n_rows | hidden | rows_per_block) >> 31)
+    key = (
+        _centered_norm_res_add_bwd_kernel,
+        dev_idx,
+        dy_2d.dtype,
+        x_2d.dtype,
+        w_1d.dtype,
+        dw_part.dtype,
+        hidden,
+        need_x,
+        need_w,
+        even_h,
+        _CENTERED_ADD_IN_WEIGHT_DTYPE,
+        block,
+        num_warps,
+    )
+    args = (dy_2d, x_2d, w_1d, rstd, dx, dw_part, n_rows, hidden, 1.0 / hidden, rows_per_block)
+    if not try_direct_launch(_centered_norm_res_add_bwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _centered_norm_res_add_bwd_kernel,
+            (grid_x,),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "WRITE_X": need_x,
+                "WRITE_W": need_w,
+                "EVEN_H": even_h,
+                "ADD_IN_WEIGHT_DTYPE": _CENTERED_ADD_IN_WEIGHT_DTYPE,
+                "BLOCK": block,
+                "num_warps": num_warps,
+            },
+        )
+    return dw_part if need_w else None
+
+
 class _CenteredRMSNormResidualAdd(torch.autograd.Function):
     @staticmethod
     def forward(ctx, residual: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -648,63 +711,8 @@ class _CenteredRMSNormResidualAdd(torch.autograd.Function):
         dx = torch.empty_like(x_2d) if need_x else x_2d
         dw: torch.Tensor | None = None
         if n_rows > 0:
-            block, even_h, num_warps = _norm_launch(hidden)
-            dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
-            if need_w:
-                n_blocks = max(1, min(triton.cdiv(n_rows, 16), _MAX_WEIGHT_GRAD_BLOCKS, n_rows))
-                rows_per_block = triton.cdiv(n_rows, n_blocks)
-                n_blocks = triton.cdiv(n_rows, rows_per_block)
-                dw_part = torch.empty((n_blocks, hidden), device=x_2d.device, dtype=torch.float32)
-                grid_x = n_blocks
-            else:
-                rows_per_block = 1
-                dw_part = x_2d
-                grid_x = n_rows
-            align_or = (
-                (
-                    dy_2d.data_ptr()
-                    | x_2d.data_ptr()
-                    | w_1d.data_ptr()
-                    | rstd.data_ptr()
-                    | dx.data_ptr()
-                    | dw_part.data_ptr()
-                )
-                & 15
-            ) | ((n_rows | hidden | rows_per_block) >> 31)
-            key = (
-                _centered_norm_res_add_bwd_kernel,
-                dev_idx,
-                dy_2d.dtype,
-                x_2d.dtype,
-                w_1d.dtype,
-                dw_part.dtype,
-                hidden,
-                need_x,
-                need_w,
-                even_h,
-                _CENTERED_ADD_IN_WEIGHT_DTYPE,
-                block,
-                num_warps,
-            )
-            args = (dy_2d, x_2d, w_1d, rstd, dx, dw_part, n_rows, hidden, 1.0 / hidden, rows_per_block)
-            if not try_direct_launch(_centered_norm_res_add_bwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args):
-                launch_triton_kernel(
-                    _centered_norm_res_add_bwd_kernel,
-                    (grid_x,),
-                    key,
-                    dev_idx,
-                    align_or,
-                    args,
-                    {
-                        "WRITE_X": need_x,
-                        "WRITE_W": need_w,
-                        "EVEN_H": even_h,
-                        "ADD_IN_WEIGHT_DTYPE": _CENTERED_ADD_IN_WEIGHT_DTYPE,
-                        "BLOCK": block,
-                        "num_warps": num_warps,
-                    },
-                )
-            if need_w:
+            dw_part = _launch_centered_norm_res_add_bwd(dy_2d, x_2d, w_1d, rstd, dx, need_x=need_x, need_w=need_w)
+            if dw_part is not None:
                 dw = dw_part.sum(dim=0).to(ctx.w_dtype)
         elif need_w:
             dw = torch.zeros_like(w_1d, dtype=ctx.w_dtype)
@@ -810,6 +818,124 @@ def _centered_norm_res_add_centered_norm_fwd_impl(
     return x_2d, w1_1d, w2_1d, res_out, res_out.view(x_shape), norm_out.view(x_shape), rstd1, rstd2
 
 
+def _launch_centered_norm_res_add_centered_norm_bwd(
+    dres_o_2d: torch.Tensor,
+    dnorm_o_2d: torch.Tensor,
+    x_2d: torch.Tensor,
+    res_out_2d: torch.Tensor,
+    w1_1d: torch.Tensor,
+    w2_1d: torch.Tensor,
+    rstd1: torch.Tensor,
+    rstd2: torch.Tensor,
+    dres: torch.Tensor,
+    dx: torch.Tensor,
+    *,
+    has_dres: bool,
+    has_dnorm: bool,
+    need_res: bool,
+    need_x: bool,
+    need_w1: bool,
+    need_w2: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    n_rows, hidden = x_2d.shape
+    block, even_h, num_warps = _norm_launch(hidden)
+    dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
+    if need_w1 or need_w2:
+        n_blocks = max(1, min(triton.cdiv(n_rows, 16), _MAX_WEIGHT_GRAD_BLOCKS, n_rows))
+        rows_per_block = triton.cdiv(n_rows, n_blocks)
+        n_blocks = triton.cdiv(n_rows, rows_per_block)
+        dw1_part = torch.empty((n_blocks, hidden), device=x_2d.device, dtype=torch.float32) if need_w1 else x_2d
+        dw2_part = torch.empty((n_blocks, hidden), device=x_2d.device, dtype=torch.float32) if need_w2 else x_2d
+        grid_x = n_blocks
+    else:
+        rows_per_block = 1
+        dw1_part = x_2d
+        dw2_part = x_2d
+        grid_x = n_rows
+    align_or = (
+        (
+            dres_o_2d.data_ptr()
+            | dnorm_o_2d.data_ptr()
+            | x_2d.data_ptr()
+            | res_out_2d.data_ptr()
+            | w1_1d.data_ptr()
+            | w2_1d.data_ptr()
+            | rstd1.data_ptr()
+            | rstd2.data_ptr()
+            | dres.data_ptr()
+            | dx.data_ptr()
+            | dw1_part.data_ptr()
+            | dw2_part.data_ptr()
+        )
+        & 15
+    ) | ((n_rows | hidden | rows_per_block) >> 31)
+    key = (
+        _centered_norm_res_add_centered_norm_bwd_kernel,
+        dev_idx,
+        dres_o_2d.dtype,
+        dnorm_o_2d.dtype,
+        x_2d.dtype,
+        w1_1d.dtype,
+        w2_1d.dtype,
+        dres.dtype,
+        dw1_part.dtype,
+        dw2_part.dtype,
+        hidden,
+        has_dres,
+        has_dnorm,
+        need_res,
+        need_x,
+        need_w1,
+        need_w2,
+        even_h,
+        _CENTERED_ADD_IN_WEIGHT_DTYPE,
+        block,
+        num_warps,
+    )
+    args = (
+        dres_o_2d,
+        dnorm_o_2d,
+        x_2d,
+        res_out_2d,
+        w1_1d,
+        w2_1d,
+        rstd1,
+        rstd2,
+        dres,
+        dx,
+        dw1_part,
+        dw2_part,
+        n_rows,
+        hidden,
+        1.0 / hidden,
+        rows_per_block,
+    )
+    if not try_direct_launch(
+        _centered_norm_res_add_centered_norm_bwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args
+    ):
+        launch_triton_kernel(
+            _centered_norm_res_add_centered_norm_bwd_kernel,
+            (grid_x,),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "HAS_DRES_OUT": has_dres,
+                "HAS_DNORM_OUT": has_dnorm,
+                "WRITE_RES": need_res,
+                "WRITE_X": need_x,
+                "WRITE_W1": need_w1,
+                "WRITE_W2": need_w2,
+                "EVEN_H": even_h,
+                "ADD_IN_WEIGHT_DTYPE": _CENTERED_ADD_IN_WEIGHT_DTYPE,
+                "BLOCK": block,
+                "num_warps": num_warps,
+            },
+        )
+    return (dw1_part if need_w1 else None), (dw2_part if need_w2 else None)
+
+
 class _CenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -851,65 +977,7 @@ class _CenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
         dw1: torch.Tensor | None = None
         dw2: torch.Tensor | None = None
         if n_rows > 0:
-            block, even_h, num_warps = _norm_launch(hidden)
-            dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
-            if need_w1 or need_w2:
-                n_blocks = max(1, min(triton.cdiv(n_rows, 16), _MAX_WEIGHT_GRAD_BLOCKS, n_rows))
-                rows_per_block = triton.cdiv(n_rows, n_blocks)
-                n_blocks = triton.cdiv(n_rows, rows_per_block)
-                dw1_part = (
-                    torch.empty((n_blocks, hidden), device=x_2d.device, dtype=torch.float32) if need_w1 else x_2d
-                )
-                dw2_part = (
-                    torch.empty((n_blocks, hidden), device=x_2d.device, dtype=torch.float32) if need_w2 else x_2d
-                )
-                grid_x = n_blocks
-            else:
-                rows_per_block = 1
-                dw1_part = x_2d
-                dw2_part = x_2d
-                grid_x = n_rows
-            align_or = (
-                (
-                    dres_o_2d.data_ptr()
-                    | dnorm_o_2d.data_ptr()
-                    | x_2d.data_ptr()
-                    | res_out_2d.data_ptr()
-                    | w1_1d.data_ptr()
-                    | w2_1d.data_ptr()
-                    | rstd1.data_ptr()
-                    | rstd2.data_ptr()
-                    | dres.data_ptr()
-                    | dx.data_ptr()
-                    | dw1_part.data_ptr()
-                    | dw2_part.data_ptr()
-                )
-                & 15
-            ) | ((n_rows | hidden | rows_per_block) >> 31)
-            key = (
-                _centered_norm_res_add_centered_norm_bwd_kernel,
-                dev_idx,
-                dres_o_2d.dtype,
-                dnorm_o_2d.dtype,
-                x_2d.dtype,
-                w1_1d.dtype,
-                w2_1d.dtype,
-                dres.dtype,
-                dw1_part.dtype,
-                dw2_part.dtype,
-                hidden,
-                has_dres,
-                has_dnorm,
-                need_res,
-                need_x,
-                need_w1,
-                need_w2,
-                even_h,
-                _CENTERED_ADD_IN_WEIGHT_DTYPE,
-                block,
-                num_warps,
-            )
-            args = (
+            dw1_part, dw2_part = _launch_centered_norm_res_add_centered_norm_bwd(
                 dres_o_2d,
                 dnorm_o_2d,
                 x_2d,
@@ -920,39 +988,16 @@ class _CenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
                 rstd2,
                 dres,
                 dx,
-                dw1_part,
-                dw2_part,
-                n_rows,
-                hidden,
-                1.0 / hidden,
-                rows_per_block,
+                has_dres=has_dres,
+                has_dnorm=has_dnorm,
+                need_res=need_res,
+                need_x=need_x,
+                need_w1=need_w1,
+                need_w2=need_w2,
             )
-            if not try_direct_launch(
-                _centered_norm_res_add_centered_norm_bwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args
-            ):
-                launch_triton_kernel(
-                    _centered_norm_res_add_centered_norm_bwd_kernel,
-                    (grid_x,),
-                    key,
-                    dev_idx,
-                    align_or,
-                    args,
-                    {
-                        "HAS_DRES_OUT": has_dres,
-                        "HAS_DNORM_OUT": has_dnorm,
-                        "WRITE_RES": need_res,
-                        "WRITE_X": need_x,
-                        "WRITE_W1": need_w1,
-                        "WRITE_W2": need_w2,
-                        "EVEN_H": even_h,
-                        "ADD_IN_WEIGHT_DTYPE": _CENTERED_ADD_IN_WEIGHT_DTYPE,
-                        "BLOCK": block,
-                        "num_warps": num_warps,
-                    },
-                )
-            if need_w1:
+            if dw1_part is not None:
                 dw1 = dw1_part.sum(dim=0).to(ctx.w1_dtype)
-            if need_w2:
+            if dw2_part is not None:
                 dw2 = dw2_part.sum(dim=0).to(ctx.w2_dtype)
         else:
             if need_w1:
@@ -1372,42 +1417,98 @@ def build_muse_glimmer_warmup_units(
     for hidden, eps1, eps2 in sorted(sandwich_layouts):
         if hidden > MAX_SINGLE_PASS_NORM:
             continue
-        if warm_trainable:
+        if warm_trainable or warm_frozen:
 
-            def _warm_sandwich_train(h=hidden, e1=eps1, e2=eps2):
-                res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-                x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-                w1 = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
-                w2 = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
-                r_o, n_o = centered_rms_norm_residual_add_centered_rms_norm(res, x, w1, w2, e1, e2)
-                torch.autograd.grad((r_o, n_o), (res, x, w1, w2), (torch.ones_like(r_o), torch.ones_like(n_o)))
-
-            _warm_sandwich_train._halo_warmup_weight = 8
-            units.append(_warm_sandwich_train)
-        if warm_frozen:
-
-            def _warm_sandwich_frozen(h=hidden, e1=eps1, e2=eps2):
-                res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-                x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
+            def _warm_sandwich_fwd(h=hidden, e1=eps1, e2=eps2):
+                res = torch.zeros(1, h, device=device, dtype=dtype)
+                x = torch.zeros(1, h, device=device, dtype=dtype)
                 w1 = torch.zeros(h, device=device, dtype=weight_dtype)
                 w2 = torch.zeros(h, device=device, dtype=weight_dtype)
-                r_f, n_f = centered_rms_norm_residual_add_centered_rms_norm(res, x, w1, w2, e1, e2)
-                torch.autograd.grad((r_f, n_f), (res, x), (torch.ones_like(r_f), torch.ones_like(n_f)))
+                _centered_norm_res_add_centered_norm_fwd_impl(res, x, w1, w2, e1, e2, write_rstd=True)
 
-            _warm_sandwich_frozen._halo_warmup_weight = 8
-            units.append(_warm_sandwich_frozen)
+            _warm_sandwich_fwd._halo_warmup_weight = 7
+            units.append(_warm_sandwich_fwd)
+        if warm_trainable:
+
+            def _warm_sandwich_bwd_train(h=hidden):
+                z = torch.zeros(1, h, device=device, dtype=dtype)
+                w = torch.zeros(h, device=device, dtype=weight_dtype)
+                rstd = torch.ones(1, device=device, dtype=torch.float32)
+                _launch_centered_norm_res_add_centered_norm_bwd(
+                    z,
+                    z,
+                    z,
+                    z,
+                    w,
+                    w,
+                    rstd,
+                    rstd,
+                    torch.empty_like(z),
+                    torch.empty_like(z),
+                    has_dres=True,
+                    has_dnorm=True,
+                    need_res=True,
+                    need_x=True,
+                    need_w1=True,
+                    need_w2=True,
+                )
+
+            _warm_sandwich_bwd_train._halo_warmup_weight = 8
+            units.append(_warm_sandwich_bwd_train)
+        if warm_frozen:
+
+            def _warm_sandwich_bwd_frozen(h=hidden):
+                z = torch.zeros(1, h, device=device, dtype=dtype)
+                w = torch.zeros(h, device=device, dtype=weight_dtype)
+                rstd = torch.ones(1, device=device, dtype=torch.float32)
+                _launch_centered_norm_res_add_centered_norm_bwd(
+                    z,
+                    z,
+                    z,
+                    z,
+                    w,
+                    w,
+                    rstd,
+                    rstd,
+                    torch.empty_like(z),
+                    torch.empty_like(z),
+                    has_dres=True,
+                    has_dnorm=True,
+                    need_res=True,
+                    need_x=True,
+                    need_w1=False,
+                    need_w2=False,
+                )
+
+            _warm_sandwich_bwd_frozen._halo_warmup_weight = 8
+            units.append(_warm_sandwich_bwd_frozen)
             if warm_frozen_l0:
 
-                def _warm_sandwich_frozen_l0(h=hidden, e1=eps1, e2=eps2):
-                    res = torch.zeros(1, h, device=device, dtype=dtype)
-                    x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-                    w1 = torch.zeros(h, device=device, dtype=weight_dtype)
-                    w2 = torch.zeros(h, device=device, dtype=weight_dtype)
-                    r_l0, n_l0 = centered_rms_norm_residual_add_centered_rms_norm(res, x, w1, w2, e1, e2)
-                    torch.autograd.grad((r_l0, n_l0), (x,), (torch.ones_like(r_l0), torch.ones_like(n_l0)))
+                def _warm_sandwich_bwd_frozen_l0(h=hidden):
+                    z = torch.zeros(1, h, device=device, dtype=dtype)
+                    w = torch.zeros(h, device=device, dtype=weight_dtype)
+                    rstd = torch.ones(1, device=device, dtype=torch.float32)
+                    _launch_centered_norm_res_add_centered_norm_bwd(
+                        z,
+                        z,
+                        z,
+                        z,
+                        w,
+                        w,
+                        rstd,
+                        rstd,
+                        z,
+                        torch.empty_like(z),
+                        has_dres=True,
+                        has_dnorm=True,
+                        need_res=False,
+                        need_x=True,
+                        need_w1=False,
+                        need_w2=False,
+                    )
 
-                _warm_sandwich_frozen_l0._halo_warmup_weight = 8
-                units.append(_warm_sandwich_frozen_l0)
+                _warm_sandwich_bwd_frozen_l0._halo_warmup_weight = 8
+                units.append(_warm_sandwich_bwd_frozen_l0)
         if warm_no_grad:
 
             def _warm_sandwich_ng(h=hidden, e1=eps1, e2=eps2):
@@ -1424,28 +1525,36 @@ def build_muse_glimmer_warmup_units(
     for hidden, eps in sorted(post_res_layouts):
         if hidden > MAX_SINGLE_PASS_NORM:
             continue
+        if warm_trainable or warm_frozen:
+
+            def _warm_post_res_fwd(h=hidden, e=eps):
+                res = torch.zeros(1, h, device=device, dtype=dtype)
+                x = torch.zeros(1, h, device=device, dtype=dtype)
+                w = torch.zeros(h, device=device, dtype=weight_dtype)
+                _centered_norm_res_add_fwd_impl(res, x, w, e, write_rstd=True)
+
+            _warm_post_res_fwd._halo_warmup_weight = 6
+            units.append(_warm_post_res_fwd)
         if warm_trainable:
 
-            def _warm_post_res_train(h=hidden, e=eps):
-                res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-                x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-                w = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
-                o = centered_rms_norm_residual_add(res, x, w, e)
-                torch.autograd.grad(o, (res, x, w), torch.ones_like(o))
+            def _warm_post_res_bwd_train(h=hidden):
+                z = torch.zeros(1, h, device=device, dtype=dtype)
+                w = torch.zeros(h, device=device, dtype=weight_dtype)
+                rstd = torch.ones(1, device=device, dtype=torch.float32)
+                _launch_centered_norm_res_add_bwd(z, z, w, rstd, torch.empty_like(z), need_x=True, need_w=True)
 
-            _warm_post_res_train._halo_warmup_weight = 7
-            units.append(_warm_post_res_train)
+            _warm_post_res_bwd_train._halo_warmup_weight = 7
+            units.append(_warm_post_res_bwd_train)
         if warm_frozen:
 
-            def _warm_post_res_frozen(h=hidden, e=eps):
-                res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-                x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
+            def _warm_post_res_bwd_frozen(h=hidden):
+                z = torch.zeros(1, h, device=device, dtype=dtype)
                 w = torch.zeros(h, device=device, dtype=weight_dtype)
-                o_f = centered_rms_norm_residual_add(res, x, w, e)
-                torch.autograd.grad(o_f, (res, x), torch.ones_like(o_f))
+                rstd = torch.ones(1, device=device, dtype=torch.float32)
+                _launch_centered_norm_res_add_bwd(z, z, w, rstd, torch.empty_like(z), need_x=True, need_w=False)
 
-            _warm_post_res_frozen._halo_warmup_weight = 7
-            units.append(_warm_post_res_frozen)
+            _warm_post_res_bwd_frozen._halo_warmup_weight = 7
+            units.append(_warm_post_res_bwd_frozen)
         if warm_no_grad:
 
             def _warm_post_res_ng(h=hidden, e=eps):

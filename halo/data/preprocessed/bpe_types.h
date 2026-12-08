@@ -758,6 +758,21 @@ int bpe_encode_one_doc_flags(
     int32_t doc_idx, int32_t chunk_id, int32_t eos_id, int32_t cap, int32_t flags,
     IdVec *ids, FbVec *fb, int32_t *doc_offs, int *has_empty_doc
 );
+int bpe_encode_span_for_chat(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t dlen,
+    int32_t cap, int32_t flags, IdVec *ids, int *out_fallback
+);
+
+typedef struct {
+    BpeWorkerCache *(*cache_create)(void);
+    void (*cache_free)(BpeWorkerCache *c);
+    int (*encode_span)(
+        const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t dlen,
+        int32_t cap, int32_t flags, IdVec *ids, int *out_fallback
+    );
+} BpeChatEncodeOps;
+
+const BpeChatEncodeOps *bpe_get_chat_encode_ops(void);
 
 /* bpe_pack.c */
 void bfd_scratch_free(BfdScratch *sc);
@@ -827,6 +842,26 @@ typedef struct {
     ChatRenderOutChunk *chunks;
 } ChatRenderResult;
 
+typedef struct {
+    int32_t *ids;
+    int32_t *offsets;
+    uint8_t *flags;
+    int64_t num_rows;
+    int64_t total_ids;
+    int32_t *fb_local_row;
+    int64_t *fb_text_offs;
+    uint8_t *fb_text_data;
+    int32_t fb_count;
+    int64_t fb_text_bytes;
+} ChatEncodeOutChunk;
+
+typedef struct {
+    int32_t num_out_chunks;
+    int32_t total_fallbacks;
+    int32_t status;
+    ChatEncodeOutChunk *chunks;
+} ChatEncodeResult;
+
 ChatRenderResult *bpe_render_muse_chat_arrow(
     const ChatArrowChunkDesc *in_chunks,
     int32_t num_in_chunks,
@@ -834,6 +869,18 @@ ChatRenderResult *bpe_render_muse_chat_arrow(
     int32_t num_threads
 );
 void bpe_chat_render_result_free(ChatRenderResult *res);
+
+ChatEncodeResult *bpe_render_and_encode_muse_chat_arrow(
+    const ChatArrowChunkDesc *in_chunks,
+    int32_t num_in_chunks,
+    const ChatRenderTemplateParams *params,
+    const BpeChatEncodeOps *ops,
+    const void *bpe_model,
+    int32_t max_length,
+    int32_t encode_flags,
+    int32_t num_threads
+);
+void bpe_chat_encode_result_free(ChatEncodeResult *res);
 
 int32_t bpe_finalize_chat_ids(
     const int32_t *in_ids, const int32_t *in_offs, int32_t num_rows,

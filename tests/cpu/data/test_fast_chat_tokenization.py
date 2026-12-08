@@ -28,15 +28,17 @@ from halo.data.completion_spans import (
 )
 from halo.data.pipeline.coordinated_map import coordinated_pack
 from halo.data.preprocessed import bpe_encoder as bpe_encoder_mod
+from halo.data.preprocessed import chat_tokenization as chat_tok_mod
 from halo.data.preprocessed import tokenization as tokenization_mod
 from halo.data.preprocessed.bpe_encoder import (
     _SUPPORTED_REGEX_MODES,
     build_chat_labels_array,
     finalize_chat_ids_array,
     finalize_chat_ids_chunks,
+    render_and_encode_muse_chat_table_native,
     render_muse_chat_table_native,
 )
-from halo.data.preprocessed.chat_tokenization import tokenize_chat_dataset_fast
+from halo.data.preprocessed.chat_tokenization import tokenize_chat_dataset_fast, tokenize_chat_split_to_table
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.entrypoints import data_setup as data_setup_mod
@@ -933,6 +935,88 @@ def test_fused_prepare_chat_text_split_packing_matches_unfused_bit_for_bit(tmp_p
     )
     assert len(empty_t) == 0 and len(empty_e) == 0
     assert empty_t.column_names == ["input_ids", "seq_lengths"]
+
+
+def test_fused_c99_muse_chat_render_and_encode_matches_unfused_bit_for_bit(monkeypatch) -> None:
+    """Wave 25A fused 1-pass C99 Arrow Meta Muse chat render + BPE encode matches the two-pass path bit-for-bit across
+    Spark & Glimmer templates, max_length early-stop drops, multi-threading, and Rust fallback rows."""
+    repo_root = Path(__file__).resolve().parents[3]
+    spark_tpl = (repo_root / "chat-templates/muse-spark-fixed-date.jinja").read_text(encoding="utf-8")
+    glimmer_tpl = (repo_root / "chat-templates/muse-glimmer-reasoning-effort.jinja").read_text(encoding="utf-8")
+
+    rows: list[list[dict[str, str]]] = []
+    for i in range(300):
+        if i % 40 == 5:
+            # Force Rust fallback splicing (non-inline lstrip added token) + NFC rows inside fused C99 encode_span.
+            rows.append(
+                [
+                    {"role": "user", "content": f"cafe\u0301 {i} <|strip_fb|> hello"},
+                    {"role": "assistant", "content": f"re\u0301sume\u0301 {i}"},
+                ]
+            )
+        elif i % 35 == 7:
+            # Oversized row that triggers cap_stop = max_length + 1 early exit and gets dropped cleanly.
+            rows.append(
+                [
+                    {"role": "user", "content": "word " * 240},
+                    {"role": "assistant", "content": "ans " * 240},
+                ]
+            )
+        else:
+            rows.append(
+                [
+                    {"role": "user", "content": f"Question {i} with <|eot|> tag"},
+                    {"role": "assistant", "content": f"Answer {i} ok"},
+                ]
+            )
+    ds = Dataset.from_dict({"messages": rows})
+
+    for tpl in (spark_tpl, glimmer_tpl):
+        for add_bos in (False, True):
+            tok = _build_chat_fast_tokenizer(adds_leading_bos=add_bos, chat_template=tpl)
+            tok.add_special_tokens(
+                {
+                    "additional_special_tokens": [
+                        "<|start|>",
+                        "<|message|>",
+                        "<|eot|>",
+                        "<|endoftext|>",
+                        AddedToken("<|strip_fb|>", lstrip=True, special=True),
+                    ]
+                }
+            )
+            rkw = {
+                "conversation_field": "messages",
+                "system_prompt": None,
+                "model_supports_system_role": True,
+                "interleaved_thinking": False,
+                "tools_field": None,
+                "reasoning_effort_field": None,
+            }
+            eos_ids = frozenset({int(tok.eos_token_id)})
+            fused_calls = 0
+            orig_fused = render_and_encode_muse_chat_table_native
+
+            def _spy_fused(*a, _orig=orig_fused, **kw):
+                nonlocal fused_calls
+                out = _orig(*a, **kw)
+                if out is not None:
+                    fused_calls += 1
+                return out
+
+            monkeypatch.setattr(chat_tok_mod, "render_and_encode_muse_chat_table_native", _spy_fused)
+            fused_tbl = tokenize_chat_split_to_table(
+                ds, tok, max_length=256, eos_token_ids=eos_ids, render_kwargs=rkw, num_proc=4
+            )
+            assert fused_calls == 1, f"expected fused 1-pass C99 chat encode to run (add_bos={add_bos})"
+
+            monkeypatch.setattr(chat_tok_mod, "render_and_encode_muse_chat_table_native", lambda *_a, **_kw: None)
+            ref_tbl = tokenize_chat_split_to_table(
+                ds, tok, max_length=256, eos_token_ids=eos_ids, render_kwargs=rkw, num_proc=4
+            )
+            assert fused_tbl.column("input_ids").to_pylist() == ref_tbl.column("input_ids").to_pylist()
+            assert fused_tbl.column("attention_mask").to_pylist() == ref_tbl.column("attention_mask").to_pylist()
+            assert fused_tbl.num_rows < len(rows) and fused_tbl.num_rows > 250
 
 
 if __name__ == "__main__":

@@ -55,7 +55,9 @@ from halo.data.preprocessed.bpe_encoder import (
     build_native_bpe_encoder,
     finalize_chat_ids_array,
     finalize_chat_ids_chunks,
+    render_and_encode_muse_chat_table_native,
     render_muse_chat_table_native,
+    warm_native_chat_pack,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.text_tokenization import (
@@ -758,6 +760,113 @@ def supports_fast_chat_tokenization(
     )
 
 
+def _try_fused_muse_chat_encode(
+    dataset: Dataset,
+    tokenizer: PreTrainedTokenizer,
+    backend: Any,
+    render_kwargs: dict[str, Any],
+    encoder_box: list[NativeBpeEncoder | None],
+    encoder_built: list[bool],
+    cached_probe: dict[str, Any],
+    *,
+    strip_bos_token: str | None,
+    max_length: int,
+    num_proc: int,
+) -> tuple[list[np.ndarray], list[np.ndarray], np.ndarray] | None:
+    """Single-pass fused C99 Arrow Meta Muse chat render + BPE encode (zero intermediate UTF-8 allocation and early
+    truncation stop past ``max_length``), or ``None`` to fall back to the two-pass render + encode path."""
+    if (
+        len(dataset) == 0
+        or backend is None
+        or render_kwargs.get("tools_field") is not None
+        or render_kwargs.get("reasoning_effort_field") is not None
+        or run_jinja_render_subprocesses is not _DEFAULT_RUN_JINJA_RENDER_SUBPROCESSES
+        or not has_fast_template_renderer(getattr(tokenizer, "chat_template", None))
+    ):
+        return None
+    conv_field = render_kwargs["conversation_field"]
+    keep_cols = [conv_field] if conv_field in dataset.column_names else []
+    if not keep_cols:
+        return None
+    slim_ds = dataset.select_columns(keep_cols) if len(dataset.column_names) > 1 else dataset
+    slim_table = extract_slim_arrow_table(slim_ds)
+    if slim_table is None:
+        return None
+
+    static_kwargs = chat_template_kwargs({}, render_kwargs.get("interleaved_thinking", False), None, None)
+    if "use_batched" in cached_probe:
+        use_batched = bool(cached_probe["use_batched"])
+        first_prepped = cached_probe["first_prepped"]
+        first_batched_render = cached_probe["first_batched_render"]
+    else:
+        first_conv = resolve_json_value(slim_ds[0][conv_field])
+        reject_image_content(first_conv, f"conversation_field '{conv_field}'")
+        first_folded = fold_system_into_conversation(
+            first_conv, render_kwargs.get("system_prompt"), render_kwargs.get("model_supports_system_role", True)
+        )
+        first_prepped = resolve_template_conversation(tokenizer, first_folded, with_tools=False)
+        first_batched_render = _probe_batched_apply_chat_template(tokenizer, first_prepped, static_kwargs)
+        use_batched = first_batched_render is not None
+        cached_probe["use_batched"] = use_batched
+        cached_probe["first_prepped"] = first_prepped
+        cached_probe["first_batched_render"] = first_batched_render
+
+    if not (use_batched and first_prepped is not None and first_batched_render is not None):
+        return None
+
+    if "jinja_spec" in cached_probe:
+        fast_spec = cached_probe["jinja_spec"]
+    else:
+        fast_spec = extract_jinja_render_spec(
+            tokenizer,
+            sample_conversations=[first_prepped],
+            expected_renders=[first_batched_render],
+            static_kwargs=static_kwargs,
+        )
+        cached_probe["jinja_spec"] = fast_spec
+    if fast_spec is None:
+        return None
+
+    template_str, special_tokens = fast_spec
+    native_params = resolve_muse_fast_template_params(
+        template_str,
+        special_tokens,
+        static_kwargs,
+        system_prompt=render_kwargs.get("system_prompt"),
+        supports_system=render_kwargs.get("model_supports_system_role", True),
+        strip_bos_token=strip_bos_token,
+        add_generation_prompt=False,
+    )
+    if native_params is None:
+        return None
+
+    if not encoder_built[0]:
+        tok_json_path = find_tokenizer_json_path(tokenizer)
+        with ThreadPoolExecutor(max_workers=1) as warm_pool:
+            chat_lib_fut = warm_pool.submit(warm_native_chat_pack)
+            try:
+                encoder_box[0] = build_native_bpe_encoder(backend, tokenizer_file=tok_json_path, num_threads=num_proc)
+                encoder_built[0] = True
+            finally:
+                with contextlib.suppress(Exception):
+                    chat_lib_fut.result()
+
+    encoder = encoder_box[0]
+    if encoder is None:
+        return None
+
+    with unpadded_untruncated(backend):
+        return render_and_encode_muse_chat_table_native(
+            slim_table,
+            conv_field,
+            native_params,
+            encoder,
+            backend,
+            max_length=max_length,
+            num_threads=num_proc,
+        )
+
+
 def tokenize_chat_split_to_table(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
@@ -799,71 +908,86 @@ def tokenize_chat_split_to_table(
         encoder_built: list[bool],
         render_probe: dict[str, Any],
     ) -> pa.Table | None:
-        can_overlap_encoder = (
-            not encoder_built[0]
-            and backend is not None
-            and len(sub_ds) >= _MIN_OVERLAP_ENCODER_ROWS
-            and render_kwargs.get("tools_field") is None
-            and render_kwargs.get("reasoning_effort_field") is None
-            and run_jinja_render_subprocesses is _DEFAULT_RUN_JINJA_RENDER_SUBPROCESSES
-            and has_fast_template_renderer(getattr(tokenizer, "chat_template", None))
-        )
-        tok_json_path = find_tokenizer_json_path(tokenizer) if can_overlap_encoder else None
-        if can_overlap_encoder and tok_json_path is not None:
-            # Overlap C99 BPE compile + vocab parse with pure-Python fast chat rendering (zero COW fork).
-            with ThreadPoolExecutor(max_workers=1) as enc_pool:
-                enc_future = enc_pool.submit(
-                    build_native_bpe_encoder,
-                    backend,
-                    tokenizer_file=tok_json_path,
-                    num_threads=num_proc,
-                )
-                render_ok = False
-                try:
-                    rendered_col, row_flags = _render_all_rows(
-                        sub_ds,
-                        tokenizer,
-                        render_kwargs,
-                        strip_bos_token=strip_bos,
-                        num_proc=num_proc,
-                        cached_probe=render_probe,
-                    )
-                    render_ok = True
-                finally:
-                    if render_ok:
-                        encoder_box[0] = enc_future.result()
-                        encoder_built[0] = True
-                    else:
-                        with contextlib.suppress(Exception):
-                            encoder_box[0] = enc_future.result()
-                        encoder_built[0] = True
-        else:
-            rendered_col, row_flags = _render_all_rows(
-                sub_ds,
-                tokenizer,
-                render_kwargs,
-                strip_bos_token=strip_bos,
-                num_proc=num_proc,
-                cached_probe=render_probe,
-            )
-            # Build the native encoder lazily after the first fork-render pool joins so the parent stays
-            # single-threaded during fork.
-            if not encoder_built[0]:
-                encoder_box[0] = build_native_bpe_encoder(
-                    backend,
-                    tokenizer_file=find_tokenizer_json_path(tokenizer),
-                    num_threads=num_proc,
-                )
-                encoder_built[0] = True
-        chunk_ids, chunk_offs, aligned_flags = _encode_rendered_column(
-            rendered_col,
-            row_flags,
+        fused_out = _try_fused_muse_chat_encode(
+            sub_ds,
             tokenizer,
             backend,
-            encoder_box[0],
-            bos_id=bos_id,
+            render_kwargs,
+            encoder_box,
+            encoder_built,
+            render_probe,
+            strip_bos_token=strip_bos,
+            max_length=max_length,
             num_proc=num_proc,
         )
+        if fused_out is not None:
+            chunk_ids, chunk_offs, aligned_flags = fused_out
+        else:
+            can_overlap_encoder = (
+                not encoder_built[0]
+                and backend is not None
+                and len(sub_ds) >= _MIN_OVERLAP_ENCODER_ROWS
+                and render_kwargs.get("tools_field") is None
+                and render_kwargs.get("reasoning_effort_field") is None
+                and run_jinja_render_subprocesses is _DEFAULT_RUN_JINJA_RENDER_SUBPROCESSES
+                and has_fast_template_renderer(getattr(tokenizer, "chat_template", None))
+            )
+            tok_json_path = find_tokenizer_json_path(tokenizer) if can_overlap_encoder else None
+            if can_overlap_encoder and tok_json_path is not None:
+                # Overlap C99 BPE compile + vocab parse with pure-Python fast chat rendering (zero COW fork).
+                with ThreadPoolExecutor(max_workers=1) as enc_pool:
+                    enc_future = enc_pool.submit(
+                        build_native_bpe_encoder,
+                        backend,
+                        tokenizer_file=tok_json_path,
+                        num_threads=num_proc,
+                    )
+                    render_ok = False
+                    try:
+                        rendered_col, row_flags = _render_all_rows(
+                            sub_ds,
+                            tokenizer,
+                            render_kwargs,
+                            strip_bos_token=strip_bos,
+                            num_proc=num_proc,
+                            cached_probe=render_probe,
+                        )
+                        render_ok = True
+                    finally:
+                        if render_ok:
+                            encoder_box[0] = enc_future.result()
+                            encoder_built[0] = True
+                        else:
+                            with contextlib.suppress(Exception):
+                                encoder_box[0] = enc_future.result()
+                            encoder_built[0] = True
+            else:
+                rendered_col, row_flags = _render_all_rows(
+                    sub_ds,
+                    tokenizer,
+                    render_kwargs,
+                    strip_bos_token=strip_bos,
+                    num_proc=num_proc,
+                    cached_probe=render_probe,
+                )
+                # Build the native encoder lazily after the first fork-render pool joins so the parent stays
+                # single-threaded during fork.
+                if not encoder_built[0]:
+                    encoder_box[0] = build_native_bpe_encoder(
+                        backend,
+                        tokenizer_file=find_tokenizer_json_path(tokenizer),
+                        num_threads=num_proc,
+                    )
+                    encoder_built[0] = True
+            chunk_ids, chunk_offs, aligned_flags = _encode_rendered_column(
+                rendered_col,
+                row_flags,
+                tokenizer,
+                backend,
+                encoder_box[0],
+                bos_id=bos_id,
+                num_proc=num_proc,
+            )
         if not chunk_ids:
             return None
         row_closers = _resolve_row_closers_chunks(

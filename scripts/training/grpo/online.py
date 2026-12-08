@@ -406,7 +406,12 @@ def main():
     )
     with (
         kernel_warmup_scope(
-            KernelWarmupScope(warm_non_causal=False, warm_short_rows=True, warm_varlen=not rows_forward_densely)
+            KernelWarmupScope(
+                warm_non_causal=False,
+                warm_short_rows=True,
+                warm_varlen=not rows_forward_densely,
+                batch_size=1 if rows_forward_densely else None,
+            )
         ),
         warmup_hints_scope(
             use_peft=None if (model_config.use_peft and has_modules_to_save) else bool(model_config.use_peft),
@@ -418,6 +423,7 @@ def main():
             max_seq_len=online_max_seq_len,
             max_batch_size=1 if rows_forward_densely else online_max_bsz,
             needs_no_grad=needs_no_grad,
+            input_requires_grad=True if grpo_config.gradient_checkpointing else None,
         ),
     ):
         model, tokenizer = load_model_and_tokenizer(

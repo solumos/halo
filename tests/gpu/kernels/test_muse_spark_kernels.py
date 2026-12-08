@@ -1389,6 +1389,8 @@ def _check_whole_backbone_unpad():
     finally:
         delattr(backend_setup._UnpadScatter, "apply")
         delattr(liger_ce._PackedKeptSelect, "apply")
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_spark_kernels", partial_state=False)
 def run(ctx) -> dict:
     apply_muse_spark_patches()

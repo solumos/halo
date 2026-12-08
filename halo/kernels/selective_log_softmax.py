@@ -27,7 +27,7 @@ _BLOCK_SIZE = 4096
 _NUM_WARPS = 8
 _LOG2E = tl.constexpr(1.4426950408889634)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-_LIVE_BWD_MAX_RATIO = 0.85
+_LIVE_BWD_MAX_RATIO = 0.95
 _LIVE_BWD_VRAM_MARGIN_BYTES = 2 * 1024 * 1024 * 1024
 
 # Single-slot per-thread registry mapping the most recent zero-padded scattered logits tensor to its [B, L] active mask.
@@ -516,19 +516,32 @@ class _FusedSelectiveLogSoftmax(torch.autograd.Function):
                 live_mask = grad_out_flat != 0
                 if has_row_mask:
                     live_mask = live_mask & (row_mask_flat != 0)
-                live_s_rows = torch.nonzero(live_mask, as_tuple=False).squeeze(-1)
-                n_live = int(live_s_rows.numel())
+                n_slice = live_mask.numel()
+                if n_slice == 0:
+                    live_bridge.live_idx = torch.empty((0,), dtype=torch.int64, device=logits.device)
+                    live_bridge.inv_live = None
+                    live_bridge.grad_live = None
+                    live_bridge.grad_ready = True
+                    return logits.detach(), None, None, None, None, None, None, None, None, None, None
+                pos = torch.cumsum(live_mask, dim=0, dtype=torch.int32)
+                n_live = int(pos[-1].item())
                 if n_live == 0:
-                    live_bridge.live_idx = live_s_rows
+                    live_bridge.live_idx = torch.empty((0,), dtype=torch.int64, device=logits.device)
+                    live_bridge.inv_live = None
                     live_bridge.grad_live = None
                     live_bridge.grad_ready = True
                     return logits.detach(), None, None, None, None, None, None, None, None, None, None
                 if n_live <= int(_LIVE_BWD_MAX_RATIO * n_total):
                     grad_live_bytes = n_live * vocab_size * logits.element_size()
                     if _has_cuda_headroom(logits.device, grad_live_bytes + _LIVE_BWD_VRAM_MARGIN_BYTES):
-                        b_idx = live_s_rows // slice_len
-                        t_idx = (live_s_rows % slice_len) + t_start
-                        live_c_rows = b_idx * full_seq + t_idx
+                        live_c_rows, live_s_rows, inv_live = _build_dense_live_maps_from_cumsum(
+                            live_mask,
+                            pos,
+                            n_live,
+                            slice_len=slice_len,
+                            full_seq=full_seq,
+                            t_start=t_start,
+                        )
                         grad_live = _launch_live_selective_log_softmax_bwd(
                             grad_out_flat,
                             logits.reshape(n_total, vocab_size),
@@ -542,6 +555,7 @@ class _FusedSelectiveLogSoftmax(torch.autograd.Function):
                             has_softcap=has_softcap,
                         )
                         live_bridge.live_idx = live_c_rows
+                        live_bridge.inv_live = inv_live
                         live_bridge.grad_live = grad_live
                         live_bridge.grad_ready = True
                         return logits.detach(), None, None, None, None, None, None, None, None, None, None
@@ -590,61 +604,104 @@ class _FusedSelectiveLogSoftmax(torch.autograd.Function):
                 n_rows = logits.shape[0] * seq_len
 
         if n_rows > 0:
-            block, num_warps = _select_block(vocab_size)
-            full_end = (vocab_size // block) * block
-            dev_idx = logits.device.index or 0
-            align_or = (
-                (
-                    grad_out_flat.data_ptr()
-                    | logits_view.data_ptr()
-                    | index_flat.data_ptr()
-                    | lse.data_ptr()
-                    | row_mask_flat.data_ptr()
-                    | grad_view.data_ptr()
-                )
-                & 15
-            ) | ((n_rows | vocab_size | stride_b | stride_t | dstride_b | dstride_t) >> 31)
-            key = (
-                _selective_log_softmax_bwd_kernel,
-                dev_idx,
-                grad_out_flat.dtype,
-                logits_view.dtype,
-                index_flat.dtype,
-                row_mask_flat.dtype,
-                has_row_mask,
-                has_softcap,
-                block,
-                num_warps,
-            )
-            args = (
+            _launch_selective_log_softmax_bwd(
                 grad_out_flat,
                 logits_view,
                 index_flat,
                 lse,
                 row_mask_flat,
                 grad_view,
-                seq_len,
-                stride_b,
-                stride_t,
-                dstride_b,
-                dstride_t,
-                vocab_size,
-                full_end,
-                logit_scale,
-                inv_scale_cap,
-                softcap,
+                n_rows=n_rows,
+                seq_len=seq_len,
+                stride_b=stride_b,
+                stride_t=stride_t,
+                dstride_b=dstride_b,
+                dstride_t=dstride_t,
+                vocab_size=vocab_size,
+                logit_scale=logit_scale,
+                inv_scale_cap=inv_scale_cap,
+                softcap=softcap,
+                has_row_mask=has_row_mask,
+                has_softcap=has_softcap,
             )
-            if not try_direct_launch(_selective_log_softmax_bwd_kernel, n_rows, 1, 1, key, dev_idx, align_or, args):
-                launch_triton_kernel(
-                    _selective_log_softmax_bwd_kernel,
-                    (n_rows,),
-                    key,
-                    dev_idx,
-                    align_or,
-                    args,
-                    {"HAS_ROW_MASK": has_row_mask, "HAS_SOFTCAP": has_softcap, "BLOCK": block, "num_warps": num_warps},
-                )
         return grad_logits, None, None, None, None, None, None, None, None, None, None
+
+
+def _launch_selective_log_softmax_bwd(
+    grad_out_flat: torch.Tensor,
+    logits_view: torch.Tensor,
+    index_flat: torch.Tensor,
+    lse: torch.Tensor,
+    row_mask_flat: torch.Tensor,
+    grad_view: torch.Tensor,
+    *,
+    n_rows: int,
+    seq_len: int,
+    stride_b: int,
+    stride_t: int,
+    dstride_b: int,
+    dstride_t: int,
+    vocab_size: int,
+    logit_scale: float,
+    inv_scale_cap: float,
+    softcap: float,
+    has_row_mask: bool,
+    has_softcap: bool,
+) -> None:
+    block, num_warps = _select_block(vocab_size)
+    full_end = (vocab_size // block) * block
+    dev_idx = logits_view.device.index or 0
+    align_or = (
+        (
+            grad_out_flat.data_ptr()
+            | logits_view.data_ptr()
+            | index_flat.data_ptr()
+            | lse.data_ptr()
+            | row_mask_flat.data_ptr()
+            | grad_view.data_ptr()
+        )
+        & 15
+    ) | ((n_rows | vocab_size | stride_b | stride_t | dstride_b | dstride_t) >> 31)
+    key = (
+        _selective_log_softmax_bwd_kernel,
+        dev_idx,
+        grad_out_flat.dtype,
+        logits_view.dtype,
+        index_flat.dtype,
+        row_mask_flat.dtype,
+        has_row_mask,
+        has_softcap,
+        block,
+        num_warps,
+    )
+    args = (
+        grad_out_flat,
+        logits_view,
+        index_flat,
+        lse,
+        row_mask_flat,
+        grad_view,
+        seq_len,
+        stride_b,
+        stride_t,
+        dstride_b,
+        dstride_t,
+        vocab_size,
+        full_end,
+        logit_scale,
+        inv_scale_cap,
+        softcap,
+    )
+    if not try_direct_launch(_selective_log_softmax_bwd_kernel, n_rows, 1, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _selective_log_softmax_bwd_kernel,
+            (n_rows,),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {"HAS_ROW_MASK": has_row_mask, "HAS_SOFTCAP": has_softcap, "BLOCK": block, "num_warps": num_warps},
+        )
 
 
 @triton.jit(do_not_specialize=["vocab_size", "full_end", "log_vocab", "inv_scale_cap", "softcap"])
@@ -941,15 +998,20 @@ def _live_selective_log_softmax_bwd_kernel(
     index_ptr,
     lse_ptr,
     grad_live_ptr,
+    n_live_ptr,
     vocab_size,
     full_end,
     logit_scale,
     inv_scale_cap,
     softcap,
     HAS_SOFTCAP: tl.constexpr,
+    USE_LIVE_LIMIT: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     k = tl.program_id(0).to(tl.int64)
+    if USE_LIVE_LIMIT:  # noqa: SIM102
+        if k >= tl.load(n_live_ptr).to(tl.int64):
+            return
     out_dtype = grad_live_ptr.dtype.element_ty
     c_row = tl.load(live_c_rows_ptr + k).to(tl.int64)
     s_row = tl.load(live_s_rows_ptr + k).to(tl.int64)
@@ -1157,6 +1219,155 @@ def _build_compact_live_mask(
     return live_mask, s_rows_all
 
 
+@triton.jit(do_not_specialize=["n_act", "n_live"])
+def _scatter_live_maps_kernel(
+    live_mask_ptr,
+    pos_ptr,
+    s_rows_ptr,
+    live_c_ptr,
+    live_s_ptr,
+    inv_live_ptr,
+    n_act,
+    n_live,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    in_bounds = offs < n_act
+    m = tl.load(live_mask_ptr + offs, mask=in_bounds, other=0) != 0
+    p = tl.load(pos_ptr + offs, mask=in_bounds & m, other=0).to(tl.int32) - 1
+    tl.store(inv_live_ptr + offs, tl.where(m, p, -1), mask=in_bounds)
+    valid = in_bounds & m & (p >= 0) & (p < n_live)
+    s_row = tl.load(s_rows_ptr + offs, mask=valid, other=0)
+    p64 = p.to(tl.int64)
+    tl.store(live_c_ptr + p64, offs, mask=valid)
+    tl.store(live_s_ptr + p64, s_row, mask=valid)
+
+
+def _build_compact_live_maps_from_cumsum(
+    live_mask: torch.Tensor,
+    pos: torch.Tensor,
+    s_rows_all: torch.Tensor,
+    n_live: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Emit ``(live_c_rows, live_s_rows, inv_live)`` in one kernel launch from ``cumsum(live_mask, int32)``."""
+    n_act = live_mask.numel()
+    device = live_mask.device
+    if not live_mask.is_cuda or n_act == 0 or n_act >= (1 << 31):
+        live_c = torch.nonzero(live_mask, as_tuple=False).squeeze(-1)
+        live_s = s_rows_all[live_c]
+        inv_live = torch.where(live_mask, pos - 1, -1).to(torch.int32)
+        return live_c, live_s, inv_live
+    live_c = torch.empty((n_live,), dtype=torch.int64, device=device)
+    live_s = torch.empty((n_live,), dtype=torch.int64, device=device)
+    inv_live = torch.empty((n_act,), dtype=torch.int32, device=device)
+    block = 1024
+    grid = triton.cdiv(n_act, block)
+    dev_idx = device.index or 0
+    align_or = (
+        (
+            live_mask.data_ptr()
+            | pos.data_ptr()
+            | s_rows_all.data_ptr()
+            | live_c.data_ptr()
+            | live_s.data_ptr()
+            | inv_live.data_ptr()
+        )
+        & 15
+    ) | ((n_act | n_live) >> 31)
+    key = (_scatter_live_maps_kernel, dev_idx, live_mask.dtype, pos.dtype, s_rows_all.dtype, block)
+    args = (live_mask, pos, s_rows_all, live_c, live_s, inv_live, n_act, n_live)
+    if not try_direct_launch(_scatter_live_maps_kernel, grid, 1, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _scatter_live_maps_kernel,
+            (grid,),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {"BLOCK": block, "num_warps": 4},
+        )
+    return live_c, live_s, inv_live
+
+
+@triton.jit(do_not_specialize=["n_slice", "n_live", "slice_len", "full_seq", "t_start"])
+def _scatter_dense_live_maps_kernel(
+    live_mask_ptr,
+    pos_ptr,
+    live_c_ptr,
+    live_s_ptr,
+    inv_live_ptr,
+    n_slice,
+    n_live,
+    slice_len,
+    full_seq,
+    t_start,
+    WRITE_INV: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    in_bounds = offs < n_slice
+    m = tl.load(live_mask_ptr + offs, mask=in_bounds, other=0) != 0
+    p = tl.load(pos_ptr + offs, mask=in_bounds & m, other=0).to(tl.int32) - 1
+    if WRITE_INV:
+        tl.store(inv_live_ptr + offs, tl.where(m, p, -1), mask=in_bounds)
+    valid = in_bounds & m & (p >= 0) & (p < n_live)
+    b = offs // slice_len
+    t = (offs % slice_len) + t_start
+    c_row = b * full_seq + t
+    p64 = p.to(tl.int64)
+    tl.store(live_c_ptr + p64, c_row, mask=valid)
+    tl.store(live_s_ptr + p64, offs, mask=valid)
+
+
+def _build_dense_live_maps_from_cumsum(
+    live_mask: torch.Tensor,
+    pos: torch.Tensor,
+    n_live: int,
+    *,
+    slice_len: int,
+    full_seq: int,
+    t_start: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Emit ``(live_c_rows, live_s_rows, inv_live_or_none)`` in one kernel launch for dense sliced logits."""
+    n_slice = live_mask.numel()
+    device = live_mask.device
+    write_inv = t_start == 0 and slice_len == full_seq
+    if not live_mask.is_cuda or n_slice == 0 or slice_len <= 0 or n_slice >= (1 << 31):
+        if n_slice == 0 or slice_len <= 0:
+            empty_i64 = torch.empty((0,), dtype=torch.int64, device=device)
+            empty_inv = torch.empty((0,), dtype=torch.int32, device=device) if write_inv else None
+            return empty_i64, empty_i64, empty_inv
+        live_s = torch.nonzero(live_mask, as_tuple=False).squeeze(-1)
+        b_idx = live_s // slice_len
+        t_idx = (live_s % slice_len) + t_start
+        live_c = b_idx * full_seq + t_idx
+        inv_live = torch.where(live_mask, pos - 1, -1).to(torch.int32) if write_inv else None
+        return live_c, live_s, inv_live
+    live_c = torch.empty((n_live,), dtype=torch.int64, device=device)
+    live_s = torch.empty((n_live,), dtype=torch.int64, device=device)
+    inv_live = torch.empty((n_slice,), dtype=torch.int32, device=device) if write_inv else None
+    inv_arg = inv_live if inv_live is not None else pos
+    block = 1024
+    grid = triton.cdiv(n_slice, block)
+    dev_idx = device.index or 0
+    align_or = (
+        (live_mask.data_ptr() | pos.data_ptr() | live_c.data_ptr() | live_s.data_ptr() | inv_arg.data_ptr()) & 15
+    ) | ((n_slice | n_live | slice_len | full_seq | t_start) >> 31)
+    key = (_scatter_dense_live_maps_kernel, dev_idx, live_mask.dtype, pos.dtype, write_inv, block)
+    args = (live_mask, pos, live_c, live_s, inv_arg, n_slice, n_live, slice_len, full_seq, t_start)
+    if not try_direct_launch(_scatter_dense_live_maps_kernel, grid, 1, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _scatter_dense_live_maps_kernel,
+            (grid,),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {"WRITE_INV": write_inv, "BLOCK": block, "num_warps": 4},
+        )
+    return live_c, live_s, inv_live
+
+
 @triton.jit(do_not_specialize=["n_live", "n_total"])
 def _fill_inv_from_idx_kernel(idx_ptr, inv_ptr, n_live, n_total, BLOCK: tl.constexpr):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
@@ -1189,6 +1400,36 @@ def _scatter_live_rows_kernel(src_ptr, inv_ptr, out_ptr, n_total, n_cols, BLOCK:
             tl.store(dst_base + c, zeros, mask=c < n_cols, eviction_policy="evict_first")
 
 
+def _scatter_live_rows_with_inv(src_2d: torch.Tensor, inv: torch.Tensor, n_total: int) -> torch.Tensor:
+    """Single-write scatter-or-zero of ``src_2d [n_live, H]`` into ``[n_total, H]`` using precomputed ``inv [n_total]``."""
+    n_cols = src_2d.shape[-1]
+    if not src_2d.is_cuda or n_total == 0 or n_cols == 0:
+        out = torch.zeros((n_total, n_cols), device=src_2d.device, dtype=src_2d.dtype)
+        valid = inv >= 0
+        if valid.any():
+            out[valid] = src_2d[inv[valid].to(torch.int64)]
+        return out
+    src_c = src_2d if src_2d.is_contiguous() else src_2d.contiguous()
+    inv_c = inv if inv.is_contiguous() else inv.contiguous()
+    dev_idx = src_c.device.index or 0
+    out = torch.empty((n_total, n_cols), device=src_c.device, dtype=src_c.dtype)
+    s_blk = 4096
+    s_align = ((src_c.data_ptr() | inv_c.data_ptr() | out.data_ptr()) & 15) | ((n_total | n_cols) >> 31)
+    s_key = (_scatter_live_rows_kernel, dev_idx, src_c.dtype, inv_c.dtype, s_blk)
+    s_args = (src_c, inv_c, out, n_total, n_cols)
+    if not try_direct_launch(_scatter_live_rows_kernel, n_total, 1, 1, s_key, dev_idx, s_align, s_args):
+        launch_triton_kernel(
+            _scatter_live_rows_kernel,
+            (n_total,),
+            s_key,
+            dev_idx,
+            s_align,
+            s_args,
+            {"BLOCK": s_blk, "num_warps": 8},
+        )
+    return out
+
+
 def _scatter_live_rows(src_2d: torch.Tensor, live_idx: torch.Tensor, n_total: int) -> torch.Tensor:
     """Single-write scatter-or-zero of ``src_2d [n_live, H]`` into ``[n_total, H]`` without double-writing HBM."""
     n_cols = src_2d.shape[-1]
@@ -1218,22 +1459,7 @@ def _scatter_live_rows(src_2d: torch.Tensor, live_idx: torch.Tensor, n_total: in
                 f_args,
                 {"BLOCK": f_blk, "num_warps": 4},
             )
-    out = torch.empty((n_total, n_cols), device=src_c.device, dtype=src_c.dtype)
-    s_blk = 4096
-    s_align = ((src_c.data_ptr() | inv.data_ptr() | out.data_ptr()) & 15) | ((n_total | n_cols) >> 31)
-    s_key = (_scatter_live_rows_kernel, dev_idx, src_c.dtype, s_blk)
-    s_args = (src_c, inv, out, n_total, n_cols)
-    if not try_direct_launch(_scatter_live_rows_kernel, n_total, 1, 1, s_key, dev_idx, s_align, s_args):
-        launch_triton_kernel(
-            _scatter_live_rows_kernel,
-            (n_total,),
-            s_key,
-            dev_idx,
-            s_align,
-            s_args,
-            {"BLOCK": s_blk, "num_warps": 8},
-        )
-    return out
+    return _scatter_live_rows_with_inv(src_c, inv, n_total)
 
 
 def _has_cuda_headroom(device: torch.device, needed_bytes: int) -> bool:
@@ -1257,14 +1483,17 @@ def _launch_live_selective_log_softmax_bwd(
     inv_scale_cap: float,
     softcap: float,
     has_softcap: bool,
+    n_live_dev: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    n_live = int(live_c_rows.numel())
+    n_grid = int(live_c_rows.numel())
     vocab_size = logits_2d.shape[-1]
-    grad_live = torch.empty((n_live, vocab_size), device=logits_2d.device, dtype=logits_2d.dtype)
-    if n_live == 0:
+    grad_live = torch.empty((n_grid, vocab_size), device=logits_2d.device, dtype=logits_2d.dtype)
+    if n_grid == 0:
         return grad_live
     if live_s_rows.dtype != live_c_rows.dtype:
         live_s_rows = live_s_rows.to(live_c_rows.dtype)
+    use_live_limit = n_live_dev is not None
+    n_live_arg = n_live_dev if n_live_dev is not None else live_c_rows
     block, num_warps = _select_block(vocab_size)
     full_end = (vocab_size // block) * block
     dev_idx = logits_2d.device.index or 0
@@ -1277,9 +1506,10 @@ def _launch_live_selective_log_softmax_bwd(
             | index_flat.data_ptr()
             | lse.data_ptr()
             | grad_live.data_ptr()
+            | n_live_arg.data_ptr()
         )
         & 15
-    ) | ((n_live | vocab_size | logits_2d.shape[0]) >> 31)
+    ) | ((n_grid | vocab_size | logits_2d.shape[0]) >> 31)
     key = (
         _live_selective_log_softmax_bwd_kernel,
         dev_idx,
@@ -1288,7 +1518,9 @@ def _launch_live_selective_log_softmax_bwd(
         live_c_rows.dtype,
         live_s_rows.dtype,
         index_flat.dtype,
+        n_live_arg.dtype,
         has_softcap,
+        use_live_limit,
         block,
         num_warps,
     )
@@ -1300,21 +1532,22 @@ def _launch_live_selective_log_softmax_bwd(
         index_flat,
         lse,
         grad_live,
+        n_live_arg,
         vocab_size,
         full_end,
         logit_scale,
         inv_scale_cap,
         softcap,
     )
-    if not try_direct_launch(_live_selective_log_softmax_bwd_kernel, n_live, 1, 1, key, dev_idx, align_or, args):
+    if not try_direct_launch(_live_selective_log_softmax_bwd_kernel, n_grid, 1, 1, key, dev_idx, align_or, args):
         launch_triton_kernel(
             _live_selective_log_softmax_bwd_kernel,
-            (n_live,),
+            (n_grid,),
             key,
             dev_idx,
             align_or,
             args,
-            {"HAS_SOFTCAP": has_softcap, "BLOCK": block, "num_warps": num_warps},
+            {"HAS_SOFTCAP": has_softcap, "USE_LIVE_LIMIT": use_live_limit, "BLOCK": block, "num_warps": num_warps},
         )
     return grad_live
 
@@ -1340,6 +1573,7 @@ class _LiveRowGradBridge:
     grad_fn_id: int = 0
     grad_ready: bool = False
     live_idx: torch.Tensor | None = None
+    inv_live: torch.Tensor | None = None
     grad_live: torch.Tensor | None = None
 
 
@@ -1360,8 +1594,10 @@ class _DeferredHeadLinear(torch.autograd.Function):
         h_2d = hidden.reshape(-1, hidden.shape[-1])
         if bridge is not None and bridge.grad_ready:
             live_idx = bridge.live_idx
+            inv_live = bridge.inv_live
             grad_live = bridge.grad_live
             bridge.live_idx = None
+            bridge.inv_live = None
             bridge.grad_live = None
             bridge.grad_ready = False
             n_live = int(live_idx.numel()) if live_idx is not None else 0
@@ -1380,7 +1616,10 @@ class _DeferredHeadLinear(torch.autograd.Function):
                 d_h_live = torch.mm(grad_live, w_mm)
                 if d_h_live.dtype != hidden.dtype:
                     d_h_live = d_h_live.to(hidden.dtype)
-                d_h_2d = _scatter_live_rows(d_h_live, live_idx, h_2d.shape[0])
+                if inv_live is not None and inv_live.numel() == h_2d.shape[0]:
+                    d_h_2d = _scatter_live_rows_with_inv(d_h_live, inv_live, h_2d.shape[0])
+                else:
+                    d_h_2d = _scatter_live_rows(d_h_live, live_idx, h_2d.shape[0])
                 d_h = d_h_2d.view_as(hidden)
             d_w = None
             if ctx.needs_input_grad[1]:
@@ -1503,17 +1742,26 @@ class _FusedCompactSelectiveLogSoftmax(torch.autograd.Function):
                 t_end=t_end,
                 has_row_mask=has_row_mask,
             )
-            live_c_rows = torch.nonzero(live_mask, as_tuple=False).squeeze(-1)
-            n_live = int(live_c_rows.numel())
+            if n_act == 0:
+                live_bridge.live_idx = torch.empty((0,), dtype=torch.int64, device=compact_c.device)
+                live_bridge.inv_live = None
+                live_bridge.grad_live = None
+                live_bridge.grad_ready = True
+                return compact_c.detach(), None, None, None, None, None, None, None, None, None, None, None, None
+            pos = torch.cumsum(live_mask, dim=0, dtype=torch.int32)
+            n_live = int(pos[-1].item())
             if n_live == 0:
-                live_bridge.live_idx = live_c_rows
+                live_bridge.live_idx = torch.empty((0,), dtype=torch.int64, device=compact_c.device)
+                live_bridge.inv_live = None
                 live_bridge.grad_live = None
                 live_bridge.grad_ready = True
                 return compact_c.detach(), None, None, None, None, None, None, None, None, None, None, None, None
             if n_live <= int(_LIVE_BWD_MAX_RATIO * n_act):
                 grad_live_bytes = n_live * vocab_size * compact_c.element_size()
                 if _has_cuda_headroom(compact_c.device, grad_live_bytes + _LIVE_BWD_VRAM_MARGIN_BYTES):
-                    live_s_rows = s_rows_all[live_c_rows]
+                    live_c_rows, live_s_rows, inv_live = _build_compact_live_maps_from_cumsum(
+                        live_mask, pos, s_rows_all, n_live
+                    )
                     grad_live = _launch_live_selective_log_softmax_bwd(
                         grad_out_flat,
                         compact_c,
@@ -1527,6 +1775,7 @@ class _FusedCompactSelectiveLogSoftmax(torch.autograd.Function):
                         has_softcap=has_softcap,
                     )
                     live_bridge.live_idx = live_c_rows
+                    live_bridge.inv_live = inv_live
                     live_bridge.grad_live = grad_live
                     live_bridge.grad_ready = True
                     return compact_c.detach(), None, None, None, None, None, None, None, None, None, None, None, None
@@ -1547,35 +1796,7 @@ class _FusedCompactSelectiveLogSoftmax(torch.autograd.Function):
         else:
             grad_compact = torch.empty_like(compact_c)
 
-        block, num_warps = _select_block(vocab_size)
-        full_end = (vocab_size // block) * block
-        dev_idx = compact_c.device.index or 0
-        align_or = (
-            (
-                grad_out_flat.data_ptr()
-                | compact_c.data_ptr()
-                | active_c.data_ptr()
-                | index_flat.data_ptr()
-                | lse.data_ptr()
-                | row_mask_flat.data_ptr()
-                | grad_compact.data_ptr()
-            )
-            & 15
-        ) | ((n_act | vocab_size | full_seq) >> 31)
-        key = (
-            _compact_selective_log_softmax_bwd_kernel,
-            dev_idx,
-            grad_out_flat.dtype,
-            compact_c.dtype,
-            active_c.dtype,
-            index_flat.dtype,
-            row_mask_flat.dtype,
-            has_row_mask,
-            has_softcap,
-            block,
-            num_warps,
-        )
-        args = (
+        _launch_compact_selective_log_softmax_bwd(
             grad_out_flat,
             compact_c,
             active_c,
@@ -1583,26 +1804,92 @@ class _FusedCompactSelectiveLogSoftmax(torch.autograd.Function):
             lse,
             row_mask_flat,
             grad_compact,
-            full_seq,
-            t_start,
-            t_end,
-            vocab_size,
-            full_end,
-            logit_scale,
-            inv_scale_cap,
-            softcap,
+            full_seq=full_seq,
+            t_start=t_start,
+            t_end=t_end,
+            logit_scale=logit_scale,
+            inv_scale_cap=inv_scale_cap,
+            softcap=softcap,
+            has_row_mask=has_row_mask,
+            has_softcap=has_softcap,
         )
-        if not try_direct_launch(_compact_selective_log_softmax_bwd_kernel, n_act, 1, 1, key, dev_idx, align_or, args):
-            launch_triton_kernel(
-                _compact_selective_log_softmax_bwd_kernel,
-                (n_act,),
-                key,
-                dev_idx,
-                align_or,
-                args,
-                {"HAS_ROW_MASK": has_row_mask, "HAS_SOFTCAP": has_softcap, "BLOCK": block, "num_warps": num_warps},
-            )
         return grad_compact, None, None, None, None, None, None, None, None, None, None, None, None
+
+
+def _launch_compact_selective_log_softmax_bwd(
+    grad_out_flat: torch.Tensor,
+    compact_c: torch.Tensor,
+    active_c: torch.Tensor,
+    index_flat: torch.Tensor,
+    lse: torch.Tensor,
+    row_mask_flat: torch.Tensor,
+    grad_compact: torch.Tensor,
+    *,
+    full_seq: int,
+    t_start: int,
+    t_end: int,
+    logit_scale: float,
+    inv_scale_cap: float,
+    softcap: float,
+    has_row_mask: bool,
+    has_softcap: bool,
+) -> None:
+    n_act, vocab_size = compact_c.shape
+    block, num_warps = _select_block(vocab_size)
+    full_end = (vocab_size // block) * block
+    dev_idx = compact_c.device.index or 0
+    align_or = (
+        (
+            grad_out_flat.data_ptr()
+            | compact_c.data_ptr()
+            | active_c.data_ptr()
+            | index_flat.data_ptr()
+            | lse.data_ptr()
+            | row_mask_flat.data_ptr()
+            | grad_compact.data_ptr()
+        )
+        & 15
+    ) | ((n_act | vocab_size | full_seq) >> 31)
+    key = (
+        _compact_selective_log_softmax_bwd_kernel,
+        dev_idx,
+        grad_out_flat.dtype,
+        compact_c.dtype,
+        active_c.dtype,
+        index_flat.dtype,
+        row_mask_flat.dtype,
+        has_row_mask,
+        has_softcap,
+        block,
+        num_warps,
+    )
+    args = (
+        grad_out_flat,
+        compact_c,
+        active_c,
+        index_flat,
+        lse,
+        row_mask_flat,
+        grad_compact,
+        full_seq,
+        t_start,
+        t_end,
+        vocab_size,
+        full_end,
+        logit_scale,
+        inv_scale_cap,
+        softcap,
+    )
+    if not try_direct_launch(_compact_selective_log_softmax_bwd_kernel, n_act, 1, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _compact_selective_log_softmax_bwd_kernel,
+            (n_act,),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {"HAS_ROW_MASK": has_row_mask, "HAS_SOFTCAP": has_softcap, "BLOCK": block, "num_warps": num_warps},
+        )
 
 
 class _CompactLogits:
@@ -2166,13 +2453,39 @@ def build_selective_log_softmax_warmup_units(
     units: list[Callable[[], None]] = []
 
     def _add_dense_units(has_softcap: bool) -> None:
-        def _run_fwd_bwd(v=v_warm, dev=device, dt=dtype, sc=sc_val, ls=ls_val, hsc=has_softcap):
-            logits = torch.zeros((1, 2, v), device=dev, dtype=dt, requires_grad=True)
+        def _run_fwd(v=v_warm, dev=device, dt=dtype, sc=sc_val, ls=ls_val, hsc=has_softcap):
+            logits = torch.zeros((1, 2, v), device=dev, dtype=dt)
             idx = torch.zeros((1, 2), device=dev, dtype=torch.long)
-            out = _FusedSelectiveLogSoftmax.apply(logits, idx, None, None, ls, sc, hsc)
-            torch.autograd.grad(out.sum(), (logits,))
+            _selective_log_softmax_fwd_impl(
+                logits, idx, None, None, write_lse=True, logit_scale=ls, softcap=sc, has_softcap=hsc
+            )
 
-        units.append(_tag_warmup(_run_fwd_bwd, 10))
+        def _run_bwd(v=v_warm, dev=device, dt=dtype, sc=sc_val, ls=ls_val, hsc=has_softcap):
+            logits = torch.zeros((1, 2, v), device=dev, dtype=dt)
+            grad_view = torch.empty_like(logits)
+            idx = torch.zeros((2,), device=dev, dtype=torch.long)
+            _launch_selective_log_softmax_bwd(
+                torch.ones((2,), device=dev, dtype=torch.float32),
+                logits,
+                idx,
+                torch.zeros((2,), device=dev, dtype=torch.float32),
+                idx,
+                grad_view,
+                n_rows=2,
+                seq_len=2,
+                stride_b=logits.stride(0),
+                stride_t=logits.stride(1),
+                dstride_b=grad_view.stride(0),
+                dstride_t=grad_view.stride(1),
+                vocab_size=v,
+                logit_scale=ls,
+                inv_scale_cap=(ls / sc) if hsc else 0.0,
+                softcap=sc,
+                has_row_mask=False,
+                has_softcap=hsc,
+            )
+
+        units.extend((_tag_warmup(_run_fwd, 10), _tag_warmup(_run_bwd, 10)))
         if warm_no_grad:
 
             def _run_ng(v=v_warm, dev=device, dt=dtype, sc=sc_val, ls=ls_val, hsc=has_softcap):
@@ -2186,14 +2499,14 @@ def build_selective_log_softmax_warmup_units(
             units.append(_tag_warmup(_run_ng, 9))
 
     def _add_active_units() -> None:
-        def _run_fwd_bwd(v=v_warm, dev=device, dt=dtype):
-            logits = torch.zeros((1, 2, v), device=dev, dtype=dt, requires_grad=True)
+        # Active-mask backward shares the exact _selective_log_softmax_bwd_kernel specialization warmed by _add_dense_units.
+        def _run_fwd(v=v_warm, dev=device, dt=dtype):
+            logits = torch.zeros((1, 2, v), device=dev, dtype=dt)
             idx = torch.zeros((1, 2), device=dev, dtype=torch.long)
             active = torch.tensor([[True, False]], device=dev, dtype=torch.bool)
-            out_a = _FusedSelectiveLogSoftmax.apply(logits, idx, None, active)
-            torch.autograd.grad(out_a.sum(), (logits,))
+            _selective_log_softmax_fwd_impl(logits, idx, None, active, write_lse=True)
 
-        units.append(_tag_warmup(_run_fwd_bwd, 10))
+        units.append(_tag_warmup(_run_fwd, 10))
         if warm_no_grad:
 
             def _run_ng(v=v_warm, dev=device, dt=dtype):
@@ -2206,15 +2519,36 @@ def build_selective_log_softmax_warmup_units(
             units.append(_tag_warmup(_run_ng, 9))
 
     def _add_compact_units(has_softcap: bool) -> None:
-        def _run_fwd_bwd(v=v_warm, dev=device, dt=dtype, sc=sc_val, ls=ls_val, hsc=has_softcap):
+        def _run_fwd(v=v_warm, dev=device, dt=dtype, sc=sc_val, ls=ls_val, hsc=has_softcap):
             idx = torch.zeros((1, 2), device=dev, dtype=torch.long)
-            compact = torch.zeros((1, v), device=dev, dtype=dt, requires_grad=True)
-            active_idx = torch.zeros((1,), device=dev, dtype=torch.int64)
-            inv_slice = torch.tensor([[0, -1]], device=dev, dtype=torch.int32)
-            out_c = _FusedCompactSelectiveLogSoftmax.apply(
-                compact, active_idx, inv_slice, 2, 0, 2, idx, None, ls, sc, hsc
+            compact = torch.zeros((1, v), device=dev, dtype=dt)
+            inv_slice = torch.tensor([0, -1], device=dev, dtype=torch.int32)
+            _compact_selective_log_softmax_fwd_impl(
+                compact, inv_slice, idx, None, write_lse=True, logit_scale=ls, softcap=sc, has_softcap=hsc
             )
-            torch.autograd.grad(out_c.sum(), (compact,))
+
+        def _run_bwd(v=v_warm, dev=device, dt=dtype, sc=sc_val, ls=ls_val, hsc=has_softcap):
+            idx = torch.zeros((2,), device=dev, dtype=torch.long)
+            compact = torch.zeros((1, v), device=dev, dtype=dt)
+            grad_compact = torch.empty_like(compact)
+            active_idx = torch.zeros((1,), device=dev, dtype=torch.int64)
+            _launch_compact_selective_log_softmax_bwd(
+                torch.ones((2,), device=dev, dtype=torch.float32),
+                compact,
+                active_idx,
+                idx,
+                torch.zeros((2,), device=dev, dtype=torch.float32),
+                idx,
+                grad_compact,
+                full_seq=2,
+                t_start=0,
+                t_end=2,
+                logit_scale=ls,
+                inv_scale_cap=(ls / sc) if hsc else 0.0,
+                softcap=sc,
+                has_row_mask=False,
+                has_softcap=hsc,
+            )
 
         def _run_live_bwd(v=v_warm, dev=device, dt=dtype, sc=sc_val, ls=ls_val, hsc=has_softcap):
             idx = torch.zeros((2,), device=dev, dtype=torch.long)
@@ -2232,7 +2566,7 @@ def build_selective_log_softmax_warmup_units(
                 has_softcap=hsc,
             )
 
-        units.extend((_tag_warmup(_run_fwd_bwd, 10), _tag_warmup(_run_live_bwd, 10)))
+        units.extend((_tag_warmup(_run_fwd, 10), _tag_warmup(_run_bwd, 10), _tag_warmup(_run_live_bwd, 10)))
         if warm_no_grad:
 
             def _run_ng(v=v_warm, dev=device, dt=dtype, sc=sc_val, ls=ls_val, hsc=has_softcap):
@@ -2248,13 +2582,18 @@ def build_selective_log_softmax_warmup_units(
 
     def _run_live_helpers(dev=device, dt=dtype):
         m = torch.tensor([True, False], device=dev, dtype=torch.bool)
+        pos = torch.cumsum(m, dim=0, dtype=torch.int32)
         build_true_indices_sync_free(m, 1)
         a_c = torch.zeros((1,), device=dev, dtype=torch.int64)
+        s_all = torch.zeros((2,), device=dev, dtype=torch.int64)
         go = torch.ones((2,), device=dev, dtype=torch.float32)
         rm_none = torch.zeros((2,), device=dev, dtype=torch.int64)
         rm_u8 = torch.ones((2,), device=dev, dtype=torch.uint8)
         _build_compact_live_mask(a_c, go, rm_none, full_seq=2, t_start=0, t_end=2, has_row_mask=False)
         _build_compact_live_mask(a_c, go, rm_u8, full_seq=2, t_start=0, t_end=2, has_row_mask=True)
+        _build_compact_live_maps_from_cumsum(m, pos, s_all, 1)
+        _build_dense_live_maps_from_cumsum(m, pos, 1, slice_len=2, full_seq=2, t_start=0)
+        _build_dense_live_maps_from_cumsum(m, pos, 1, slice_len=2, full_seq=3, t_start=0)
         _scatter_live_rows(torch.zeros((1, 64), device=dev, dtype=dt), a_c, 2)
 
     units.append(_tag_warmup(_run_live_helpers, 3))

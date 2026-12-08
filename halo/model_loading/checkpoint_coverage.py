@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import threading
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -27,6 +28,7 @@ from halo.checkpoint.format import ADAPTER_CONFIG_FILE, index_declares_ep_shards
 from halo.checkpoint.reading import (
     SAFETENSORS_DTYPES,
     PinnedH2DTransfer,
+    SafetensorsHeader,
     advise_hugepage,
     advise_willneed,
     has_libc_pread,
@@ -493,24 +495,68 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
             return None
         tp_plan = resolved_tp_plan
 
+    max_open_fds = 64
     headers = {}
-    if len(shard_names) > 1:
-        with ThreadPoolExecutor(max_workers=min(_MAX_CPU_PREAD_WORKERS, len(shard_names))) as hdr_pool:
-            hdr_futs = [
-                (shard, hdr_pool.submit(parse_safetensors_header, os.path.join(local_dir, shard)))
-                for shard in shard_names
-            ]
-            for shard, fut in hdr_futs:
-                hdr = fut.result()
-                if hdr is None:
-                    return None
-                headers[shard] = hdr
-    else:
-        for shard in shard_names:
-            hdr = parse_safetensors_header(os.path.join(local_dir, shard))
+    preopened_fds: dict[str, int] = {}
+    preopen_cuda_fds = target_device.type == "cuda" and hasattr(os, "pread") and len(shard_names) <= max_open_fds
+
+    def _open_and_parse_header(shard: str) -> tuple[int | None, SafetensorsHeader | None]:
+        path = os.path.join(local_dir, shard)
+        if preopen_cuda_fds:
+            try:
+                raw_fd = os.open(path, os.O_RDONLY)
+            except OSError:
+                return None, None
+            hdr = parse_safetensors_header(path, fd=raw_fd)
             if hdr is None:
-                return None
-            headers[shard] = hdr
+                with suppress(OSError):
+                    os.close(raw_fd)
+                return None, None
+            return raw_fd, hdr
+        return None, parse_safetensors_header(path)
+
+    def _close_preopened_fds() -> None:
+        for raw_fd in preopened_fds.values():
+            with suppress(OSError):
+                os.close(raw_fd)
+        preopened_fds.clear()
+
+    try:
+        hdr_failed = False
+        first_err: BaseException | None = None
+        if len(shard_names) > 1:
+            with ThreadPoolExecutor(max_workers=min(_MAX_CPU_PREAD_WORKERS, len(shard_names))) as hdr_pool:
+                hdr_futs = [(shard, hdr_pool.submit(_open_and_parse_header, shard)) for shard in shard_names]
+                for shard, fut in hdr_futs:
+                    try:
+                        raw_fd, hdr = fut.result()
+                    except BaseException as exc:
+                        if first_err is None:
+                            first_err = exc
+                        continue
+                    if raw_fd is not None:
+                        preopened_fds[shard] = raw_fd
+                    if hdr is None:
+                        hdr_failed = True
+                    else:
+                        headers[shard] = hdr
+        else:
+            for shard in shard_names:
+                raw_fd, hdr = _open_and_parse_header(shard)
+                if raw_fd is not None:
+                    preopened_fds[shard] = raw_fd
+                if hdr is None:
+                    hdr_failed = True
+                else:
+                    headers[shard] = hdr
+        if first_err is not None:
+            raise first_err
+        if hdr_failed:
+            _close_preopened_fds()
+            return None
+    except BaseException:
+        _close_preopened_fds()
+        raise
 
     by_shard: dict[
         str,
@@ -530,86 +576,107 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
     ] = defaultdict(list)
     tp_style_cache: dict[tuple[str, bool, str], tuple[str, tuple | None, type | None] | None] = {}
     seen_ids: set[int] = set()
-    for key, tensor in state.items():
-        if key not in weight_map or id(tensor) in seen_ids:
-            continue
-        shard = weight_map[key]
-        entry = headers[shard].entries.get(key)
-        if entry is None:
-            return None
-        dtype_name, shape, rel_start, rel_end = entry
-        src_dtype = SAFETENSORS_DTYPES.get(dtype_name)
-        if src_dtype is None or shape != tuple(tensor.shape):
-            return None
-        nbytes = rel_end - rel_start
-        if rel_start < 0 or nbytes != tensor.numel() * src_dtype.itemsize:
-            return None
-        seen_ids.add(id(tensor))
-        is_param = isinstance(tensor, nn.Parameter)
-        aliases = aliases_by_id[id(tensor)]
-        if is_param:
-            target_dtype = tensor.dtype
-        elif src_dtype.is_floating_point and any(alias in fp32_pins for alias in aliases):
-            target_dtype = torch.float32
-        else:
-            target_dtype = src_dtype
-        tp_spec: tuple[str, tuple | None, type | None] = _PLAIN_TP_SPEC
-        if tp_plan is not None and tp_mesh is not None:
-            resolved_spec: tuple[str, tuple | None, type | None] | None = None
-            for alias_key in aliases:
-                style_name = _lookup_tp_plan_style(alias_key, tp_plan, is_weight=True)
-                if style_name is None:
-                    alias_spec: tuple[str, tuple | None, type | None] | None = _PLAIN_TP_SPEC
-                elif not is_param:
-                    return None
-                else:
-                    parent_path, _, pname = alias_key.rpartition(".")
-                    parent_mod = model.get_submodule(parent_path) if parent_path else model
-                    style_obj = ALL_PARALLEL_STYLES.get(style_name)
-                    if style_obj is None:
-                        return None
-                    if type(style_obj).shard_param is TensorParallelLayer.shard_param:
-                        alias_spec = _PLAIN_TP_SPEC
-                    elif not isinstance(parent_mod, (nn.Linear, nn.Embedding)):
-                        return None
+    plan_ok = True
+    try:
+        for key, tensor in state.items():
+            if key not in weight_map or id(tensor) in seen_ids:
+                continue
+            shard = weight_map[key]
+            entry = headers[shard].entries.get(key)
+            if entry is None:
+                plan_ok = False
+                break
+            dtype_name, shape, rel_start, rel_end = entry
+            src_dtype = SAFETENSORS_DTYPES.get(dtype_name)
+            if src_dtype is None or shape != tuple(tensor.shape):
+                plan_ok = False
+                break
+            nbytes = rel_end - rel_start
+            if rel_start < 0 or nbytes != tensor.numel() * src_dtype.itemsize:
+                plan_ok = False
+                break
+            seen_ids.add(id(tensor))
+            is_param = isinstance(tensor, nn.Parameter)
+            aliases = aliases_by_id[id(tensor)]
+            if is_param:
+                target_dtype = tensor.dtype
+            elif src_dtype.is_floating_point and any(alias in fp32_pins for alias in aliases):
+                target_dtype = torch.float32
+            else:
+                target_dtype = src_dtype
+            tp_spec: tuple[str, tuple | None, type | None] = _PLAIN_TP_SPEC
+            if tp_plan is not None and tp_mesh is not None:
+                resolved_spec: tuple[str, tuple | None, type | None] | None = None
+                for alias_key in aliases:
+                    style_name = _lookup_tp_plan_style(alias_key, tp_plan, is_weight=True)
+                    if style_name is None:
+                        alias_spec: tuple[str, tuple | None, type | None] | None = _PLAIN_TP_SPEC
+                    elif not is_param:
+                        plan_ok = False
+                        break
                     else:
-                        alias_spec = _resolve_tp_style_spec(
-                            style_name,
-                            isinstance(parent_mod, nn.Embedding),
-                            pname,
-                            tp_mesh,
-                            target_device,
-                            tp_style_cache,
-                        )
-                        if alias_spec is not None and alias_spec[0] in ("shard0", "shard1"):
-                            expected_ndim = 2 if pname == "weight" else (1 if pname == "bias" else -1)
-                            if len(shape) != expected_ndim:
-                                return None
-                if alias_spec is None:
-                    return None
-                if resolved_spec is None:
-                    resolved_spec = alias_spec
-                elif (resolved_spec[0], resolved_spec[1]) != (alias_spec[0], alias_spec[1]):
-                    return None
-            assert resolved_spec is not None
-            tp_spec = resolved_spec
-            if tp_spec[0] == "shard0" and (not shape or shape[0] % tp_size != 0):
-                return None
-            if tp_spec[0] == "shard1" and (len(shape) != 2 or shape[1] % tp_size != 0):
-                return None
-        by_shard[shard].append(
-            (
-                aliases,
-                src_dtype,
-                target_dtype,
-                shape,
-                headers[shard].data_base + rel_start,
-                nbytes,
-                is_param,
-                bool(tensor.requires_grad) if is_param else False,
-                tp_spec,
+                        parent_path, _, pname = alias_key.rpartition(".")
+                        parent_mod = model.get_submodule(parent_path) if parent_path else model
+                        style_obj = ALL_PARALLEL_STYLES.get(style_name)
+                        if style_obj is None:
+                            plan_ok = False
+                            break
+                        if type(style_obj).shard_param is TensorParallelLayer.shard_param:
+                            alias_spec = _PLAIN_TP_SPEC
+                        elif not isinstance(parent_mod, (nn.Linear, nn.Embedding)):
+                            plan_ok = False
+                            break
+                        else:
+                            alias_spec = _resolve_tp_style_spec(
+                                style_name,
+                                isinstance(parent_mod, nn.Embedding),
+                                pname,
+                                tp_mesh,
+                                target_device,
+                                tp_style_cache,
+                            )
+                            if alias_spec is not None and alias_spec[0] in ("shard0", "shard1"):
+                                expected_ndim = 2 if pname == "weight" else (1 if pname == "bias" else -1)
+                                if len(shape) != expected_ndim:
+                                    plan_ok = False
+                                    break
+                    if alias_spec is None:
+                        plan_ok = False
+                        break
+                    if resolved_spec is None:
+                        resolved_spec = alias_spec
+                    elif (resolved_spec[0], resolved_spec[1]) != (alias_spec[0], alias_spec[1]):
+                        plan_ok = False
+                        break
+                if not plan_ok:
+                    break
+                assert resolved_spec is not None
+                tp_spec = resolved_spec
+                if tp_spec[0] == "shard0" and (not shape or shape[0] % tp_size != 0):
+                    plan_ok = False
+                    break
+                if tp_spec[0] == "shard1" and (len(shape) != 2 or shape[1] % tp_size != 0):
+                    plan_ok = False
+                    break
+            by_shard[shard].append(
+                (
+                    aliases,
+                    src_dtype,
+                    target_dtype,
+                    shape,
+                    headers[shard].data_base + rel_start,
+                    nbytes,
+                    is_param,
+                    bool(tensor.requires_grad) if is_param else False,
+                    tp_spec,
+                )
             )
-        )
+    except BaseException:
+        _close_preopened_fds()
+        raise
+    if not plan_ok:
+        _close_preopened_fds()
+        return None
 
     local_world = max(1, get_local_world_size())
     local_rank = get_local_rank() % local_world
@@ -631,7 +698,7 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
 
     cpu_count = available_cpu_count()
     if target_device.type == "cuda":
-        workers = min(16 if local_world == 1 else 8, max(2, cpu_count // local_world))
+        workers = min(16 if local_world == 1 else 12, max(2, cpu_count // local_world))
     elif cpu_count >= 32:
         workers = min(_MAX_CPU_PREAD_WORKERS, max(4, cpu_count // max(1, min(local_world, 2))))
     else:
@@ -680,12 +747,16 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
 
     # On CPU-staged loads behind joined_node_load, only local_rank 0 walks whole-shard page-cache readahead.
     should_advise = bool(active_shards) and (target_device.type == "cuda" or local_rank == 0)
-    advise_pool = ThreadPoolExecutor(max_workers=1) if should_advise else None
+    advise_pool = (
+        ThreadPoolExecutor(max_workers=2 if advise_willneed is _DEFAULT_ADVISE_WILLNEED else 1)
+        if should_advise
+        else None
+    )
+    load_succeeded = False
     try:
         if target_device.type == "cuda":
             h2d = PinnedH2DTransfer(target_device, stage_threads=workers)
             cuda_readahead = 2
-            max_open_fds = 64
 
             def _flush_pending(pending_items: list, pending_specs: list, on_yield_idx=None) -> None:
                 if not pending_items:
@@ -702,22 +773,39 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
                 for win_start in range(0, len(active_shards), max_open_fds):
                     win_shards = active_shards[win_start : win_start + max_open_fds]
                     open_fds: list[int] = []
+                    win_stop = threading.Event()
+                    win_advise_futs: list = []
+
+                    def _run_win_advise(
+                        s_path: str,
+                        raw_fd: int | None,
+                        _stop: threading.Event = win_stop,
+                    ) -> None:
+                        if _stop.is_set():
+                            return
+                        if raw_fd is not None and advise_willneed is _DEFAULT_ADVISE_WILLNEED:
+                            advise_willneed(s_path, fd=raw_fd)
+                        else:
+                            advise_willneed(s_path)
+
                     try:
                         for shard in win_shards:
-                            open_fds.append(os.open(os.path.join(local_dir, shard), os.O_RDONLY))
+                            reused = preopened_fds.pop(shard, None)
+                            open_fds.append(
+                                reused if reused is not None else os.open(os.path.join(local_dir, shard), os.O_RDONLY)
+                            )
                         advised_up_to = min(len(win_shards), cuda_readahead)
                         if advise_pool is not None:
                             for a_idx in range(advised_up_to):
                                 s_path = os.path.join(local_dir, win_shards[a_idx])
-                                if advise_willneed is _DEFAULT_ADVISE_WILLNEED:
-                                    advise_pool.submit(advise_willneed, s_path, fd=open_fds[a_idx])
-                                else:
-                                    advise_pool.submit(advise_willneed, s_path)
+                                win_advise_futs.append(advise_pool.submit(_run_win_advise, s_path, open_fds[a_idx]))
 
                         def _advance_win_advise(
                             cur_idx: int,
                             _win_shards: list[str] = win_shards,
                             _open_fds: list[int] = open_fds,
+                            _futs: list = win_advise_futs,
+                            _run=_run_win_advise,
                         ) -> None:
                             nonlocal advised_up_to
                             if advise_pool is None:
@@ -725,10 +813,7 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
                             target_ahead = min(len(_win_shards), cur_idx + cuda_readahead + 1)
                             while advised_up_to < target_ahead:
                                 s_path = os.path.join(local_dir, _win_shards[advised_up_to])
-                                if advise_willneed is _DEFAULT_ADVISE_WILLNEED:
-                                    advise_pool.submit(advise_willneed, s_path, fd=_open_fds[advised_up_to])
-                                else:
-                                    advise_pool.submit(advise_willneed, s_path)
+                                _futs.append(advise_pool.submit(_run, s_path, _open_fds[advised_up_to]))
                                 advised_up_to += 1
 
                         contig_items = []
@@ -757,10 +842,14 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
                                     contig_specs.append((fd, read_off, read_bytes, read_shape, item[1], item[2]))
                         _flush_pending(contig_items, contig_specs, _advance_win_advise)
                     finally:
-                        # Wait for any queued fadvise calls on this window's fds before closing them.
-                        if advise_pool is not None:
-                            with suppress(Exception):
-                                advise_pool.submit(lambda: None).result()
+                        # Cancel any still-queued fadvise calls on this window (never block post-load advising
+                        # already-read shards) while waiting for any in-flight call before closing its fd.
+                        if advise_willneed is _DEFAULT_ADVISE_WILLNEED:
+                            win_stop.set()
+                            for fut in win_advise_futs:
+                                fut.cancel()
+                        if win_advise_futs:
+                            wait(win_advise_futs)
                         for fd_to_close in open_fds:
                             with suppress(OSError):
                                 os.close(fd_to_close)
@@ -888,9 +977,14 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
                         if all_futures:
                             wait(all_futures)
                         os.close(fd)
+        load_succeeded = True
     finally:
-        if advise_pool is not None:
-            advise_pool.shutdown(wait=True, cancel_futures=True)
+        try:
+            if advise_pool is not None:
+                cancel_pending = (advise_willneed is _DEFAULT_ADVISE_WILLNEED) or (not load_succeeded)
+                advise_pool.shutdown(wait=True, cancel_futures=cancel_pending)
+        finally:
+            _close_preopened_fds()
 
     model.tie_weights()
     if any(p.is_meta for p in model.parameters()) or any(b.is_meta for b in model.buffers()):

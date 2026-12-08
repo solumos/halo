@@ -1234,3 +1234,13 @@ int32_t bpe_finalize_batches_mt(BpeBatchesResult *res, const int32_t *fb_ids, co
     res->kept_rows = kept;
     return 0;
 }
+
+static const BpeChatEncodeOps BPE_CHAT_ENCODE_OPS = {
+    bpe_cache_create,
+    bpe_cache_free,
+    bpe_encode_span_for_chat,
+};
+
+const BpeChatEncodeOps *bpe_get_chat_encode_ops(void) {
+    return &BPE_CHAT_ENCODE_OPS;
+}
