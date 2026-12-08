@@ -1577,8 +1577,14 @@ class NativeBpeEncoder:
         desc_arr = (_ArrowChunkDesc * len(descs))(*descs)
         add_eos = append_eos and eos_id is not None
         c_eos_id = int(eos_id) if add_eos else -1
-        c_cap = (max(0, max_length - 1) if add_eos else max(0, max_length)) if truncate else -1
         pack_mode = 0 if packing_strategy is None else (2 if packing_strategy == "bfd_split" else 1)
+        if truncate:
+            c_cap = max(0, max_length - 1) if add_eos else max(0, max_length)
+        elif pack_mode == 1:
+            # Non-split BFD truncates each document to max_length, so encoding past max_length is dead work.
+            c_cap = max(0, max_length)
+        else:
+            c_cap = -1
 
         encode_flags = _BPE_FLAG_NO_INLINE_ADDED if getattr(backend, "encode_special_tokens", False) else 0
         res_ptr = self._lib.bpe_encode_batches_mt(

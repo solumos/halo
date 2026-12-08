@@ -232,6 +232,16 @@ def uses_fsdp_shard_frozen() -> bool:
     return env_flag("HALO_FSDP_SHARD_FROZEN", True)
 
 
+def uses_numa_affinity() -> bool:
+    """Whether each rank binds its process CPU affinity to its bound CUDA device's local NUMA node at startup."""
+    return env_flag("HALO_NUMA_AFFINITY", True)
+
+
+def uses_synchronized_gc() -> bool:
+    """Whether multi-rank training freezes long-lived Python objects and runs cyclic GC in lockstep across ranks."""
+    return env_flag("HALO_SYNC_GC", True)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION

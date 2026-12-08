@@ -2494,5 +2494,61 @@ def test_o200k_ascii_whitespace_and_tab_word_attachment_matches_rust() -> None:
         enc.close()
 
 
+def test_bfd_early_stop_matches_full_encode_then_bfd_pack():
+    """Non-split BFD early-stop (``c_cap=max_length``) produces bit-identical packed rows for docs below, at, and
+    above ``max_length``, while ``bfd_split`` keeps full overflow fragments."""
+    tok = _build_real_bpe_backend()
+    enc = build_native_bpe_encoder(tok, num_threads=2)
+    assert enc is not None
+    try:
+        eos_id = tok.token_to_id("a")
+        max_length = 8
+        docs = [
+            "a b c",
+            "hello world hello world hello world hello world hello world",
+            "12345678901234567890",
+            "x y z " * 12,
+            "a",
+        ]
+        col = pa.chunked_array([pa.array(docs, type=pa.string())])
+        full_ids = [tok.encode(doc, add_special_tokens=False).ids + [eos_id] for doc in docs]
+        ref_bfd = pack_bfd_list_array(pa.array(full_ids, type=pa.list_(pa.int32())), max_length, split_overflow=False)
+        ref_split = pack_bfd_list_array(pa.array(full_ids, type=pa.list_(pa.int32())), max_length, split_overflow=True)
+
+        got_bfd, kept_bfd = enc.encode_column_batches_mt(
+            col,
+            tok,
+            batch_size=16,
+            eos_id=eos_id,
+            append_eos=True,
+            truncate=False,
+            max_length=max_length,
+            packing_strategy="bfd",
+            include_attention_mask=False,
+            num_threads=2,
+            ones_array_fn=lambda n: pa.array([1] * n, type=pa.int8()),
+        )
+        got_split, kept_split = enc.encode_column_batches_mt(
+            col,
+            tok,
+            batch_size=16,
+            eos_id=eos_id,
+            append_eos=True,
+            truncate=False,
+            max_length=max_length,
+            packing_strategy="bfd_split",
+            include_attention_mask=False,
+            num_threads=2,
+            ones_array_fn=lambda n: pa.array([1] * n, type=pa.int8()),
+        )
+        assert kept_bfd == len(docs) and kept_split == len(docs)
+        assert got_bfd["input_ids"].to_pylist() == ref_bfd["input_ids"].to_pylist()
+        assert got_bfd["seq_lengths"].to_pylist() == ref_bfd["seq_lengths"].to_pylist()
+        assert got_split["input_ids"].to_pylist() == ref_split["input_ids"].to_pylist()
+        assert got_split["seq_lengths"].to_pylist() == ref_split["seq_lengths"].to_pylist()
+    finally:
+        enc.close()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
