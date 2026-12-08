@@ -1706,7 +1706,7 @@ def test_chunked_rescue_accounts_for_chunk_temp_and_retries_8_chunks(monkeypatch
     assert seen_chunks == [4, 8] and len(released) == 1 and res.shape == (2, 4)
 
 
-def test_frozen_bank_output_replay_skips_pass2_and_matches_exact_grads():
+def test_frozen_bank_output_replay_skips_pass2_and_matches_exact_grads(monkeypatch):
     """Reentrant Pass-1 stash + Pass-2 replay skips Pass-2 dequantization and matches exact outputs and input grads."""
     torch.manual_seed(17)
     bank = _random_mxfp8_bank(experts=2, n=16, k=32, seed=17)
@@ -1721,14 +1721,14 @@ def test_frozen_bank_output_replay_skips_pass2_and_matches_exact_grads():
     out_ref.backward(go)
 
     dequant_calls = 0
-    orig_dequant = bank.dequantize_linear
+    orig_dequant = FrozenExpertBank.dequantize_linear
 
-    def counted_dequant(*args, **kwargs):
+    def counted_dequant(self, *args, **kwargs):
         nonlocal dequant_calls
         dequant_calls += 1
-        return orig_dequant(*args, **kwargs)
+        return orig_dequant(self, *args, **kwargs)
 
-    bank.dequantize_linear = counted_dequant  # type: ignore[method-assign]
+    monkeypatch.setattr(FrozenExpertBank, "dequantize_linear", counted_dequant)
     slot: dict = {}
     pass_count = 0
 
