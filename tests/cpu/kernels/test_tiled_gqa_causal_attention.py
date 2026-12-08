@@ -129,5 +129,45 @@ def test_plan_query_tiles_covers_sequence_and_bounds_score_elements():
         assert len({b for b, _ in covered}) == batch
 
 
+def test_resolve_tile_budget_and_should_save_probs_gates(monkeypatch):
+    cuda_dev = torch.device("cuda", 0)
+    cpu_dev = torch.device("cpu")
+
+    # CPU always stays on default TILE_SCORE_ELEMENTS and never saves probs.
+    assert tiled_attn._resolve_tile_budget(cpu_dev, 32768) == tiled_attn.TILE_SCORE_ELEMENTS
+    assert not tiled_attn._should_save_probs(cpu_dev, torch.bfloat16, 128_000_000, records_grad=True, has_docs=False)
+
+    # >=200 GiB GPUs (e.g. B300) promote seq > 8192 to 256M tile tier when headroom holds; H200 / seq <= 8192 do not.
+    monkeypatch.setattr(tiled_attn, "_device_total_memory", lambda _dev: 268 * 1024**3)
+    monkeypatch.setattr(tiled_attn, "_has_cuda_headroom", lambda _dev, _need: True)
+    assert tiled_attn._resolve_tile_budget(cuda_dev, 16384) == tiled_attn._LARGE_VRAM_TILE_SCORE_ELEMENTS
+    assert tiled_attn._resolve_tile_budget(cuda_dev, 8192) == tiled_attn.TILE_SCORE_ELEMENTS
+
+    # Explicit monkeypatch of TILE_SCORE_ELEMENTS must be respected even on >=200 GiB GPUs.
+    monkeypatch.setattr(tiled_attn, "TILE_SCORE_ELEMENTS", 1 << 20)
+    assert tiled_attn._resolve_tile_budget(cuda_dev, 16384) == (1 << 20)
+    monkeypatch.setattr(tiled_attn, "TILE_SCORE_ELEMENTS", tiled_attn._DEFAULT_TILE_SCORE_ELEMENTS)
+
+    monkeypatch.setattr(tiled_attn, "_device_total_memory", lambda _dev: 141 * 1024**3)
+    assert tiled_attn._resolve_tile_budget(cuda_dev, 16384) == tiled_attn.TILE_SCORE_ELEMENTS
+
+    # Saved-probs gating: threshold, max bytes, headroom, docs, grad, dtype (bf16 only; fp16 underflows at 16k-32k).
+    assert tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, 80_000_000, records_grad=True, has_docs=False)
+    with torch.autograd.graph.saved_tensors_hooks(lambda x: x, lambda x: x):
+        assert not tiled_attn._should_save_probs(
+            cuda_dev, torch.bfloat16, 80_000_000, records_grad=True, has_docs=False
+        )
+    assert tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, 80_000_000, records_grad=True, has_docs=False)
+    assert not tiled_attn._should_save_probs(cuda_dev, torch.float16, 80_000_000, records_grad=True, has_docs=False)
+    assert not tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, 40_000_000, records_grad=True, has_docs=False)
+    assert not tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, 80_000_000, records_grad=False, has_docs=False)
+    assert not tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, 80_000_000, records_grad=True, has_docs=True)
+    assert not tiled_attn._should_save_probs(cuda_dev, torch.float32, 80_000_000, records_grad=True, has_docs=False)
+    too_many = (tiled_attn._SAVE_PROBS_MAX_BYTES // 2) + 1
+    assert not tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, too_many, records_grad=True, has_docs=False)
+    monkeypatch.setattr(tiled_attn, "_has_cuda_headroom", lambda _dev, _need: False)
+    assert not tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, 80_000_000, records_grad=True, has_docs=False)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
