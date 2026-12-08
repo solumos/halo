@@ -29,7 +29,8 @@ from halo.kernels.rotary import fused_rotary_pos_emb_half, supports_fused_rotary
 from halo.models.attention.backend_setup import is_memoized_all_ones_mask, mark_unpacked_position_ids
 from halo.models.attention.gpt_oss_sinks import FLASH_SINK_ATTN_IMPLEMENTATIONS, SKIP_FLASH_SINKS_ATTR
 from halo.models.attention.selection import flash_attention_deterministic
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
+from halo.models.recompute_terminal import add_or_skip_recompute, has_only_chaining_safe_hooks
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
@@ -475,29 +476,6 @@ def patch_gpt_oss_load_balancing_loss() -> None:
         logger.info("Patched GptOss load_balancing_loss_func (transformers + Liger) with batched sync-free kernel")
 
 
-def _is_non_chaining_hook(hook) -> bool:
-    owner = getattr(hook, "__self__", None)
-    mod = getattr(owner, "__module__", None) or getattr(hook, "__module__", "")
-    # FSDP2 hooks use tree_map_only (tuple-safe), and transformers' output_capturing hook is a no-op when
-    # output_hidden_states=False (checked by can_chain).
-    return not (mod.startswith("torch.distributed.") or mod == "transformers.utils.output_capturing")
-
-
-def _has_only_chaining_safe_hooks(module: nn.Module) -> bool:
-    if nn.modules.module._global_forward_pre_hooks or nn.modules.module._global_forward_hooks:
-        return False
-    for hook_map in (
-        module._forward_hooks,
-        module._forward_pre_hooks,
-        module._backward_hooks,
-        module._backward_pre_hooks,
-    ):
-        for hook in hook_map.values():
-            if _is_non_chaining_hook(hook):
-                return False
-    return True
-
-
 def _can_fuse_gpt_oss_norm(norm: nn.Module, residual: torch.Tensor, delta: torch.Tensor) -> bool:
     if not isinstance(norm, (_UPSTREAM_GPT_OSS_RMS_NORM_CLS, gpt_oss_modeling.GptOssRMSNorm)):
         return False
@@ -577,7 +555,22 @@ def patch_gpt_oss_decoder_layer() -> None:
         hidden_states, _ = self.mlp(hidden_states)
         if defer_residual_add:
             return (residual, hidden_states)
-        return residual + hidden_states
+        scope = active_recompute_scope()
+        skip_terminal = (
+            scope is not None
+            and scope.is_recompute
+            and scope.is_reentrant
+            and self.training
+            and torch.is_grad_enabled()
+            and getattr(self, "gradient_checkpointing", False)
+            and getattr(getattr(self, "_gradient_checkpointing_func", None), "_ep_scoped", False)
+            and cache is None
+            and not use_cache
+            and not torch.compiler.is_compiling()
+            and not torch.is_anomaly_enabled()
+            and has_only_chaining_safe_hooks(self)
+        )
+        return add_or_skip_recompute(residual, hidden_states, skip_terminal=skip_terminal)
 
     forward._halo_residual_norm = True
     patch_layer_forward(layer_cls, forward)
@@ -671,7 +664,7 @@ def patch_gpt_oss_model() -> None:
                 isinstance(layer, gpt_oss_modeling.GptOssDecoderLayer)
                 and not getattr(layer, "gradient_checkpointing", False)
                 and getattr(layer.forward, "_halo_residual_norm", False)
-                and _has_only_chaining_safe_hooks(layer)
+                and has_only_chaining_safe_hooks(layer)
                 for layer in self.layers
             )
         )

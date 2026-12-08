@@ -27,6 +27,7 @@ from halo.kernels.rms_norm import (
 from halo.model_loading.liger.cross_entropy import build_lce_forward, build_wrapper_lce_forward
 from halo.model_loading.liger.family_specs import WRAPPER_CAUSAL_LM_HEADS, LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.recompute_terminal import linear_or_skip_recompute
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
 # instead of stacking subclasses.
@@ -292,7 +293,7 @@ def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
         w_gate_up = _try_alias_cat_dim0_no_grad(self.gate_proj.weight, self.up_proj.weight)
         if w_gate_up is not None:
             return self.down_proj(glu.packed(F.linear(x, w_gate_up)))
-    return self.down_proj(glu(self.gate_proj(x), self.up_proj(x)))
+    return linear_or_skip_recompute(self.down_proj, glu(self.gate_proj(x), self.up_proj(x)))
 
 
 def _fused_glu_forward(self, x: torch.Tensor) -> torch.Tensor:

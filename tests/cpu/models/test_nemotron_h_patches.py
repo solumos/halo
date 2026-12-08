@@ -28,7 +28,7 @@ from halo.kernels.relu2 import fused_relu2, is_relu2_activation
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.lazy_safetensors.materialization import init_checkpoint_absent_modules
 from halo.model_loading.model_preparation import apply_family_patches, auto_load_model
-from halo.models import kernel_warmups
+from halo.models import kernel_warmups, recompute_terminal
 from halo.models.attention.backend_setup import ensure_flash_mask_memo, is_memoized_all_ones_mask, mark_all_ones_mask
 from halo.models.attention.tree import resolve_tree_plan_options
 from halo.models.families import nemotron_h
@@ -1078,8 +1078,8 @@ def test_recompute_skip_terminal_linear_and_add_match_exact_grads_and_guard_unsa
 
     skipped_linear_ids: list[int] = []
     skipped_adds = 0
-    orig_skip_lin = nemotron_h._SkipFwdLinear.apply
-    orig_skip_add = nemotron_h._SkipFwdAdd.apply
+    orig_skip_lin = recompute_terminal.SkipFwdLinear.apply
+    orig_skip_add = recompute_terminal.SkipFwdAdd.apply
 
     def spy_lin(x, w):
         skipped_linear_ids.append(id(w))
@@ -1090,8 +1090,8 @@ def test_recompute_skip_terminal_linear_and_add_match_exact_grads_and_guard_unsa
         skipped_adds += 1
         return orig_skip_add(a, b)
 
-    monkeypatch.setattr(nemotron_h._SkipFwdLinear, "apply", staticmethod(spy_lin))
-    monkeypatch.setattr(nemotron_h._SkipFwdAdd, "apply", staticmethod(spy_add))
+    monkeypatch.setattr(recompute_terminal.SkipFwdLinear, "apply", staticmethod(spy_lin))
+    monkeypatch.setattr(recompute_terminal.SkipFwdAdd, "apply", staticmethod(spy_add))
 
     ids = _row_ids(12)
     out_ref = ref.model(input_ids=ids, use_cache=False).last_hidden_state

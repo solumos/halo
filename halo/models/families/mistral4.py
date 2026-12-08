@@ -38,8 +38,16 @@ from halo.models.attention.backend_setup import (
     run_replayed_direct_flash,
 )
 from halo.models.attention.selection import flash_attention_deterministic
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import active_kernel_warmup_scope, register_kernel_warmup
+from halo.models.recompute_terminal import (
+    add_or_skip_recompute,
+    has_only_chaining_safe_hooks,
+    is_non_chaining_hook,
+    is_recompute_skip_target,
+    linear_or_skip_recompute,
+    set_recompute_skip_target_id,
+)
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
@@ -61,8 +69,10 @@ _INERT_DIRECT_FLASH_KWARGS = frozenset(
 )
 _SINGLE_DOC_VARLEN_KWARGS = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"})
 _ALLOWED_DIRECT_FLASH_KWARGS = _INERT_DIRECT_FLASH_KWARGS | _SINGLE_DOC_VARLEN_KWARGS
+_UPSTREAM_MISTRAL4_MLP_CLS = mistral4_modeling.Mistral4MLP
 _FORWARD_ATTR = "_halo_mistral4_mla_kernels"
 _DECODER_FORWARD_ATTR = "_halo_mistral4_residual_rms_norm"
+_MLP_FORWARD_ATTR = "_halo_mistral4_mlp_recompute_skip"
 _MODEL_FORWARD_ATTR = "_halo_mistral4_model_forward"
 _NO_RNG_CKPT_ATTR = "_halo_mistral4_no_rng_ckpt"
 _CHAIN_PEAK_BYTES_ATTR = "_halo_mistral4_chain_peak_bytes"
@@ -582,29 +592,6 @@ def warm_mistral4_mla(model: nn.Module) -> None:
             )
 
 
-def _is_non_chaining_hook(hook) -> bool:
-    owner = getattr(hook, "__self__", None)
-    mod = getattr(owner, "__module__", None) or getattr(hook, "__module__", "")
-    # FSDP2 hooks use tree_map_only (tuple-safe), and transformers' output_capturing hook is a no-op when
-    # output_hidden_states=False (checked before chaining).
-    return not (mod.startswith("torch.distributed.") or mod == "transformers.utils.output_capturing")
-
-
-def _has_only_chaining_safe_hooks(module: nn.Module) -> bool:
-    if nn.modules.module._global_forward_pre_hooks or nn.modules.module._global_forward_hooks:
-        return False
-    for hook_map in (
-        module._forward_hooks,
-        module._forward_pre_hooks,
-        module._backward_hooks,
-        module._backward_pre_hooks,
-    ):
-        for hook in hook_map.values():
-            if _is_non_chaining_hook(hook):
-                return False
-    return True
-
-
 def _is_rng_free_decoder_layer(layer: nn.Module) -> bool:
     if (
         torch.nn.modules.module._global_forward_hooks
@@ -620,7 +607,7 @@ def _is_rng_free_decoder_layer(layer: nn.Module) -> bool:
             return False
         for hook_map in (mod._forward_hooks, mod._forward_pre_hooks):
             for hook in hook_map.values():
-                if _is_non_chaining_hook(hook):
+                if is_non_chaining_hook(hook):
                     return False
     return True
 
@@ -650,7 +637,7 @@ def _install_rng_free_ckpt(layer: nn.Module) -> None:
             "preserve_rng_state" not in kwargs
             and not torch.nn.modules.module._global_forward_hooks
             and not torch.nn.modules.module._global_forward_pre_hooks
-            and _has_only_chaining_safe_hooks(layer)
+            and has_only_chaining_safe_hooks(layer)
         ):
             kwargs["preserve_rng_state"] = False
         return ckpt(*args, **kwargs)
@@ -772,6 +759,61 @@ def _resolve_synthesized_rotary(
     return position_ids, position_embeddings
 
 
+def _can_skip_recompute_terminal(
+    layer: nn.Module, cache, use_cache: bool | None, kwargs: dict
+) -> tuple[bool, int]:
+    """Whether ``layer`` is in a scoped reentrant checkpoint recompute whose output tensor is discarded by autograd,
+    paired with the ``id()`` of the terminal ``nn.Linear`` eligible to skip its forward GEMM (or ``0``)."""
+    scope = active_recompute_scope()
+    if (
+        scope is None
+        or not scope.is_recompute
+        or not scope.is_reentrant
+        or not layer.training
+        or not torch.is_grad_enabled()
+        or not getattr(layer, "gradient_checkpointing", False)
+        or not getattr(getattr(layer, "_gradient_checkpointing_func", None), "_ep_scoped", False)
+        or cache is not None
+        or use_cache
+        or "past_key_values" in kwargs
+        or kwargs.get("output_hidden_states")
+        or kwargs.get("output_attentions")
+        or kwargs.get("output_router_logits")
+        or getattr(getattr(layer, "config", None), "output_hidden_states", False)
+        or getattr(getattr(layer, "config", None), "output_attentions", False)
+        or getattr(getattr(layer, "config", None), "output_router_logits", False)
+        or torch.compiler.is_compiling()
+        or torch.is_anomaly_enabled()
+        or not has_only_chaining_safe_hooks(layer)
+        or not has_only_chaining_safe_hooks(layer.mlp)
+    ):
+        return False, 0
+
+    mlp = layer.mlp
+    mlp_classes = (_UPSTREAM_MISTRAL4_MLP_CLS, mistral4_modeling.Mistral4MLP)
+    target: nn.Module | None = None
+    if isinstance(mlp, mlp_classes):
+        target = getattr(mlp, "down_proj", None)
+    elif (
+        type(mlp).__name__ in ("EPMistral4MoELayer", "Mistral4MoE")
+        and not hasattr(mlp, "shared_expert_gate")
+        and getattr(mlp, "_output_scale", 1.0) == 1.0
+    ):
+        shared = getattr(mlp, "shared_experts", None)
+        if isinstance(shared, mlp_classes) and _has_no_hooks(shared):
+            target = getattr(shared, "down_proj", None)
+
+    if (
+        target is not None
+        and type(target) is nn.Linear
+        and "forward" not in target.__dict__
+        and target.bias is None
+        and _has_no_hooks(target)
+    ):
+        return True, id(target)
+    return True, 0
+
+
 def _build_decoder_forward(original):
     @takes_legacy_cache_names
     @functools.wraps(original)
@@ -830,13 +872,36 @@ def _build_decoder_forward(original):
             hidden_states = residual + hidden_states
             residual = hidden_states
             hidden_states = post_norm(hidden_states)
-        hidden_states = self.mlp(hidden_states)
+        skip_terminal, skip_linear_id = _can_skip_recompute_terminal(self, cache, use_cache, kwargs)
+        prev_skip_id = set_recompute_skip_target_id(skip_linear_id) if skip_linear_id else 0
+        try:
+            hidden_states = self.mlp(hidden_states)
+        finally:
+            if skip_linear_id:
+                set_recompute_skip_target_id(prev_skip_id)
         if return_residual_pair:
             return residual, hidden_states
-        return residual + hidden_states
+        return add_or_skip_recompute(residual, hidden_states, skip_terminal=skip_terminal)
 
     setattr(forward, _DECODER_FORWARD_ATTR, True)
     return forward
+
+
+def patch_mistral4_mlp() -> None:
+    """Idempotent. Skip ``Mistral4MLP.down_proj``'s discarded forward GEMM when targeted by a reentrant recompute."""
+    mlp_cls = mistral4_modeling.Mistral4MLP
+    if getattr(mlp_cls.forward, _MLP_FORWARD_ATTR, False):
+        return
+    original = mlp_cls.forward
+
+    @functools.wraps(original)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if is_recompute_skip_target(self.down_proj):
+            return linear_or_skip_recompute(self.down_proj, self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+        return original(self, x)
+
+    setattr(forward, _MLP_FORWARD_ATTR, True)
+    patch_layer_forward(mlp_cls, forward)
 
 
 def patch_mistral4_decoder_layer() -> None:
@@ -931,7 +996,7 @@ def _build_model_forward(original):
             and all(
                 isinstance(layer, mistral4_modeling.Mistral4DecoderLayer)
                 and getattr(type(layer).forward, _DECODER_FORWARD_ATTR, False)
-                and _has_only_chaining_safe_hooks(layer)
+                and has_only_chaining_safe_hooks(layer)
                 for layer in layers
             )
         )
@@ -1130,8 +1195,9 @@ def warm_mistral4_rms_norm(model: nn.Module) -> None:
 
 
 def apply_mistral4_patches() -> None:
-    """Install the fused Mistral4 MLA attention, decoder-layer, and model forwards and register kernel warm-ups."""
+    """Install the fused Mistral4 MLA attention, MLP, decoder-layer, and model forwards and register warm-ups."""
     patch_mistral4_attention()
+    patch_mistral4_mlp()
     patch_mistral4_decoder_layer()
     patch_mistral4_model()
     register_kernel_warmup(warm_mistral4_mla)

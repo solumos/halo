@@ -15,9 +15,10 @@ import transformers.models.mistral4.modeling_mistral4 as m4
 from transformers import Mistral4Config
 
 from halo.kernels import tiled_gqa_causal_attention as tiled_gqa
+from halo.models import recompute_terminal
 from halo.models.attention import backend_setup
 from halo.models.families import mistral4 as mistral4_family
-from halo.models.gradient_checkpointing import RecomputeScope
+from halo.models.gradient_checkpointing import RecomputeScope, enable_scoped_gradient_checkpointing
 
 
 def _tiny_config(*, num_hidden_layers: int = 3, attention_dropout: float = 0.0) -> Mistral4Config:
@@ -154,15 +155,17 @@ def test_rng_free_ckpt_and_output_capturing_hook_safety():
     _fake_output_capturing_hook.__module__ = "transformers.utils.output_capturing"
     h1 = layer_clean.register_forward_hook(_fake_output_capturing_hook)
     try:
-        assert mistral4_family._has_only_chaining_safe_hooks(layer_clean) is True
+        assert recompute_terminal.has_only_chaining_safe_hooks(layer_clean) is True
+        assert recompute_terminal.has_only_chaining_safe_hooks(layer_clean) is True
     finally:
         h1.remove()
 
     h2 = layer_clean.register_forward_hook(lambda mod, inp, out: None)
     try:
-        assert mistral4_family._has_only_chaining_safe_hooks(layer_clean) is False
+        assert recompute_terminal.has_only_chaining_safe_hooks(layer_clean) is False
     finally:
         h2.remove()
+    assert recompute_terminal.has_only_chaining_safe_hooks(layer_clean) is True
 
 
 def test_synthesized_rotary_cache_hits_and_invalidates(monkeypatch):
@@ -503,6 +506,68 @@ def test_tiled_gqa_causal_attention_pass2_replay_matches_unreplayed_grads(monkey
     assert torch.allclose(q.grad, q_ref.grad, atol=1e-5, rtol=1e-5)
     assert torch.allclose(k.grad, k_ref.grad, atol=1e-5, rtol=1e-5)
     assert torch.allclose(v.grad, v_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_mistral4_recompute_terminal_skips_shared_down_proj_and_matches_grads(monkeypatch):
+    """Verify Mistral4 Pass-2 reentrant checkpoint recompute skips ``shared_experts.down_proj`` and terminal
+    ``residual + hidden_states`` add while reproducing exact outputs and gradients, and refuses non-reentrant GC."""
+    mistral4_family.patch_mistral4_mlp()
+    mistral4_family.patch_mistral4_decoder_layer()
+    mistral4_family.patch_mistral4_model()
+    monkeypatch.setenv("HALO_TRITON_LLAMA_RMS_NORM", "1")
+
+    cfg = _tiny_config(num_hidden_layers=2)
+    cfg._attn_implementation = "sdpa"
+    torch.manual_seed(7)
+    ref = m4.Mistral4ForCausalLM(cfg).train()
+    gc_model = m4.Mistral4ForCausalLM(cfg).train()
+    gc_model.load_state_dict(ref.state_dict())
+    enable_scoped_gradient_checkpointing(gc_model, gradient_checkpointing_kwargs={"use_reentrant": True})
+
+    skipped_linear_ids: list[int] = []
+    skipped_adds = 0
+    orig_skip_lin = recompute_terminal.SkipFwdLinear.apply
+    orig_skip_add = recompute_terminal.SkipFwdAdd.apply
+
+    def _spy_lin(x, w):
+        skipped_linear_ids.append(id(w))
+        return orig_skip_lin(x, w)
+
+    def _spy_add(a, b):
+        nonlocal skipped_adds
+        skipped_adds += 1
+        return orig_skip_add(a, b)
+
+    monkeypatch.setattr(recompute_terminal.SkipFwdLinear, "apply", staticmethod(_spy_lin))
+    monkeypatch.setattr(recompute_terminal.SkipFwdAdd, "apply", staticmethod(_spy_add))
+
+    ids = torch.randint(0, cfg.vocab_size, (2, 12))
+    out_ref = ref.model(input_ids=ids, use_cache=False).last_hidden_state
+    out_ref.sum().backward()
+
+    out_gc = gc_model.model(input_ids=ids, use_cache=False).last_hidden_state
+    assert skipped_linear_ids == [] and skipped_adds == 0, "Pass 1 must never skip forward ops"
+    out_gc.sum().backward()
+
+    expected_w_ids = {id(layer.mlp.shared_experts.down_proj.weight) for layer in gc_model.model.layers}
+    assert set(skipped_linear_ids) == expected_w_ids
+    assert skipped_adds == len(gc_model.model.layers)
+    assert torch.allclose(out_gc, out_ref, atol=1e-6, rtol=1e-5)
+    for (name, p_ref), (_, p_gc) in zip(ref.named_parameters(), gc_model.named_parameters(), strict=True):
+        if p_ref.grad is None:
+            assert p_gc.grad is None, name
+        else:
+            assert p_gc.grad is not None, name
+            assert torch.allclose(p_gc.grad, p_ref.grad, atol=1e-5, rtol=1e-4), name
+
+    # Non-reentrant GC must refuse skipping.
+    skipped_linear_ids.clear()
+    skipped_adds = 0
+    nr_model = m4.Mistral4ForCausalLM(cfg).train()
+    nr_model.load_state_dict(ref.state_dict())
+    enable_scoped_gradient_checkpointing(nr_model, gradient_checkpointing_kwargs={"use_reentrant": False})
+    nr_model.model(input_ids=ids, use_cache=False).last_hidden_state.sum().backward()
+    assert skipped_linear_ids == [] and skipped_adds == 0
 
 
 if __name__ == "__main__":
