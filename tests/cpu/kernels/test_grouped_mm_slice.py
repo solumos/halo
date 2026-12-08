@@ -13,9 +13,11 @@ from halo.env import env_pinned
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.grouped_mm import (
     _HYBRID_SLICE_MM_MAX_ROWS,
+    _HYBRID_SLICE_MM_MIN_EXPERTS,
     _SLICE_MM_MAX_EXPERTS,
     _SLICE_MM_MIN_ROWS,
     _SLICE_MM_MIN_ROWS_PER_EXPERT,
+    _SLICE_MM_WIDE_EXPERT_MIN_DIM,
     _can_use_slice_mm,
     _slice_grouped_mm_forward,
     _SliceGroupedMMFunction,
@@ -123,8 +125,9 @@ class TestSliceGroupedMM(unittest.TestCase):
                 self.is_cuda = True
 
         rows_e8 = max(_SLICE_MM_MIN_ROWS, _SLICE_MM_MIN_ROWS_PER_EXPERT * _SLICE_MM_MAX_EXPERTS)
-        mat_a = _FakeCudaTensor((rows_e8, 16))
-        mat_b = _FakeCudaTensor((_SLICE_MM_MAX_EXPERTS, 16, 16))
+        wide = _SLICE_MM_WIDE_EXPERT_MIN_DIM
+        mat_a = _FakeCudaTensor((rows_e8, wide))
+        mat_b = _FakeCudaTensor((_SLICE_MM_MAX_EXPERTS, wide, wide))
         counts = (rows_e8 // _SLICE_MM_MAX_EXPERTS,) * _SLICE_MM_MAX_EXPERTS
 
         # Default-ON unless HALO_EP_SLICE_MM=0.
@@ -136,7 +139,7 @@ class TestSliceGroupedMM(unittest.TestCase):
         with env_pinned("HALO_EP_SLICE_MM", "1"):
             self.assertTrue(_can_use_slice_mm(mat_a, mat_b, counts))
             # E=4 wide experts (EP8 on gpt-oss-20b, N>=1024) engage at 4,096 sorted rows; narrow E=4 needs 16,384;
-            # E=8 (EP4) needs 24,576; E=16 (EP8 on 128-expert MoE) needs 49,152.
+            # E=8 (EP4) needs 24,576; E=16 requires 49,152 rows and wide expert dims (>= _SLICE_MM_WIDE_EXPERT_MIN_DIM).
             self.assertTrue(
                 _can_use_slice_mm(_FakeCudaTensor((4096, 2880)), _FakeCudaTensor((4, 2880, 2880)), (1024,) * 4)
             )
@@ -148,14 +151,62 @@ class TestSliceGroupedMM(unittest.TestCase):
             self.assertFalse(
                 _can_use_slice_mm(_FakeCudaTensor((16384, 2880)), _FakeCudaTensor((8, 2880, 2880)), (2048,) * 8)
             )
-            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((16384, 16)), mat_b, (1024,) * _SLICE_MM_MAX_EXPERTS))
+            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((16384, wide)), mat_b, (1024,) * _SLICE_MM_MAX_EXPERTS))
+            # Narrow E=16 experts (e.g. Gemma 4 H=2816, M=704 gate_up=(2816, 1408) / down=(704, 2816)) stay on
+            # F.grouped_mm, while wide E=16 experts (e.g. Nemotron-H H=4096, M=1856) use slice_mm.
+            self.assertFalse(
+                _can_use_slice_mm(_FakeCudaTensor((rows_e8, 2816)), _FakeCudaTensor((16, 2816, 1408)), counts)
+            )
+            self.assertFalse(
+                _can_use_slice_mm(_FakeCudaTensor((rows_e8, 704)), _FakeCudaTensor((16, 704, 2816)), counts)
+            )
+            self.assertTrue(
+                _can_use_slice_mm(_FakeCudaTensor((rows_e8, 4096)), _FakeCudaTensor((16, 4096, 3712)), counts)
+            )
+            self.assertTrue(
+                _can_use_slice_mm(_FakeCudaTensor((rows_e8, 1856)), _FakeCudaTensor((16, 1856, 4096)), counts)
+            )
+            # Exact boundary checks: E=8 allows narrow dims; E=9 enforces min(K, N) >= _SLICE_MM_WIDE_EXPERT_MIN_DIM.
+            e_below = _HYBRID_SLICE_MM_MIN_EXPERTS - 1
+            rows_below = max(_SLICE_MM_MIN_ROWS, _SLICE_MM_MIN_ROWS_PER_EXPERT * e_below)
+            self.assertTrue(
+                _can_use_slice_mm(
+                    _FakeCudaTensor((rows_below, wide - 1)),
+                    _FakeCudaTensor((e_below, wide - 1, wide - 1)),
+                    (rows_below // e_below,) * e_below,
+                )
+            )
+            e_at = _HYBRID_SLICE_MM_MIN_EXPERTS
+            rows_at = max(_SLICE_MM_MIN_ROWS, _SLICE_MM_MIN_ROWS_PER_EXPERT * e_at)
+            counts_at = (rows_at // e_at,) * e_at
+            self.assertFalse(
+                _can_use_slice_mm(
+                    _FakeCudaTensor((rows_at, wide - 1)),
+                    _FakeCudaTensor((e_at, wide - 1, wide)),
+                    counts_at,
+                )
+            )
+            self.assertFalse(
+                _can_use_slice_mm(
+                    _FakeCudaTensor((rows_at, wide)),
+                    _FakeCudaTensor((e_at, wide, wide - 1)),
+                    counts_at,
+                )
+            )
+            self.assertTrue(
+                _can_use_slice_mm(
+                    _FakeCudaTensor((rows_at, wide)),
+                    _FakeCudaTensor((e_at, wide, wide)),
+                    counts_at,
+                )
+            )
             # Too few rows
-            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((1024, 16)), mat_b, (64,) * _SLICE_MM_MAX_EXPERTS))
+            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((1024, wide)), mat_b, (64,) * _SLICE_MM_MAX_EXPERTS))
             # Too many local experts
             self.assertFalse(
                 _can_use_slice_mm(
-                    _FakeCudaTensor((rows_e8, 16)),
-                    _FakeCudaTensor((_SLICE_MM_MAX_EXPERTS + 1, 16, 16)),
+                    _FakeCudaTensor((rows_e8, wide)),
+                    _FakeCudaTensor((_SLICE_MM_MAX_EXPERTS + 1, wide, wide)),
                     counts + (0,),
                 )
             )

@@ -12,6 +12,7 @@ from halo.runtime.dtensor import local_numel
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
+_DIGITS_RE = re.compile(r"\b\d+\b")
 
 
 def count_model_parameters(model: torch.nn.Module) -> tuple[int, int]:
@@ -25,7 +26,7 @@ def _normalize_module_name(module_name: str) -> str:
     """Collapse numeric indices so repeated layers group: ``model.layers.0.self_attn`` -> ``…layers.X…``."""
     if not module_name:
         return "<root>"
-    return re.sub(r"\b\d+\b", "X", module_name)
+    return _DIGITS_RE.sub("X", module_name)
 
 
 def _module_trainable_stats(model: torch.nn.Module) -> dict[str, tuple[int, int]]:
@@ -67,11 +68,30 @@ class ParameterStatsCallback(TrainerCallback):
         if not is_global_main_process():
             return
 
-        total_params, trainable_params = count_model_parameters(model)
+        total_params = 0
+        trainable_params = 0
+        module_stats: defaultdict[str, list[int]] = defaultdict(lambda: [0, 0])
+        dtype_stats: defaultdict[torch.dtype, list[int]] = defaultdict(lambda: [0, 0, 0])
+        for param_name, param in model.named_parameters():
+            numel = local_numel(param)
+            req = param.requires_grad
+            total_params += numel
+            if req:
+                trainable_params += numel
+            mod_tally = module_stats[_normalize_module_name(param_name)]
+            mod_tally[0] += numel
+            if req:
+                mod_tally[1] += numel
+            dt_tally = dtype_stats[param.dtype]
+            dt_tally[0] += numel
+            if req:
+                dt_tally[1] += numel
+            dt_tally[2] += numel * param.element_size()
+
         percent = 100 * trainable_params / total_params if total_params > 0 else 0
 
-        logger.info("\n===== Model view inside Trainer =====")
-        logger.info(model)
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("\n===== Model view inside Trainer =====\n%s", model)
 
         logger.info(f"Total number of parameters (this rank): {total_params:,}")
         logger.info(f"Number of trainable parameters (this rank): {trainable_params:,}")
@@ -79,7 +99,6 @@ class ParameterStatsCallback(TrainerCallback):
 
         logger.info("\n===== Model parameter statistics (per rank) =====")
 
-        module_stats = _module_trainable_stats(model)
         module_stats_percent = []
         for mod_name, (mod_total, mod_trainable) in module_stats.items():
             mod_percent = 100 * mod_trainable / mod_total if mod_total > 0 else 0
@@ -93,16 +112,15 @@ class ParameterStatsCallback(TrainerCallback):
 
         logger.info("\n===== Model parameter dtypes =====")
 
-        dtype_stats = _dtype_stats(model)
         if dtype_stats:
             logger.info("Parameter dtypes breakdown:")
             total_memory = 0
-            for dtype, (total_params, trainable_params, memory_bytes) in dtype_stats.items():
+            for dtype, (dt_total, dt_trainable, memory_bytes) in dtype_stats.items():
                 total_memory += memory_bytes
-                trainable_percent = 100 * trainable_params / total_params if total_params > 0 else 0
+                trainable_percent = 100 * dt_trainable / dt_total if dt_total > 0 else 0
                 logger.info(
-                    f"  {str(dtype):15s} - total: {total_params:,} params, "
-                    f"trainable: {trainable_params:,} ({trainable_percent:.2f}%), "
+                    f"  {str(dtype):15s} - total: {dt_total:,} params, "
+                    f"trainable: {dt_trainable:,} ({trainable_percent:.2f}%), "
                     f"memory: {_format_memory_size(memory_bytes)}"
                 )
             logger.info(f"Total parameter memory: {_format_memory_size(total_memory)}")

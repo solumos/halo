@@ -491,7 +491,9 @@ def test_scatter_or_zero_rows_and_fill_zero_or_nan_interpret_parity():
     """``_scatter_valid_indices_kernel``, 1-pass ``_scatter_or_zero_rows_kernel``, ``_scale_rows_skip_ignored_kernel``,
     and ``_fill_zero_or_nan_kernel`` preserve exact IEEE-754 semantics across finite/0/1/Inf/NaN scales and tiles."""
     assert cross_entropy._resolve_row_scale_tile(4608) == (16384, 512, 2, True)
-    assert cross_entropy._resolve_row_scale_tile(2304) == (16384, 256, 1, True)
+    assert cross_entropy._resolve_row_scale_tile(2304) == (16384, 1024, 4, False)
+    assert cross_entropy._resolve_row_scale_tile(2816) == (16384, 1024, 4, False)
+    assert cross_entropy._resolve_row_scale_tile(768) == (16384, 256, 1, True)
     assert cross_entropy._resolve_row_scale_tile(4096) == (16384, 1024, 4, True)
     assert cross_entropy._resolve_row_scale_tile(4610)[3] is False
     script = """
@@ -636,6 +638,7 @@ def test_flce_all_ignored_backward_zero_and_nonfinite_scale(monkeypatch):
             return torch.device("cuda", 0)
 
     monkeypatch.setattr(cross_entropy, "_COMPACT_MIN_ROWS", 4)
+    monkeypatch.setattr(cross_entropy, "_TRAINED_SOFTCAP_COMPACT_MIN_ROWS", 4)
     monkeypatch.setattr(cross_entropy, "_COMPACT_MIN_LOGITS", 16)
     monkeypatch.setattr(
         cross_entropy,
@@ -680,6 +683,9 @@ def test_flce_chunk_size_strictly_obeys_low_vram_budgets():
     assert cross_entropy._flce_chunk_size(0, hidden, vocab, elem) == 1
     for n_rows in (64, 21300, 32768, 42600, 65536, 131072):
         for budget in (
+            cross_entropy._FLCE_FROZEN_HEAD_XXL_BUDGET_BYTES,
+            cross_entropy._FLCE_MAX_VRAM_LOGITS_BUDGET_BYTES,
+            cross_entropy._FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES,
             cross_entropy._FLCE_FROZEN_HEAD_XL_BUDGET_BYTES,
             cross_entropy._FLCE_FROZEN_HEAD_LARGE_BUDGET_BYTES,
             cross_entropy._FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES,
@@ -690,6 +696,19 @@ def test_flce_chunk_size_strictly_obeys_low_vram_budgets():
             chunk = cross_entropy._flce_chunk_size(n_rows, hidden, vocab, elem, budget_bytes=budget)
             assert chunk > 0
             assert chunk * vocab * elem <= budget, f"n_rows={n_rows} budget={budget} chunk={chunk} exceeded cap"
+    # 50%-compacted T=49,152 at 131k vocab (6.0 GiB) and Gemma4 T=16,384 at 262k vocab (8.0 GiB) fit in 1 chunk on B300.
+    assert (
+        cross_entropy._flce_chunk_size(
+            24576, 4096, 131072, 2, budget_bytes=cross_entropy._FLCE_MAX_VRAM_LOGITS_BUDGET_BYTES
+        )
+        == 24576
+    )
+    assert (
+        cross_entropy._flce_chunk_size(
+            16384, 2816, 262144, 2, budget_bytes=cross_entropy._FLCE_MAX_VRAM_LOGITS_BUDGET_BYTES
+        )
+        == 16384
+    )
     # Huge-vocab edge case where budget_rows < 128 must still stay strictly within budget.
     huge_chunk = cross_entropy._flce_chunk_size(
         4096, hidden, 1_000_000, elem, budget_bytes=cross_entropy._FLCE_TIGHT_VRAM_BUDGET_BYTES
@@ -707,6 +726,84 @@ def test_flce_chunk_size_strictly_obeys_low_vram_budgets():
             8192, hidden, vocab, elem, budget_bytes=cross_entropy._FLCE_FROZEN_HEAD_XL_BUDGET_BYTES
         )
         == 8192
+    )
+
+
+def test_flce_b300_trained_head_8gib_tier_and_frozen_head_8gib_preserved(monkeypatch):
+    """B300 (>=220 GiB) trained-head FLCE promotes to 8 GiB at >=24 GiB free and steps down to 5 GiB at 20..24 GiB,
+    while H200 (141 GiB) caps trained-head at 5 GiB and frozen-head retains 8 GiB on both."""
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("cuda", 0)
+
+    seen_budgets: list[int] = []
+
+    def _capture_chunk(*args, budget_bytes=cross_entropy._FLCE_LOGITS_BUDGET_BYTES, **kwargs):
+        seen_budgets.append(budget_bytes)
+        raise RuntimeError("stop-after-budget")
+
+    monkeypatch.setattr(cross_entropy, "_flce_chunk_size", _capture_chunk)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "get_sync_debug_mode", lambda: 0)
+    monkeypatch.setattr(cross_entropy, "_COMPACT_MIN_ROWS", 10**9)
+    monkeypatch.setattr(cross_entropy, "_TRAINED_SOFTCAP_COMPACT_MIN_ROWS", 10**9)
+
+    orig_empty = torch.empty
+    orig_empty_like = torch.empty_like
+    orig_full = torch.full
+    orig_zeros = torch.zeros
+
+    def _probe(
+        total_gib: int,
+        cached_free_gib: int,
+        *,
+        weight_requires_grad: bool,
+        softcap: float | None = 30.0,
+        reduction: str = "mean",
+    ) -> int:
+        seen_budgets.clear()
+        monkeypatch.setattr(cross_entropy, "_device_total_memory", lambda _dev: total_gib * 1024**3)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev=0: (total_gib - 20) * 1024**3)
+        monkeypatch.setattr(
+            torch.cuda, "memory_allocated", lambda _dev=0: (total_gib - 20 - cached_free_gib) * 1024**3
+        )
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=0: (0, total_gib * 1024**3))
+        # Large active_rows x vocab_size (bf16) > 6 GiB so want_xxl is True when custom int64 CE is active.
+        h = torch.empty((24576, 1), dtype=torch.bfloat16).as_subclass(_FakeCudaTensor).requires_grad_(True)
+        w = (
+            torch.empty((131072, 1), dtype=torch.bfloat16)
+            .as_subclass(_FakeCudaTensor)
+            .requires_grad_(weight_requires_grad)
+        )
+        y = torch.zeros((24576,), dtype=torch.int64)
+        monkeypatch.setattr(torch, "empty", lambda *a, **kw: orig_empty(*a, **{**kw, "device": "cpu"}))
+        monkeypatch.setattr(torch, "empty_like", lambda *a, **kw: orig_empty_like(*a, **{**kw, "device": "cpu"}))
+        monkeypatch.setattr(torch, "full", lambda *a, **kw: orig_full(*a, **{**kw, "device": "cpu"}))
+        monkeypatch.setattr(torch, "zeros", lambda *a, **kw: orig_zeros(*a, **{**kw, "device": "cpu"}))
+        try:
+            with pytest.raises(RuntimeError, match="stop-after-budget"):
+                cross_entropy._SyncFreeFusedLinearCrossEntropy.apply(
+                    h, w, y, None, -100, reduction, softcap, None, False, False, 1.0, None, None
+                )
+        finally:
+            monkeypatch.setattr(torch, "empty", orig_empty)
+            monkeypatch.setattr(torch, "empty_like", orig_empty_like)
+            monkeypatch.setattr(torch, "full", orig_full)
+            monkeypatch.setattr(torch, "zeros", orig_zeros)
+        assert len(seen_budgets) == 1
+        return seen_budgets[0]
+
+    assert _probe(268, 30, weight_requires_grad=True) == cross_entropy._FLCE_MAX_VRAM_LOGITS_BUDGET_BYTES
+    assert _probe(268, 22, weight_requires_grad=True) == cross_entropy._FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES
+    assert _probe(141, 30, weight_requires_grad=True) == cross_entropy._FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES
+    assert _probe(141, 30, weight_requires_grad=False) == cross_entropy._FLCE_FROZEN_HEAD_XXL_BUDGET_BYTES
+    assert _probe(268, 30, weight_requires_grad=False) == cross_entropy._FLCE_FROZEN_HEAD_XXL_BUDGET_BYTES
+    # Upstream int32 Liger CE (use_custom_ce=False: softcap=None, sum reduction) stays capped at 2 GiB even on B300.
+    assert (
+        _probe(268, 30, weight_requires_grad=True, softcap=None, reduction="sum")
+        == cross_entropy._FLCE_XL_VRAM_LOGITS_BUDGET_BYTES
     )
 
 

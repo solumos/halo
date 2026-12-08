@@ -16,8 +16,15 @@ from halo.kernels.fp32_matmul import bmm_fp32, gemm_dtype, to_autocast_dtype, wi
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 # 128M fp32 scores (512 MiB transient, freed per tile) halves tile count and K/V re-reads at 16k-32k while keeping
-# every batched GEMM compute-bound across Hopper and Blackwell.
-TILE_SCORE_ELEMENTS = 1 << 27
+# every batched GEMM compute-bound across Hopper and Blackwell; 256M tier on >=200 GiB GPUs halves 32k tiles again.
+_DEFAULT_TILE_SCORE_ELEMENTS = 1 << 27
+TILE_SCORE_ELEMENTS = _DEFAULT_TILE_SCORE_ELEMENTS
+_LARGE_VRAM_TILE_SCORE_ELEMENTS = 1 << 28
+_LARGE_VRAM_THRESHOLD_BYTES = 200 * 1024**3
+_LARGE_VRAM_MIN_FREE_BYTES = 16 * 1024**3
+_SAVE_PROBS_MIN_ELEMS = 64_000_000
+_SAVE_PROBS_MAX_BYTES = 4608 * 1024 * 1024
+_SAVE_PROBS_MIN_HEADROOM_BYTES = 16 * 1024**3
 _MIN_TILE_Q = 128
 _MAX_TILE_Q = 1024
 _FWD_BLOCK_K = 4096
@@ -26,6 +33,60 @@ _BWD_MIN_BLOCK_K = 256
 _BWD_BLOCK_K = 2048
 _DELTA_BLOCK_D = 512
 _NUM_WARPS = 8
+
+
+@functools.cache
+def _device_total_memory(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).total_memory
+
+
+def _has_cuda_headroom(device: torch.device, needed_bytes: int) -> bool:
+    if (
+        device.type != "cuda"
+        or torch.cuda.is_current_stream_capturing()
+        or torch.compiler.is_compiling()
+        or torch.cuda.get_sync_debug_mode() != 0
+    ):
+        return False
+    cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+    if cached_free >= needed_bytes:
+        return True
+    cuda_free, _ = torch.cuda.mem_get_info(device)
+    return (cached_free + cuda_free) >= needed_bytes
+
+
+def _resolve_tile_budget(device: torch.device, seq: int) -> int:
+    if TILE_SCORE_ELEMENTS == _DEFAULT_TILE_SCORE_ELEMENTS and seq > 8192 and device.type == "cuda":
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        if _device_total_memory(dev_idx) >= _LARGE_VRAM_THRESHOLD_BYTES and _has_cuda_headroom(
+            device, _LARGE_VRAM_MIN_FREE_BYTES
+        ):
+            return _LARGE_VRAM_TILE_SCORE_ELEMENTS
+    return TILE_SCORE_ELEMENTS
+
+
+def _saved_tensors_hooks_active() -> bool:
+    getter = getattr(torch._C._autograd, "_top_saved_tensors_default_hooks", None)
+    return getter(False) is not None if getter is not None else True
+
+
+def _should_save_probs(
+    device: torch.device, dtype: torch.dtype, total_tile_elems: int, *, records_grad: bool, has_docs: bool
+) -> bool:
+    if (
+        not records_grad
+        or has_docs
+        or device.type != "cuda"
+        or dtype != torch.bfloat16
+        or _saved_tensors_hooks_active()
+    ):
+        return False
+    if total_tile_elems <= 0 or total_tile_elems < _SAVE_PROBS_MIN_ELEMS:
+        return False
+    probs_bytes = total_tile_elems * dtype.itemsize
+    if probs_bytes > _SAVE_PROBS_MAX_BYTES:
+        return False
+    return _has_cuda_headroom(device, probs_bytes + _SAVE_PROBS_MIN_HEADROOM_BYTES)
 
 
 class _QueryTile(NamedTuple):
@@ -61,8 +122,8 @@ def _plan_query_tiles_cached(
     return tuple(tiles)
 
 
-def _plan_query_tiles(batch: int, heads: int, seq: int) -> tuple[_QueryTile, ...]:
-    """Adaptive lower-triangular query tiles that stay within :data:`TILE_SCORE_ELEMENTS` without host syncs."""
+def _plan_query_tiles(batch: int, heads: int, seq: int, *, budget: int | None = None) -> tuple[_QueryTile, ...]:
+    """Adaptive lower-triangular query tiles that stay within ``budget`` without host syncs."""
     # Finer Q tiles on 1k..8k shrink upper-triangle causal waste (25% fewer FLOPs at 2048x5, 37.5% at 1024x8)
     # while keeping every batched GEMM Tensor-Core saturated and the score/prob planes L2-friendly.
     if seq <= 1024 or (seq <= 2048 and batch >= 2):
@@ -71,7 +132,8 @@ def _plan_query_tiles(batch: int, heads: int, seq: int) -> tuple[_QueryTile, ...
         max_tile_q = min(_MAX_TILE_Q, 512)
     else:
         max_tile_q = _MAX_TILE_Q
-    return _plan_query_tiles_cached(batch, heads, seq, TILE_SCORE_ELEMENTS, _MIN_TILE_Q, max_tile_q)
+    tile_budget = TILE_SCORE_ELEMENTS if budget is None else budget
+    return _plan_query_tiles_cached(batch, heads, seq, tile_budget, _MIN_TILE_Q, max_tile_q)
 
 
 @triton.jit(
@@ -366,6 +428,84 @@ def _causal_softmax_bwd_kernel(
         if not SCALE_IS_ONE:
             ds = ds * scale
         tl.store(d_scores_ptr + offsets, ds, mask=in_bounds, eviction_policy="evict_last")
+
+
+@triton.jit(
+    do_not_specialize=[
+        "n_rows",
+        "kv_heads",
+        "group",
+        "q_tile",
+        "k_len",
+        "q_start",
+        "b_start",
+        "seq_len",
+        "scale",
+    ]
+)
+def _saved_probs_d_scores_kernel(
+    probs_ptr,
+    upstream_ptr,
+    delta_ptr,
+    d_scores_ptr,
+    n_rows,
+    kv_heads,
+    group,
+    q_tile,
+    k_len,
+    q_start,
+    b_start,
+    seq_len,
+    scale,
+    SCALE_IS_ONE: tl.constexpr,
+    ALIGNED_K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Compute ``d_scores = probs * (upstream - delta) * scale`` directly from saved lower-triangular ``probs`` and
+    fp32 ``upstream`` / ``delta``, eliminating backward ``Q @ K^T`` recompute and ``tl.exp``."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+    k_start = tl.program_id(1) * BLOCK_K
+    ks = k_start + tl.arange(0, BLOCK_K)
+    row_offset = row * k_len
+    if ALIGNED_K:
+        row_offset = tl.multiple_of(row_offset, 8)
+    offsets = row_offset + ks
+
+    g_local = row % group
+    rq = row // group
+    q_local = rq % q_tile
+    q_pos = q_start + q_local
+    if k_start > q_pos:
+        tl.store(d_scores_ptr + offsets, 0.0, mask=ks < k_len, eviction_policy="evict_first")
+        return
+
+    bkv = rq // q_tile
+    kv_h = bkv % kv_heads
+    b_local = bkv // kv_heads
+    heads = kv_heads * group
+    h_local = kv_h * group + g_local
+    lse_idx = ((b_start + b_local) * heads + h_local) * seq_len + q_pos
+    delta = tl.load(delta_ptr + lse_idx)
+
+    if (k_start + BLOCK_K) <= (q_pos + 1):
+        probs = tl.load(probs_ptr + offsets, eviction_policy="evict_first").to(tl.float32)
+        upstream = tl.load(upstream_ptr + offsets, eviction_policy="evict_first").to(tl.float32)
+        ds = probs * (upstream - delta)
+        if not SCALE_IS_ONE:
+            ds = ds * scale
+        tl.store(d_scores_ptr + offsets, ds, eviction_policy="evict_last")
+        return
+
+    in_bounds = ks < k_len
+    valid = ks <= q_pos
+    probs = tl.load(probs_ptr + offsets, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    upstream = tl.load(upstream_ptr + offsets, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    ds = tl.where(valid, probs * (upstream - delta), 0.0)
+    if not SCALE_IS_ONE:
+        ds = ds * scale
+    tl.store(d_scores_ptr + offsets, ds, mask=in_bounds, eviction_policy="evict_last")
 
 
 @triton.jit(do_not_specialize=["n_rows", "seq_len", "heads", "head_dim"])
@@ -877,6 +1017,76 @@ def _softmax_bwd_tile(
     return out_probs, out_ds
 
 
+def _saved_probs_to_d_scores(
+    probs: torch.Tensor,
+    upstream: torch.Tensor,
+    delta: torch.Tensor,
+    tile: _QueryTile,
+    kv_heads: int,
+    group: int,
+    seq_len: int,
+    scale: float,
+    d_scores_out: torch.Tensor,
+) -> torch.Tensor:
+    scale = float(scale)
+    b_size = tile.b_end - tile.b_start
+    q_tile = tile.q_end - tile.q_start
+    k_len = tile.q_end
+    n_rows = b_size * kv_heads * q_tile * group
+    scale_is_one = scale == 1.0
+    aligned_k = (k_len & 7) == 0
+    block_k = min(_BWD_BLOCK_K, max(_BWD_MIN_BLOCK_K, triton.next_power_of_2(k_len)))
+    num_warps = 4 if block_k <= 512 else _NUM_WARPS
+    gx, gy = n_rows, triton.cdiv(k_len, block_k)
+    dev_idx = probs.device.index if probs.is_cuda else -1
+    align_or = ((probs.data_ptr() | upstream.data_ptr() | delta.data_ptr() | d_scores_out.data_ptr()) & 15) | (
+        (n_rows | kv_heads | group | q_tile | k_len | tile.q_start | tile.b_start | seq_len) >> 31
+    )
+    key = (
+        _saved_probs_d_scores_kernel,
+        dev_idx,
+        probs.dtype,
+        upstream.dtype,
+        delta.dtype,
+        d_scores_out.dtype,
+        scale_is_one,
+        aligned_k,
+        block_k,
+        num_warps,
+    )
+    args = (
+        probs,
+        upstream,
+        delta,
+        d_scores_out,
+        n_rows,
+        kv_heads,
+        group,
+        q_tile,
+        k_len,
+        tile.q_start,
+        tile.b_start,
+        seq_len,
+        scale,
+    )
+    if not try_direct_launch(_saved_probs_d_scores_kernel, gx, gy, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _saved_probs_d_scores_kernel,
+            (gx, gy),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "SCALE_IS_ONE": scale_is_one,
+                "ALIGNED_K": aligned_k,
+                "BLOCK_K": block_k,
+                "num_warps": num_warps,
+            },
+        )
+    return d_scores_out
+
+
 def _kv_tile_flat(tensor: torch.Tensor, tile: _QueryTile) -> torch.Tensor:
     """Zero-copy ``[b_size * kv_heads, q_end, dim]`` view over contiguous ``tensor[b_start:b_end, :, :q_end]``."""
     b_size = tile.b_end - tile.b_start
@@ -953,28 +1163,45 @@ class _TiledGQACausalAttention(torch.autograd.Function):
         k_c = key.contiguous()
         v_c = value.contiguous()
         docs_c = None if doc_ids is None else doc_ids.contiguous()
-        tiles = _plan_query_tiles(batch, heads, seq)
+        tiles = _plan_query_tiles(batch, heads, seq, budget=_resolve_tile_budget(q_gh.device, seq))
 
         out_gh = torch.empty((batch, kv_heads, seq, group, dim), dtype=q_gh.dtype, device=q_gh.device)
         lse = torch.empty((batch, heads, seq), dtype=wide, device=q_gh.device)
 
-        max_tile_elems = (
-            max((t.b_end - t.b_start) * heads * (t.q_end - t.q_start) * t.q_end for t in tiles) if tiles else 0
+        tile_sizes = tuple((t.b_end - t.b_start) * heads * (t.q_end - t.q_start) * t.q_end for t in tiles)
+        tile_slots = tuple((s + 7) & ~7 for s in tile_sizes)
+        max_tile_elems = max(tile_sizes) if tile_sizes else 0
+        total_tile_slots = sum(tile_slots)
+        save_probs = _should_save_probs(
+            q_gh.device, q_gh.dtype, total_tile_slots, records_grad=records_grad, has_docs=(docs_c is not None)
         )
         scores_buf = torch.empty((max_tile_elems,), dtype=wide, device=q_gh.device) if max_tile_elems else None
-        probs_buf = torch.empty((max_tile_elems,), dtype=q_gh.dtype, device=q_gh.device) if max_tile_elems else None
+        if save_probs:
+            saved_probs: torch.Tensor | None = torch.empty((total_tile_slots,), dtype=q_gh.dtype, device=q_gh.device)
+            probs_buf = None
+        else:
+            saved_probs = None
+            probs_buf = (
+                torch.empty((max_tile_elems,), dtype=q_gh.dtype, device=q_gh.device) if max_tile_elems else None
+            )
 
-        for tile in tiles:
+        probs_off = 0
+        for tile, tile_elems, tile_slot in zip(tiles, tile_sizes, tile_slots, strict=True):
             b_size = tile.b_end - tile.b_start
             q_tile = tile.q_end - tile.q_start
             q_flat = _q_tile_flat(q_gh, tile)
             k_flat = _kv_tile_flat(k_c, tile)
             v_flat = _kv_tile_flat(v_c, tile)
 
-            tile_elems = b_size * heads * q_tile * tile.q_end
-            assert scores_buf is not None and probs_buf is not None
-            scores = scores_buf[:tile_elems].view(b_size * kv_heads, q_tile * group, tile.q_end)
-            probs_view = probs_buf[:tile_elems].view(b_size * kv_heads, q_tile * group, tile.q_end)
+            assert scores_buf is not None
+            tile_shape = (b_size * kv_heads, q_tile * group, tile.q_end)
+            scores = scores_buf[:tile_elems].view(tile_shape)
+            if saved_probs is not None:
+                probs_view = saved_probs[probs_off : probs_off + tile_elems].view(tile_shape)
+                probs_off += tile_slot
+            else:
+                assert probs_buf is not None
+                probs_view = probs_buf[:tile_elems].view(tile_shape)
 
             _bmm_into_fp32(q_flat, k_flat.transpose(1, 2), scores, use_tc_out_dtype=use_tc_out_dtype, wide=wide)
             probs = _softmax_fwd_tile(
@@ -991,8 +1218,10 @@ class _TiledGQACausalAttention(torch.autograd.Function):
         del out_gh
 
         if records_grad:
-            ctx.save_for_backward(q_gh, k_c, v_c, out, lse, docs_c)
+            ctx.save_for_backward(q_gh, k_c, v_c, out, None if saved_probs is not None else lse, docs_c, saved_probs)
             ctx.tiles = tiles
+            ctx.tile_sizes = tile_sizes
+            ctx.tile_slots = tile_slots
             ctx.scale = scale
             ctx.query_is_gh = query_is_gh
         return out
@@ -1000,7 +1229,7 @@ class _TiledGQACausalAttention(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad: torch.Tensor):
-        q_gh, k_c, v_c, out, lse, docs_c = ctx.saved_tensors
+        q_gh, k_c, v_c, out, lse, docs_c, saved_probs = ctx.saved_tensors
         needs_q, needs_k, needs_v = ctx.needs_input_grad[:3]
         batch, kv_heads, seq, group, dim = q_gh.shape
         heads = kv_heads * group
@@ -1021,10 +1250,14 @@ class _TiledGQACausalAttention(torch.autograd.Function):
         d_v = torch.zeros(v_c.shape, dtype=wide, device=v_c.device) if needs_v else None
 
         tiles = ctx.tiles
-        max_tile_elems = (
-            max((t.b_end - t.b_start) * heads * (t.q_end - t.q_start) * t.q_end for t in tiles) if tiles else 0
+        tile_sizes = ctx.tile_sizes
+        tile_slots = ctx.tile_slots
+        max_tile_elems = max(tile_sizes) if tile_sizes else 0
+        scores_buf = (
+            torch.empty((max_tile_elems,), dtype=wide, device=q_gh.device)
+            if (max_tile_elems and saved_probs is None)
+            else None
         )
-        scores_buf = torch.empty((max_tile_elems,), dtype=wide, device=q_gh.device) if max_tile_elems else None
         upstream_buf = (
             torch.empty((max_tile_elems,), dtype=wide, device=q_gh.device)
             if (max_tile_elems and needs_scores_grad)
@@ -1032,7 +1265,7 @@ class _TiledGQACausalAttention(torch.autograd.Function):
         )
         probs_buf = (
             torch.empty((max_tile_elems,), dtype=q_gh.dtype, device=q_gh.device)
-            if (max_tile_elems and needs_v)
+            if (max_tile_elems and needs_v and saved_probs is None)
             else None
         )
         d_scores_buf = (
@@ -1042,7 +1275,8 @@ class _TiledGQACausalAttention(torch.autograd.Function):
         )
 
         with torch.autocast(q_gh.device.type, enabled=False):
-            for tile in tiles:
+            probs_off = 0
+            for tile, tile_elems, tile_slot in zip(tiles, tile_sizes, tile_slots, strict=True):
                 b_size = tile.b_end - tile.b_start
                 q_tile = tile.q_end - tile.q_start
                 q_flat = _q_tile_flat(q_gh, tile)
@@ -1050,40 +1284,64 @@ class _TiledGQACausalAttention(torch.autograd.Function):
                 v_flat = _kv_tile_flat(v_c, tile)
                 g_flat = _q_tile_flat(grad_gh, tile)
 
-                tile_elems = b_size * heads * q_tile * tile.q_end
                 tile_shape = (b_size * kv_heads, q_tile * group, tile.q_end)
-                assert scores_buf is not None
-                scores = scores_buf[:tile_elems].view(tile_shape)
-                _bmm_into_fp32(q_flat, k_flat.transpose(1, 2), scores, use_tc_out_dtype=use_tc_out_dtype, wide=wide)
-
-                if needs_scores_grad:
-                    assert upstream_buf is not None and d_scores_buf is not None
-                    upstream: torch.Tensor | None = upstream_buf[:tile_elems].view(tile_shape)
-                    _bmm_into_fp32(
-                        g_flat, v_flat.transpose(1, 2), upstream, use_tc_out_dtype=use_tc_out_dtype, wide=wide
-                    )
-                    d_scores_view: torch.Tensor | None = d_scores_buf[:tile_elems].view(tile_shape)
+                if saved_probs is not None:
+                    probs: torch.Tensor | None = saved_probs[probs_off : probs_off + tile_elems].view(tile_shape)
+                    probs_off += tile_slot
+                    if needs_scores_grad:
+                        assert upstream_buf is not None and d_scores_buf is not None and delta is not None
+                        upstream: torch.Tensor | None = upstream_buf[:tile_elems].view(tile_shape)
+                        _bmm_into_fp32(
+                            g_flat, v_flat.transpose(1, 2), upstream, use_tc_out_dtype=use_tc_out_dtype, wide=wide
+                        )
+                        d_scores: torch.Tensor | None = _saved_probs_to_d_scores(
+                            probs,
+                            upstream,
+                            delta,
+                            tile,
+                            kv_heads,
+                            group,
+                            seq,
+                            ctx.scale,
+                            d_scores_buf[:tile_elems].view(tile_shape),
+                        )
+                    else:
+                        d_scores = None
                 else:
-                    upstream = None
-                    d_scores_view = None
+                    assert scores_buf is not None
+                    scores = scores_buf[:tile_elems].view(tile_shape)
+                    _bmm_into_fp32(
+                        q_flat, k_flat.transpose(1, 2), scores, use_tc_out_dtype=use_tc_out_dtype, wide=wide
+                    )
 
-                probs_view = probs_buf[:tile_elems].view(tile_shape) if probs_buf is not None else None
-                probs, d_scores = _softmax_bwd_tile(
-                    scores,
-                    upstream,
-                    lse,
-                    delta,
-                    docs_c,
-                    tile,
-                    kv_heads,
-                    group,
-                    seq,
-                    ctx.scale,
-                    needs_v,
-                    q_gh.dtype,
-                    probs_out=probs_view,
-                    d_scores_out=d_scores_view,
-                )
+                    if needs_scores_grad:
+                        assert upstream_buf is not None and d_scores_buf is not None
+                        upstream = upstream_buf[:tile_elems].view(tile_shape)
+                        _bmm_into_fp32(
+                            g_flat, v_flat.transpose(1, 2), upstream, use_tc_out_dtype=use_tc_out_dtype, wide=wide
+                        )
+                        d_scores_view: torch.Tensor | None = d_scores_buf[:tile_elems].view(tile_shape)
+                    else:
+                        upstream = None
+                        d_scores_view = None
+
+                    probs_view = probs_buf[:tile_elems].view(tile_shape) if probs_buf is not None else None
+                    probs, d_scores = _softmax_bwd_tile(
+                        scores,
+                        upstream,
+                        lse,
+                        delta,
+                        docs_c,
+                        tile,
+                        kv_heads,
+                        group,
+                        seq,
+                        ctx.scale,
+                        needs_v,
+                        q_gh.dtype,
+                        probs_out=probs_view,
+                        d_scores_out=d_scores_view,
+                    )
 
                 if d_q_gh is not None:
                     assert d_scores is not None
@@ -1190,3 +1448,39 @@ def warm_tiled_gqa_causal_kernels(*, dtype: torch.dtype, device: torch.device | 
                     "num_warps": _NUM_WARPS,
                 },
             )
+    if dtype == torch.bfloat16:
+        probs_bf16 = torch.zeros(scores.shape, dtype=dtype, device=device)
+        ds_bf16 = torch.empty(scores.shape, dtype=dtype, device=device)
+        dev_idx = scores.device.index if scores.device.index is not None else -1
+        align_or = (probs_bf16.data_ptr() | scores.data_ptr() | lse.data_ptr() | ds_bf16.data_ptr()) & 15
+        for scale in (1.0, 0.125):
+            _saved_probs_to_d_scores(probs_bf16, scores, lse, tile, 1, 1, side, scale, ds_bf16)
+            for block_k in (512, 1024, _BWD_BLOCK_K):
+                num_warps = 4 if block_k <= 512 else _NUM_WARPS
+                scale_is_one = scale == 1.0
+                key = (
+                    _saved_probs_d_scores_kernel,
+                    dev_idx,
+                    probs_bf16.dtype,
+                    scores.dtype,
+                    lse.dtype,
+                    ds_bf16.dtype,
+                    scale_is_one,
+                    True,
+                    block_k,
+                    num_warps,
+                )
+                launch_triton_kernel(
+                    _saved_probs_d_scores_kernel,
+                    (side, 1),
+                    key,
+                    dev_idx,
+                    align_or,
+                    (probs_bf16, scores, lse, ds_bf16, side, 1, 1, side, side, 0, 0, side, float(scale)),
+                    {
+                        "SCALE_IS_ONE": scale_is_one,
+                        "ALIGNED_K": True,
+                        "BLOCK_K": block_k,
+                        "num_warps": num_warps,
+                    },
+                )

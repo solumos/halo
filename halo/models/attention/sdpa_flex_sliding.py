@@ -24,6 +24,7 @@ from halo.kernels.tiled_gqa_causal_attention import (
 )
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
+from halo.models.attention.inkling2_relative_flex import consume_mask_probe
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
 from halo.models.attention.selection import (
     FLASH_MAX_HEAD_DIM,
@@ -486,14 +487,16 @@ def flex_sliding_mask(batch_size: int, q_length: int, kv_length: int, **kwargs) 
     ):
         verified_pad: torch.Tensor | None = None
         padding_ok = padding_mask is None
-        if not padding_ok and (
-            isinstance(padding_mask, torch.Tensor)
+        if (
+            not padding_ok
+            and isinstance(padding_mask, torch.Tensor)
             and padding_mask.ndim == 2
             and padding_mask.shape == (batch_size, kv_length)
-            and bool(padding_mask.bool().all())
         ):
-            padding_ok = True
-            verified_pad = padding_mask
+            probed_all_ones = consume_mask_probe(padding_mask)
+            if probed_all_ones is True or (probed_all_ones is None and bool(padding_mask.bool().all())):
+                padding_ok = True
+                verified_pad = padding_mask
         if padding_ok:
             pure_or_unpadded, has_tensors = _is_pure_or_unpadded_mask_fn(
                 mask_function, batch_size, kv_length, mask_device, verified_padding_mask=verified_pad

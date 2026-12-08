@@ -4,6 +4,7 @@ the way upstream's trainer does. Idempotent; a moved upstream signature fails lo
 
 import functools
 import logging
+import threading
 from types import ModuleType
 from typing import NamedTuple
 
@@ -59,7 +60,7 @@ from halo.models.attention.backend_setup import (
 )
 from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
@@ -120,6 +121,75 @@ UPSTREAM_MODEL_FORWARD = nemotron_modeling.NemotronHModel.forward
 UPSTREAM_RADIO_LAYER_SCALE_INIT = radio_modeling.RadioLayerScale.__init__
 # None on a PEFT release without it, which apply_nemotron_h_patches refuses.
 UPSTREAM_PEFT_MAMBA_TARGET_CHECK = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
+
+# Per-thread target id of the terminal nn.Linear skipping its forward GEMM in reentrant checkpoint recompute.
+_skip_terminal_tls = threading.local()
+
+
+class _SkipFwdLinear(torch.autograd.Function):
+    """Terminal bias-free linear for reentrant checkpoint recompute: skips the discarded forward GEMM while computing
+    exact ``dx = dy @ W`` and ``dW = dy.T @ x`` in backward."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(x, weight)
+        return torch.empty((*x.shape[:-1], weight.shape[0]), dtype=x.dtype, device=x.device)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        x, weight = ctx.saved_tensors
+        in_features = weight.shape[1]
+        out_features = weight.shape[0]
+        if x.numel() == 0:
+            dx = torch.empty_like(x) if ctx.needs_input_grad[0] else None
+            dw = torch.zeros_like(weight) if ctx.needs_input_grad[1] else None
+            return dx, dw
+        with torch.amp.autocast(weight.device.type, enabled=False):
+            g2d = grad_output.reshape(-1, out_features)
+            if g2d.dtype != weight.dtype:
+                g2d = g2d.to(weight.dtype)
+            dx = torch.mm(g2d, weight).view_as(x) if ctx.needs_input_grad[0] else None
+            dw = torch.mm(g2d.t(), x.reshape(-1, in_features)) if ctx.needs_input_grad[1] else None
+        return dx, dw
+
+
+class _SkipFwdAdd(torch.autograd.Function):
+    """Terminal residual add for reentrant checkpoint recompute: skips the discarded elementwise add while routing
+    ``grad_output`` directly to both inputs in backward."""
+
+    @staticmethod
+    def forward(ctx, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        return torch.empty_like(a)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        return (
+            grad_output if ctx.needs_input_grad[0] else None,
+            grad_output if ctx.needs_input_grad[1] else None,
+        )
+
+
+def _is_recompute_skip_target(module: nn.Module) -> bool:
+    return getattr(_skip_terminal_tls, "target_id", 0) == id(module)
+
+
+def _call_maybe_skip_linear(proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """Skip ``proj``'s discarded forward GEMM when targeted by an active reentrant recompute block."""
+    if (
+        getattr(_skip_terminal_tls, "target_id", 0) == id(proj)
+        and type(proj) is nn.Linear
+        and "forward" not in proj.__dict__
+        and proj.bias is None
+        and type(x) is torch.Tensor
+        and x.dtype == proj.weight.dtype
+        and type(proj.weight.data) is torch.Tensor
+        and not (torch.is_autocast_enabled(x.device.type) and x.dtype != torch.get_autocast_dtype(x.device.type))
+        and (x.requires_grad or proj.weight.requires_grad)
+    ):
+        return _SkipFwdLinear.apply(x, proj.weight)
+    return proj(x)
 
 
 class _RowLayout(NamedTuple):
@@ -602,7 +672,7 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
                     self.norm.variance_epsilon,
                     self.activation,
                 )
-        return self.out_proj(norm_out.to(dtype))
+        return _call_maybe_skip_linear(self.out_proj, norm_out.to(dtype))
 
     A = -torch.exp(self.A_log.float())
     gate, hidden_states_B_C, dt = projected_states.split(
@@ -672,7 +742,7 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
             **kwargs,
         )
     scan_output = self.norm(scan_output.reshape(batch_size, seq_len, -1), gate)
-    return self.out_proj(scan_output.to(dtype))
+    return _call_maybe_skip_linear(self.out_proj, scan_output.to(dtype))
 
 
 def _patch_mamba_mixer() -> None:
@@ -781,7 +851,9 @@ def _patch_mlp_relu2() -> None:
             use_relu2 = is_relu2_activation(getattr(self, "act_fn", None))
             setattr(self, _IS_RELU2_ATTR, use_relu2)
         if use_relu2 and x.is_cuda:
-            return self.down_proj(fused_relu2(self.up_proj(x)))
+            return _call_maybe_skip_linear(self.down_proj, fused_relu2(self.up_proj(x)))
+        if _is_recompute_skip_target(self.down_proj):
+            return _call_maybe_skip_linear(self.down_proj, self.act_fn(self.up_proj(x)))
         return original_forward(self, x)
 
     setattr(forward, _FUSED_FORWARD_ATTR, True)
@@ -962,9 +1034,17 @@ class _FusedNoPEQKVLinear(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, w_q: torch.Tensor, w_k: torch.Tensor, w_v: torch.Tensor):
-        q = F.linear(x, w_q)
-        k = F.linear(x, w_k)
-        v = F.linear(x, w_v)
+        w_qkv = _try_alias_cat3_dim0_no_grad(w_q, w_k, w_v)
+        if w_qkv is not None:
+            qkv = F.linear(x, w_qkv)
+            dq_d, dk_d = w_q.shape[0], w_k.shape[0]
+            q = qkv[..., :dq_d]
+            k = qkv[..., dq_d : dq_d + dk_d]
+            v = qkv[..., dq_d + dk_d :]
+        else:
+            q = F.linear(x, w_q)
+            k = F.linear(x, w_k)
+            v = F.linear(x, w_v)
         ctx.save_for_backward(x, w_q, w_k, w_v)
         return q, k, v
 
@@ -1072,7 +1152,7 @@ def _patch_attention_direct_flash() -> None:
                 attn_output = attn_output.reshape(*input_shape, -1)
                 if not attn_output.is_contiguous():
                     attn_output = attn_output.contiguous()
-                return self.o_proj(attn_output), None
+                return _call_maybe_skip_linear(self.o_proj, attn_output), None
         return original_forward(self, hidden_states, attention_mask=attention_mask, cache=cache, **kwargs)
 
     setattr(forward, _FUSED_FORWARD_ATTR, True)
@@ -1243,6 +1323,63 @@ def _can_chain_inter_layer_residuals(layers: nn.ModuleList, hidden_states: torch
     return (total_mem - reserved) >= extra_bytes + _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES
 
 
+def _can_skip_recompute_terminal(block: nn.Module, cache, use_cache: bool, kwargs: dict) -> tuple[bool, int]:
+    """Whether ``block`` is in a scoped reentrant checkpoint recompute whose output tensor is discarded by autograd,
+    paired with the ``id()`` of the terminal ``nn.Linear`` eligible to skip its forward GEMM (or ``0``)."""
+    scope = active_recompute_scope()
+    if (
+        scope is None
+        or not scope.is_recompute
+        or not scope.is_reentrant
+        or not block.training
+        or not torch.is_grad_enabled()
+        or not getattr(block, "gradient_checkpointing", False)
+        or not getattr(getattr(block, "_gradient_checkpointing_func", None), "_ep_scoped", False)
+        or cache is not None
+        or use_cache
+        or "past_key_values" in kwargs
+        or "cache_params" in kwargs
+        or kwargs.get("output_hidden_states")
+        or kwargs.get("output_attentions")
+        or kwargs.get("output_router_logits")
+        or getattr(getattr(block, "config", None), "output_hidden_states", False)
+        or getattr(getattr(block, "config", None), "output_attentions", False)
+        or getattr(getattr(block, "config", None), "output_router_logits", False)
+        or torch.compiler.is_compiling()
+        or torch.is_anomaly_enabled()
+        or not _has_only_chaining_safe_hooks(block)
+        or not _has_only_chaining_safe_hooks(block.mixer)
+    ):
+        return False, 0
+
+    mixer = block.mixer
+    target: nn.Module | None = None
+    if isinstance(mixer, nemotron_modeling.NemotronHMamba2Mixer):
+        target = getattr(mixer, "out_proj", None)
+    elif isinstance(mixer, nemotron_modeling.NemotronHAttention):
+        target = getattr(mixer, "o_proj", None)
+    elif isinstance(mixer, nemotron_modeling.NemotronHMLP):
+        target = getattr(mixer, "down_proj", None)
+    elif (
+        type(mixer).__name__ in ("EPNemotronHMoELayer", "NemotronHMoE")
+        and not hasattr(mixer, "shared_expert_gate")
+        and getattr(mixer, "_output_scale", 1.0) == 1.0
+    ):
+        shared = getattr(mixer, "shared_experts", None)
+        if isinstance(shared, nemotron_modeling.NemotronHMLP) and not _has_module_hooks(shared):
+            target = getattr(shared, "down_proj", None)
+
+    if (
+        target is not None
+        and type(target) is nn.Linear
+        and "forward" not in target.__dict__
+        and target.bias is None
+        and not _has_module_hooks(target)
+    ):
+        return True, id(target)
+    return True, 0
+
+
 def _patch_block_and_model() -> None:
     """Fuse chained ``prev_res + prev_mixer_out`` with ``NemotronHBlock.norm`` and ``NemotronHModel.norm_f``,
     install ``preserve_rng_state=False`` on RNG-free checkpointed blocks, and skip redundant mask creation."""
@@ -1285,27 +1422,45 @@ def _patch_block_and_model() -> None:
                     hidden_states if hidden_states.dtype == norm_dtype else hidden_states.to(dtype=norm_dtype)
                 )
 
-            if self.block_type == "linear_attention":
-                hidden_states = self.mixer(
-                    hidden_states,
-                    cache=cache,
-                    attention_mask=attention_mask,
-                    **kwargs,
-                )
-            elif self.block_type == "full_attention":
-                hidden_states, _ = self.mixer(
-                    hidden_states=hidden_states,
-                    cache=cache,
-                    attention_mask=attention_mask,
-                    position_ids=position_ids,
-                    use_cache=use_cache,
-                    **kwargs,
-                )
-            else:
-                hidden_states = self.mixer(hidden_states)
+            skip_terminal, skip_linear_id = _can_skip_recompute_terminal(self, cache, use_cache, kwargs)
+            prev_skip_id = getattr(_skip_terminal_tls, "target_id", 0)
+            if skip_linear_id:
+                _skip_terminal_tls.target_id = skip_linear_id
+            try:
+                if self.block_type == "linear_attention":
+                    hidden_states = self.mixer(
+                        hidden_states,
+                        cache=cache,
+                        attention_mask=attention_mask,
+                        **kwargs,
+                    )
+                elif self.block_type == "full_attention":
+                    hidden_states, _ = self.mixer(
+                        hidden_states=hidden_states,
+                        cache=cache,
+                        attention_mask=attention_mask,
+                        position_ids=position_ids,
+                        use_cache=use_cache,
+                        **kwargs,
+                    )
+                else:
+                    hidden_states = self.mixer(hidden_states)
+            finally:
+                if skip_linear_id:
+                    _skip_terminal_tls.target_id = prev_skip_id
 
             if return_residual_pair:
                 return residual, hidden_states
+            if (
+                skip_terminal
+                and type(residual) is torch.Tensor
+                and type(hidden_states) is torch.Tensor
+                and residual.shape == hidden_states.shape
+                and residual.dtype == hidden_states.dtype
+                and residual.device == hidden_states.device
+                and (residual.requires_grad or hidden_states.requires_grad)
+            ):
+                return _SkipFwdAdd.apply(residual, hidden_states)
             return residual + hidden_states
 
         setattr(block_forward, _FUSED_FORWARD_ATTR, True)

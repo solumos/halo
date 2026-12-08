@@ -77,8 +77,6 @@ def _mask_flat_documents_c99(
         return None
     ids_i32 = ids_np.astype(np.int32, copy=False)
     sb = span_bounds or SpanBounds()
-    if sb.segment_closer is not None:
-        return None
     inj = sb.injected_block
     built = build_chat_labels_array(
         ids_i32,
@@ -93,6 +91,7 @@ def _mask_flat_documents_c99(
         inj_opener=inj.opener if inj is not None else None,
         inj_head=inj.head if inj is not None else None,
         inj_closer=inj.closer if inj is not None else None,
+        segment_closer=sb.segment_closer,
         ignore_index=LABEL_IGNORE_INDEX,
         num_threads=1,
     )
