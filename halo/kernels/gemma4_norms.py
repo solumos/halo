@@ -38,26 +38,27 @@ _scalar_tensor_cache: dict[tuple[float, torch.dtype, torch.device], torch.Tensor
 def _resolve_scalar_tensor(
     val: torch.Tensor | float | int | None, dtype: torch.dtype, device: torch.device
 ) -> torch.Tensor | None:
-    """Accept either a 1-element non-grad plain tensor or a Python scalar, caching a 1-element device tensor."""
+    """Accept a 1-element non-grad plain tensor or a Python scalar (kept in fp32 to match ATen ``opmath_t``)."""
     if isinstance(val, torch.Tensor):
         if (
             val.device == device
             and type(val.data) is torch.Tensor
             and not val.requires_grad
             and val.numel() == 1
-            and val.dtype == dtype
+            and val.dtype in (dtype, torch.float32)
         ):
             return val
         return None
     if isinstance(val, (int, float)):
         fval = float(val)
-        key = (fval, dtype, device)
+        scalar_dtype = torch.float32
+        key = (fval, scalar_dtype, device)
         cached = _scalar_tensor_cache.get(key)
         if cached is None:
             if len(_scalar_tensor_cache) >= 64:
                 _scalar_tensor_cache.clear()
             with torch.inference_mode(False), torch.no_grad():
-                cached = torch.tensor([fval], dtype=dtype, device=device)
+                cached = torch.tensor([fval], dtype=scalar_dtype, device=device)
             _scalar_tensor_cache[key] = cached
         return cached
     return None
@@ -2015,10 +2016,10 @@ def warm_gemma4_norm_kernels(
     y1, y2, y3 = triple_rmsnorm(x, w1, w2, 1e-6)
     (y1.sum() + y2.sum() + y3.sum()).backward()
     x2 = torch.zeros((4, hidden_size), dtype=dtype, device=device, requires_grad=True)
-    y1b, y2b, y3b, res_b = triple_rmsnorm(x2, w1, w2, 1e-6, router_scale=rs, router_root_size=rr, return_residual=True)
+    y1b, y2b, y3b, res_b = triple_rmsnorm(x2, w1, w2, 1e-6, router_scale=rs, router_root_size=1.0, return_residual=True)
     (y1b.sum() + y2b.sum() + y3b.sum() + res_b.sum()).backward()
     x_r = torch.zeros((4, hidden_size), dtype=dtype, device=device, requires_grad=True)
-    fused_router_norm_scale(x_r, rs, rr, 1e-6).sum().backward()
+    fused_router_norm_scale(x_r, rs, 1.0, 1e-6).sum().backward()
     r = torch.zeros((4, hidden_size), dtype=dtype, device=device, requires_grad=True)
     h = torch.zeros((4, hidden_size), dtype=dtype, device=device, requires_grad=True)
     if uses_gemma4_fused_layer():
