@@ -2497,7 +2497,7 @@ def test_o200k_ascii_whitespace_and_tab_word_attachment_matches_rust() -> None:
 def test_bfd_early_stop_matches_full_encode_then_bfd_pack():
     """Non-split BFD early-stop (``c_cap=max_length``) produces bit-identical packed rows for docs below, at, and
     above ``max_length``, while ``bfd_split`` keeps full overflow fragments."""
-    tok = _build_real_bpe_backend()
+    tok = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=True)
     enc = build_native_bpe_encoder(tok, num_threads=2)
     assert enc is not None
     try:

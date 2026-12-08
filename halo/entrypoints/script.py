@@ -300,7 +300,7 @@ def run_trainer(
 
     gc_sync = (
         SynchronizedGCCallback()
-        if parallelism_config.world_size > 1
+        if getattr(parallelism_config, "world_size", 1) > 1
         and uses_synchronized_gc()
         and hasattr(trainer, "add_callback")
         and hasattr(trainer, "remove_callback")

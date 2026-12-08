@@ -271,7 +271,7 @@ def _replay_flash_backward_fn(impl: str):
         return fn if callable(fn) else None
     if impl == "flash_attention_4":
         try:
-            from flash_attn.cute import interface as fa4_interface  # noqa: PLC0415 — optional Blackwell-only dependency
+            from flash_attn.cute import interface as fa4_interface  # noqa: PLC0415
         except ImportError:
             return None
         fn = getattr(fa4_interface, "_flash_attn_bwd", None)
