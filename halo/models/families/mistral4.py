@@ -1215,9 +1215,7 @@ def patch_mistral4_mlp() -> None:
                         and u_s.dtype == x.dtype
                         and g_s.device == x.device
                     ):
-                        g_out, u_out = ReplayDualLinear.apply(
-                            x, self.gate_proj.weight, self.up_proj.weight, g_s, u_s
-                        )
+                        g_out, u_out = ReplayDualLinear.apply(x, self.gate_proj.weight, self.up_proj.weight, g_s, u_s)
                         return linear_or_skip_recompute(self.down_proj, self.act_fn(g_out) * u_out)
         if is_recompute_skip_target(self.down_proj):
             return linear_or_skip_recompute(self.down_proj, self.act_fn(self.gate_proj(x)) * self.up_proj(x))
