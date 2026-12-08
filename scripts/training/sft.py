@@ -348,7 +348,6 @@ def _resolve_sft_warmup_scope(
     model_config: ModelArguments,
     checkpoint_config,
     parallelism_config,
-    context,
     *,
     is_vlm: bool,
     is_preprocessed: bool,
@@ -358,7 +357,7 @@ def _resolve_sft_warmup_scope(
     warm_non_causal = is_vlm
     uses_fsdp2_bf16 = (
         resolve_training_dtype(sft_config) == torch.bfloat16
-        and context.world_size > 1
+        and parallelism_config.world_size > 1
         and not parallelism_config.is_pp_mode
         and not (parallelism_config.is_tp_mode and parallelism_config.data_parallel_size <= 1)
         and not is_accelerate_launch()
@@ -389,7 +388,7 @@ def _resolve_sft_warmup_scope(
         bounds = _arrow_input_id_length_bounds(train_split) if train_split is not None else None
         local_min, local_max = bounds if bounds is not None else (0, 0)
         local_rows = len(train_split) if train_split is not None else 0
-        if dist.is_initialized() and context.world_size > 1:
+        if dist.is_initialized() and parallelism_config.world_size > 1:
             t = torch.tensor([-local_min, local_max, -local_rows], dtype=torch.int64, device=collective_device())
             dist.all_reduce(t, op=dist.ReduceOp.MAX)
             global_min, global_max, global_min_rows = int(-t[0].item()), int(t[1].item()), int(-t[2].item())
@@ -640,7 +639,6 @@ def main():
         model_config,
         checkpoint_config,
         parallelism_config,
-        context,
         is_vlm=is_vlm,
         is_preprocessed=is_preprocessed,
         dataset_presharded=dataset_presharded,
