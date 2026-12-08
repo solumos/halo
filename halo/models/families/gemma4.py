@@ -55,12 +55,7 @@ def _can_alias_cat_dim0(*weights: torch.Tensor) -> bool:
     if len(weights) < 2 or torch.compiler.is_compiling():
         return False
     first = weights[0]
-    if (
-        type(first.data) is not torch.Tensor
-        or first.numel() <= 0
-        or not first.is_contiguous()
-        or first.ndim != 2
-    ):
+    if type(first.data) is not torch.Tensor or first.numel() <= 0 or not first.is_contiguous() or first.ndim != 2:
         return False
     storage = first.untyped_storage()
     storage_ptr = storage.data_ptr()
