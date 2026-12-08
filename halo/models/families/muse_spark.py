@@ -1024,7 +1024,7 @@ def _latent_replay_linear_forward(self: nn.Linear, x: torch.Tensor) -> torch.Ten
         return nn.Linear.forward(self, x)
     if (
         self.bias is not None
-        or _has_any_hooks(self)
+        or _has_hooks(self)
         or not _is_plain_tensor(self.weight)
         or not x.is_cuda
         or not self.weight.is_cuda

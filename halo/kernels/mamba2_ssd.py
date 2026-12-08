@@ -1626,7 +1626,6 @@ def mamba2_ssd_forward(
     device = x.device
     dev_idx = device.index if device.type == "cuda" and device.index is not None else -1
     is_fp32 = x.dtype == torch.float32
-    stages = 2 if is_fp32 else 3
     dstate_cap = 64 if is_fp32 else 128
 
     x, x_sl = _ensure_token_strided(x)
