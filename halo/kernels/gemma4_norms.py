@@ -2523,6 +2523,10 @@ def _qkv_rotary_num_warps(half_dim: int) -> int:
     return 4 if half_dim >= 128 else 2
 
 
+def _qkv_rotary_bwd_num_warps(half_dim: int) -> int:
+    return 4 if half_dim >= 256 else 2
+
+
 class _FusedQKVNormRotary(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -2759,7 +2763,7 @@ class _FusedQKVNormRotary(torch.autograd.Function):
         else:
             bwd_dev_idx = -1
             sm_count = 1
-        n_ctas = min(sm_count, n_tokens)
+        n_ctas = min(sm_count * 16, n_tokens)
         toks_per_cta = triton.cdiv(n_tokens, n_ctas)
         dwq_part = (
             torch.empty((n_ctas, head_dim), dtype=torch.float32, device=qkv_c.device) if needs_dwq_active else qkv_c
@@ -2768,7 +2772,7 @@ class _FusedQKVNormRotary(torch.autograd.Function):
             torch.empty((n_ctas, head_dim), dtype=torch.float32, device=qkv_c.device) if needs_dwk_active else qkv_c
         )
         half_dim = head_dim // 2
-        num_warps = _qkv_rotary_num_warps(half_dim)
+        num_warps = _qkv_rotary_bwd_num_warps(half_dim)
         cs_sb, cs_ss = cos.stride(0), cos.stride(1)
         cos_b_is_one = cos.shape[0] == 1
         aligned = (
