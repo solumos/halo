@@ -10,32 +10,32 @@ static inline int is_safe_boundary(const uint8_t *s, size_t b, size_t end) {
            (ASCII_CLASS[prev] & CC_ALNUM) != 0 && (ASCII_CLASS[next] & CC_LETTER) != 0;
 }
 
-static inline int encode_segment(
+static inline int encode_segment_mode(
     const BpeModel *m, BpeWorkerCache *cache,
-    const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len, int has_nfc
+    const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len, int has_nfc, int scan_mode
 ) {
     int mode = m->regex_mode;
 #if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
     if (mode == BPE_REGEX_SP_REPLACE_SPACE) {
-        return bpe_encode_segment_sp(m, cache, s, start, end, out, stop_at_len);
+        return bpe_encode_segment_sp(m, cache, s, start, end, out, stop_at_len, scan_mode);
     }
 #endif
 #if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 1
     if (mode == BPE_REGEX_QWEN3) {
-        return bpe_encode_segment_qwen3_llama3(m, cache, s, start, end, out, stop_at_len, has_nfc, 1);
+        return bpe_encode_segment_qwen3_llama3(m, cache, s, start, end, out, stop_at_len, has_nfc, 1, scan_mode);
     }
     if (mode == BPE_REGEX_LLAMA3) {
-        return bpe_encode_segment_qwen3_llama3(m, cache, s, start, end, out, stop_at_len, has_nfc, 3);
+        return bpe_encode_segment_qwen3_llama3(m, cache, s, start, end, out, stop_at_len, has_nfc, 3, scan_mode);
     }
 #endif
 #if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 3
     if (mode == BPE_REGEX_O200K) {
-        return bpe_encode_segment_o200k(m, cache, s, start, end, out, stop_at_len, has_nfc);
+        return bpe_encode_segment_o200k(m, cache, s, start, end, out, stop_at_len, has_nfc, scan_mode);
     }
 #endif
 #if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 4
     if (mode == BPE_REGEX_TEKKEN) {
-        return bpe_encode_segment_tekken(m, cache, s, start, end, out, stop_at_len, has_nfc);
+        return bpe_encode_segment_tekken(m, cache, s, start, end, out, stop_at_len, has_nfc, scan_mode);
     }
 #endif
     (void)cache;
@@ -45,7 +45,15 @@ static inline int encode_segment(
     (void)out;
     (void)stop_at_len;
     (void)has_nfc;
+    (void)scan_mode;
     return -1;
+}
+
+static inline int encode_segment(
+    const BpeModel *m, BpeWorkerCache *cache,
+    const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len, int has_nfc
+) {
+    return encode_segment_mode(m, cache, s, start, end, out, stop_at_len, has_nfc, 0);
 }
 
 /* Encode a piece [0, plen) guaranteed free of added tokens, resolving NFC gaps inline; sets *hit_unhandled if any
@@ -134,6 +142,30 @@ int bpe_encode_one_doc_flags(
         if (ids->len > INT32_MAX - 16) return -1;
         doc_offs[doc_idx + 1] = (int32_t)ids->len;
         return 0;
+    }
+
+    int check_added = (!skip_added && m->num_added > 0);
+    if (cache != NULL && dlen >= 64u &&
+        (!check_added || (m->num_added_starts >= 1 && m->num_added_starts <= 2)) &&
+        (cap < 0 || !check_added || (m->inline_simple_added == 1 && !(flags & BPE_FLAG_NO_INLINE_ADDED)))) {
+        int scan_mode = check_added ? (1 + m->num_added_starts) : 1;
+        int64_t stop_at = (cap >= 0) ? (doc_id_start + (int64_t)cap + 2) : -1;
+        int rc = encode_segment_mode(m, cache, s, 0, dlen, ids, stop_at, eff_nfc, scan_mode);
+        if (rc < 0) return -1;
+        if (rc == 0) {
+            if (cap >= 0 && ids->len > doc_id_start + (int64_t)cap) {
+                ids->len = doc_id_start + (int64_t)cap;
+            }
+            if (eos_id >= 0) {
+                if (idvec_reserve(ids, 1) != 0) return -1;
+                ids->data[ids->len++] = eos_id;
+            }
+            if (ids->len == doc_id_start) *has_empty_doc = 1;
+            if (ids->len > INT32_MAX - 16) return -1;
+            doc_offs[doc_idx + 1] = (int32_t)ids->len;
+            return 0;
+        }
+        ids->len = doc_id_start;
     }
 
     size_t first_uh = dlen, add_pos = 0, add_len = 0;
@@ -306,6 +338,24 @@ int bpe_encode_span_for_chat(
     int64_t doc_id_start = ids->len;
     int eff_nfc = (flags & BPE_FLAG_SKIP_NFC) ? 0 : m->has_nfc;
     int skip_added = (flags & BPE_FLAG_SKIP_ADDED) ? 1 : 0;
+
+    int check_added = (!skip_added && m->num_added > 0);
+    if (cache != NULL && dlen >= 64u &&
+        (!check_added || (m->num_added_starts >= 1 && m->num_added_starts <= 2)) &&
+        (cap < 0 || !check_added || (m->inline_simple_added == 1 && !(flags & BPE_FLAG_NO_INLINE_ADDED)))) {
+        int scan_mode = check_added ? (1 + m->num_added_starts) : 1;
+        int64_t stop_at = (cap >= 0) ? (doc_id_start + (int64_t)cap + 2) : -1;
+        int rc = encode_segment_mode(m, cache, s, 0, dlen, ids, stop_at, eff_nfc, scan_mode);
+        if (rc < 0) return -1;
+        if (rc == 0) {
+            if (cap >= 0 && ids->len > doc_id_start + (int64_t)cap) {
+                ids->len = doc_id_start + (int64_t)cap;
+            }
+            if (ids->len > INT32_MAX - 16) return -1;
+            return 0;
+        }
+        ids->len = doc_id_start;
+    }
 
     size_t first_uh = dlen, add_pos = 0, add_len = 0;
     int32_t add_id = -1;

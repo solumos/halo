@@ -2921,6 +2921,52 @@ class _RMSNormResidualGateCenteredNorm(torch.autograd.Function):
         return (d_res if write_res else None), (d_x if write_x else None), d_gate, d_pre_weight, None, None, None, None
 
 
+class _ReplayRMSNormResidualGateCenteredNorm(torch.autograd.Function):
+    """Zero-launch Pass-2 replay for :class:`_RMSNormResidualGateCenteredNorm` reusing Pass-1 outputs and rstds."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        residual: torch.Tensor,
+        x: torch.Tensor,
+        gate: torch.Tensor,
+        pre_weight: torch.Tensor,
+        temperature: float,
+        gate_eps: float,
+        saved_res_out: torch.Tensor,
+        saved_norm_out: torch.Tensor,
+        rstd1: torch.Tensor,
+        rstd2: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden = gate.numel()
+        n_rows = residual.numel() // hidden
+        require_shape(residual, (n_rows, hidden), "residual")
+        require_shape(x, (n_rows, hidden), "x")
+        need_gate = ctx.needs_input_grad[2]
+        x_2d = x.contiguous()
+        gate_1d = gate.contiguous()
+        pw_1d = pre_weight.contiguous()
+        res_out_2d = saved_res_out.contiguous().view(n_rows, hidden)
+        if need_gate:
+            ctx.save_for_backward(res_out_2d, x_2d, rstd1, rstd2, gate_1d, pw_1d, residual.contiguous())
+        else:
+            ctx.save_for_backward(res_out_2d, x_2d, rstd1, rstd2, gate_1d, pw_1d)
+        ctx.gate_shape = gate.shape
+        ctx.pre_weight_shape = pre_weight.shape
+        ctx.temperature = temperature
+        ctx.gate_eps = gate_eps
+        ctx.res_dtype = residual.dtype
+        r_view = saved_res_out.detach()
+        n_view = saved_norm_out.detach()
+        return r_view.view_as(r_view), n_view.view_as(n_view)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_res_out: torch.Tensor | None, grad_norm_out: torch.Tensor | None):
+        d_res, d_x, d_gate, d_pw, *_ = _RMSNormResidualGateCenteredNorm.backward(ctx, grad_res_out, grad_norm_out)
+        return d_res, d_x, d_gate, d_pw, None, None, None, None, None, None
+
+
 def _input_scaled_rms_norm_residual_gate_fwd_impl(
     residual: torch.Tensor,
     x: torch.Tensor,
@@ -4603,16 +4649,47 @@ def rms_norm_residual_gate_centered_norm(
     gate_eps: float,
     norm1_eps: float,
     norm2_eps: float,
+    *,
+    stats_slot: list[tuple[torch.Tensor, torch.Tensor] | None] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused ``post_attention_layernorm`` + ``post_attention_residual_gate`` + ``pre_feedforward_layernorm`` returning
     ``(residual_out, normed_out)`` in a single HBM pass for ``hidden <= 8192``."""
     if not torch.is_grad_enabled():
-        _, _, _, _, res_out, norm_out, _, _ = _rms_norm_residual_gate_centered_norm_fwd_impl(
-            residual, x, gate, pre_weight, temperature, gate_eps, norm1_eps, norm2_eps, write_rstd=False
+        _, _, _, _, res_out, norm_out, rstd1, rstd2 = _rms_norm_residual_gate_centered_norm_fwd_impl(
+            residual,
+            x,
+            gate,
+            pre_weight,
+            temperature,
+            gate_eps,
+            norm1_eps,
+            norm2_eps,
+            write_rstd=stats_slot is not None,
         )
+        if stats_slot is not None and rstd1 is not None and rstd2 is not None:
+            stats_slot[0] = (rstd1.detach(), rstd2.detach())
         return res_out, norm_out
     return _RMSNormResidualGateCenteredNorm.apply(
         residual, x, gate, pre_weight, temperature, gate_eps, norm1_eps, norm2_eps
+    )
+
+
+@torch.compiler.disable
+def replay_rms_norm_residual_gate_centered_norm(
+    residual: torch.Tensor,
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    pre_weight: torch.Tensor,
+    temperature: float,
+    gate_eps: float,
+    saved_res_out: torch.Tensor,
+    saved_norm_out: torch.Tensor,
+    rstd1: torch.Tensor,
+    rstd2: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero-launch Pass-2 replay for :func:`rms_norm_residual_gate_centered_norm`."""
+    return _ReplayRMSNormResidualGateCenteredNorm.apply(
+        residual, x, gate, pre_weight, temperature, gate_eps, saved_res_out, saved_norm_out, rstd1, rstd2
     )
 
 

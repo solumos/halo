@@ -1196,6 +1196,77 @@ class _FusedL2Clip(torch.autograd.Function):
         return None if dx is None else dx.view(ctx.orig_shape), ds, None, None, None, None, None, None
 
 
+class _ReplayFusedL2Clip(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        scale: torch.Tensor | None,
+        position_ids: torch.Tensor | None,
+        saved_out: torch.Tensor,
+        saved_norm: torch.Tensor,
+        meta: tuple,
+    ) -> torch.Tensor:
+        (
+            x_shape,
+            orig_shape,
+            batch,
+            seq_len,
+            _pos_b_stride,
+            _pos_s_stride,
+            threshold,
+            alpha,
+            n_floor,
+            has_log_scale,
+            has_arange_pos,
+            has_multi_batch,
+            transpose_out,
+            block_d,
+            block_r,
+            block_h,
+        ) = meta
+        if scale is not None and ctx.needs_input_grad[1]:
+            raise ValueError("replay_fused_l2_clip requires frozen scale")
+        if has_log_scale and not has_arange_pos and position_ids is None:
+            raise ValueError("replay_fused_l2_clip requires position_ids when has_log_scale is True")
+        scale_c = scale.contiguous() if scale is not None else None
+        if has_log_scale and not has_arange_pos and position_ids is not None:
+            pos = position_ids.contiguous()
+            pos_b_stride = pos.stride(0) if pos.shape[0] > 1 else 0
+            pos_s_stride = pos.stride(1)
+        else:
+            pos = None
+            pos_b_stride = 0
+            pos_s_stride = 0
+        out_for_bwd = saved_out if transpose_out else saved_out.view(x_shape)
+        ctx.save_for_backward(out_for_bwd, saved_norm, scale_c, pos)
+        ctx.from_out = True
+        ctx.x_shape = x_shape
+        ctx.orig_shape = orig_shape
+        ctx.batch = batch
+        ctx.seq_len = seq_len
+        ctx.pos_b_stride = pos_b_stride
+        ctx.pos_s_stride = pos_s_stride
+        ctx.threshold = threshold
+        ctx.alpha = alpha
+        ctx.n_floor = n_floor
+        ctx.has_log_scale = has_log_scale
+        ctx.has_arange_pos = has_arange_pos
+        ctx.has_multi_batch = has_multi_batch
+        ctx.transpose_out = transpose_out
+        ctx.block_d = block_d
+        ctx.block_r = block_r
+        ctx.block_h = block_h
+        out_view = saved_out.detach()
+        return out_view.view_as(out_view) if transpose_out else out_view.view(orig_shape)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        dx, ds, *_ = _FusedL2Clip.backward(ctx, grad_output)
+        return dx, ds, None, None, None, None
+
+
 def supports_fused_inkling2_norm(hidden_states: torch.Tensor, *extra: torch.Tensor | None) -> bool:
     """Whether Inkling 2's fused norm/L2-clip kernels take ``hidden_states`` and optional ``scale``/``position_ids``."""
     if (
@@ -1235,12 +1306,36 @@ def fused_l2_clip(
     *,
     transpose_out: bool = False,
     position_is_arange: bool = False,
+    norm_slot: list[tuple[torch.Tensor, tuple] | None] | None = None,
 ) -> torch.Tensor:
     """Fused ``L2Clip`` / ``ScaledL2Clip`` / ``LogScaledL2Clip`` in fp32, returned in ``hidden_states.dtype`` (in
     ``[B, H, L, D]`` layout when ``transpose_out=True``)."""
     th, al, nf = float(threshold), float(log_scaling_alpha), float(log_scaling_n_floor)
     if not torch.is_grad_enabled() or not (hidden_states.requires_grad or (scale is not None and scale.requires_grad)):
-        out = _launch_l2_clip_fwd(
+        save_norm = (
+            norm_slot is not None
+            and not torch.is_grad_enabled()
+            and (scale is None or not scale.requires_grad)
+            and (position_ids is None or al >= 0.0)
+            and th > 0.0
+        )
+        (
+            out,
+            x,
+            norm_buf,
+            _scale_c,
+            _pos,
+            batch,
+            seq_len,
+            pos_b_stride,
+            pos_s_stride,
+            has_log_scale,
+            has_arange_pos,
+            has_multi_batch,
+            block_d,
+            block_r,
+            block_h,
+        ) = _launch_l2_clip_fwd(
             hidden_states,
             scale,
             position_ids,
@@ -1248,11 +1343,53 @@ def fused_l2_clip(
             al,
             nf,
             transpose_out,
-            save_norm=False,
+            save_norm=save_norm,
             position_is_arange=position_is_arange,
-        )[0]
+        )
+        if save_norm and norm_slot is not None:
+            norm_slot[0] = (
+                norm_buf.detach(),
+                (
+                    x.shape,
+                    hidden_states.shape,
+                    batch,
+                    seq_len,
+                    pos_b_stride,
+                    pos_s_stride,
+                    th,
+                    al,
+                    nf,
+                    has_log_scale,
+                    has_arange_pos,
+                    has_multi_batch,
+                    transpose_out,
+                    block_d,
+                    block_r,
+                    block_h,
+                ),
+            )
         return out if transpose_out else out.view(hidden_states.shape)
     return _FusedL2Clip.apply(hidden_states, scale, position_ids, th, al, nf, transpose_out, position_is_arange)
+
+
+def replay_fused_l2_clip(
+    hidden_states: torch.Tensor,
+    saved_out: torch.Tensor,
+    saved_norm: torch.Tensor,
+    meta: tuple,
+    scale: torch.Tensor | None = None,
+    position_ids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Zero-launch Pass-2 replay of :func:`fused_l2_clip` reusing Pass-1 ``saved_out`` and ``saved_norm``."""
+    if scale is not None and scale.requires_grad:
+        raise ValueError("replay_fused_l2_clip requires frozen scale")
+    if meta[9] and not meta[10] and position_ids is None:
+        raise ValueError("replay_fused_l2_clip requires position_ids when has_log_scale is True")
+    transpose_out = bool(meta[12])
+    if not torch.is_grad_enabled() or not hidden_states.requires_grad:
+        out_view = saved_out.detach()
+        return out_view.view_as(out_view) if transpose_out else out_view.view(hidden_states.shape)
+    return _ReplayFusedL2Clip.apply(hidden_states, scale, position_ids, saved_out, saved_norm, meta)
 
 
 def warm_inkling2_norm_kernels(

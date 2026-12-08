@@ -689,8 +689,17 @@ def _launch_centered_norm_res_add_bwd(
 
 class _CenteredRMSNormResidualAdd(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, residual: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    def forward(
+        ctx,
+        residual: torch.Tensor,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        rstd_slot: dict | None = None,
+    ) -> torch.Tensor:
         x_2d, w_1d, out, rstd = _centered_norm_res_add_fwd_impl(residual, x, weight, eps, write_rstd=True)
+        if rstd_slot is not None and rstd is not None:
+            rstd_slot["rstd"] = rstd.detach()
         ctx.save_for_backward(x_2d, w_1d, rstd)
         ctx.x_shape = x.shape
         ctx.res_dtype = residual.dtype
@@ -706,7 +715,7 @@ class _CenteredRMSNormResidualAdd(torch.autograd.Function):
         need_res, need_x, need_w = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
         dres = (grad_out if grad_out.dtype == ctx.res_dtype else grad_out.to(ctx.res_dtype)) if need_res else None
         if not (need_x or need_w):
-            return dres, None, None, None
+            return dres, None, None, None, None
         dy_2d = grad_out.contiguous().view(n_rows, hidden)
         dx = torch.empty_like(x_2d) if need_x else x_2d
         dw: torch.Tensor | None = None
@@ -716,7 +725,31 @@ class _CenteredRMSNormResidualAdd(torch.autograd.Function):
                 dw = dw_part.sum(dim=0).to(ctx.w_dtype)
         elif need_w:
             dw = torch.zeros_like(w_1d, dtype=ctx.w_dtype)
-        return dres, dx.view(ctx.x_shape) if need_x else None, dw, None
+        return dres, dx.view(ctx.x_shape) if need_x else None, dw, None, None
+
+
+class _ReplayCenteredRMSNormResidualAdd(torch.autograd.Function):
+    """Zero-launch same-arity Pass-2 replay for :class:`_CenteredRMSNormResidualAdd` at a checkpointed layer
+    boundary whose returned tensor is discarded by autograd."""
+
+    @staticmethod
+    def forward(
+        ctx, residual: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, rstd: torch.Tensor
+    ) -> torch.Tensor:
+        hidden = x.shape[-1]
+        x_2d = x.contiguous().view(-1, hidden)
+        w_1d = weight.contiguous().view(hidden)
+        ctx.save_for_backward(x_2d, w_1d, rstd)
+        ctx.x_shape = x.shape
+        ctx.res_dtype = residual.dtype
+        ctx.w_dtype = weight.dtype
+        return torch.empty((1,), device=x.device, dtype=x.dtype).expand(x.shape)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        dres, dx, dw, _, _ = _CenteredRMSNormResidualAdd.backward(ctx, grad_out)
+        return dres, dx, dw, None
 
 
 def _centered_norm_res_add_centered_norm_fwd_impl(
@@ -1014,6 +1047,43 @@ class _CenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
         )
 
 
+class _ReplayCenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
+    """Zero-launch Pass-2 replay for :class:`_CenteredRMSNormResidualAddCenteredNorm` reusing Pass-1 outputs and
+    reduction stats."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        residual: torch.Tensor,
+        x: torch.Tensor,
+        post_weight: torch.Tensor,
+        pre_weight: torch.Tensor,
+        saved_res_out: torch.Tensor,
+        saved_norm_out: torch.Tensor,
+        rstd1: torch.Tensor,
+        rstd2: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden = x.shape[-1]
+        x_2d = x.contiguous().view(-1, hidden)
+        w1_1d = post_weight.contiguous().view(hidden)
+        w2_1d = pre_weight.contiguous().view(hidden)
+        res_out_2d = saved_res_out.contiguous().view(-1, hidden)
+        ctx.save_for_backward(x_2d, res_out_2d, w1_1d, w2_1d, rstd1, rstd2)
+        ctx.x_shape = x.shape
+        ctx.res_dtype = residual.dtype
+        ctx.w1_dtype = post_weight.dtype
+        ctx.w2_dtype = pre_weight.dtype
+        r_view = saved_res_out.detach()
+        n_view = saved_norm_out.detach()
+        return r_view.view_as(r_view), n_view.view_as(n_view)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_res_out: torch.Tensor | None, grad_norm_out: torch.Tensor | None):
+        dres, dx, dw1, dw2, _, _ = _CenteredRMSNormResidualAddCenteredNorm.backward(ctx, grad_res_out, grad_norm_out)
+        return dres, dx, dw1, dw2, None, None, None, None
+
+
 def _scale_softcap_fwd_impl(
     logits: torch.Tensor, logit_scale: float, softcap: float, *, inplace: bool = False
 ) -> torch.Tensor:
@@ -1080,12 +1150,28 @@ class _FusedScaleSoftcap(torch.autograd.Function):
 
 @torch.compiler.disable
 def centered_rms_norm_residual_add(
-    residual: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, eps: float
+    residual: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    rstd_slot: dict | None = None,
 ) -> torch.Tensor:
     """Fused ``residual + centered_rms_norm(x, weight, eps)`` in a single HBM pass for ``hidden <= 8192``."""
     if not torch.is_grad_enabled():
-        return _centered_norm_res_add_fwd_impl(residual, x, weight, eps, write_rstd=False)[2]
-    return _CenteredRMSNormResidualAdd.apply(residual, x, weight, eps)
+        _, _, out, rstd = _centered_norm_res_add_fwd_impl(residual, x, weight, eps, write_rstd=rstd_slot is not None)
+        if rstd_slot is not None and rstd is not None:
+            rstd_slot["rstd"] = rstd.detach()
+        return out
+    return _CenteredRMSNormResidualAdd.apply(residual, x, weight, eps, rstd_slot)
+
+
+@torch.compiler.disable
+def replay_centered_rms_norm_residual_add(
+    residual: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, rstd: torch.Tensor
+) -> torch.Tensor:
+    """Zero-launch same-arity Pass-2 replay for :func:`centered_rms_norm_residual_add` at a checkpointed boundary."""
+    return _ReplayCenteredRMSNormResidualAdd.apply(residual, x, weight, rstd)
 
 
 @torch.compiler.disable
@@ -1096,14 +1182,36 @@ def centered_rms_norm_residual_add_centered_rms_norm(
     pre_weight: torch.Tensor,
     norm1_eps: float,
     norm2_eps: float,
+    *,
+    stats_slot: list[tuple[torch.Tensor, torch.Tensor] | None] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused ``post_attention_layernorm`` + residual add + ``pre_feedforward_layernorm`` returning
     ``(residual_out, normed_out)`` in a single HBM pass for ``hidden <= 8192``."""
     if not torch.is_grad_enabled():
-        return _centered_norm_res_add_centered_norm_fwd_impl(
-            residual, x, post_weight, pre_weight, norm1_eps, norm2_eps, write_rstd=False
-        )[4:6]
+        _, _, _, _, res_out, norm_out, rstd1, rstd2 = _centered_norm_res_add_centered_norm_fwd_impl(
+            residual, x, post_weight, pre_weight, norm1_eps, norm2_eps, write_rstd=stats_slot is not None
+        )
+        if stats_slot is not None and rstd1 is not None and rstd2 is not None:
+            stats_slot[0] = (rstd1.detach(), rstd2.detach())
+        return res_out, norm_out
     return _CenteredRMSNormResidualAddCenteredNorm.apply(residual, x, post_weight, pre_weight, norm1_eps, norm2_eps)
+
+
+@torch.compiler.disable
+def replay_centered_rms_norm_residual_add_centered_rms_norm(
+    residual: torch.Tensor,
+    x: torch.Tensor,
+    post_weight: torch.Tensor,
+    pre_weight: torch.Tensor,
+    saved_res_out: torch.Tensor,
+    saved_norm_out: torch.Tensor,
+    rstd1: torch.Tensor,
+    rstd2: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero-launch Pass-2 replay for :func:`centered_rms_norm_residual_add_centered_rms_norm`."""
+    return _ReplayCenteredRMSNormResidualAddCenteredNorm.apply(
+        residual, x, post_weight, pre_weight, saved_res_out, saved_norm_out, rstd1, rstd2
+    )
 
 
 @triton.jit(do_not_specialize=["n_rows", "n_cols"])

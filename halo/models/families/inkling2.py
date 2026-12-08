@@ -35,6 +35,7 @@ from halo.kernels.inkling2_conv import (
     fused_dynamic_short_conv,
     fused_dynamic_short_conv_l2_clip,
     fused_static_short_conv,
+    replay_dynamic_short_conv_l2_clip,
     supports_fused_short_conv,
 )
 from halo.kernels.inkling2_glu import (
@@ -45,6 +46,7 @@ from halo.kernels.inkling2_glu import (
 from halo.kernels.inkling2_norm import (
     fused_l2_clip,
     fused_unweighted_rms_norm,
+    replay_fused_l2_clip,
     supports_fused_inkling2_norm,
 )
 from halo.kernels.inkling2_residual import (
@@ -54,6 +56,7 @@ from halo.kernels.inkling2_residual import (
     fused_attention_residual_blocks_rms_norm,
     fused_dual_norm_cat,
     fused_tanh_gate_blend,
+    replay_attention_residual_blocks_rms_norm,
     supports_fused_attention_residual,
     supports_fused_residual_blocks_rms_norm,
 )
@@ -1106,7 +1109,7 @@ class _ReplaySharedInputProjections(torch.autograd.Function):
         x: torch.Tensor,
         payload: tuple[
             tuple[tuple[int, float, torch.dtype | None, torch.dtype | None, int], ...],
-            tuple[torch.Tensor, ...],
+            list[torch.Tensor | None] | tuple[torch.Tensor | None, ...],
             torch.Tensor | None,
         ],
         compute_dtype: torch.dtype,
@@ -1170,7 +1173,12 @@ class _ReplaySharedInputProjections(torch.autograd.Function):
             need_x,
             save_b,
         )
-        return tuple(o.detach().view_as(o) for o in saved_outs)
+        return tuple(
+            torch.empty((1,), device=x.device, dtype=compute_dtype).expand(*x.shape[:-1], slot_meta[idx][0])
+            if o is None
+            else o.detach().view_as(o)
+            for idx, o in enumerate(saved_outs)
+        )
 
     @staticmethod
     @once_differentiable
@@ -1284,6 +1292,7 @@ def _apply_fused_shared_projections(
     replay_key: str = "",
     is_recompute: bool = False,
     reserve_margin_bytes: int = 0,
+    slot_tag: tuple[int, ...] | None = None,
 ) -> tuple[torch.Tensor, ...]:
     compute_dtype = specs[0][4]
     if not torch.is_grad_enabled():
@@ -1341,11 +1350,13 @@ def _apply_fused_shared_projections(
                     for base_w, lora_a_w, lora_b_w, scaling, _ in specs
                 )
                 replay_slot[replay_key] = (
-                    tuple(o.detach() for o in outs),
+                    [o.detach() for o in outs],
                     None if h_cat is None else h_cat.detach(),
                     stash_meta,
                     compute_dtype,
                     x.shape,
+                    {},
+                    slot_tag,
                     lease,
                 )
         return outs
@@ -1363,16 +1374,22 @@ def _apply_fused_shared_projections(
     if replay_slot is not None and is_recompute and replay_key:
         entry = replay_slot.pop(replay_key, None)
         if entry is not None:
-            saved_outs, saved_h_cat, saved_meta, saved_dtype, saved_x_shape, lease = entry
+            saved_outs, saved_h_cat, saved_meta, saved_dtype, saved_x_shape, evicted_keys, saved_tag, lease = entry
             if lease is not None:
                 lease.release()
             if (
                 (x.requires_grad or any(t.requires_grad for t in tensors))
                 and saved_meta == slot_meta_t
+                and saved_tag == slot_tag
                 and saved_dtype == compute_dtype
                 and saved_x_shape == x.shape
                 and len(saved_outs) == len(specs)
-                and all(o.device == x.device and o.dtype == compute_dtype for o in saved_outs)
+                and (not evicted_keys or not torch.is_anomaly_enabled())
+                and all(
+                    (o is None and idx in evicted_keys)
+                    or (o is not None and o.device == x.device and o.dtype == compute_dtype)
+                    for idx, o in enumerate(saved_outs)
+                )
                 and (saved_h_cat is None or (saved_h_cat.device == x.device and saved_h_cat.dtype == compute_dtype))
             ):
                 return _ReplaySharedInputProjections.apply(
@@ -1396,66 +1413,220 @@ def _apply_maybe_fused_lora_linear(
     return linear(x)
 
 
+def _resolve_l2_clip_norm_args(
+    norm: torch.nn.Module,
+    states_shape: tuple[int, ...],
+    position_ids: torch.Tensor | None,
+    device: torch.device,
+    dtype: torch.dtype,
+    states_probe: torch.Tensor | None = None,
+) -> tuple[float, torch.Tensor | None, torch.Tensor | None, float, float, bool] | None:
+    """Resolve fused ``L2Clip`` / ``ScaledL2Clip`` / ``LogScaledL2Clip`` args when ``norm`` is hook-free and
+    supported, else ``None``."""
+    if _has_module_hooks(norm) or len(states_shape) != 4:
+        return None
+    if states_probe is None:
+        if device.type != "cuda" or dtype not in _FUSED_DTYPES or states_shape[-1] == 0:
+            return None
+        probe = torch.empty((1,), device=device, dtype=dtype).expand(states_shape)
+    else:
+        probe = states_probe
+    norm_t = type(norm)
+    if norm_t in _LOG_SCALED_L2_CLIP_TYPES or (
+        getattr(norm, "log_scale", None) is not None
+        and getattr(norm, "l2_clip", None) is not None
+        and getattr(norm, "scale", None) is not None
+    ):
+        scale = norm.scale
+        if (
+            not _has_module_hooks(norm.l2_clip)
+            and not _has_module_hooks(norm.log_scale)
+            and scale.ndim == 2
+            and states_shape[2] == scale.shape[0]
+            and states_shape[3] == scale.shape[1]
+            and position_ids is not None
+            and position_ids.ndim == 2
+            and position_ids.shape[1] == states_shape[1]
+            and position_ids.shape[0] in (1, states_shape[0])
+            and supports_fused_inkling2_norm(probe, scale, position_ids)
+        ):
+            return (
+                float(norm.l2_clip.threshold),
+                scale,
+                position_ids,
+                float(norm.log_scale.log_scaling_alpha),
+                float(norm.log_scale.log_scaling_n_floor),
+                bool(getattr(position_ids, POSITION_IS_ARANGE_ATTR, False)),
+            )
+    elif norm_t in _SCALED_L2_CLIP_TYPES or (
+        getattr(norm, "log_scale", None) is None
+        and getattr(norm, "scale", None) is not None
+        and getattr(norm, "threshold", None) is not None
+    ):
+        scale = norm.scale
+        if (
+            scale.ndim == 2
+            and states_shape[2] == scale.shape[0]
+            and states_shape[3] == scale.shape[1]
+            and supports_fused_inkling2_norm(probe, scale)
+        ):
+            return float(norm.threshold), scale, None, 0.0, 1.0, False
+    elif (
+        norm_t in _L2_CLIP_TYPES
+        or (
+            getattr(norm, "log_scale", None) is None
+            and getattr(norm, "scale", None) is None
+            and getattr(norm, "threshold", None) is not None
+        )
+    ) and supports_fused_inkling2_norm(probe):
+        return float(norm.threshold), None, None, 0.0, 1.0, False
+    return None
+
+
+def _l2_clip_replay_signature(
+    norm: torch.nn.Module,
+    scale: torch.Tensor | None,
+    pos_ids: torch.Tensor | None,
+    th: float,
+    al: float,
+    nf: float,
+    pos_is_arange: bool,
+    states_shape: tuple[int, ...],
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple:
+    # Omit id()/data_ptr() on FSDP2-managed params (reshard_after_forward reallocates buffers between Pass 1 and 2).
+    scale_sig = None if scale is None else (scale.shape, scale.dtype, scale.device, scale._version)
+    pos_sig = (
+        None if pos_ids is None else (pos_ids.shape, pos_ids.dtype, pos_ids.device, pos_ids._version, pos_is_arange)
+    )
+    return (id(norm), scale_sig, pos_sig, th, al, nf, states_shape, device, dtype)
+
+
+def _is_l2_clip_replay_entry_valid(
+    entry: tuple | None,
+    norm: torch.nn.Module,
+    states_shape: tuple[int, ...],
+    position_ids: torch.Tensor | None,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> bool:
+    if entry is None or torch.is_anomaly_enabled():
+        return False
+    args = _resolve_l2_clip_norm_args(norm, states_shape, position_ids, device, dtype)
+    if args is None:
+        return False
+    th, scale, pos_ids, al, nf, pos_is_arange = args
+    if (scale is not None and scale.requires_grad) or (pos_ids is not None and al < 0.0) or th <= 0.0:
+        return False
+    saved_out, saved_norm, _meta, saved_sig, _lease = entry
+    live_sig = _l2_clip_replay_signature(norm, scale, pos_ids, th, al, nf, pos_is_arange, states_shape, device, dtype)
+    return (
+        saved_sig == live_sig
+        and saved_out.is_contiguous()
+        and saved_norm.is_contiguous()
+        and saved_out.device == device
+        and saved_out.dtype == dtype
+        and saved_norm.device == device
+    )
+
+
 def _apply_head_norm_transposed(
     norm: torch.nn.Module,
     states: torch.Tensor,
     position_ids: torch.Tensor | None = None,
     *,
     contiguous_fallback: bool = False,
+    replay_slot: dict | None = None,
+    replay_key: str = "",
+    is_recompute: bool = False,
+    reserve_margin_bytes: int = 0,
+    evict_shared_slot: int = -1,
 ) -> torch.Tensor:
     """Apply an Inkling 2 L2-clip norm to ``[B, L, H, D]`` and emit contiguous ``[B, H, L, D]`` in one kernel."""
-    if not _has_module_hooks(norm) and states.ndim == 4:
-        norm_t = type(norm)
-        if norm_t in _LOG_SCALED_L2_CLIP_TYPES or (
-            getattr(norm, "log_scale", None) is not None
-            and getattr(norm, "l2_clip", None) is not None
-            and getattr(norm, "scale", None) is not None
-        ):
-            scale = norm.scale
-            if (
-                not _has_module_hooks(norm.l2_clip)
-                and not _has_module_hooks(norm.log_scale)
-                and scale.ndim == 2
-                and states.shape[2] == scale.shape[0]
-                and states.shape[3] == scale.shape[1]
-                and position_ids is not None
-                and position_ids.ndim == 2
-                and position_ids.shape[1] == states.shape[1]
-                and position_ids.shape[0] in (1, states.shape[0])
-                and supports_fused_inkling2_norm(states, scale, position_ids)
-            ):
-                return fused_l2_clip(
-                    states,
-                    norm.l2_clip.threshold,
-                    scale,
-                    position_ids,
-                    norm.log_scale.log_scaling_alpha,
-                    norm.log_scale.log_scaling_n_floor,
-                    transpose_out=True,
-                    position_is_arange=bool(getattr(position_ids, POSITION_IS_ARANGE_ATTR, False)),
-                )
-        elif norm_t in _SCALED_L2_CLIP_TYPES or (
-            getattr(norm, "log_scale", None) is None
-            and getattr(norm, "scale", None) is not None
-            and getattr(norm, "threshold", None) is not None
-        ):
-            scale = norm.scale
-            if (
-                scale.ndim == 2
-                and states.shape[2] == scale.shape[0]
-                and states.shape[3] == scale.shape[1]
-                and supports_fused_inkling2_norm(states, scale)
-            ):
-                return fused_l2_clip(states, norm.threshold, scale, transpose_out=True)
-        elif (
-            norm_t in _L2_CLIP_TYPES
-            or (
-                getattr(norm, "log_scale", None) is None
-                and getattr(norm, "scale", None) is None
-                and getattr(norm, "threshold", None) is not None
+    args = _resolve_l2_clip_norm_args(
+        norm, tuple(states.shape), position_ids, states.device, states.dtype, states_probe=states
+    )
+    if args is not None:
+        th, scale, pos_ids, al, nf, pos_is_arange = args
+        if not torch.is_grad_enabled() and replay_slot is not None and not is_recompute and replay_key:
+            norm_slot: list[tuple[torch.Tensor, tuple] | None] = [None]
+            out = fused_l2_clip(
+                states,
+                th,
+                scale,
+                pos_ids,
+                al,
+                nf,
+                transpose_out=True,
+                position_is_arange=pos_is_arange,
+                norm_slot=norm_slot,
             )
-        ) and supports_fused_inkling2_norm(states):
-            return fused_l2_clip(states, norm.threshold, transpose_out=True)
+            if norm_slot[0] is not None:
+                norm_buf, meta = norm_slot[0]
+                prev_entry = replay_slot.pop(replay_key, None)
+                if prev_entry is not None and prev_entry[-1] is not None:
+                    prev_entry[-1].release()
+                evicted_bytes = 0
+                can_evict = False
+                shared_entry = replay_slot.get("shared") if evict_shared_slot >= 0 else None
+                if shared_entry is not None:
+                    shared_outs = shared_entry[0]
+                    if evict_shared_slot < len(shared_outs) and shared_outs[evict_shared_slot] is not None:
+                        evicted_t = shared_outs[evict_shared_slot]
+                        can_evict = True
+                        if evicted_t._base is None or evicted_t.untyped_storage().nbytes == evicted_t.nbytes:
+                            evicted_bytes = evicted_t.nbytes
+                delta_bytes = out.nbytes + norm_buf.nbytes - evicted_bytes
+                if delta_bytes <= 0:
+                    lease = None
+                    budget_ok = True
+                else:
+                    lease = _reserve_inkling2_proj_replay_bytes(
+                        out.device, delta_bytes, reserve_margin_bytes=reserve_margin_bytes
+                    )
+                    budget_ok = lease is not None
+                if budget_ok:
+                    if can_evict and shared_entry is not None:
+                        shared_entry[0][evict_shared_slot] = None
+                        shared_entry[5][evict_shared_slot] = replay_key
+                    sig = _l2_clip_replay_signature(
+                        norm,
+                        scale,
+                        pos_ids,
+                        th,
+                        al,
+                        nf,
+                        pos_is_arange,
+                        tuple(states.shape),
+                        states.device,
+                        states.dtype,
+                    )
+                    replay_slot[replay_key] = (out.detach(), norm_buf, meta, sig, lease)
+            return out
+        if torch.is_grad_enabled() and replay_slot is not None and is_recompute and replay_key:
+            entry = replay_slot.pop(replay_key, None)
+            if entry is not None:
+                saved_out, saved_norm, meta, saved_sig, lease = entry
+                if lease is not None:
+                    lease.release()
+                live_sig = _l2_clip_replay_signature(
+                    norm, scale, pos_ids, th, al, nf, pos_is_arange, tuple(states.shape), states.device, states.dtype
+                )
+                if (
+                    not torch.is_anomaly_enabled()
+                    and (scale is None or not scale.requires_grad)
+                    and (pos_ids is None or al >= 0.0)
+                    and th > 0.0
+                    and saved_sig == live_sig
+                    and saved_out.is_contiguous()
+                    and saved_norm.is_contiguous()
+                    and saved_out.device == states.device
+                    and saved_out.dtype == states.dtype
+                    and saved_norm.device == states.device
+                ):
+                    return replay_fused_l2_clip(states, saved_out, saved_norm, meta, scale=scale, position_ids=pos_ids)
+        return fused_l2_clip(states, th, scale, pos_ids, al, nf, transpose_out=True, position_is_arange=pos_is_arange)
     out = (norm(states, position_ids) if position_ids is not None else norm(states)).transpose(1, 2)
     return out.contiguous() if contiguous_fallback else out
 
@@ -1466,10 +1637,25 @@ def _relative_position_bias_from_states(
     position_ids,
     *,
     triton_attn_ok: bool | None = None,
+    replay_slot: dict | None = None,
+    replay_key: str = "",
+    is_recompute: bool = False,
+    reserve_margin_bytes: int = 0,
+    evict_shared_slot: int = -1,
 ) -> torch.Tensor | FactorizedRelativeBias:
     """Normalize ``[B, L, H, d_rel]`` relative states and emit either factorized or compact ``[B, H, L, extent]``."""
     if rel_mod.proj.ndim == 2:
-        normed = _apply_head_norm_transposed(rel_mod.norm, relative_states, position_ids, contiguous_fallback=True)
+        normed = _apply_head_norm_transposed(
+            rel_mod.norm,
+            relative_states,
+            position_ids,
+            contiguous_fallback=True,
+            replay_slot=replay_slot,
+            replay_key=replay_key,
+            is_recompute=is_recompute,
+            reserve_margin_bytes=reserve_margin_bytes,
+            evict_shared_slot=evict_shared_slot,
+        )
         if (
             getattr(rel_mod, "emits_factorized_logits", False)
             and normed.is_cuda
@@ -1583,6 +1769,11 @@ def _apply_residual_rms_norm_cast(
     emit_block_grad_mask: int = 0,
     emit_last_skip_box: list[torch.Tensor | None] | None = None,
     prechecked_spec: tuple[float, float, torch.Tensor, tuple[torch.Tensor, ...]] | None = None,
+    replay_slot: dict | None = None,
+    replay_key: str = "",
+    is_recompute: bool = False,
+    reserve_margin_bytes: int = 0,
+    min_replay_blocks: int = 2,
 ) -> tuple[tuple[torch.Tensor, ...], bool]:
     """Fuse ``BlockAttentionResidual`` with ``Inkling2RMSNorm`` + output cast; returns ``(outputs, fused_used)``."""
     spec = (
@@ -1593,6 +1784,102 @@ def _apply_residual_rms_norm_cast(
     if spec is not None:
         res_eps, norm_eps, queries, norm_weights = spec
         stacked_w = _get_stacked_norm_weights(residual_mod, norm_weights)
+        if (
+            not torch.is_grad_enabled()
+            and replay_slot is not None
+            and not is_recompute
+            and replay_key
+            and len(blocks) >= min_replay_blocks
+        ):
+            stats_slot: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None] = [None]
+            out = fused_attention_residual_blocks_rms_norm(
+                partial_block_states,
+                queries,
+                stacked_w,
+                res_eps,
+                norm_eps,
+                out_dtype,
+                *blocks,
+                stats_slot=stats_slot,
+            )
+            if stats_slot[0] is not None:
+                rstd, logits, weights, out_rstd = stats_slot[0]
+                prev_entry = replay_slot.pop(replay_key, None)
+                if prev_entry is not None and prev_entry[-1] is not None:
+                    prev_entry[-1].release()
+                stash_bytes = out.nbytes + rstd.nbytes + logits.nbytes + weights.nbytes + out_rstd.nbytes
+                lease = _reserve_inkling2_proj_replay_bytes(
+                    out.device, stash_bytes, reserve_margin_bytes=reserve_margin_bytes
+                )
+                if lease is not None:
+                    sig = (
+                        res_eps,
+                        norm_eps,
+                        out_dtype,
+                        len(blocks),
+                        tuple(b.dtype for b in blocks),
+                        partial_block_states.shape,
+                        partial_block_states.dtype,
+                        partial_block_states.device,
+                        queries.shape,
+                        queries.dtype,
+                        queries._version,
+                        stacked_w.shape,
+                        stacked_w.dtype,
+                        tuple(w._version for w in norm_weights),
+                    )
+                    replay_slot[replay_key] = (out.detach(), rstd, logits, weights, out_rstd, sig, lease)
+            return out.unbind(0), True
+        if torch.is_grad_enabled() and replay_slot is not None and is_recompute and replay_key:
+            entry = replay_slot.pop(replay_key, None)
+            if entry is not None:
+                saved_out, rstd, logits, weights, out_rstd, saved_sig, lease = entry
+                if lease is not None:
+                    lease.release()
+                live_sig = (
+                    res_eps,
+                    norm_eps,
+                    out_dtype,
+                    len(blocks),
+                    tuple(b.dtype for b in blocks),
+                    partial_block_states.shape,
+                    partial_block_states.dtype,
+                    partial_block_states.device,
+                    queries.shape,
+                    queries.dtype,
+                    queries._version,
+                    stacked_w.shape,
+                    stacked_w.dtype,
+                    tuple(w._version for w in norm_weights),
+                )
+                if (
+                    not torch.is_anomaly_enabled()
+                    and saved_sig == live_sig
+                    and saved_out.device == partial_block_states.device
+                    and saved_out.dtype == out_dtype
+                    and all(
+                        b.shape == partial_block_states.shape and b.device == partial_block_states.device
+                        for b in blocks
+                    )
+                ):
+                    out = replay_attention_residual_blocks_rms_norm(
+                        partial_block_states,
+                        queries,
+                        stacked_w,
+                        saved_out,
+                        rstd,
+                        logits,
+                        weights,
+                        out_rstd,
+                        out_dtype,
+                        *blocks,
+                        skip_dxp_box=skip_dxp_box,
+                        accum_dx_blocks_box=accum_dx_blocks_box,
+                        emit_dx_blocks_box=emit_dx_blocks_box,
+                        emit_block_grad_mask=emit_block_grad_mask,
+                        emit_last_skip_box=emit_last_skip_box,
+                    )
+                    return out.unbind(0), True
         out = fused_attention_residual_blocks_rms_norm(
             partial_block_states,
             queries,
@@ -2029,6 +2316,23 @@ def _decoder_layer_blocks_forward(
     next_mlp_ref = topo[3] if topo is not None else None
     keep_prefetch_for_bwd = False
     prefetched_next = False
+    res_replay_slot: dict | None = None
+    res_is_recompute = False
+    if (
+        cache is None
+        and scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and uses_direct_flash_replay()
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and not (hidden_states.is_cuda and torch.cuda.is_current_stream_capturing())
+    ):
+        res_replay_slot = scope.slot(self, "res_norm_replay")
+        res_is_recompute = scope.is_recompute
+    n_heads_layer = getattr(getattr(self.self_attn, "config", None), "num_attention_heads", 36)
+    res_attn_bytes_est = hidden_bytes + n_tokens * n_heads_layer * 4
+    res_replay_margin = rem_layers * (res_attn_bytes_est + 3 * hidden_bytes) + dispatch_headroom
     try:
         if cache is None:
             evict_persistent_for_headroom(prefetch_device, early_attn_headroom)
@@ -2069,6 +2373,10 @@ def _decoder_layer_blocks_forward(
                     accum_dx_blocks_box=attn_accum_box,
                     emit_dx_blocks_box=attn_emit_box,
                     emit_block_grad_mask=attn_emit_mask,
+                    replay_slot=res_replay_slot,
+                    replay_key="attn_in",
+                    is_recompute=res_is_recompute,
+                    reserve_margin_bytes=res_replay_margin,
                 )
                 attn_inputs_need_grad = q_in.requires_grad or k_in.requires_grad or v_in.requires_grad
             hidden_states, _ = self.self_attn(
@@ -2097,6 +2405,10 @@ def _decoder_layer_blocks_forward(
                     accum_dx_blocks_box=attn_accum_box,
                     emit_dx_blocks_box=attn_emit_box,
                     emit_block_grad_mask=attn_emit_mask,
+                    replay_slot=res_replay_slot,
+                    replay_key="attn_in",
+                    is_recompute=res_is_recompute,
+                    reserve_margin_bytes=res_replay_margin,
                 )
                 attn_inputs_need_grad = attn_in.requires_grad
             hidden_states, _ = self.self_attn(
@@ -2216,6 +2528,10 @@ def _decoder_layer_blocks_forward(
             emit_block_grad_mask=emit_mask,
             emit_last_skip_box=emit_last_box,
             prechecked_spec=mlp_spec,
+            replay_slot=res_replay_slot,
+            replay_key="mlp_in",
+            is_recompute=res_is_recompute,
+            reserve_margin_bytes=res_replay_margin,
         )
         mlp_in_needs_grad = mlp_in.requires_grad
         if (
@@ -2364,12 +2680,17 @@ def _decoder_layer_blocks_forward(
             skip_fwd_kernel=skip_terminal_conv_fwd,
         )
     except BaseException:
+        if res_replay_slot is not None and not res_is_recompute:
+            _release_inkling2_proj_replay_slot(res_replay_slot)
         if prefetched or retry_banks or keep_prefetch_for_bwd or prefetched_next:
             clear_prefetched_frozen_bank(prefetch_device)
         raise
     else:
         if (prefetched or retry_banks) and not keep_prefetch_for_bwd and not prefetched_next:
             clear_prefetched_frozen_bank(prefetch_device)
+    finally:
+        if res_replay_slot is not None and res_is_recompute:
+            _release_inkling2_proj_replay_slot(res_replay_slot)
     return out
 
 
@@ -2982,6 +3303,11 @@ def _apply_dynamic_conv_and_norm(
     conv_mask: torch.Tensor | None,
     positions: torch.Tensor | None,
     input_shape: tuple[int, ...],
+    *,
+    replay_slot: dict | None = None,
+    replay_key: str = "",
+    is_recompute: bool = False,
+    reserve_margin_bytes: int = 0,
 ) -> torch.Tensor:
     """Fuse ``dynamic_short_conv -> ScaledL2Clip/L2Clip -> transpose(1, 2)`` into one kernel when weights are frozen."""
     sconv = kv_mod.sconv
@@ -3017,8 +3343,68 @@ def _apply_dynamic_conv_and_norm(
         )
         and (scale is not None or supports_fused_short_conv(states, sconv.static_weight, dynamic_weights))
     ):
+        sw = sconv.static_weight
+        conv_sig = (
+            id(kv_mod),
+            sw.shape,
+            sw.dtype,
+            sw.device,
+            sw._version,
+            None if scale is None else (scale.shape, scale.dtype, scale.device, scale._version),
+            float(threshold),
+            sconv.num_heads,
+            states.shape,
+            states.dtype,
+            states.device,
+            dynamic_weights.shape,
+            dynamic_weights.dtype,
+            None if conv_mask is None else (conv_mask.shape, conv_mask.dtype, conv_mask.device, conv_mask._version),
+            None if positions is None else (positions.shape, positions.dtype, positions.device, positions._version),
+        )
+        if not torch.is_grad_enabled() and replay_slot is not None and not is_recompute and replay_key:
+            norm_slot: list[tuple[torch.Tensor, tuple] | None] = [None]
+            out = fused_dynamic_short_conv_l2_clip(
+                states,
+                sw,
+                dynamic_weights,
+                scale,
+                threshold,
+                conv_mask,
+                positions,
+                sconv.num_heads,
+                norm_slot=norm_slot,
+            )
+            if norm_slot[0] is not None:
+                norm_buf, meta = norm_slot[0]
+                prev_entry = replay_slot.pop(replay_key, None)
+                if prev_entry is not None and prev_entry[-1] is not None:
+                    prev_entry[-1].release()
+                lease = _reserve_inkling2_proj_replay_bytes(
+                    out.device, out.nbytes + norm_buf.nbytes, reserve_margin_bytes=reserve_margin_bytes
+                )
+                if lease is not None:
+                    replay_slot[replay_key] = (out.detach(), norm_buf, meta, conv_sig, lease)
+            return out
+        if torch.is_grad_enabled() and replay_slot is not None and is_recompute and replay_key:
+            entry = replay_slot.pop(replay_key, None)
+            if entry is not None:
+                saved_out, saved_norm, meta, saved_sig, lease = entry
+                if lease is not None:
+                    lease.release()
+                if (
+                    not torch.is_anomaly_enabled()
+                    and saved_sig == conv_sig
+                    and saved_out.is_contiguous()
+                    and saved_norm.is_contiguous()
+                    and saved_out.device == states.device
+                    and saved_out.dtype == states.dtype
+                    and saved_norm.device == states.device
+                ):
+                    return replay_dynamic_short_conv_l2_clip(
+                        states, sw, dynamic_weights, scale, saved_out, saved_norm, conv_mask, positions, meta
+                    )
         return fused_dynamic_short_conv_l2_clip(
-            states, sconv.static_weight, dynamic_weights, scale, threshold, conv_mask, positions, sconv.num_heads
+            states, sw, dynamic_weights, scale, threshold, conv_mask, positions, sconv.num_heads
         )
     conv_out = fused_dynamic_short_conv(
         states, sconv.static_weight, dynamic_weights, conv_mask, positions, sconv.num_heads
@@ -3309,6 +3695,7 @@ def _try_run_attn_fusion_plan(
             replay_key="shared",
             is_recompute=is_recompute,
             reserve_margin_bytes=reserve_margin_bytes,
+            slot_tag=plan.slot_pos,
         ),
         o_spec,
         k_kv_specs,
@@ -3405,6 +3792,45 @@ def _run_fused_gated_attention_body(
     attn_bytes_est = hidden_states.nbytes + (hidden_states.numel() // hidden_states.shape[-1]) * n_heads_attn * 4
     shared_replay_margin = (rem_layers + 1) * attn_bytes_est
     o_proj_replay_margin = rem_layers * attn_bytes_est
+    if is_recompute and attn_replay_slot is not None and "shared" in attn_replay_slot:
+        shared_entry = attn_replay_slot["shared"]
+        evicted_keys = shared_entry[5]
+        if evicted_keys:
+            saved_meta = shared_entry[2]
+            saved_dtype = shared_entry[3]
+            evicted_ok = not torch.is_anomaly_enabled()
+            for slot_idx, dep_key in evicted_keys.items():
+                if not evicted_ok:
+                    break
+                out_f = saved_meta[slot_idx][0]
+                if dep_key == "q_norm":
+                    evicted_ok = out_f % q_mod.head_dim == 0 and _is_l2_clip_replay_entry_valid(
+                        attn_replay_slot.get("q_norm"),
+                        q_mod.norm,
+                        (*input_shape, out_f // q_mod.head_dim, q_mod.head_dim),
+                        position_ids,
+                        hidden_states.device,
+                        saved_dtype,
+                    )
+                elif dep_key == "rel_norm":
+                    evicted_ok = (
+                        rel_mod.proj.ndim == 2
+                        and out_f % rel_mod.num_heads == 0
+                        and _is_l2_clip_replay_entry_valid(
+                            attn_replay_slot.get("rel_norm"),
+                            rel_mod.norm,
+                            (*input_shape, rel_mod.num_heads, out_f // rel_mod.num_heads),
+                            position_ids,
+                            hidden_states.device,
+                            saved_dtype,
+                        )
+                    )
+                else:
+                    evicted_ok = False
+            if not evicted_ok:
+                dropped = attn_replay_slot.pop("shared", None)
+                if dropped is not None and dropped[-1] is not None:
+                    dropped[-1].release()
     cached_plan = getattr(attn_mod, "_inkling2_attn_fusion_plan", None)
     if cached_plan is not None:
         plan_res = _try_run_attn_fusion_plan(
@@ -3475,6 +3901,10 @@ def _run_fused_gated_attention_body(
                 fused_specs.append(spec)
 
         if len(fused_specs) >= 2:
+            pos_list = [-1, -1, -1, -1, -1, -1, -1, -1]
+            for out_idx, name in enumerate(fused_names):
+                pos_list[_ATTN_SLOT_MAP[name]] = out_idx
+            slot_pos = tuple(pos_list)
             raw_outs = _apply_fused_shared_projections(
                 hidden_states,
                 fused_specs,
@@ -3482,15 +3912,14 @@ def _run_fused_gated_attention_body(
                 replay_key="shared",
                 is_recompute=is_recompute,
                 reserve_margin_bytes=shared_replay_margin,
+                slot_tag=slot_pos,
             )
             compute_dtype = fused_specs[0][4]
-            pos_list = [-1, -1, -1, -1, -1, -1, -1, -1]
             plan_slots: list[_AttnFusionSlot] = []
             fsdp_groups: list[object] = []
             fsdp_seen: set[int] = set()
             hook_mods: list[nn.Module] = list(wrapper_mods)
-            for out_idx, (name, lin, spec) in enumerate(zip(fused_names, fused_lins, fused_specs, strict=True)):
-                pos_list[_ATTN_SLOT_MAP[name]] = out_idx
+            for lin, spec in zip(fused_lins, fused_specs, strict=True):
                 plan_slots.append(_build_attn_fusion_slot(lin, spec, fsdp_groups, fsdp_seen, hook_mods))
 
             o_slot: _AttnFusionSlot | None = None
@@ -3607,7 +4036,14 @@ def _run_fused_gated_attention_body(
         q_raw = raw_outs_list[q_i]
         raw_outs_list[q_i] = None
         query_states = _apply_head_norm_transposed(
-            q_mod.norm, q_raw.view(*input_shape, -1, q_mod.head_dim), position_ids
+            q_mod.norm,
+            q_raw.view(*input_shape, -1, q_mod.head_dim),
+            position_ids,
+            replay_slot=attn_replay_slot,
+            replay_key="q_norm",
+            is_recompute=is_recompute,
+            reserve_margin_bytes=shared_replay_margin,
+            evict_shared_slot=q_i,
         )
         del q_raw
     else:
@@ -3619,7 +4055,18 @@ def _run_fused_gated_attention_body(
         if k_wp_i >= 0:
             k_wp_raw = raw_outs_list[k_wp_i]
             raw_outs_list[k_wp_i] = None
-            key_states = _apply_dynamic_conv_and_norm(k_mod, k_raw, k_wp_raw, conv_mask, k_sconv_pos, input_shape)
+            key_states = _apply_dynamic_conv_and_norm(
+                k_mod,
+                k_raw,
+                k_wp_raw,
+                conv_mask,
+                k_sconv_pos,
+                input_shape,
+                replay_slot=attn_replay_slot,
+                replay_key="k_conv",
+                is_recompute=is_recompute,
+                reserve_margin_bytes=shared_replay_margin,
+            )
             del k_wp_raw
         else:
             k_states = k_mod.sconv(
@@ -3642,7 +4089,18 @@ def _run_fused_gated_attention_body(
             is_recompute=is_recompute,
             reserve_margin_bytes=shared_replay_margin,
         )
-        key_states = _apply_dynamic_conv_and_norm(k_mod, k_states, k_dyn, conv_mask, k_sconv_pos, input_shape)
+        key_states = _apply_dynamic_conv_and_norm(
+            k_mod,
+            k_states,
+            k_dyn,
+            conv_mask,
+            k_sconv_pos,
+            input_shape,
+            replay_slot=attn_replay_slot,
+            replay_key="k_conv",
+            is_recompute=is_recompute,
+            reserve_margin_bytes=shared_replay_margin,
+        )
         del k_states, k_dyn
     else:
         key_states = _run_fused_kv_projection(
@@ -3662,7 +4120,18 @@ def _run_fused_gated_attention_body(
         if v_wp_i >= 0:
             v_wp_raw = raw_outs_list[v_wp_i]
             raw_outs_list[v_wp_i] = None
-            value_states = _apply_dynamic_conv_and_norm(v_mod, v_raw, v_wp_raw, conv_mask, v_sconv_pos, input_shape)
+            value_states = _apply_dynamic_conv_and_norm(
+                v_mod,
+                v_raw,
+                v_wp_raw,
+                conv_mask,
+                v_sconv_pos,
+                input_shape,
+                replay_slot=attn_replay_slot,
+                replay_key="v_conv",
+                is_recompute=is_recompute,
+                reserve_margin_bytes=shared_replay_margin,
+            )
             del v_wp_raw
         else:
             v_states = v_mod.sconv(
@@ -3685,7 +4154,18 @@ def _run_fused_gated_attention_body(
             is_recompute=is_recompute,
             reserve_margin_bytes=shared_replay_margin,
         )
-        value_states = _apply_dynamic_conv_and_norm(v_mod, v_states, v_dyn, conv_mask, v_sconv_pos, input_shape)
+        value_states = _apply_dynamic_conv_and_norm(
+            v_mod,
+            v_states,
+            v_dyn,
+            conv_mask,
+            v_sconv_pos,
+            input_shape,
+            replay_slot=attn_replay_slot,
+            replay_key="v_conv",
+            is_recompute=is_recompute,
+            reserve_margin_bytes=shared_replay_margin,
+        )
         del v_states, v_dyn
     else:
         value_states = _run_fused_kv_projection(
@@ -3704,7 +4184,15 @@ def _run_fused_gated_attention_body(
         rel_raw = raw_outs_list[rel_i]
         raw_outs_list[rel_i] = None
         position_bias = _relative_position_bias_from_states(
-            rel_mod, rel_raw.view(*input_shape, rel_mod.num_heads, -1), position_ids, triton_attn_ok=True
+            rel_mod,
+            rel_raw.view(*input_shape, rel_mod.num_heads, -1),
+            position_ids,
+            triton_attn_ok=True,
+            replay_slot=attn_replay_slot,
+            replay_key="rel_norm",
+            is_recompute=is_recompute,
+            reserve_margin_bytes=shared_replay_margin,
+            evict_shared_slot=rel_i,
         )
         del rel_raw
         fresh_internal_bias = not isinstance(position_bias, FactorizedRelativeBias)

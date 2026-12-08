@@ -3,7 +3,7 @@
  */
 #include "bpe_utf8.h"
 
-static inline size_t next_pretoken_tekken(const uint8_t *s, size_t p, size_t end, int has_nfc) {
+static __attribute__((noinline)) size_t next_pretoken_tekken(const uint8_t *s, size_t p, size_t end, int has_nfc) {
     uint8_t c0 = s[p];
     if ((c0 == ' ' || (c0 < 0x80u && ASCII_CLASS[c0] == CC_PUNCT)) && p + 1 < end) {
         uint8_t c1 = s[p + 1];
@@ -62,14 +62,22 @@ static inline size_t next_pretoken_tekken(const uint8_t *s, size_t p, size_t end
 
 static inline int encode_tekken_fast_loop(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t end,
-    IdVec *out, int32_t **wp_ptr, int64_t stop_at_len, int has_nfc
+    IdVec *out, int32_t **wp_ptr, int64_t stop_at_len, int has_nfc, int scan_mode
 ) {
     int32_t *wp = *wp_ptr;
 #ifdef HALO_BPE_BLOCK64
+    uint8_t a0 = (scan_mode >= 2) ? m->added_starts[0] : 0u;
+    uint8_t a1 = (scan_mode >= 3) ? m->added_starts[1] : 0u;
     while (p + 64u <= end && (int64_t)(wp - out->data) < stop_at_len) {
         size_t blk = p;
-        uint64_t upper_m, lower_m, space_m, non_ascii_m;
-        bpe_block64_case_space_masks(s + blk, &upper_m, &lower_m, &space_m, &non_ascii_m);
+        uint64_t upper_m, lower_m, space_m, non_ascii_m, add_m;
+        bpe_block64_case_space_masks_scan(
+            s + blk, &upper_m, &lower_m, &space_m, &non_ascii_m, &add_m, scan_mode, a0, a1
+        );
+        if (scan_mode > 0) {
+            if (__builtin_expect(non_ascii_m != 0ULL, 0)) return 1;
+            if (__builtin_expect(add_m != 0ULL, 0) && bpe_check_added_triggers_u64(m, s, blk, end, add_m)) return 1;
+        }
         unsigned safe_end = (non_ascii_m == 0ULL) ? 64u : (unsigned)__builtin_ctzll(non_ascii_m);
         size_t blk_safe = blk + (size_t)safe_end;
         uint8_t offs[65];
@@ -129,6 +137,13 @@ static inline int encode_tekken_fast_loop(
                 q = next_pretoken_tekken(s, p, end, has_nfc);
             }
             if (q > blk_safe) {
+                if (scan_mode > 0) {
+                    if (p > blk) break;
+                    size_t chk_hi = (q + 2u <= end) ? (q + 2u) : end;
+                    if (chk_hi > blk + 64u && !bpe_span_is_clean(m, s, blk + 64u, chk_hi, end, scan_mode >= 2, 1)) {
+                        return 1;
+                    }
+                }
                 overflow_q = q;
                 break;
             }
@@ -140,12 +155,29 @@ static inline int encode_tekken_fast_loop(
             if (emit_pretoken_fast(m, cache, s, p, overflow_q, end, out, &wp) != 0) return -1;
             p = overflow_q;
         }
-        if (p < blk + 64u && (int64_t)(wp - out->data) < stop_at_len) {
+        if (p == blk && (int64_t)(wp - out->data) < stop_at_len) {
             size_t q = next_pretoken_tekken(s, p, end, has_nfc);
+            if (scan_mode > 0) {
+                size_t chk_hi = (q + 2u <= end) ? (q + 2u) : end;
+                if (chk_hi > blk + 64u && !bpe_span_is_clean(m, s, blk + 64u, chk_hi, end, scan_mode >= 2, 1)) {
+                    return 1;
+                }
+            }
             if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
             p = q;
         }
     }
+    if (scan_mode > 0) {
+        if ((int64_t)(wp - out->data) >= stop_at_len) {
+            size_t chk_hi = (p + 2u <= end) ? (p + 2u) : end;
+            if (p < end && !bpe_span_is_clean(m, s, p, chk_hi, end, scan_mode >= 2, 1)) return 1;
+            *wp_ptr = wp;
+            return 0;
+        }
+        if (p < end && !bpe_span_is_clean(m, s, p, end, end, scan_mode >= 2, 1)) return 1;
+    }
+#else
+    if (scan_mode > 0) return 1;
 #endif
     while (p < end && (int64_t)(wp - out->data) < stop_at_len) {
         size_t q = next_pretoken_tekken(s, p, end, has_nfc);
@@ -158,7 +190,7 @@ static inline int encode_tekken_fast_loop(
 
 int bpe_encode_segment_tekken(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t start, size_t end,
-    IdVec *out, int64_t stop_at_len, int has_nfc
+    IdVec *out, int64_t stop_at_len, int has_nfc, int scan_mode
 ) {
     size_t p = start;
     if (__builtin_expect(cache != NULL, 1)) {
@@ -176,10 +208,12 @@ int bpe_encode_segment_tekken(
         }
         if (idvec_reserve(out, resv) != 0) return -1;
         int32_t *wp = out->data + out->len;
-        if (encode_tekken_fast_loop(m, cache, s, p, end, out, &wp, eff_stop, has_nfc) != 0) return -1;
+        int rc = encode_tekken_fast_loop(m, cache, s, p, end, out, &wp, eff_stop, has_nfc, scan_mode);
+        if (rc != 0) return rc;
         out->len = (int64_t)(wp - out->data);
         return 0;
     }
+    if (scan_mode > 0) return 1;
     while (p < end) {
         if (stop_at_len >= 0 && out->len >= stop_at_len) break;
         size_t q = next_pretoken_tekken(s, p, end, has_nfc);

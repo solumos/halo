@@ -130,8 +130,9 @@ static inline size_t scan_ascii_upper(const uint8_t *s, size_t q, size_t end) {
 #if defined(HALO_BPE_AVX512BW) || defined(HALO_BPE_AVX2)
 #define HALO_BPE_BLOCK64 1
 
-static inline void bpe_block64_alpha_space_masks(
-    const uint8_t *p, uint64_t *out_alpha, uint64_t *out_space, uint64_t *out_non_ascii
+static inline void bpe_block64_alpha_space_masks_scan(
+    const uint8_t *p, uint64_t *out_alpha, uint64_t *out_space, uint64_t *out_non_ascii,
+    uint64_t *out_add, int scan_mode, uint8_t a0, uint8_t a1
 ) {
 #if defined(HALO_BPE_AVX512BW)
     bpe_v64u v = bpe_v64u_loadu(p);
@@ -142,6 +143,15 @@ static inline void bpe_block64_alpha_space_masks(
     *out_alpha = (uint64_t)__builtin_ia32_pcmpgtb512_mask((bpe_v64c)vlim, (bpe_v64c)sh, (uint64_t)-1);
     *out_space = (uint64_t)__builtin_ia32_pcmpeqb512_mask((bpe_v64c)v, vsp, (uint64_t)-1);
     *out_non_ascii = (uint64_t)__builtin_ia32_pcmpgtb512_mask((bpe_v64c)v0, (bpe_v64c)v, (uint64_t)-1);
+    if (scan_mode >= 2) {
+        uint64_t ma = (uint64_t)__builtin_ia32_pcmpeqb512_mask((bpe_v64c)v, bpe_v64c_splat((char)a0), (uint64_t)-1);
+        if (scan_mode >= 3) {
+            ma |= (uint64_t)__builtin_ia32_pcmpeqb512_mask((bpe_v64c)v, bpe_v64c_splat((char)a1), (uint64_t)-1);
+        }
+        *out_add = ma;
+    } else {
+        *out_add = 0ULL;
+    }
 #else
     bpe_v32u v0 = bpe_v32u_loadu(p);
     bpe_v32u v1 = bpe_v32u_loadu(p + 32);
@@ -155,11 +165,25 @@ static inline void bpe_block64_alpha_space_masks(
     );
     *out_space = bpe_v32_movemask64((bpe_v32c)v0 == vsp, (bpe_v32c)v1 == vsp);
     *out_non_ascii = bpe_v32_movemask64((bpe_v32c)v0, (bpe_v32c)v1);
+    if (scan_mode >= 2) {
+        bpe_v32c va0 = bpe_v32_splat((char)a0);
+        bpe_v32c c0 = ((bpe_v32c)v0 == va0);
+        bpe_v32c c1 = ((bpe_v32c)v1 == va0);
+        if (scan_mode >= 3) {
+            bpe_v32c va1 = bpe_v32_splat((char)a1);
+            c0 = c0 | ((bpe_v32c)v0 == va1);
+            c1 = c1 | ((bpe_v32c)v1 == va1);
+        }
+        *out_add = bpe_v32_movemask64(c0, c1);
+    } else {
+        *out_add = 0ULL;
+    }
 #endif
 }
 
-static inline void bpe_block64_case_space_masks(
-    const uint8_t *p, uint64_t *out_upper, uint64_t *out_lower, uint64_t *out_space, uint64_t *out_non_ascii
+static inline void bpe_block64_case_space_masks_scan(
+    const uint8_t *p, uint64_t *out_upper, uint64_t *out_lower, uint64_t *out_space, uint64_t *out_non_ascii,
+    uint64_t *out_add, int scan_mode, uint8_t a0, uint8_t a1
 ) {
 #if defined(HALO_BPE_AVX512BW)
     bpe_v64u v = bpe_v64u_loadu(p);
@@ -172,6 +196,15 @@ static inline void bpe_block64_case_space_masks(
     *out_lower = (uint64_t)__builtin_ia32_pcmpgtb512_mask((bpe_v64c)vlim, (bpe_v64c)sh_l, (uint64_t)-1);
     *out_space = (uint64_t)__builtin_ia32_pcmpeqb512_mask((bpe_v64c)v, vsp, (uint64_t)-1);
     *out_non_ascii = (uint64_t)__builtin_ia32_pcmpgtb512_mask((bpe_v64c)v0, (bpe_v64c)v, (uint64_t)-1);
+    if (scan_mode >= 2) {
+        uint64_t ma = (uint64_t)__builtin_ia32_pcmpeqb512_mask((bpe_v64c)v, bpe_v64c_splat((char)a0), (uint64_t)-1);
+        if (scan_mode >= 3) {
+            ma |= (uint64_t)__builtin_ia32_pcmpeqb512_mask((bpe_v64c)v, bpe_v64c_splat((char)a1), (uint64_t)-1);
+        }
+        *out_add = ma;
+    } else {
+        *out_add = 0ULL;
+    }
 #else
     bpe_v32u v0 = bpe_v32u_loadu(p);
     bpe_v32u v1 = bpe_v32u_loadu(p + 32);
@@ -189,9 +222,65 @@ static inline void bpe_block64_case_space_masks(
     );
     *out_space = bpe_v32_movemask64((bpe_v32c)v0 == vsp, (bpe_v32c)v1 == vsp);
     *out_non_ascii = bpe_v32_movemask64((bpe_v32c)v0, (bpe_v32c)v1);
+    if (scan_mode >= 2) {
+        bpe_v32c va0 = bpe_v32_splat((char)a0);
+        bpe_v32c c0 = ((bpe_v32c)v0 == va0);
+        bpe_v32c c1 = ((bpe_v32c)v1 == va0);
+        if (scan_mode >= 3) {
+            bpe_v32c va1 = bpe_v32_splat((char)a1);
+            c0 = c0 | ((bpe_v32c)v0 == va1);
+            c1 = c1 | ((bpe_v32c)v1 == va1);
+        }
+        *out_add = bpe_v32_movemask64(c0, c1);
+    } else {
+        *out_add = 0ULL;
+    }
 #endif
 }
+
+static inline int bpe_check_added_triggers_u64(
+    const BpeModel *m, const uint8_t *s, size_t base, size_t end, uint64_t m_add
+) {
+    while (m_add != 0ULL) {
+        unsigned bit = (unsigned)__builtin_ctzll(m_add);
+        size_t pos = base + (size_t)bit;
+        uint8_t b0 = s[pos];
+        uint8_t t = m->trig1[b0];
+        if ((t & 1u) != 0u) return 1;
+        if ((t & 2u) != 0u && pos + 1u < end) {
+            uint32_t pair = ((uint32_t)b0 << 8) | (uint32_t)s[pos + 1u];
+            if ((m->trig2_bits[pair >> 3] & (uint8_t)(1u << (pair & 7u))) != 0u) return 1;
+        }
+        m_add &= m_add - 1ULL;
+    }
+    return 0;
+}
 #endif
+
+static inline int bpe_byte_is_clean(
+    const BpeModel *m, const uint8_t *s, size_t pos, size_t end, int check_added, int reject_non_ascii
+) {
+    uint8_t c = s[pos];
+    if (reject_non_ascii && c >= 0x80u) return 0;
+    if (check_added && (m->scan_flags[c] & 1u)) {
+        uint8_t t = m->trig1[c];
+        if ((t & 1u) != 0u) return 0;
+        if ((t & 2u) != 0u && pos + 1u < end) {
+            uint32_t pair = ((uint32_t)c << 8) | (uint32_t)s[pos + 1u];
+            if ((m->trig2_bits[pair >> 3] & (uint8_t)(1u << (pair & 7u))) != 0u) return 0;
+        }
+    }
+    return 1;
+}
+
+static inline int bpe_span_is_clean(
+    const BpeModel *m, const uint8_t *s, size_t lo, size_t hi, size_t end, int check_added, int reject_non_ascii
+) {
+    for (size_t k = lo; k < hi; k++) {
+        if (!bpe_byte_is_clean(m, s, k, end, check_added, reject_non_ascii)) return 0;
+    }
+    return 1;
+}
 
 static inline size_t match_contraction(const uint8_t *s, size_t p, size_t end) {
     if (p + 1 >= end || s[p] != '\'') return 0;
@@ -270,13 +359,43 @@ static inline int emit_pretoken_fast(
     return emit_pretoken_fast_cached(m, cache, s, p, q, end, out, wp_ptr);
 }
 
-static inline __attribute__((always_inline)) void bpe_prefetch_fast_slot(
-    const BpeWorkerCache *cache, const uint8_t *p, size_t wlen, size_t avail
+typedef struct {
+    uint64_t w0;
+    uint64_t w1;
+    uint32_t idx;
+    uint8_t  kind; /* 0=other/slow, 1=1-byte, 2=fast(2..8B), 3=word(9..16B) */
+    uint8_t  wlen;
+} PreHashSlot;
+
+static inline __attribute__((always_inline)) void bpe_prehash_prefetch_slot(
+    const BpeWorkerCache *cache, const uint8_t *p, size_t wlen, size_t avail, PreHashSlot *slot
 ) {
-    if (wlen >= 2u && wlen <= 8u && avail >= 8u) {
+    slot->wlen = (uint8_t)wlen;
+    if (wlen == 1u) {
+        slot->kind = 1u;
+    } else if (__builtin_expect(wlen <= 8u && avail >= 8u, 1)) {
         uint64_t a;
         memcpy(&a, p, 8);
-        __builtin_prefetch(&cache->fast[fast_cache_index(bpe_mask_low_bytes(a, wlen), wlen)], 0, 3);
+        uint64_t w0 = bpe_mask_low_bytes(a, wlen);
+        uint32_t idx = fast_cache_index(w0, wlen);
+        __builtin_prefetch(&cache->fast[idx], 0, 3);
+        slot->w0 = w0;
+        slot->idx = idx;
+        slot->kind = 2u;
+    } else if (__builtin_expect(wlen <= 16u && avail >= 16u, 1)) {
+        uint64_t w0, w1;
+        memcpy(&w0, p, 8);
+        memcpy(&w1, p + 8, 8);
+        w1 = bpe_mask_low_bytes(w1, wlen - 8u);
+        uint32_t idx = (uint32_t)hash_u64(w0 ^ (w1 * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)wlen << 56))
+                       & WORD_CACHE_SET_MASK;
+        __builtin_prefetch(&cache->slots[idx], 0, 3);
+        slot->w0 = w0;
+        slot->w1 = w1;
+        slot->idx = idx;
+        slot->kind = 3u;
+    } else {
+        slot->kind = 0u;
     }
 }
 
@@ -284,25 +403,61 @@ static inline int emit_pretoken_block64(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t blk, size_t end,
     const uint8_t *offs, unsigned n_tok, IdVec *out, int32_t **wp_ptr, int is_sp
 ) {
+    PreHashSlot ring[4];
     unsigned pf_init = n_tok < 4u ? n_tok : 4u;
     for (unsigned i = 0; i < pf_init; i++) {
         size_t p_pf = blk + (size_t)offs[i];
-        bpe_prefetch_fast_slot(cache, s + p_pf, (size_t)(offs[i + 1u] - offs[i]), end - p_pf);
+        bpe_prehash_prefetch_slot(cache, s + p_pf, (size_t)(offs[i + 1u] - offs[i]), end - p_pf, &ring[i]);
     }
+    int32_t *wp = *wp_ptr;
     for (unsigned i = 0; i < n_tok; i++) {
+        PreHashSlot cur = ring[i & 3u];
         if (i + 4u < n_tok) {
             size_t p_pf = blk + (size_t)offs[i + 4u];
-            bpe_prefetch_fast_slot(cache, s + p_pf, (size_t)(offs[i + 5u] - offs[i + 4u]), end - p_pf);
+            bpe_prehash_prefetch_slot(
+                cache, s + p_pf, (size_t)(offs[i + 5u] - offs[i + 4u]), end - p_pf, &ring[i & 3u]
+            );
         }
         size_t p = blk + (size_t)offs[i];
-        size_t q = blk + (size_t)offs[i + 1u];
-        if (q - p == 1u) {
+        if (__builtin_expect(cur.kind == 2u, 1)) {
+            const FastWordSlot *fsl = &cache->fast[cur.idx];
+            uint32_t meta = fsl->meta;
+            if (__builtin_expect(fsl->k0 == cur.w0 && (meta >> FAST_META_LEN_SHIFT) == (uint32_t)cur.wlen, 1)) {
+                wp[0] = (int32_t)(meta & FAST_META_VAL0_MASK);
+                wp[1] = fsl->val1;
+                wp += 1u + ((meta >> FAST_META_PAIR_SHIFT) & 1u);
+                continue;
+            }
+        } else if (cur.kind == 1u) {
             uint8_t c = s[p];
-            *(*wp_ptr)++ = is_sp ? ((c < 0x80u) ? m->sp_ascii_to_id[c] : m->sp_byte_to_id[c]) : m->byte_to_id[c];
-        } else if (emit_pretoken_fast_cached(m, cache, s, p, q, end, out, wp_ptr) != 0) {
-            return -1;
+            *wp++ = is_sp ? ((c < 0x80u) ? m->sp_ascii_to_id[c] : m->sp_byte_to_id[c]) : m->byte_to_id[c];
+            continue;
+        } else if (cur.kind == 3u) {
+            const WordCacheSlot *sl = &cache->slots[cur.idx];
+            if (__builtin_expect(
+                    sl[0].k0 == cur.w0 && sl[0].k1 == cur.w1 && sl[0].key_len == (uint16_t)cur.wlen &&
+                    (unsigned)(sl[0].val_len - 1u) <= 2u, 1
+                )) {
+                wp[0] = sl[0].val0;
+                wp[1] = sl[0].val1;
+                wp[2] = sl[0].val2;
+                wp += sl[0].val_len;
+                continue;
+            }
+            if (sl[1].k0 == cur.w0 && sl[1].k1 == cur.w1 && sl[1].key_len == (uint16_t)cur.wlen &&
+                (unsigned)(sl[1].val_len - 1u) <= 2u) {
+                wp[0] = sl[1].val0;
+                wp[1] = sl[1].val1;
+                wp[2] = sl[1].val2;
+                wp += sl[1].val_len;
+                continue;
+            }
         }
+        out->len = (int64_t)(wp - out->data);
+        if (bpe_encode_word_slow(m, cache, s + p, (size_t)cur.wlen, end - p, out) != 0) return -1;
+        wp = out->data + out->len;
     }
+    *wp_ptr = wp;
     return 0;
 }
 

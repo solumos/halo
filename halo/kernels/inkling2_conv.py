@@ -2539,6 +2539,96 @@ class _FusedDynamicShortConvL2Clip(torch.autograd.Function):
         )
 
 
+class _ReplayDynamicShortConvL2Clip(torch.autograd.Function):
+    """Zero-launch Pass-2 replay of :class:`_FusedDynamicShortConvL2Clip` reusing Pass-1 ``saved_out`` and
+    ``saved_norm``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        static_weight: torch.Tensor,
+        dynamic_weights: torch.Tensor,
+        scale: torch.Tensor | None,
+        saved_out: torch.Tensor,
+        saved_norm: torch.Tensor,
+        conv_mask: torch.Tensor | None,
+        position_ids: torch.Tensor | None,
+        meta: tuple,
+    ) -> torch.Tensor:
+        if ctx.needs_input_grad[1] or (scale is not None and ctx.needs_input_grad[3]):
+            raise ValueError("replay_dynamic_short_conv_l2_clip requires frozen static_weight and scale")
+        need_dx = ctx.needs_input_grad[0]
+        need_ddyn = ctx.needs_input_grad[2]
+        save_norm = need_dx or need_ddyn
+        (
+            batch,
+            seq_len,
+            hidden,
+            num_heads,
+            head_dim,
+            kernel_size,
+            _pos_batch_stride,
+            dyn_tok_stride,
+            inv_scale,
+            threshold,
+            _dyn_shape,
+            _dyn_dtype,
+            _x_dtype,
+        ) = meta
+        x_c = hidden_states.contiguous() if need_ddyn else None
+        sw_c = static_weight.contiguous() if need_dx else None
+        if need_dx:
+            dw_c, dyn_tok_stride = _resolve_dyn_weights_view(dynamic_weights, batch, seq_len, num_heads, kernel_size)
+        else:
+            dw_c = None
+        s_c = None if (scale is None or not save_norm) else scale.contiguous()
+        m_c = (
+            None
+            if conv_mask is None
+            else (
+                conv_mask
+                if conv_mask.dtype == torch.bool and conv_mask.is_contiguous()
+                else conv_mask.bool().contiguous()
+            ).reshape(batch, seq_len)
+        )
+        p_c = None if position_ids is None else position_ids.contiguous()
+        pos_batch_stride = 0 if (p_c is None or p_c.shape[0] == 1) else seq_len
+        ctx.save_for_backward(
+            x_c,
+            sw_c,
+            dw_c,
+            saved_out if save_norm else None,
+            saved_norm if save_norm else None,
+            s_c,
+            m_c,
+            p_c,
+        )
+        ctx.meta = (
+            batch,
+            seq_len,
+            hidden,
+            num_heads,
+            head_dim,
+            kernel_size,
+            pos_batch_stride,
+            dyn_tok_stride,
+            inv_scale,
+            threshold,
+            dynamic_weights.shape,
+            dynamic_weights.dtype,
+            hidden_states.dtype,
+        )
+        out_view = saved_out.detach()
+        return out_view.view_as(out_view)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        grad_x, _, grad_dyn, *_ = _FusedDynamicShortConvL2Clip.backward(ctx, grad_out)
+        return grad_x, None, grad_dyn, None, None, None, None, None, None
+
+
 def fused_static_short_conv(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -2593,11 +2683,36 @@ def fused_dynamic_short_conv_l2_clip(
     conv_mask: torch.Tensor | None,
     position_ids: torch.Tensor | None,
     num_heads: int,
+    *,
+    norm_slot: list[tuple[torch.Tensor, tuple] | None] | None = None,
 ) -> torch.Tensor:
     """Fused dynamic short conv + optional per-head scale + L2Clip emitting contiguous ``[B, H, L, D]`` (requires
     frozen ``static_weight`` and ``scale``)."""
     if not torch.is_grad_enabled():
-        return _launch_dynamic_short_conv_l2_clip_fwd(
+        save_norm = (
+            norm_slot is not None
+            and not static_weight.requires_grad
+            and (scale is None or not scale.requires_grad)
+            and float(threshold) > 0.0
+        )
+        (
+            out,
+            x_c,
+            _sw_c,
+            _dw_c,
+            norm_buf,
+            _s_c,
+            _m_c,
+            _p_c,
+            batch,
+            seq_len,
+            hidden,
+            head_dim,
+            kernel_size,
+            pos_batch_stride,
+            dyn_tok_stride,
+            inv_scale,
+        ) = _launch_dynamic_short_conv_l2_clip_fwd(
             hidden_states,
             static_weight,
             dynamic_weights,
@@ -2606,10 +2721,53 @@ def fused_dynamic_short_conv_l2_clip(
             conv_mask,
             position_ids,
             num_heads,
-            save_norm=False,
-        )[0]
+            save_norm=save_norm,
+        )
+        if save_norm and norm_slot is not None:
+            norm_slot[0] = (
+                norm_buf.detach(),
+                (
+                    batch,
+                    seq_len,
+                    hidden,
+                    num_heads,
+                    head_dim,
+                    kernel_size,
+                    pos_batch_stride,
+                    dyn_tok_stride,
+                    inv_scale,
+                    float(threshold),
+                    dynamic_weights.shape,
+                    dynamic_weights.dtype,
+                    x_c.dtype,
+                ),
+            )
+        return out
     return _FusedDynamicShortConvL2Clip.apply(
         hidden_states, static_weight, dynamic_weights, scale, threshold, conv_mask, position_ids, num_heads
+    )
+
+
+def replay_dynamic_short_conv_l2_clip(
+    hidden_states: torch.Tensor,
+    static_weight: torch.Tensor,
+    dynamic_weights: torch.Tensor,
+    scale: torch.Tensor | None,
+    saved_out: torch.Tensor,
+    saved_norm: torch.Tensor,
+    conv_mask: torch.Tensor | None,
+    position_ids: torch.Tensor | None,
+    meta: tuple,
+) -> torch.Tensor:
+    """Zero-launch Pass-2 replay of :func:`fused_dynamic_short_conv_l2_clip` reusing Pass-1 ``saved_out`` and
+    ``saved_norm``."""
+    if static_weight.requires_grad or (scale is not None and scale.requires_grad):
+        raise ValueError("replay_dynamic_short_conv_l2_clip requires frozen static_weight and scale")
+    if not torch.is_grad_enabled() or not (hidden_states.requires_grad or dynamic_weights.requires_grad):
+        out_view = saved_out.detach()
+        return out_view.view_as(out_view)
+    return _ReplayDynamicShortConvL2Clip.apply(
+        hidden_states, static_weight, dynamic_weights, scale, saved_out, saved_norm, conv_mask, position_ids, meta
     )
 
 

@@ -833,25 +833,25 @@ int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdV
 /* bpe_encode_sp.c */
 int bpe_encode_segment_sp(
     const BpeModel *m, BpeWorkerCache *cache,
-    const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len
+    const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len, int scan_mode
 );
 
 /* bpe_encode_qwen.c */
 int bpe_encode_segment_qwen3_llama3(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t start, size_t end,
-    IdVec *out, int64_t stop_at_len, int has_nfc, int max_digits
+    IdVec *out, int64_t stop_at_len, int has_nfc, int max_digits, int scan_mode
 );
 
 /* bpe_encode.c */
 int bpe_encode_segment_o200k(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t start, size_t end,
-    IdVec *out, int64_t stop_at_len, int has_nfc
+    IdVec *out, int64_t stop_at_len, int has_nfc, int scan_mode
 );
 
 /* bpe_encode_tekken.c */
 int bpe_encode_segment_tekken(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t start, size_t end,
-    IdVec *out, int64_t stop_at_len, int has_nfc
+    IdVec *out, int64_t stop_at_len, int has_nfc, int scan_mode
 );
 
 /* bpe_dfa_slow.c */

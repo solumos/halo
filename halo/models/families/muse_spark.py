@@ -44,6 +44,7 @@ from halo.kernels.muse_spark import (
     qk_rms_norm_rope_bthd,
     replay_input_scaled_rms_norm_residual_gate,
     replay_qk_rms_norm_rope_bthd,
+    replay_rms_norm_residual_gate_centered_norm,
     replay_rms_norm_sigmoid_gate,
     replay_rms_norm_sigmoid_gate_lora_a,
     replay_weighted_rms_norm,
@@ -1522,16 +1523,80 @@ def _decoder_layer_forward(
             _latent_replay_tls.o_proj_margin = prev_o_margin
         if _can_fuse_attn_residual_pre_ffn(self, residual, hidden_states, check_env=False):
             width = self.post_attention_residual_gate.gate.numel()
-            residual_out, normed_out = rms_norm_residual_gate_centered_norm(
-                residual.reshape(-1, width),
-                hidden_states.reshape(-1, width),
-                self.post_attention_residual_gate.gate,
-                self.pre_feedforward_layernorm.weight,
-                self.post_attention_residual_gate.temperature,
-                self.post_attention_residual_gate.eps,
-                self.post_attention_layernorm.eps,
-                self.pre_feedforward_layernorm.eps,
+            res_2d = residual.reshape(-1, width)
+            x_2d = hidden_states.reshape(-1, width)
+            gate_p = self.post_attention_residual_gate.gate
+            pre_w = self.pre_feedforward_layernorm.weight
+            temp = self.post_attention_residual_gate.temperature
+            g_eps = self.post_attention_residual_gate.eps
+            n1_eps = self.post_attention_layernorm.eps
+            n2_eps = self.pre_feedforward_layernorm.eps
+            can_attn_res_replay = (
+                scope is not None
+                and scope.is_reentrant
+                and scope.grad_enabled
+                and uses_direct_flash_replay()
+                and cache is None
+                and not torch.compiler.is_compiling()
+                and not torch.is_inference_mode_enabled()
+                and not (x_2d.is_cuda and torch.cuda.is_current_stream_capturing())
             )
+            ar_slot = scope.slot(self, "attn_res_pre_ffn_replay") if can_attn_res_replay else None
+            ar_sig = (
+                res_2d.shape,
+                res_2d.dtype,
+                x_2d.dtype,
+                res_2d.device,
+                gate_p.shape,
+                gate_p.dtype,
+                gate_p._version,
+                pre_w.shape,
+                pre_w.dtype,
+                pre_w._version,
+                temp,
+                g_eps,
+                n1_eps,
+                n2_eps,
+            )
+            residual_out: torch.Tensor | None = None
+            normed_out: torch.Tensor | None = None
+            if ar_slot is not None and not torch.is_grad_enabled() and not scope.is_recompute:
+                stats_slot: list[tuple[torch.Tensor, torch.Tensor] | None] = [None]
+                residual_out, normed_out = rms_norm_residual_gate_centered_norm(
+                    res_2d, x_2d, gate_p, pre_w, temp, g_eps, n1_eps, n2_eps, stats_slot=stats_slot
+                )
+                if stats_slot[0] is not None:
+                    rstd1, rstd2 = stats_slot[0]
+                    prev_entry = ar_slot.pop("entry", None)
+                    if prev_entry is not None and prev_entry[-1] is not None:
+                        prev_entry[-1].release()
+                    stash_bytes = residual_out.nbytes + normed_out.nbytes + rstd1.nbytes + rstd2.nbytes
+                    ar_lease = _reserve_spark_attn_replay_bytes(
+                        residual_out.device, stash_bytes, reserve_margin_bytes=tier2_margin
+                    )
+                    if ar_lease is not None:
+                        ar_slot["entry"] = (residual_out.detach(), normed_out.detach(), rstd1, rstd2, ar_sig, ar_lease)
+            elif ar_slot is not None and torch.is_grad_enabled() and scope.is_recompute:
+                entry = ar_slot.pop("entry", None)
+                if entry is not None:
+                    saved_res, saved_norm, rstd1, rstd2, saved_sig, ar_lease = entry
+                    if ar_lease is not None:
+                        ar_lease.release()
+                    if (
+                        not torch.is_anomaly_enabled()
+                        and saved_sig == ar_sig
+                        and saved_res.device == res_2d.device
+                        and saved_res.dtype == res_2d.dtype
+                        and saved_norm.device == res_2d.device
+                        and saved_norm.dtype == res_2d.dtype
+                    ):
+                        residual_out, normed_out = replay_rms_norm_residual_gate_centered_norm(
+                            res_2d, x_2d, gate_p, pre_w, temp, g_eps, saved_res, saved_norm, rstd1, rstd2
+                        )
+            if residual_out is None or normed_out is None:
+                residual_out, normed_out = rms_norm_residual_gate_centered_norm(
+                    res_2d, x_2d, gate_p, pre_w, temp, g_eps, n1_eps, n2_eps
+                )
             residual = residual_out.view(residual.shape)
             hidden_states = normed_out.view(residual.shape)
         elif _can_fuse_attn_residual(self, residual, hidden_states, check_env=False):

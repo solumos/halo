@@ -5511,6 +5511,56 @@ class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
         )
 
 
+class _ReplayBlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
+    """Zero-launch Pass-2 replay for :class:`_BlockAttentionResidualBlocksRmsNormFunction` reusing Pass-1 ``saved_out``
+    and reduction stats while keeping live cross-layer ``dx_blocks`` boxes intact."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        partial_block_states: torch.Tensor,
+        queries: torch.Tensor,
+        norm_weights: torch.Tensor,
+        replay_payload: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        _unused: None,
+        out_dtype: torch.dtype,
+        skip_dxp_box: list[torch.Tensor | None] | None,
+        accum_dx_blocks_box: list[list[torch.Tensor | None] | None] | None,
+        emit_dx_blocks_box: list[list[torch.Tensor | None] | None] | None,
+        emit_block_grad_mask: int,
+        emit_last_skip_box: list[torch.Tensor | None] | None,
+        *blocks: torch.Tensor,
+    ) -> torch.Tensor:
+        saved_out, rstd, logits, weights, out_rstd = replay_payload
+        hidden = partial_block_states.shape[-1]
+        num_rows = partial_block_states.numel() // hidden
+        num_blocks = len(blocks)
+        num_q = queries.shape[0]
+        scale = hidden**-0.5
+        meta = (num_rows, num_blocks, hidden, num_q, scale, partial_block_states.shape, out_dtype)
+        if num_rows == 0:
+            ctx.save_for_backward(partial_block_states, queries, norm_weights, *blocks)
+        elif any(ctx.needs_input_grad) or emit_block_grad_mask != 0:
+            partial_2d = partial_block_states.contiguous().reshape(num_rows, hidden)
+            queries_2d = queries.contiguous().reshape(num_q, hidden)
+            norm_w_2d = norm_weights.contiguous().reshape(num_q, hidden)
+            blocks_2d = [b.contiguous().reshape(num_rows, hidden) for b in blocks]
+            ctx.save_for_backward(partial_2d, queries_2d, norm_w_2d, rstd, logits, weights, out_rstd, *blocks_2d)
+        ctx.meta = meta
+        ctx.skip_dxp_box = skip_dxp_box
+        ctx.accum_dx_blocks_box = accum_dx_blocks_box
+        ctx.emit_dx_blocks_box = emit_dx_blocks_box
+        ctx.emit_block_grad_mask = emit_block_grad_mask
+        ctx.emit_last_skip_box = emit_last_skip_box
+        out_view = saved_out.detach()
+        return out_view.view_as(out_view)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        return _BlockAttentionResidualBlocksRmsNormFunction.backward(ctx, grad_out)
+
+
 @triton.jit(do_not_specialize=["num_rows"])
 def _dual_norm_cat_fwd_kernel(
     a_ptr,
@@ -5861,10 +5911,12 @@ def fused_attention_residual_blocks_rms_norm(
     emit_dx_blocks_box: list[list[torch.Tensor | None] | None] | None = None,
     emit_block_grad_mask: int = 0,
     emit_last_skip_box: list[torch.Tensor | None] | None = None,
+    stats_slot: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None] | None = None,
 ) -> torch.Tensor:
     """Fused zero-copy attention residual + ``Inkling2RMSNorm`` + cast returning contiguous ``[num_q, *lead, H]``."""
     if not torch.is_grad_enabled():
-        out, _, _ = _run_attention_residual_blocks_rms_norm_fwd(
+        want_stats = stats_slot is not None
+        out, saved, _ = _run_attention_residual_blocks_rms_norm_fwd(
             partial_block_states,
             queries,
             norm_weights,
@@ -5872,8 +5924,11 @@ def fused_attention_residual_blocks_rms_norm(
             float(norm_eps),
             out_dtype,
             blocks,
-            save_stats=False,
+            save_stats=want_stats,
         )
+        if want_stats and stats_slot is not None and saved is not None:
+            rstd, logits, weights, out_rstd = saved[3], saved[4], saved[5], saved[6]
+            stats_slot[0] = (rstd.detach(), logits.detach(), weights.detach(), out_rstd.detach())
         return out
     return _BlockAttentionResidualBlocksRmsNormFunction.apply(
         partial_block_states,
@@ -5881,6 +5936,43 @@ def fused_attention_residual_blocks_rms_norm(
         norm_weights,
         float(eps),
         float(norm_eps),
+        out_dtype,
+        skip_dxp_box,
+        accum_dx_blocks_box,
+        emit_dx_blocks_box,
+        int(emit_block_grad_mask),
+        emit_last_skip_box,
+        *blocks,
+    )
+
+
+def replay_attention_residual_blocks_rms_norm(
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+    norm_weights: torch.Tensor,
+    saved_out: torch.Tensor,
+    rstd: torch.Tensor,
+    logits: torch.Tensor,
+    weights: torch.Tensor,
+    out_rstd: torch.Tensor,
+    out_dtype: torch.dtype,
+    *blocks: torch.Tensor,
+    skip_dxp_box: list[torch.Tensor | None] | None = None,
+    accum_dx_blocks_box: list[list[torch.Tensor | None] | None] | None = None,
+    emit_dx_blocks_box: list[list[torch.Tensor | None] | None] | None = None,
+    emit_block_grad_mask: int = 0,
+    emit_last_skip_box: list[torch.Tensor | None] | None = None,
+) -> torch.Tensor:
+    """Zero-launch Pass-2 replay of :func:`fused_attention_residual_blocks_rms_norm`."""
+    if not torch.is_grad_enabled():
+        out_view = saved_out.detach()
+        return out_view.view_as(out_view)
+    return _ReplayBlockAttentionResidualBlocksRmsNormFunction.apply(
+        partial_block_states,
+        queries,
+        norm_weights,
+        (saved_out, rstd, logits, weights, out_rstd),
+        None,
         out_dtype,
         skip_dxp_box,
         accum_dx_blocks_box,
