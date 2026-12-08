@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import threading
 
 import torch
 import torch.nn as nn
@@ -19,6 +20,7 @@ from halo.env import (
     uses_gemma4_fused_layer,
     uses_gemma4_fused_qkv_sep,
 )
+from halo.hardware import supports_flash_attention
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.fused_rotary import (
     fused_rotary_bshd_to_bhsd,
@@ -46,13 +48,17 @@ from halo.kernels.gemma4_norms import (
     fused_router_post_proj,
     fused_router_post_proj_with_raw,
     fused_router_renorm_scale,
+    post_attn_norm_res_add_with_rstd,
     replay_fused_post_ffn_norm_res_scale,
     replay_fused_router_post_proj,
+    replay_post_attn_norm_res_add,
+    replay_triple_rmsnorm,
     supports_fused_post_ffn_norm_res_scale,
     supports_fused_router_post_proj,
     supports_triple_rmsnorm,
     supports_triple_rmsnorm_input,
     triple_rmsnorm,
+    triple_rmsnorm_with_rstd,
     warm_gemma4_norm_kernels,
 )
 from halo.kernels.grouped_mm import grouped_mm_output_replay
@@ -534,6 +540,850 @@ def _can_use_fused_projs(x: torch.Tensor, *projs: nn.Module) -> bool:
     )
 
 
+_LORA_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_post_attn_tls = threading.local()
+
+
+@functools.cache
+def _cached_zero_1(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    return torch.zeros(1, device=device, dtype=dtype)
+
+
+def _zero_1(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        return torch.zeros(1, device=device, dtype=dtype)
+    return _cached_zero_1(device, dtype)
+
+
+def _resolve_lora_dtype(x: torch.Tensor, adapter_dtype: torch.dtype) -> torch.dtype:
+    if x.is_cuda and torch.is_autocast_enabled("cuda"):
+        return torch.get_autocast_dtype("cuda")
+    return adapter_dtype
+
+
+def _supports_fp32_out_mm(device: torch.device, compute_dtype: torch.dtype, target_dtype: torch.dtype) -> bool:
+    return (
+        device.type == "cuda"
+        and compute_dtype in (torch.bfloat16, torch.float16)
+        and target_dtype == torch.float32
+        and supports_flash_attention()
+    )
+
+
+def _is_plain_tensor(t: torch.Tensor) -> bool:
+    return type(t) in (nn.Parameter, torch.Tensor) and not hasattr(t, "_local_tensor") and type(t.data) is torch.Tensor
+
+
+def _has_global_hooks() -> bool:
+    return bool(
+        nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_backward_hooks
+        or nn.modules.module._global_backward_pre_hooks
+    )
+
+
+def _has_non_fsdp_hooks(module: nn.Module) -> bool:
+    if module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks:
+        return True
+    for hook in module._forward_hooks.values():
+        owner = getattr(hook, "__self__", None)
+        mod = (
+            getattr(owner, "__module__", None)
+            or getattr(hook, "__module__", None)
+            or getattr(type(hook), "__module__", "")
+        )
+        if not (isinstance(mod, str) and mod.startswith(("torch.distributed.fsdp", "halo.distributed.fsdp"))):
+            return True
+    return False
+
+
+def _extract_fusable_lora_proj(
+    proj: nn.Module, x: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, float] | None:
+    """Return ``(base_w, base_b, a_w, b_w, scale)`` for a hook-free frozen-base PEFT LoRA projection, else ``None``."""
+    if (
+        not x.is_cuda
+        or x.numel() == 0
+        or type(x) is not torch.Tensor
+        or x.dtype not in _LORA_DTYPES
+        or torch.compiler.is_compiling()
+        or torch.cuda.is_current_stream_capturing()
+        or _has_global_hooks()
+    ):
+        return None
+    if (
+        type(proj).__name__ != "Linear"
+        or getattr(proj, "disable_adapters", True)
+        or getattr(proj, "merged", True)
+        or getattr(proj, "fan_in_fan_out", False)
+        or "forward" in vars(proj)
+        or _has_module_hooks(proj)
+    ):
+        return None
+    active = getattr(proj, "active_adapters", ())
+    if not isinstance(active, (list, tuple)) or len(active) != 1:
+        return None
+    adapter = active[0]
+    base_layer = getattr(proj, "base_layer", None)
+    lora_a_map = getattr(proj, "lora_A", None)
+    lora_b_map = getattr(proj, "lora_B", None)
+    scaling_map = getattr(proj, "scaling", None)
+    dropout_map = getattr(proj, "lora_dropout", None)
+    if (
+        type(base_layer) is not nn.Linear
+        or "forward" in vars(base_layer)
+        or _has_non_fsdp_hooks(base_layer)
+        or lora_a_map is None
+        or lora_b_map is None
+        or scaling_map is None
+        or adapter not in lora_a_map
+        or adapter not in lora_b_map
+        or adapter not in scaling_map
+    ):
+        return None
+    if (
+        getattr(proj, "use_dora", {}).get(adapter, False)
+        or getattr(proj, "use_alora", {}).get(adapter, False)
+        or getattr(proj, "lora_variant", {}).get(adapter)
+        or getattr(proj, "lora_magnitude_vector", None)
+    ):
+        return None
+    if dropout_map is not None and adapter in dropout_map:
+        dp = dropout_map[adapter]
+        if not (
+            isinstance(dp, nn.Identity)
+            or (isinstance(dp, nn.modules.dropout._DropoutNd) and dp.p == 0.0 and not _has_module_hooks(dp))
+        ):
+            return None
+    lora_a = lora_a_map[adapter]
+    lora_b = lora_b_map[adapter]
+    if (
+        type(lora_a) is not nn.Linear
+        or type(lora_b) is not nn.Linear
+        or "forward" in vars(lora_a)
+        or "forward" in vars(lora_b)
+        or _has_module_hooks(lora_a)
+        or _has_module_hooks(lora_b)
+        or lora_a.bias is not None
+        or lora_b.bias is not None
+    ):
+        return None
+    base_w, base_b = base_layer.weight, base_layer.bias
+    a_w, b_w = lora_a.weight, lora_b.weight
+    if base_w.requires_grad or (base_b is not None and base_b.requires_grad):
+        return None
+    if not (_is_plain_tensor(base_w) and _is_plain_tensor(a_w) and _is_plain_tensor(b_w)):
+        return None
+    if base_b is not None and (not _is_plain_tensor(base_b) or base_b.device != x.device or base_b.dtype != x.dtype):
+        return None
+    if (
+        base_w.device != x.device
+        or a_w.device != x.device
+        or b_w.device != x.device
+        or base_w.dtype != x.dtype
+        or a_w.dtype != b_w.dtype
+        or a_w.dtype not in _LORA_DTYPES
+    ):
+        return None
+    if torch.is_autocast_enabled("cuda"):
+        ac = torch.get_autocast_dtype("cuda")
+        if ac != x.dtype or ac not in (torch.bfloat16, torch.float16):
+            return None
+    return base_w, base_b, a_w, b_w, float(scaling_map[adapter])
+
+
+def _extract_multi_proj_lora_args(x: torch.Tensor, *projs: nn.Module):
+    parts = [_extract_fusable_lora_proj(p, x) for p in projs]
+    if any(p is None for p in parts):
+        return None
+    first_a_dtype = parts[0][2].dtype
+    if any(p[2].dtype != first_a_dtype for p in parts[1:]):
+        return None
+    return tuple(parts)
+
+
+def _fused_multi_proj_lora_fwd_impl(
+    x: torch.Tensor,
+    w_bases: tuple[torch.Tensor, ...],
+    b_bases: tuple[torch.Tensor | None, ...],
+    a_ws: tuple[torch.Tensor, ...],
+    b_ws: tuple[torch.Tensor, ...],
+    scales: tuple[float, ...],
+):
+    x_shape = x.shape
+    x_2d = x.reshape(-1, x_shape[-1])
+    a_param_dtype = a_ws[0].dtype
+    compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
+    x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
+    ranks = tuple(a.shape[0] for a in a_ws)
+    if a_param_dtype == compute_dtype:
+        a_cat = torch.cat(a_ws, dim=0)
+    else:
+        a_cat = torch.empty((sum(ranks), x_shape[-1]), device=x.device, dtype=compute_dtype)
+        offset = 0
+        for a, r in zip(a_ws, ranks, strict=True):
+            a_cat[offset : offset + r].copy_(a)
+            offset += r
+    b_cast = tuple(b if b.dtype == compute_dtype else b.to(compute_dtype) for b in b_ws)
+    h_all = F.linear(x_lora, a_cat)
+    h_parts = h_all.split(ranks, dim=-1)
+
+    outs: list[torch.Tensor] = []
+    if all(bb is None for bb in b_bases) and (w_cat := _try_alias_cat_dim0_no_grad(*w_bases)) is not None:
+        base_cat = F.linear(x_2d, w_cat)
+        del w_cat
+        base_outs = [o.contiguous() for o in base_cat.split([w.shape[0] for w in w_bases], dim=-1)]
+    else:
+        base_outs = [F.linear(x_2d, w, bb) for w, bb in zip(w_bases, b_bases, strict=True)]
+    for out_2d, h_i, b_c, sc, w in zip(base_outs, h_parts, b_cast, scales, w_bases, strict=True):
+        if b_c.dtype == out_2d.dtype:
+            out_2d.addmm_(h_i, b_c.t(), beta=1.0, alpha=sc)
+        else:
+            out_2d.add_((F.linear(h_i, b_c) * sc).to(out_2d.dtype))
+        outs.append(out_2d.view(*x_shape[:-1], w.shape[0]))
+    return tuple(outs), x_lora, h_all, a_cat, b_cast, ranks, compute_dtype, a_param_dtype
+
+
+def _fused_multi_proj_lora_bwd_core(ctx, grads: tuple[torch.Tensor | None, ...], *, tensor_offset: int):
+    n = ctx.n_projs
+    ranks = ctx.ranks
+    scales = ctx.scales
+    compute_dtype = ctx.compute_dtype
+    a_param_dtype = ctx.a_param_dtype
+    x_shape = ctx.x_shape
+    x_dtype = ctx.x_dtype
+
+    saved = ctx.saved_tensors
+    x_lora, h_all, a_cat = saved[0], saved[1], saved[2]
+    w_bases = saved[3 : 3 + n]
+    b_cast = saved[3 + n : 3 + 2 * n]
+
+    need_x = ctx.needs_input_grad[0]
+    need_as = tuple(ctx.needs_input_grad[tensor_offset + i] for i in range(n))
+    need_bs = tuple(ctx.needs_input_grad[tensor_offset + n + i] for i in range(n))
+    any_need_a = any(need_as)
+
+    g_2ds: list[torch.Tensor | None] = []
+    g_loras: list[torch.Tensor | None] = []
+    for g, w in zip(grads, w_bases, strict=True):
+        if g is None:
+            g_2ds.append(None)
+            g_loras.append(None)
+            continue
+        g2 = g.reshape(-1, w.shape[0])
+        if 0 in g2.stride():
+            g2 = g2.contiguous()
+        g_2ds.append(g2)
+        g_loras.append(g2 if g2.dtype == compute_dtype else g2.to(compute_dtype))
+
+    ref_g = next((gl for gl in g_loras if gl is not None), None)
+    if ref_g is None:
+        return (None, *(None for _ in range(2 + 2 * n)))
+
+    fp32_out = _supports_fp32_out_mm(ref_g.device, compute_dtype, a_param_dtype)
+    zero_1 = _zero_1(ref_g.device, compute_dtype) if any(s != 1.0 for s in scales) else None
+    zero_fp32 = _zero_1(ref_g.device, torch.float32) if (zero_1 is not None and fp32_out) else None
+
+    h_parts = h_all.split(ranks, dim=-1)
+    d_bs: list[torch.Tensor | None] = [None] * n
+    dh_cat = (
+        torch.empty((ref_g.shape[0], sum(ranks)), device=ref_g.device, dtype=compute_dtype)
+        if (need_x or any_need_a)
+        else None
+    )
+    offset = 0
+    for i in range(n):
+        r = ranks[i]
+        gl = g_loras[i]
+        sc = scales[i]
+        if gl is not None and need_bs[i]:
+            if fp32_out:
+                if sc == 1.0:
+                    d_bs[i] = torch.mm(gl.t(), h_parts[i], out_dtype=torch.float32)
+                else:
+                    d_bs[i] = torch.addmm(zero_fp32, gl.t(), h_parts[i], beta=0.0, alpha=sc, out_dtype=torch.float32)
+            else:
+                db = (
+                    torch.mm(gl.t(), h_parts[i])
+                    if sc == 1.0
+                    else torch.addmm(zero_1, gl.t(), h_parts[i], beta=0.0, alpha=sc)
+                )
+                d_bs[i] = db if db.dtype == a_param_dtype else db.to(a_param_dtype)
+        if dh_cat is not None:
+            dh_slice = dh_cat[:, offset : offset + r]
+            if gl is not None:
+                if sc == 1.0:
+                    torch.mm(gl, b_cast[i], out=dh_slice)
+                else:
+                    torch.addmm(zero_1, gl, b_cast[i], beta=0.0, alpha=sc, out=dh_slice)
+            else:
+                dh_slice.zero_()
+        offset += r
+
+    d_as: list[torch.Tensor | None] = [None] * n
+    if any_need_a and dh_cat is not None:
+        if all(need_as):
+            if fp32_out:
+                d_a_all = torch.mm(dh_cat.t(), x_lora, out_dtype=torch.float32)
+            else:
+                d_a_all = torch.mm(dh_cat.t(), x_lora)
+                if d_a_all.dtype != a_param_dtype:
+                    d_a_all = d_a_all.to(a_param_dtype)
+            d_as = list(d_a_all.split(ranks, dim=0))
+        else:
+            offset = 0
+            for i, r in enumerate(ranks):
+                if need_as[i]:
+                    dh_i = dh_cat[:, offset : offset + r]
+                    if fp32_out:
+                        d_as[i] = torch.mm(dh_i.t(), x_lora, out_dtype=torch.float32)
+                    else:
+                        da = torch.mm(dh_i.t(), x_lora)
+                        d_as[i] = da if da.dtype == a_param_dtype else da.to(a_param_dtype)
+                offset += r
+
+    d_x = None
+    if need_x:
+        if dh_cat is not None and ref_g.shape[0] >= 4096 and compute_dtype == x_dtype:
+            d_x = torch.mm(dh_cat, a_cat)
+            for g2, w in zip(g_2ds, w_bases, strict=True):
+                if g2 is not None:
+                    g_cast = g2 if g2.dtype == x_dtype else g2.to(x_dtype)
+                    d_x.addmm_(g_cast, w)
+        else:
+            for g2, w in zip(g_2ds, w_bases, strict=True):
+                if g2 is not None:
+                    g_cast = g2 if g2.dtype == x_dtype else g2.to(x_dtype)
+                    if d_x is None:
+                        d_x = torch.mm(g_cast, w)
+                    else:
+                        d_x.addmm_(g_cast, w)
+            if dh_cat is not None:
+                if d_x is None:
+                    d_x = torch.mm(dh_cat, a_cat)
+                    if d_x.dtype != x_dtype:
+                        d_x = d_x.to(x_dtype)
+                elif compute_dtype == d_x.dtype:
+                    d_x.addmm_(dh_cat, a_cat)
+                else:
+                    d_x.add_(torch.mm(dh_cat, a_cat).to(d_x.dtype))
+        if d_x is not None:
+            d_x = d_x.view(x_shape)
+
+    return (d_x, None, None, *d_as, *d_bs)
+
+
+class _FusedMultiProjLoRA(torch.autograd.Function):
+    """Fused N-way (QK or QKV) frozen-base PEFT LoRA projection sharing one ``lora_A`` GEMM and in-place ``d_x``."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, meta: tuple, *tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        ctx.set_materialize_grads(False)
+        n, w_bases, b_bases, scales = meta
+        a_ws = tensors[:n]
+        b_ws = tensors[n : 2 * n]
+        outs, x_lora, h_all, a_cat, b_cast, ranks, compute_dtype, a_param_dtype = _fused_multi_proj_lora_fwd_impl(
+            x, w_bases, b_bases, a_ws, b_ws, scales
+        )
+        ctx.save_for_backward(x_lora, h_all, a_cat, *w_bases, *b_cast)
+        ctx.n_projs = n
+        ctx.ranks = ranks
+        ctx.scales = scales
+        ctx.compute_dtype = compute_dtype
+        ctx.a_param_dtype = a_param_dtype
+        ctx.x_shape = x.shape
+        ctx.x_dtype = x.dtype
+        return outs
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, *grads: torch.Tensor | None):
+        d_x, _, _, *rest = _fused_multi_proj_lora_bwd_core(ctx, grads, tensor_offset=2)
+        return (d_x, None, *rest)
+
+
+class _ReplayMultiProjLoRA(torch.autograd.Function):
+    """Pass-2 zero-GEMM replay for :class:`_FusedMultiProjLoRA` reusing Pass-1 outputs and non-aliasing casts."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        meta: tuple,
+        payload: tuple,
+        *tensors: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        ctx.set_materialize_grads(False)
+        n, w_bases, _b_bases, scales = meta
+        saved_outs, saved_h_all, saved_a_cat, saved_b_cast = payload
+        a_ws = tensors[:n]
+        b_ws = tensors[n : 2 * n]
+        x_shape = x.shape
+        x_2d = x.reshape(-1, x_shape[-1])
+        a_param_dtype = a_ws[0].dtype
+        compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
+        x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
+        ranks = tuple(a.shape[0] for a in a_ws)
+        cur_stream = torch.cuda.current_stream(x.device) if x.is_cuda else None
+        if saved_a_cat is not None:
+            if cur_stream is not None and saved_a_cat.is_cuda:
+                saved_a_cat.record_stream(cur_stream)
+            a_cat = saved_a_cat
+        elif a_param_dtype == compute_dtype:
+            a_cat = torch.cat(a_ws, dim=0)
+        else:
+            a_cat = torch.empty((sum(ranks), x_shape[-1]), device=x.device, dtype=compute_dtype)
+            offset = 0
+            for a, r in zip(a_ws, ranks, strict=True):
+                a_cat[offset : offset + r].copy_(a)
+                offset += r
+        b_cast: list[torch.Tensor] = []
+        for pos, b in enumerate(b_ws):
+            cb = saved_b_cast[pos] if (saved_b_cast is not None and pos < len(saved_b_cast)) else None
+            if cb is not None:
+                if cur_stream is not None and cb.is_cuda:
+                    cb.record_stream(cur_stream)
+                b_cast.append(cb)
+            else:
+                b_cast.append(b if b.dtype == compute_dtype else b.to(compute_dtype))
+        if cur_stream is not None and saved_h_all.is_cuda:
+            saved_h_all.record_stream(cur_stream)
+        ctx.save_for_backward(x_lora, saved_h_all.detach(), a_cat, *w_bases, *b_cast)
+        ctx.n_projs = n
+        ctx.ranks = ranks
+        ctx.scales = scales
+        ctx.compute_dtype = compute_dtype
+        ctx.a_param_dtype = a_param_dtype
+        ctx.x_shape = x_shape
+        ctx.x_dtype = x.dtype
+        out_views: list[torch.Tensor] = []
+        for o in saved_outs:
+            if cur_stream is not None and o.is_cuda:
+                o.record_stream(cur_stream)
+            od = o.detach()
+            out_views.append(od.view_as(od))
+        return tuple(out_views)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, *grads: torch.Tensor | None):
+        d_x, _, _, *rest = _fused_multi_proj_lora_bwd_core(ctx, grads, tensor_offset=3)
+        return (d_x, None, None, *rest)
+
+
+def _multi_proj_lora_with_replay(
+    owner: nn.Module,
+    slot_name: str,
+    x: torch.Tensor,
+    parts: tuple[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, float], ...],
+    *,
+    scope,
+    margin_bytes: int,
+) -> tuple[torch.Tensor, ...]:
+    n = len(parts)
+    w_bases = tuple(p[0] for p in parts)
+    b_bases = tuple(p[1] for p in parts)
+    a_ws = tuple(p[2] for p in parts)
+    b_ws = tuple(p[3] for p in parts)
+    scales = tuple(p[4] for p in parts)
+    meta = (n, w_bases, b_bases, scales)
+    compute_dtype = _resolve_lora_dtype(x, a_ws[0].dtype)
+    weight_sig = (
+        compute_dtype,
+        tuple((p.shape, p.dtype, p.device, p._version) for p in (*a_ws, *b_ws)),
+    )
+    can_replay = (
+        scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and uses_direct_flash_replay()
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and not torch.is_anomaly_enabled()
+        and not (x.is_cuda and torch.cuda.is_current_stream_capturing())
+    )
+    if not torch.is_grad_enabled():
+        outs, _, h_all, a_cat, b_cast, *_ = _fused_multi_proj_lora_fwd_impl(x, w_bases, b_bases, a_ws, b_ws, scales)
+        if can_replay and not scope.is_recompute:
+            slot = scope.slot(owner, slot_name)
+            prev = slot.pop("lora", None)
+            if prev is not None and prev[-1] is not None:
+                prev[-1].release()
+            # Never stash views aliasing live FSDP2 weights when dtype == compute_dtype.
+            stashed_b = tuple(
+                b_t.detach() if raw_b.dtype != compute_dtype else None for raw_b, b_t in zip(b_ws, b_cast, strict=True)
+            )
+            stash_bytes = (
+                sum(o.nbytes for o in outs)
+                + h_all.nbytes
+                + a_cat.nbytes
+                + sum(0 if bt is None else bt.nbytes for bt in stashed_b)
+            )
+            lease = reserve_recompute_replay_bytes(x.device, stash_bytes, reserve_margin_bytes=margin_bytes)
+            if lease is not None:
+                slot["lora"] = (
+                    tuple(o.detach() for o in outs),
+                    h_all.detach(),
+                    a_cat.detach(),
+                    stashed_b,
+                    weight_sig,
+                    lease,
+                )
+        return outs
+    if can_replay and scope.is_recompute:
+        slot = scope.slot(owner, slot_name)
+        entry = slot.pop("lora", None)
+        if entry is not None:
+            saved_outs, saved_h, saved_a_cat, saved_b, saved_sig, lease = entry
+            lease.release()
+            n_tok = x.numel() // x.shape[-1]
+            if (
+                saved_sig == weight_sig
+                and len(saved_outs) == n
+                and all(
+                    o.shape == (*x.shape[:-1], w.shape[0]) and o.dtype == x.dtype and o.device == x.device
+                    for o, w in zip(saved_outs, w_bases, strict=True)
+                )
+                and saved_h.shape == (n_tok, sum(a.shape[0] for a in a_ws))
+                and saved_h.dtype == compute_dtype
+                and saved_h.device == x.device
+                and (x.requires_grad or any(p.requires_grad for p in (*a_ws, *b_ws)))
+            ):
+                return _ReplayMultiProjLoRA.apply(x, meta, (saved_outs, saved_h, saved_a_cat, saved_b), *a_ws, *b_ws)
+    return _FusedMultiProjLoRA.apply(x, meta, *a_ws, *b_ws)
+
+
+def _fused_single_proj_lora_fwd_impl(
+    x: torch.Tensor,
+    w_base: torch.Tensor,
+    b_base: torch.Tensor | None,
+    a_w: torch.Tensor,
+    b_w: torch.Tensor,
+    scale: float,
+):
+    x_shape = x.shape
+    x_2d = x.reshape(-1, x_shape[-1])
+    a_param_dtype = a_w.dtype
+    compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
+    x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
+    a_c = a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)
+    b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
+    h = F.linear(x_lora, a_c)
+    out_2d = F.linear(x_2d, w_base, b_base)
+    if b_c.dtype == out_2d.dtype:
+        out_2d.addmm_(h, b_c.t(), beta=1.0, alpha=scale)
+    else:
+        out_2d.add_((F.linear(h, b_c) * scale).to(out_2d.dtype))
+    return out_2d.view(*x_shape[:-1], w_base.shape[0]), x_lora, h, a_c, b_c, compute_dtype, a_param_dtype
+
+
+def _fused_single_proj_lora_bwd_core(ctx, grad_out: torch.Tensor):
+    x_lora, h, w_base, a_c, b_c = ctx.saved_tensors
+    compute_dtype = ctx.compute_dtype
+    a_param_dtype = ctx.a_param_dtype
+    scale = ctx.scale
+    g_2d = grad_out.reshape(-1, w_base.shape[0])
+    if 0 in g_2d.stride():
+        g_2d = g_2d.contiguous()
+    g_lora = g_2d if g_2d.dtype == compute_dtype else g_2d.to(compute_dtype)
+    need_x = ctx.needs_input_grad[0]
+    need_a = ctx.needs_input_grad[3]
+    need_b = ctx.needs_input_grad[4]
+
+    fp32_out = _supports_fp32_out_mm(g_lora.device, compute_dtype, a_param_dtype)
+    zero_1 = _zero_1(g_lora.device, g_lora.dtype) if scale != 1.0 else None
+    zero_fp32 = _zero_1(g_lora.device, torch.float32) if (scale != 1.0 and fp32_out) else None
+
+    dh = None
+    if need_x or need_a:
+        dh = torch.mm(g_lora, b_c) if scale == 1.0 else torch.addmm(zero_1, g_lora, b_c, beta=0.0, alpha=scale)
+    d_b = None
+    if need_b:
+        if fp32_out:
+            d_b = (
+                torch.mm(g_lora.t(), h, out_dtype=torch.float32)
+                if scale == 1.0
+                else torch.addmm(zero_fp32, g_lora.t(), h, beta=0.0, alpha=scale, out_dtype=torch.float32)
+            )
+        else:
+            d_b = (
+                torch.mm(g_lora.t(), h) if scale == 1.0 else torch.addmm(zero_1, g_lora.t(), h, beta=0.0, alpha=scale)
+            )
+            if d_b.dtype != a_param_dtype:
+                d_b = d_b.to(a_param_dtype)
+    d_a = None
+    if need_a and dh is not None:
+        if fp32_out:
+            d_a = torch.mm(dh.t(), x_lora, out_dtype=torch.float32)
+        else:
+            d_a = torch.mm(dh.t(), x_lora)
+            if d_a.dtype != a_param_dtype:
+                d_a = d_a.to(a_param_dtype)
+    d_x = None
+    if need_x:
+        w_m = w_base if w_base.dtype == g_2d.dtype else w_base.to(g_2d.dtype)
+        if dh is not None and g_2d.shape[0] >= 4096 and compute_dtype == g_2d.dtype == ctx.x_dtype:
+            d_x = torch.mm(dh, a_c)
+            d_x.addmm_(g_2d, w_m)
+        else:
+            d_x = torch.mm(g_2d, w_m)
+            if dh is not None:
+                if compute_dtype == d_x.dtype:
+                    d_x.addmm_(dh, a_c)
+                else:
+                    d_x.add_(torch.mm(dh, a_c).to(d_x.dtype))
+        if d_x.dtype != ctx.x_dtype:
+            d_x = d_x.to(ctx.x_dtype)
+        d_x = d_x.view(ctx.x_shape)
+    return d_x, None, None, d_a, d_b, None
+
+
+class _FusedSingleProjLoRA(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_base: torch.Tensor,
+        b_base: torch.Tensor | None,
+        a_w: torch.Tensor,
+        b_w: torch.Tensor,
+        scale: float,
+    ) -> torch.Tensor:
+        out, x_lora, h, a_c, b_c, compute_dtype, a_param_dtype = _fused_single_proj_lora_fwd_impl(
+            x, w_base, b_base, a_w, b_w, scale
+        )
+        ctx.save_for_backward(x_lora, h, w_base, a_c, b_c)
+        ctx.x_shape = x.shape
+        ctx.x_dtype = x.dtype
+        ctx.a_param_dtype = a_param_dtype
+        ctx.compute_dtype = compute_dtype
+        ctx.scale = scale
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        return _fused_single_proj_lora_bwd_core(ctx, grad_out)
+
+
+class _ReplaySingleProjLoRA(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_base: torch.Tensor,
+        b_base: torch.Tensor | None,
+        a_w: torch.Tensor,
+        b_w: torch.Tensor,
+        scale: float,
+        saved_out: torch.Tensor,
+        saved_h: torch.Tensor,
+        saved_a_c: torch.Tensor | None,
+        saved_b_c: torch.Tensor | None,
+    ) -> torch.Tensor:
+        del b_base
+        x_shape = x.shape
+        x_2d = x.reshape(-1, x_shape[-1])
+        a_param_dtype = a_w.dtype
+        compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
+        x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
+        a_c = saved_a_c if saved_a_c is not None else (a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype))
+        b_c = saved_b_c if saved_b_c is not None else (b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype))
+        if x.is_cuda:
+            cur_stream = torch.cuda.current_stream(x.device)
+            saved_out.record_stream(cur_stream)
+            saved_h.record_stream(cur_stream)
+            if saved_a_c is not None:
+                a_c.record_stream(cur_stream)
+            if saved_b_c is not None:
+                b_c.record_stream(cur_stream)
+        ctx.save_for_backward(x_lora, saved_h.detach(), w_base, a_c, b_c)
+        ctx.x_shape = x_shape
+        ctx.x_dtype = x.dtype
+        ctx.a_param_dtype = a_param_dtype
+        ctx.compute_dtype = compute_dtype
+        ctx.scale = scale
+        od = saved_out.detach()
+        return od.view_as(od)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        return (*_fused_single_proj_lora_bwd_core(ctx, grad_out), None, None, None, None)
+
+
+class _SkipFwdSingleProjLoRA(torch.autograd.Function):
+    """Pass-2 zero-alloc stub for LoRA ``o_proj`` when ``post_attention_layernorm`` replays Pass-1 ``saved_o``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_base: torch.Tensor,
+        b_base: torch.Tensor | None,
+        a_w: torch.Tensor,
+        b_w: torch.Tensor,
+        scale: float,
+        saved_h: torch.Tensor,
+        saved_a_c: torch.Tensor | None,
+        saved_b_c: torch.Tensor | None,
+    ) -> torch.Tensor:
+        del b_base
+        x_shape = x.shape
+        x_2d = x.reshape(-1, x_shape[-1])
+        a_param_dtype = a_w.dtype
+        compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
+        x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
+        a_c = saved_a_c if saved_a_c is not None else (a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype))
+        b_c = saved_b_c if saved_b_c is not None else (b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype))
+        if x.is_cuda:
+            cur_stream = torch.cuda.current_stream(x.device)
+            saved_h.record_stream(cur_stream)
+            if saved_a_c is not None:
+                a_c.record_stream(cur_stream)
+            if saved_b_c is not None:
+                b_c.record_stream(cur_stream)
+        ctx.save_for_backward(x_lora, saved_h.detach(), w_base, a_c, b_c)
+        ctx.x_shape = x_shape
+        ctx.x_dtype = x.dtype
+        ctx.a_param_dtype = a_param_dtype
+        ctx.compute_dtype = compute_dtype
+        ctx.scale = scale
+        return x.new_empty(1).expand(*x_shape[:-1], w_base.shape[0])
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        return (*_fused_single_proj_lora_bwd_core(ctx, grad_out), None, None, None)
+
+
+def _single_proj_lora_with_replay(
+    owner: nn.Module,
+    slot_name: str,
+    x: torch.Tensor,
+    parts: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, float],
+    *,
+    scope,
+    margin_bytes: int,
+    skip_out_stash: bool = False,
+    skip_fwd_pass2: bool = False,
+) -> torch.Tensor:
+    w_base, b_base, a_w, b_w, scale = parts
+    compute_dtype = _resolve_lora_dtype(x, a_w.dtype)
+    weight_sig = (
+        compute_dtype,
+        (a_w.shape, a_w.dtype, a_w.device, a_w._version),
+        (b_w.shape, b_w.dtype, b_w.device, b_w._version),
+    )
+    can_replay = (
+        scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and uses_direct_flash_replay()
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and not torch.is_anomaly_enabled()
+        and not (x.is_cuda and torch.cuda.is_current_stream_capturing())
+    )
+    if not torch.is_grad_enabled():
+        out, _, h, a_c, b_c, *_ = _fused_single_proj_lora_fwd_impl(x, w_base, b_base, a_w, b_w, scale)
+        if can_replay and not scope.is_recompute:
+            slot = scope.slot(owner, slot_name)
+            prev = slot.pop("lora", None)
+            if prev is not None and prev[-1] is not None:
+                prev[-1].release()
+            stashed_a = a_c.detach() if a_w.dtype != compute_dtype else None
+            stashed_b = b_c.detach() if b_w.dtype != compute_dtype else None
+            stash_bytes = (
+                (0 if skip_out_stash else out.nbytes)
+                + h.nbytes
+                + (0 if stashed_a is None else stashed_a.nbytes)
+                + (0 if stashed_b is None else stashed_b.nbytes)
+            )
+            lease = reserve_recompute_replay_bytes(x.device, stash_bytes, reserve_margin_bytes=margin_bytes)
+            if lease is not None:
+                slot["lora"] = (
+                    None if skip_out_stash else out.detach(),
+                    h.detach(),
+                    stashed_a,
+                    stashed_b,
+                    weight_sig,
+                    lease,
+                )
+        return out
+    if can_replay and scope.is_recompute:
+        slot = scope.slot(owner, slot_name)
+        entry = slot.pop("lora", None)
+        if entry is not None:
+            saved_out, saved_h, saved_a, saved_b, saved_sig, lease = entry
+            lease.release()
+            n_tok = x.numel() // x.shape[-1]
+            if (
+                saved_sig == weight_sig
+                and saved_h.shape == (n_tok, a_w.shape[0])
+                and saved_h.dtype == compute_dtype
+                and saved_h.device == x.device
+                and (x.requires_grad or a_w.requires_grad or b_w.requires_grad)
+            ):
+                if skip_fwd_pass2:
+                    return _SkipFwdSingleProjLoRA.apply(x, w_base, b_base, a_w, b_w, scale, saved_h, saved_a, saved_b)
+                if (
+                    saved_out is not None
+                    and saved_out.shape == (*x.shape[:-1], w_base.shape[0])
+                    and saved_out.dtype == x.dtype
+                    and saved_out.device == x.device
+                ):
+                    return _ReplaySingleProjLoRA.apply(
+                        x, w_base, b_base, a_w, b_w, scale, saved_out, saved_h, saved_a, saved_b
+                    )
+    return _FusedSingleProjLoRA.apply(x, w_base, b_base, a_w, b_w, scale)
+
+
+def _o_proj_with_replay(attn: nn.Module, attn_output: torch.Tensor, scope) -> torch.Tensor:
+    post_ctx = getattr(_post_attn_tls, "ctx", None)
+    post_active = post_ctx is not None and post_ctx.get("attn") is attn
+    post_eligible = post_active and bool(post_ctx.get("post_eligible", False))
+    post_pass1 = post_active and bool(post_ctx.get("post_pass1", False))
+    post_pass2 = post_active and bool(post_ctx.get("post_pass2", False))
+    lora_parts = _extract_fusable_lora_proj(attn.o_proj, attn_output) if uses_gemma4_fused_layer() else None
+    if lora_parts is not None:
+        return _single_proj_lora_with_replay(
+            attn,
+            "gemma4_o_proj_replay",
+            attn_output,
+            lora_parts,
+            scope=scope,
+            margin_bytes=0,
+            skip_out_stash=post_pass1,
+            skip_fwd_pass2=post_pass2,
+        )
+    if (
+        post_pass2
+        and torch.is_grad_enabled()
+        and is_plain_replay_linear(attn.o_proj, attn_output)
+        and (attn_output.requires_grad or attn.o_proj.weight.requires_grad)
+    ):
+        return SkipFwdLinearZeroAlloc.apply(attn_output, attn.o_proj.weight)
+    if post_eligible and is_plain_replay_linear(attn.o_proj, attn_output):
+        return attn.o_proj(attn_output)
+    return _plain_linear_with_replay(
+        attn, "gemma4_o_proj_replay", attn.o_proj, attn_output, scope=scope, margin_bytes=0
+    )
+
+
+def _peek_scope_slot(scope, owner: object, name: str, *, last: bool = False) -> dict | None:
+    if scope is None:
+        return None
+    slots = scope._slots.get((id(owner), name))
+    if not slots:
+        return None
+    idx = scope._cursors.get((id(owner), name), 0)
+    if last:
+        return slots[idx - 1] if 0 < idx <= len(slots) else None
+    return slots[idx] if idx < len(slots) else None
+
+
 def _apply_rotary_bshd_to_bhsd(states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     if supports_fused_rotary(states, cos, sin):
         return fused_rotary_bshd_to_bhsd(states, cos, sin)
@@ -678,7 +1528,27 @@ def _gemma4_attention_forward(
     dropout = self.attention_dropout if self.training else 0.0
 
     if self.is_kv_shared_layer:
-        query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape))
+        q_scope = active_recompute_scope()
+        q_lora = _extract_fusable_lora_proj(self.q_proj, hidden_states) if uses_gemma4_fused_layer() else None
+        if q_lora is not None:
+            q_raw = _single_proj_lora_with_replay(
+                self,
+                "gemma4_q_only_replay",
+                hidden_states,
+                q_lora,
+                scope=q_scope,
+                margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
+            )
+        else:
+            q_raw = _plain_linear_with_replay(
+                self,
+                "gemma4_q_only_replay",
+                self.q_proj,
+                hidden_states,
+                scope=q_scope,
+                margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
+            )
+        query_states = self.q_norm(q_raw.view(hidden_shape))
         query_states = _apply_rotary_bshd_to_bhsd(query_states, cos, sin)
         key_states, value_states = shared_kv_states[self.layer_type]
     else:
@@ -804,6 +1674,140 @@ def _gemma4_attention_forward(
                     query_states = self.q_norm(q_raw.view(hidden_shape))
                     key_normed = self.k_norm(k_raw.view(hidden_shape))
                     value_states = self.v_norm(v_raw.view(hidden_shape)).transpose(1, 2)
+        elif (
+            self.v_proj is not None
+            and fused_layer
+            and (qkv_lora := _extract_multi_proj_lora_args(hidden_states, self.q_proj, self.k_proj, self.v_proj))
+            is not None
+        ):
+            q_raw, k_raw, v_raw = _multi_proj_lora_with_replay(
+                self,
+                "gemma4_qkv_lora_replay",
+                hidden_states,
+                qkv_lora,
+                scope=active_recompute_scope(),
+                margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
+            )
+            q_out, k_out, v_out = qkv_lora[0][0].shape[0], qkv_lora[1][0].shape[0], qkv_lora[2][0].shape[0]
+            qkv_norm_spec = (
+                _can_use_fused_qkv_norm_rotary(self, hidden_states, cos, sin)
+                if (
+                    uses_gemma4_fused_qkv_sep()
+                    and k_out == v_out
+                    and q_out % self.head_dim == 0
+                    and k_out % self.head_dim == 0
+                )
+                else None
+            )
+            if qkv_norm_spec is not None:
+                q_weight, k_weight, q_eps = qkv_norm_spec
+                q_heads, kv_heads = q_out // self.head_dim, k_out // self.head_dim
+                target_layout = _resolve_qkv_target_layout(
+                    self,
+                    is_flex_sliding,
+                    input_shape[0],
+                    input_shape[1],
+                    q_heads,
+                    kv_heads,
+                    hidden_states.dtype,
+                    hidden_states.device,
+                    attention_mask,
+                    dropout,
+                    kwargs,
+                )
+                query_states, key_states, value_states = fused_qkv_rmsnorm_rotary_sep(
+                    q_raw,
+                    k_raw,
+                    v_raw,
+                    q_weight,
+                    k_weight,
+                    cos,
+                    sin,
+                    q_eps,
+                    q_heads,
+                    kv_heads,
+                    self.head_dim,
+                    layout=target_layout,
+                )
+                rotary_done = True
+            else:
+                query_states = self.q_norm(q_raw.view(hidden_shape))
+                key_normed = self.k_norm(k_raw.view(hidden_shape))
+                value_states = self.v_norm(v_raw.view(hidden_shape)).transpose(1, 2)
+        elif (
+            self.v_proj is None
+            and fused_layer
+            and (qk_lora := _extract_multi_proj_lora_args(hidden_states, self.q_proj, self.k_proj)) is not None
+        ):
+            q_raw, k_raw = _multi_proj_lora_with_replay(
+                self,
+                "gemma4_qk_lora_replay",
+                hidden_states,
+                qk_lora,
+                scope=active_recompute_scope(),
+                margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
+            )
+            q_out, k_out = qk_lora[0][0].shape[0], qk_lora[1][0].shape[0]
+            qk_norm_spec = (
+                _can_use_fused_qkv_norm_rotary(self, hidden_states, cos, sin)
+                if (uses_gemma4_fused_qkv_sep() and q_out % self.head_dim == 0 and k_out % self.head_dim == 0)
+                else None
+            )
+            if qk_norm_spec is not None:
+                q_weight, k_weight, q_eps = qk_norm_spec
+                q_heads, kv_heads = q_out // self.head_dim, k_out // self.head_dim
+                target_layout = _resolve_qkv_target_layout(
+                    self,
+                    is_flex_sliding,
+                    input_shape[0],
+                    input_shape[1],
+                    q_heads,
+                    kv_heads,
+                    hidden_states.dtype,
+                    hidden_states.device,
+                    attention_mask,
+                    dropout,
+                    kwargs,
+                )
+                query_states, key_states, value_states = fused_qk_shared_rmsnorm_rotary_sep(
+                    q_raw,
+                    k_raw,
+                    q_weight,
+                    k_weight,
+                    cos,
+                    sin,
+                    q_eps,
+                    q_heads,
+                    kv_heads,
+                    self.head_dim,
+                    layout=target_layout,
+                )
+                rotary_done = True
+            else:
+                query_states = self.q_norm(q_raw.view(hidden_shape))
+                key_states = k_raw.view(hidden_shape)
+                k_weight = getattr(self.k_norm, "weight", None)
+                k_eps = getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", None))
+                v_eps = getattr(self.v_norm, "eps", getattr(self.v_norm, "variance_epsilon", None))
+                if (
+                    key_states.is_cuda
+                    and k_weight is not None
+                    and k_weight.dtype == key_states.dtype
+                    and type(k_weight.data) is torch.Tensor
+                    and not _has_module_hooks(self.k_norm)
+                    and not _has_module_hooks(self.v_norm)
+                    and "forward" not in vars(self.k_norm)
+                    and "forward" not in vars(self.v_norm)
+                    and getattr(self.k_norm, "with_scale", True)
+                    and not getattr(self.v_norm, "with_scale", True)
+                    and getattr(self.v_norm, "weight", None) is None
+                    and k_eps is not None
+                    and k_eps == v_eps
+                ):
+                    key_normed, value_states = fused_kv_shared_rmsnorm_bhsd(key_states, k_weight, k_eps)
+                else:
+                    key_normed = self.k_norm(key_states)
+                    value_states = self.v_norm(key_states).transpose(1, 2)
         else:
             qk_norm_spec = None
             can_alias_qk = False
@@ -971,9 +1975,7 @@ def _gemma4_attention_forward(
         **kwargs,
     )
     attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-    attn_output = _plain_linear_with_replay(
-        self, "gemma4_o_proj_replay", self.o_proj, attn_output, scope=active_recompute_scope(), margin_bytes=0
-    )
+    attn_output = _o_proj_with_replay(self, attn_output, active_recompute_scope())
     return attn_output, attn_weights
 
 
@@ -1362,28 +2364,148 @@ def _gemma4_decoder_layer_forward(
     if self.training and getattr(self, "gradient_checkpointing", False):
         install_rng_free_ckpt(self)
     fused_layer = uses_gemma4_fused_layer()
+    scope = active_recompute_scope() if getattr(self, "gradient_checkpointing", False) else None
     residual = hidden_states
     hidden_states = self.input_layernorm(hidden_states)
-    hidden_states, _ = self.self_attn(
-        hidden_states=hidden_states,
-        position_embeddings=position_embeddings,
-        attention_mask=attention_mask,
-        shared_kv_states=shared_kv_states,
-        position_ids=position_ids,
-        cache=cache,
-        **kwargs,
+
+    post_attn_norm = self.post_attention_layernorm
+    post_attn_eps = _rmsnorm_eps(post_attn_norm) if fused_layer else None
+    post_attn_w = getattr(post_attn_norm, "weight", None)
+    can_replay_post_attn = (
+        fused_layer
+        and post_attn_eps is not None
+        and post_attn_w is not None
+        and residual.is_cuda
+        and residual.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and post_attn_w.device == residual.device
+        and post_attn_w.dtype == residual.dtype
+        and _is_plain_tensor(post_attn_w)
+        and post_attn_w.shape == (residual.shape[-1],)
+        and 0 < residual.shape[-1] <= 8192
+        and scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and uses_direct_flash_replay()
+        and cache is None
+        and not kwargs.get("use_cache")
+        and has_only_chaining_safe_hooks(self)
+        and not _has_module_hooks(self.self_attn)
+        and not _has_module_hooks(post_attn_norm)
+        and "forward" not in vars(post_attn_norm)
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and not torch.is_anomaly_enabled()
+        and not torch.cuda.is_current_stream_capturing()
+        and not (torch.is_autocast_enabled("cuda") and residual.dtype != torch.get_autocast_dtype("cuda"))
     )
-    hidden_states = self.post_attention_layernorm(hidden_states)
-    hidden_states = residual + hidden_states
+    post_pass1 = can_replay_post_attn and not scope.is_recompute and not torch.is_grad_enabled()
+    post_entry = None
+    post_pass2 = False
+    if can_replay_post_attn and scope.is_recompute and torch.is_grad_enabled():
+        post_slot = scope.slot(self, "gemma4_post_attn_replay")
+        cand = post_slot.pop("post_attn", None)
+        if cand is not None:
+            saved_o, saved_r_mid, saved_rstd_post, saved_post_sig, post_lease = cand
+            post_lease.release()
+            live_post_sig = (
+                residual.shape,
+                residual.dtype,
+                residual.device,
+                post_attn_w.shape,
+                post_attn_w.dtype,
+                post_attn_w._version,
+                post_attn_eps,
+            )
+            o_proj_mod = getattr(self.self_attn, "o_proj", None)
+            o_proj_trainable = o_proj_mod is not None and any(p.requires_grad for p in o_proj_mod.parameters())
+            if (
+                saved_post_sig == live_post_sig
+                and saved_o.shape == residual.shape
+                and saved_o.dtype == residual.dtype
+                and saved_o.device == residual.device
+                and saved_r_mid.shape == residual.shape
+                and saved_r_mid.dtype == residual.dtype
+                and saved_r_mid.device == residual.device
+                and (residual.requires_grad or post_attn_w.requires_grad or o_proj_trainable)
+            ):
+                post_entry = (saved_o, saved_r_mid, saved_rstd_post)
+                post_pass2 = True
+
+    prev_post_ctx = getattr(_post_attn_tls, "ctx", None)
+    if can_replay_post_attn:
+        _post_attn_tls.ctx = {
+            "attn": self.self_attn,
+            "post_eligible": True,
+            "post_pass1": post_pass1,
+            "post_pass2": post_pass2,
+        }
+    try:
+        hidden_states, _ = self.self_attn(
+            hidden_states=hidden_states,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            shared_kv_states=shared_kv_states,
+            position_ids=position_ids,
+            cache=cache,
+            **kwargs,
+        )
+    finally:
+        if can_replay_post_attn:
+            _post_attn_tls.ctx = prev_post_ctx
+
+    if post_pass1 and hidden_states.dtype == post_attn_w.dtype and hidden_states.shape == residual.shape:
+        r_mid, rstd_post = post_attn_norm_res_add_with_rstd(hidden_states, residual, post_attn_w, post_attn_eps)
+        post_slot = scope.slot(self, "gemma4_post_attn_replay")
+        prev_p = post_slot.pop("post_attn", None)
+        if prev_p is not None and prev_p[-1] is not None:
+            prev_p[-1].release()
+        post_bytes = hidden_states.nbytes + r_mid.nbytes + rstd_post.nbytes
+        post_lease = reserve_recompute_replay_bytes(residual.device, post_bytes, reserve_margin_bytes=0)
+        if post_lease is not None:
+            post_sig = (
+                residual.shape,
+                residual.dtype,
+                residual.device,
+                post_attn_w.shape,
+                post_attn_w.dtype,
+                post_attn_w._version,
+                post_attn_eps,
+            )
+            post_slot["post_attn"] = (
+                hidden_states.detach(),
+                r_mid.detach(),
+                rstd_post.detach(),
+                post_sig,
+                post_lease,
+            )
+        else:
+            o_slot = _peek_scope_slot(scope, self.self_attn, "gemma4_o_proj_replay", last=True)
+            if o_slot is not None:
+                stale_o = o_slot.pop("lora", None)
+                if stale_o is not None and stale_o[-1] is not None:
+                    stale_o[-1].release()
+        hidden_states = r_mid
+    elif post_pass2 and post_entry is not None:
+        saved_o, saved_r_mid, saved_rstd_post = post_entry
+        hidden_states = replay_post_attn_norm_res_add(
+            hidden_states, residual, post_attn_w, saved_o, saved_r_mid, saved_rstd_post
+        )
+    else:
+        if post_pass1:
+            o_slot = _peek_scope_slot(scope, self.self_attn, "gemma4_o_proj_replay", last=True)
+            if o_slot is not None:
+                stale_o = o_slot.pop("lora", None)
+                if stale_o is not None and stale_o[-1] is not None:
+                    stale_o[-1].release()
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = residual + hidden_states
 
     residual = hidden_states
-    if not getattr(self, "gradient_checkpointing", False):
+    if scope is None:
         skip_terminal = False
     else:
-        scope = active_recompute_scope()
         skip_terminal = (
-            scope is not None
-            and scope.is_recompute
+            scope.is_recompute
             and scope.is_reentrant
             and self.training
             and torch.is_grad_enabled()
@@ -1402,15 +2524,206 @@ def _gemma4_decoder_layer_forward(
         )
     post_ffn_eps = _resolve_post_ffn_fusion_eps(self, residual, fused_layer=fused_layer)
     if _can_fuse_triple_rmsnorm(self, residual, fused_layer=fused_layer):
-        mlp_in, moe_in, router_scaled, residual = triple_rmsnorm(
-            residual,
-            self.pre_feedforward_layernorm.weight,
-            self.pre_feedforward_layernorm_2.weight,
-            self.router.eps,
-            router_scale=self.router.scale,
-            router_root_size=self.router.scalar_root_size,
-            return_residual=True,
+        w_pre1 = self.pre_feedforward_layernorm.weight
+        w_pre2 = self.pre_feedforward_layernorm_2.weight
+        r_scale = self.router.scale
+        r_root = self.router.scalar_root_size
+        r_eps = self.router.eps
+        can_triple_replay = (
+            scope is not None
+            and scope.is_reentrant
+            and scope.grad_enabled
+            and uses_direct_flash_replay()
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+            and not torch.is_anomaly_enabled()
+            and not torch.cuda.is_current_stream_capturing()
         )
+        triple_sig = (
+            residual.shape,
+            residual.dtype,
+            residual.device,
+            w_pre1._version,
+            w_pre2._version,
+            r_scale._version,
+            r_eps,
+        )
+        if can_triple_replay and not scope.is_recompute and not torch.is_grad_enabled():
+            mlp_in, moe_in, router_scaled, rstd_triple = triple_rmsnorm_with_rstd(
+                residual,
+                w_pre1,
+                w_pre2,
+                r_eps,
+                router_scale=r_scale,
+                router_root_size=r_root,
+            )
+            t_slot = scope.slot(self, "gemma4_triple_replay")
+            prev_t = t_slot.pop("triple", None)
+            if prev_t is not None:
+                for lg in prev_t[-1]:
+                    if lg is not None:
+                        lg.release()
+            lease_rstd = reserve_recompute_replay_bytes(residual.device, rstd_triple.nbytes, reserve_margin_bytes=0)
+            if lease_rstd is not None:
+                leases = [lease_rstd]
+                stashed_y1 = stashed_y2 = stashed_y3 = None
+                mlp_gate = getattr(self.mlp, "gate_proj", None)
+                mlp_up = getattr(self.mlp, "up_proj", None)
+                w_mlp_trainable = (
+                    type(mlp_gate) is not nn.Linear
+                    or type(mlp_up) is not nn.Linear
+                    or mlp_gate.weight.requires_grad
+                    or mlp_up.weight.requires_grad
+                )
+                w_router_trainable = (
+                    getattr(self.router.proj, "weight", None) is not None and self.router.proj.weight.requires_grad
+                )
+                is_ep_gt1 = hasattr(self.experts, "dispatcher") and not getattr(self.experts.dispatcher, "_noop", True)
+                want_t2_y1 = w_mlp_trainable
+                want_t2_y2 = not is_ep_gt1
+                want_t2_y3 = w_router_trainable
+                t2_bytes = (
+                    (mlp_in.nbytes if want_t2_y1 else 0)
+                    + (moe_in.nbytes if want_t2_y2 else 0)
+                    + (router_scaled.nbytes if want_t2_y3 else 0)
+                )
+                if t2_bytes > 0:
+                    lease_t2 = reserve_recompute_replay_bytes(
+                        residual.device, t2_bytes, reserve_margin_bytes=_GEMMA4_MOE_DOWN_REPLAY_MARGIN_BYTES
+                    )
+                    if lease_t2 is not None:
+                        leases.append(lease_t2)
+                        if want_t2_y1:
+                            stashed_y1 = mlp_in.detach()
+                        if want_t2_y2:
+                            stashed_y2 = moe_in.detach()
+                        if want_t2_y3:
+                            stashed_y3 = router_scaled.detach()
+                t_slot["triple"] = (
+                    rstd_triple.detach(),
+                    stashed_y1,
+                    stashed_y2,
+                    stashed_y3,
+                    triple_sig,
+                    tuple(leases),
+                )
+        elif can_triple_replay and scope.is_recompute and torch.is_grad_enabled():
+            t_slot = scope.slot(self, "gemma4_triple_replay")
+            t_entry = t_slot.pop("triple", None)
+            replayed_triple = False
+            if t_entry is not None:
+                saved_rstd_t, sy1, sy2, sy3, saved_t_sig, t_leases = t_entry
+                for lg in t_leases:
+                    if lg is not None:
+                        lg.release()
+                if (
+                    saved_t_sig == triple_sig
+                    and saved_rstd_t.device == residual.device
+                    and saved_rstd_t.dtype == torch.float32
+                    and (
+                        residual.requires_grad or w_pre1.requires_grad or w_pre2.requires_grad or r_scale.requires_grad
+                    )
+                ):
+                    mlp_gate = getattr(self.mlp, "gate_proj", None)
+                    mlp_up = getattr(self.mlp, "up_proj", None)
+                    w_mlp_trainable = (
+                        type(mlp_gate) is not nn.Linear
+                        or type(mlp_up) is not nn.Linear
+                        or mlp_gate.weight.requires_grad
+                        or mlp_up.weight.requires_grad
+                    )
+                    mlp_gu_slot = _peek_scope_slot(scope, self.mlp, "gemma4_mlp_gu_replay")
+                    mlp_dual_slot = _peek_scope_slot(scope, self.mlp, "gemma4_mlp_dual_replay")
+                    gu_entry = mlp_gu_slot.get("out") if mlp_gu_slot is not None else None
+                    dual_entry = mlp_dual_slot.get("gu") if mlp_dual_slot is not None else None
+                    has_mlp_replay = not w_mlp_trainable and (
+                        (
+                            gu_entry is not None
+                            and gu_entry[0].shape
+                            == (*residual.shape[:-1], mlp_gate.weight.shape[0] + mlp_up.weight.shape[0])
+                            and gu_entry[0].dtype == residual.dtype
+                            and gu_entry[0].device == residual.device
+                        )
+                        or (
+                            dual_entry is not None
+                            and dual_entry[0].shape == (*residual.shape[:-1], mlp_gate.weight.shape[0])
+                            and dual_entry[1].shape == (*residual.shape[:-1], mlp_up.weight.shape[0])
+                            and dual_entry[0].dtype == residual.dtype
+                            and dual_entry[0].device == residual.device
+                        )
+                    )
+                    need_y1 = not has_mlp_replay
+
+                    disp_slot = _peek_scope_slot(scope, self.experts, "dispatch")
+                    is_ep_replay = (
+                        hasattr(self.experts, "dispatcher")
+                        and not getattr(self.experts.dispatcher, "_noop", True)
+                        and disp_slot is not None
+                        and "recv_x" in disp_slot
+                    )
+                    need_y2 = not is_ep_replay
+
+                    router_slot = _peek_scope_slot(scope, self.router, "gemma4_router_replay")
+                    router_entry = router_slot.get("router") if router_slot is not None else None
+                    flat_shape = (residual.numel() // residual.shape[-1], residual.shape[-1])
+                    per_scale_r = self.router.per_expert_scale
+                    top_k_r = self.router.config.top_k_experts
+                    has_router_replay = (
+                        router_entry is not None
+                        and is_plain_replay_linear(self.router.proj, residual)
+                        and not self.router.proj.weight.requires_grad
+                        and router_entry[3]
+                        == (
+                            flat_shape,
+                            residual.dtype,
+                            residual.device,
+                            self.router.proj.weight.shape,
+                            self.router.proj.weight.dtype,
+                            self.router.proj.weight._version,
+                            per_scale_r.shape,
+                            per_scale_r.dtype,
+                            per_scale_r._version,
+                            top_k_r,
+                        )
+                    )
+                    need_y3 = not has_router_replay
+
+                    mlp_in, moe_in, router_scaled, residual = replay_triple_rmsnorm(
+                        residual,
+                        w_pre1,
+                        w_pre2,
+                        saved_rstd_t,
+                        router_scale=r_scale,
+                        router_root_size=r_root,
+                        saved_y1=sy1,
+                        saved_y2=sy2,
+                        saved_y3=sy3,
+                        need_y1=need_y1,
+                        need_y2=need_y2,
+                        need_y3=need_y3,
+                        return_residual=True,
+                    )
+                    replayed_triple = True
+            if not replayed_triple:
+                mlp_in, moe_in, router_scaled, residual = triple_rmsnorm(
+                    residual,
+                    w_pre1,
+                    w_pre2,
+                    r_eps,
+                    router_scale=r_scale,
+                    router_root_size=r_root,
+                    return_residual=True,
+                )
+        else:
+            mlp_in, moe_in, router_scaled, residual = triple_rmsnorm(
+                residual,
+                w_pre1,
+                w_pre2,
+                r_eps,
+                router_scale=r_scale,
+                router_root_size=r_root,
+                return_residual=True,
+            )
         mlp_out = _run_gemma4_mlp(self.mlp, mlp_in, fused_layer=fused_layer)
         _, top_k_weights, top_k_index = _router_project_and_select(
             self.router, router_scaled.reshape(-1, router_scaled.shape[-1]), fused_layer=fused_layer, scope=scope
@@ -1479,15 +2792,6 @@ def _gemma4_decoder_layer_forward(
         hidden_states = self.per_layer_projection(hidden_states)
         hidden_states = self.post_per_layer_input_norm(hidden_states)
     return fused_residual_add_scale(residual, hidden_states, self.layer_scalar, skip_terminal=skip_terminal)
-
-
-def _has_global_hooks() -> bool:
-    return bool(
-        nn.modules.module._global_forward_hooks
-        or nn.modules.module._global_forward_pre_hooks
-        or nn.modules.module._global_backward_hooks
-        or nn.modules.module._global_backward_pre_hooks
-    )
 
 
 def _rotary_inv_specs(

@@ -28,6 +28,8 @@ MAX_FUSED_POST_EXPERT_HIDDEN = 4096
 _WEIGHT_GRAD_ROWS = 4096
 # Cap partial-sum CTAs for single-pass Triton weight-grad reductions (256 * 8192 * 4B = 8 MiB, L2-resident).
 _MAX_WEIGHT_GRAD_BLOCKS = 256
+# Rows processed per CTA in single-pass norm/gate kernels to hoist per-channel scale/alpha/beta across 4 rows.
+_NORM_ROWS_PER_CTA = 4
 _LOG2E = tl.constexpr(1.4426950408889634)
 
 _warmed_split3_router: set[tuple[int, int, str, int | None, int]] = set()
@@ -199,7 +201,7 @@ def _residual_gate_param_grad(
     return ((d_alpha * d_alpha_dw + d_beta * d_beta_dw) / temperature).reshape(gate.shape).to(gate.dtype)
 
 
-@triton.jit(do_not_specialize=["n_rows"])
+@triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
 def _centered_rms_norm_fwd_kernel(
     x_ptr,
     weight_ptr,
@@ -209,40 +211,50 @@ def _centered_rms_norm_fwd_kernel(
     hidden,
     inv_hidden,
     eps,
+    rows_per_cta,
     WRITE_RSTD: tl.constexpr,
     EVEN_H: tl.constexpr,
     SINGLE_PASS: tl.constexpr,
     BLOCK: tl.constexpr,
     CENTERED: tl.constexpr = True,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    if row >= n_rows:
-        return
-    base = row * hidden
+    pid = tl.program_id(0).to(tl.int64)
     out_dtype = out_ptr.dtype.element_ty
     if SINGLE_PASS:
+        row_start = pid * rows_per_cta
+        if row_start >= n_rows:
+            return
+        row_end = tl.minimum(row_start + rows_per_cta, n_rows)
         cols = tl.arange(0, BLOCK)
         if EVEN_H:
-            x = tl.load(x_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
-            rstd = tl.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + eps)
-            if WRITE_RSTD:
-                tl.store(rstd_ptr + row, rstd)
             scale = _load_centered_scale(weight_ptr, cols, None, True, CENTERED)
-            tl.store(out_ptr + base + cols, ((x * rstd) * scale).to(out_dtype), eviction_policy="evict_first")
+            for row in range(row_start, row_end):
+                base = row * hidden
+                x = tl.load(x_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+                rstd = tl.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + eps)
+                if WRITE_RSTD:
+                    tl.store(rstd_ptr + row, rstd)
+                tl.store(out_ptr + base + cols, ((x * rstd) * scale).to(out_dtype), eviction_policy="evict_first")
         else:
             in_col = cols < hidden
-            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            rstd = tl.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + eps)
-            if WRITE_RSTD:
-                tl.store(rstd_ptr + row, rstd)
             scale = _load_centered_scale(weight_ptr, cols, in_col, False, CENTERED)
-            tl.store(
-                out_ptr + base + cols,
-                ((x * rstd) * scale).to(out_dtype),
-                mask=in_col,
-                eviction_policy="evict_first",
-            )
+            for row in range(row_start, row_end):
+                base = row * hidden
+                x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                rstd = tl.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + eps)
+                if WRITE_RSTD:
+                    tl.store(rstd_ptr + row, rstd)
+                tl.store(
+                    out_ptr + base + cols,
+                    ((x * rstd) * scale).to(out_dtype),
+                    mask=in_col,
+                    eviction_policy="evict_first",
+                )
     else:
+        row = pid
+        if row >= n_rows:
+            return
+        base = row * hidden
         squares = tl.zeros((BLOCK,), dtype=tl.float32)
         for start in range(0, hidden, BLOCK):
             cols = start + tl.arange(0, BLOCK)
@@ -318,36 +330,48 @@ def _centered_rms_norm_bwd_kernel(
             tl.store(dw_part_ptr + pid * hidden + cols, dw_acc, mask=in_col, eviction_policy="evict_first")
         return
 
-    row = pid
-    if row >= n_rows or not WRITE_X:
+    if not WRITE_X:
         return
-    base = row * hidden
-    rstd = tl.load(rstd_ptr + row)
     if SINGLE_PASS:
+        row_start = pid * rows_per_block
+        if row_start >= n_rows:
+            return
+        row_end = tl.minimum(row_start + rows_per_block, n_rows)
         cols = tl.arange(0, BLOCK)
         if EVEN_H:
-            grad = tl.load(grad_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
-            x = tl.load(x_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
             scale = _load_centered_scale(weight_ptr, cols, None, True, CENTERED)
-            gs = grad * scale
-            coeff = rstd * rstd * rstd * (tl.sum(gs * x, axis=0) * inv_hidden)
-            tl.store(dx_ptr + base + cols, (gs * rstd - x * coeff).to(dx_dtype), eviction_policy="evict_first")
+            for row in range(row_start, row_end):
+                base = row * hidden
+                rstd = tl.load(rstd_ptr + row, eviction_policy="evict_first")
+                grad = tl.load(grad_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+                x = tl.load(x_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+                gs = grad * scale
+                coeff = rstd * rstd * rstd * (tl.sum(gs * x, axis=0) * inv_hidden)
+                tl.store(dx_ptr + base + cols, (gs * rstd - x * coeff).to(dx_dtype), eviction_policy="evict_first")
         else:
             in_col = cols < hidden
-            grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
-                tl.float32
-            )
-            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
             scale = _load_centered_scale(weight_ptr, cols, in_col, False, CENTERED)
-            gs = grad * scale
-            coeff = rstd * rstd * rstd * (tl.sum(gs * x, axis=0) * inv_hidden)
-            tl.store(
-                dx_ptr + base + cols,
-                (gs * rstd - x * coeff).to(dx_dtype),
-                mask=in_col,
-                eviction_policy="evict_first",
-            )
+            for row in range(row_start, row_end):
+                base = row * hidden
+                rstd = tl.load(rstd_ptr + row, eviction_policy="evict_first")
+                grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                gs = grad * scale
+                coeff = rstd * rstd * rstd * (tl.sum(gs * x, axis=0) * inv_hidden)
+                tl.store(
+                    dx_ptr + base + cols,
+                    (gs * rstd - x * coeff).to(dx_dtype),
+                    mask=in_col,
+                    eviction_policy="evict_first",
+                )
     else:
+        row = pid
+        if row >= n_rows:
+            return
+        base = row * hidden
+        rstd = tl.load(rstd_ptr + row)
         dot = tl.zeros((BLOCK,), dtype=tl.float32)
         for start in range(0, hidden, BLOCK):
             cols = start + tl.arange(0, BLOCK)
@@ -631,7 +655,7 @@ def _rms_norm_residual_gate_bwd_kernel(
                 tl.store(dx_ptr + base + cols, dx.to(dx_ptr.dtype.element_ty), mask=in_col)
 
 
-@triton.jit(do_not_specialize=["n_rows"])
+@triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
 def _rms_norm_residual_gate_centered_norm_fwd_kernel(
     res_ptr,
     x_ptr,
@@ -648,57 +672,65 @@ def _rms_norm_residual_gate_centered_norm_fwd_kernel(
     gate_eps,
     norm1_eps,
     norm2_eps,
+    rows_per_cta,
     WRITE_RSTD: tl.constexpr,
     EVEN_H: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     # Fuses post_attention_layernorm + post_attention_residual_gate + pre_feedforward_layernorm in one HBM pass,
-    # keeping register lifetimes disjoint across the two norm stages.
-    row = tl.program_id(0).to(tl.int64)
-    if row >= n_rows:
+    # hoisting per-channel alpha/beta/pre_scale across rows_per_cta rows.
+    pid = tl.program_id(0).to(tl.int64)
+    row_start = pid * rows_per_cta
+    if row_start >= n_rows:
         return
-    base = row * hidden
+    row_end = tl.minimum(row_start + rows_per_cta, n_rows)
     cols = tl.arange(0, BLOCK)
     x_dtype = x_ptr.dtype.element_ty
     out_dtype = res_out_ptr.dtype.element_ty
     if EVEN_H:
-        x = tl.load(x_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
-        rstd1 = tl.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + norm1_eps)
-        if WRITE_RSTD:
-            tl.store(rstd1_ptr + row, rstd1)
-        normed1 = (x * rstd1).to(x_dtype).to(tl.float32)
-        res = tl.load(res_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
         alpha, beta = _load_residual_coeffs(gate_ptr, cols, None, temperature, gate_eps, True)
-        mixed = (alpha * res + beta * normed1).to(out_dtype)
-        tl.store(res_out_ptr + base + cols, mixed, eviction_policy="evict_first")
-        m = mixed.to(tl.float32)
-        rstd2 = tl.rsqrt(tl.sum(m * m, axis=0) * inv_hidden + norm2_eps)
-        if WRITE_RSTD:
-            tl.store(rstd2_ptr + row, rstd2)
         pre_scale = _load_centered_scale(pre_w_ptr, cols, None, True)
-        tl.store(norm_out_ptr + base + cols, ((m * rstd2) * pre_scale).to(out_dtype), eviction_policy="evict_first")
+        for row in range(row_start, row_end):
+            base = row * hidden
+            x = tl.load(x_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+            rstd1 = tl.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + norm1_eps)
+            if WRITE_RSTD:
+                tl.store(rstd1_ptr + row, rstd1)
+            normed1 = (x * rstd1).to(x_dtype).to(tl.float32)
+            res = tl.load(res_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+            mixed = (alpha * res + beta * normed1).to(out_dtype)
+            tl.store(res_out_ptr + base + cols, mixed, eviction_policy="evict_first")
+            m = mixed.to(tl.float32)
+            rstd2 = tl.rsqrt(tl.sum(m * m, axis=0) * inv_hidden + norm2_eps)
+            if WRITE_RSTD:
+                tl.store(rstd2_ptr + row, rstd2)
+            tl.store(
+                norm_out_ptr + base + cols, ((m * rstd2) * pre_scale).to(out_dtype), eviction_policy="evict_first"
+            )
     else:
         in_col = cols < hidden
-        x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        rstd1 = tl.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + norm1_eps)
-        if WRITE_RSTD:
-            tl.store(rstd1_ptr + row, rstd1)
-        normed1 = (x * rstd1).to(x_dtype).to(tl.float32)
-        res = tl.load(res_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
         alpha, beta = _load_residual_coeffs(gate_ptr, cols, in_col, temperature, gate_eps, False)
-        mixed = (alpha * res + beta * normed1).to(out_dtype)
-        tl.store(res_out_ptr + base + cols, mixed, mask=in_col, eviction_policy="evict_first")
-        m = mixed.to(tl.float32)
-        rstd2 = tl.rsqrt(tl.sum(m * m, axis=0) * inv_hidden + norm2_eps)
-        if WRITE_RSTD:
-            tl.store(rstd2_ptr + row, rstd2)
         pre_scale = _load_centered_scale(pre_w_ptr, cols, in_col, False)
-        tl.store(
-            norm_out_ptr + base + cols,
-            ((m * rstd2) * pre_scale).to(out_dtype),
-            mask=in_col,
-            eviction_policy="evict_first",
-        )
+        for row in range(row_start, row_end):
+            base = row * hidden
+            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            rstd1 = tl.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + norm1_eps)
+            if WRITE_RSTD:
+                tl.store(rstd1_ptr + row, rstd1)
+            normed1 = (x * rstd1).to(x_dtype).to(tl.float32)
+            res = tl.load(res_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            mixed = (alpha * res + beta * normed1).to(out_dtype)
+            tl.store(res_out_ptr + base + cols, mixed, mask=in_col, eviction_policy="evict_first")
+            m = mixed.to(tl.float32)
+            rstd2 = tl.rsqrt(tl.sum(m * m, axis=0) * inv_hidden + norm2_eps)
+            if WRITE_RSTD:
+                tl.store(rstd2_ptr + row, rstd2)
+            tl.store(
+                norm_out_ptr + base + cols,
+                ((m * rstd2) * pre_scale).to(out_dtype),
+                mask=in_col,
+                eviction_policy="evict_first",
+            )
 
 
 @triton.jit(do_not_specialize=["n_rows", "rows_per_block"])
@@ -832,60 +864,71 @@ def _rms_norm_residual_gate_centered_norm_bwd_kernel(
                 tl.store(dbeta_part_ptr + part_base, dbeta_acc, mask=in_col, eviction_policy="evict_first")
         return
 
-    row = pid
-    if row >= n_rows:
+    row_start = pid * rows_per_block
+    if row_start >= n_rows:
         return
-    base = row * hidden
-    rstd2 = tl.load(rstd2_ptr + row)
+    row_end = tl.minimum(row_start + rows_per_block, n_rows)
     if EVEN_H:
-        gn = tl.load(grad_norm_out_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
-        m = tl.load(res_out_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
         pre_scale = _load_centered_scale(pre_w_ptr, cols, None, True)
-        gs = gn * pre_scale
-        coeff2 = rstd2 * rstd2 * rstd2 * (tl.sum(gs * m, axis=0) * inv_hidden)
-        gr = tl.load(grad_res_out_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
-        dm = gr + (gs * rstd2 - m * coeff2)
         alpha, beta = _load_residual_coeffs(gate_ptr, cols, None, temperature, gate_eps, True)
-        if WRITE_RES:
-            tl.store(dres_ptr + base + cols, (dm * alpha).to(dres_ptr.dtype.element_ty), eviction_policy="evict_first")
-        if WRITE_X:
-            rstd1 = tl.load(rstd1_ptr + row)
-            gb = dm * beta
-            x = tl.load(x_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
-            coeff1 = rstd1 * rstd1 * rstd1 * (tl.sum(gb * x, axis=0) * inv_hidden)
-            dx = gb * rstd1 - x * coeff1
-            tl.store(dx_ptr + base + cols, dx.to(dx_ptr.dtype.element_ty), eviction_policy="evict_first")
+        for row in range(row_start, row_end):
+            base = row * hidden
+            rstd2 = tl.load(rstd2_ptr + row, eviction_policy="evict_first")
+            gn = tl.load(grad_norm_out_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+            m = tl.load(res_out_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+            gs = gn * pre_scale
+            coeff2 = rstd2 * rstd2 * rstd2 * (tl.sum(gs * m, axis=0) * inv_hidden)
+            gr = tl.load(grad_res_out_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+            dm = gr + (gs * rstd2 - m * coeff2)
+            if WRITE_RES:
+                tl.store(
+                    dres_ptr + base + cols, (dm * alpha).to(dres_ptr.dtype.element_ty), eviction_policy="evict_first"
+                )
+            if WRITE_X:
+                rstd1 = tl.load(rstd1_ptr + row, eviction_policy="evict_first")
+                gb = dm * beta
+                x = tl.load(x_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+                coeff1 = rstd1 * rstd1 * rstd1 * (tl.sum(gb * x, axis=0) * inv_hidden)
+                dx = gb * rstd1 - x * coeff1
+                tl.store(dx_ptr + base + cols, dx.to(dx_ptr.dtype.element_ty), eviction_policy="evict_first")
     else:
         in_col = cols < hidden
-        gn = tl.load(grad_norm_out_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
-            tl.float32
-        )
-        m = tl.load(res_out_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
         pre_scale = _load_centered_scale(pre_w_ptr, cols, in_col, False)
-        gs = gn * pre_scale
-        coeff2 = rstd2 * rstd2 * rstd2 * (tl.sum(gs * m, axis=0) * inv_hidden)
-        gr = tl.load(grad_res_out_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
-            tl.float32
-        )
-        dm = gr + (gs * rstd2 - m * coeff2)
         alpha, beta = _load_residual_coeffs(gate_ptr, cols, in_col, temperature, gate_eps, False)
-        if WRITE_RES:
-            tl.store(
-                dres_ptr + base + cols,
-                (dm * alpha).to(dres_ptr.dtype.element_ty),
-                mask=in_col,
-                eviction_policy="evict_first",
+        for row in range(row_start, row_end):
+            base = row * hidden
+            rstd2 = tl.load(rstd2_ptr + row, eviction_policy="evict_first")
+            gn = tl.load(grad_norm_out_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
             )
-        if WRITE_X:
-            rstd1 = tl.load(rstd1_ptr + row)
-            gb = dm * beta
-            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            coeff1 = rstd1 * rstd1 * rstd1 * (tl.sum(gb * x, axis=0) * inv_hidden)
-            dx = gb * rstd1 - x * coeff1
-            tl.store(dx_ptr + base + cols, dx.to(dx_ptr.dtype.element_ty), mask=in_col, eviction_policy="evict_first")
+            m = tl.load(res_out_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            gs = gn * pre_scale
+            coeff2 = rstd2 * rstd2 * rstd2 * (tl.sum(gs * m, axis=0) * inv_hidden)
+            gr = tl.load(grad_res_out_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            dm = gr + (gs * rstd2 - m * coeff2)
+            if WRITE_RES:
+                tl.store(
+                    dres_ptr + base + cols,
+                    (dm * alpha).to(dres_ptr.dtype.element_ty),
+                    mask=in_col,
+                    eviction_policy="evict_first",
+                )
+            if WRITE_X:
+                rstd1 = tl.load(rstd1_ptr + row, eviction_policy="evict_first")
+                gb = dm * beta
+                x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                coeff1 = rstd1 * rstd1 * rstd1 * (tl.sum(gb * x, axis=0) * inv_hidden)
+                dx = gb * rstd1 - x * coeff1
+                tl.store(
+                    dx_ptr + base + cols, dx.to(dx_ptr.dtype.element_ty), mask=in_col, eviction_policy="evict_first"
+                )
 
 
-@triton.jit(do_not_specialize=["n_rows"])
+@triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
 def _input_scaled_rms_norm_residual_gate_fwd_kernel(
     res_ptr,
     x_ptr,
@@ -899,48 +942,62 @@ def _input_scaled_rms_norm_residual_gate_fwd_kernel(
     temperature,
     gate_eps,
     norm_eps,
+    rows_per_cta,
     WRITE_RSTD: tl.constexpr,
     EVEN_H: tl.constexpr,
     SINGLE_PASS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    if row >= n_rows:
-        return
-    base = row * hidden
+    pid = tl.program_id(0).to(tl.int64)
     x_dtype = x_ptr.dtype.element_ty
     out_dtype = out_ptr.dtype.element_ty
     if SINGLE_PASS:
+        row_start = pid * rows_per_cta
+        if row_start >= n_rows:
+            return
+        row_end = tl.minimum(row_start + rows_per_cta, n_rows)
         cols = tl.arange(0, BLOCK)
         if EVEN_H:
-            x = tl.load(x_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
             scale = _load_centered_scale(weight_ptr, cols, None, True)
-            z = (x * scale).to(x_dtype).to(tl.float32)
-            rstd = tl.rsqrt(tl.sum(z * z, axis=0) * inv_hidden + norm_eps)
-            if WRITE_RSTD:
-                tl.store(rstd_ptr + row, rstd)
-            normed = (z * rstd).to(x_dtype).to(tl.float32)
-            res = tl.load(res_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
             alpha, beta = _load_residual_coeffs(gate_ptr, cols, None, temperature, gate_eps, True)
-            tl.store(out_ptr + base + cols, (alpha * res + beta * normed).to(out_dtype), eviction_policy="evict_first")
+            for row in range(row_start, row_end):
+                base = row * hidden
+                x = tl.load(x_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+                z = (x * scale).to(x_dtype).to(tl.float32)
+                rstd = tl.rsqrt(tl.sum(z * z, axis=0) * inv_hidden + norm_eps)
+                if WRITE_RSTD:
+                    tl.store(rstd_ptr + row, rstd)
+                normed = (z * rstd).to(x_dtype).to(tl.float32)
+                res = tl.load(res_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+                tl.store(
+                    out_ptr + base + cols, (alpha * res + beta * normed).to(out_dtype), eviction_policy="evict_first"
+                )
         else:
             in_col = cols < hidden
-            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
             scale = _load_centered_scale(weight_ptr, cols, in_col, False)
-            z = (x * scale).to(x_dtype).to(tl.float32)
-            rstd = tl.rsqrt(tl.sum(z * z, axis=0) * inv_hidden + norm_eps)
-            if WRITE_RSTD:
-                tl.store(rstd_ptr + row, rstd)
-            normed = (z * rstd).to(x_dtype).to(tl.float32)
-            res = tl.load(res_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
             alpha, beta = _load_residual_coeffs(gate_ptr, cols, in_col, temperature, gate_eps, False)
-            tl.store(
-                out_ptr + base + cols,
-                (alpha * res + beta * normed).to(out_dtype),
-                mask=in_col,
-                eviction_policy="evict_first",
-            )
+            for row in range(row_start, row_end):
+                base = row * hidden
+                x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                z = (x * scale).to(x_dtype).to(tl.float32)
+                rstd = tl.rsqrt(tl.sum(z * z, axis=0) * inv_hidden + norm_eps)
+                if WRITE_RSTD:
+                    tl.store(rstd_ptr + row, rstd)
+                normed = (z * rstd).to(x_dtype).to(tl.float32)
+                res = tl.load(res_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                tl.store(
+                    out_ptr + base + cols,
+                    (alpha * res + beta * normed).to(out_dtype),
+                    mask=in_col,
+                    eviction_policy="evict_first",
+                )
     else:
+        row = pid
+        if row >= n_rows:
+            return
+        base = row * hidden
         squares = tl.zeros((BLOCK,), dtype=tl.float32)
         for start in range(0, hidden, BLOCK):
             cols = start + tl.arange(0, BLOCK)
@@ -1087,55 +1144,73 @@ def _input_scaled_rms_norm_residual_gate_bwd_kernel(
                 tl.store(dbeta_part_ptr + part_base, dbeta_acc, mask=in_col, eviction_policy="evict_first")
         return
 
-    row = pid
-    if row >= n_rows:
-        return
-    base = row * hidden
-    rstd = tl.load(rstd_ptr + row)
     if SINGLE_PASS:
+        row_start = pid * rows_per_block
+        if row_start >= n_rows:
+            return
+        row_end = tl.minimum(row_start + rows_per_block, n_rows)
         cols = tl.arange(0, BLOCK)
         if EVEN_H:
-            grad = tl.load(grad_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
             alpha, beta = _load_residual_coeffs(gate_ptr, cols, None, temperature, gate_eps, True)
-            if WRITE_RES:
-                tl.store(
-                    dres_ptr + base + cols, (grad * alpha).to(dres_ptr.dtype.element_ty), eviction_policy="evict_first"
-                )
             if WRITE_X:
-                gb = grad * beta
-                x = tl.load(x_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
                 scale = _load_centered_scale(weight_ptr, cols, None, True)
-                z = (x * scale).to(x_dtype).to(tl.float32)
-                coeff = rstd * rstd * rstd * (tl.sum(gb * z, axis=0) * inv_hidden)
-                dz = gb * rstd - z * coeff
-                tl.store(dx_ptr + base + cols, (dz * scale).to(dx_ptr.dtype.element_ty), eviction_policy="evict_first")
+            for row in range(row_start, row_end):
+                base = row * hidden
+                rstd = tl.load(rstd_ptr + row, eviction_policy="evict_first")
+                grad = tl.load(grad_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+                if WRITE_RES:
+                    tl.store(
+                        dres_ptr + base + cols,
+                        (grad * alpha).to(dres_ptr.dtype.element_ty),
+                        eviction_policy="evict_first",
+                    )
+                if WRITE_X:
+                    gb = grad * beta
+                    x = tl.load(x_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+                    z = (x * scale).to(x_dtype).to(tl.float32)
+                    coeff = rstd * rstd * rstd * (tl.sum(gb * z, axis=0) * inv_hidden)
+                    dz = gb * rstd - z * coeff
+                    tl.store(
+                        dx_ptr + base + cols, (dz * scale).to(dx_ptr.dtype.element_ty), eviction_policy="evict_first"
+                    )
         else:
             in_col = cols < hidden
-            grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
-                tl.float32
-            )
             alpha, beta = _load_residual_coeffs(gate_ptr, cols, in_col, temperature, gate_eps, False)
-            if WRITE_RES:
-                tl.store(
-                    dres_ptr + base + cols,
-                    (grad * alpha).to(dres_ptr.dtype.element_ty),
-                    mask=in_col,
-                    eviction_policy="evict_first",
-                )
             if WRITE_X:
-                gb = grad * beta
-                x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
                 scale = _load_centered_scale(weight_ptr, cols, in_col, False)
-                z = (x * scale).to(x_dtype).to(tl.float32)
-                coeff = rstd * rstd * rstd * (tl.sum(gb * z, axis=0) * inv_hidden)
-                dz = gb * rstd - z * coeff
-                tl.store(
-                    dx_ptr + base + cols,
-                    (dz * scale).to(dx_ptr.dtype.element_ty),
-                    mask=in_col,
-                    eviction_policy="evict_first",
+            for row in range(row_start, row_end):
+                base = row * hidden
+                rstd = tl.load(rstd_ptr + row, eviction_policy="evict_first")
+                grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
                 )
+                if WRITE_RES:
+                    tl.store(
+                        dres_ptr + base + cols,
+                        (grad * alpha).to(dres_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
+                if WRITE_X:
+                    gb = grad * beta
+                    x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+                    z = (x * scale).to(x_dtype).to(tl.float32)
+                    coeff = rstd * rstd * rstd * (tl.sum(gb * z, axis=0) * inv_hidden)
+                    dz = gb * rstd - z * coeff
+                    tl.store(
+                        dx_ptr + base + cols,
+                        (dz * scale).to(dx_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
     else:
+        row = pid
+        if row >= n_rows:
+            return
+        base = row * hidden
+        rstd = tl.load(rstd_ptr + row)
         coeff = 0.0
         if WRITE_X:
             dot = tl.zeros((BLOCK,), dtype=tl.float32)
@@ -1251,6 +1326,87 @@ def _rms_norm_sigmoid_gate_lora_a_fwd_kernel(
             mask=h_mask,
             eviction_policy="evict_first",
         )
+
+
+@triton.jit(do_not_specialize=["n_tokens", "toks_per_cta"])
+def _rms_norm_sigmoid_gate_bwd_lora_da_kernel(
+    grad_ptr,
+    x_ptr,
+    gate_ptr,
+    rstd_ptr,
+    dh_ptr,
+    dx_ptr,
+    dgate_ptr,
+    da_part_ptr,
+    n_tokens,
+    n_heads,
+    hidden,
+    rank,
+    inv_head_dim,
+    toks_per_cta,
+    WRITE_X: tl.constexpr,
+    WRITE_GATE: tl.constexpr,
+    WRITE_DA: tl.constexpr,
+    EVEN_R: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    """Fused backward for ``rms_norm_sigmoid_gate`` + LoRA ``o_proj`` ``dA = dh.T @ gated`` without saving ``gated``."""
+    split_id = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+    t_start = split_id * toks_per_cta
+    t_end = tl.minimum(t_start + toks_per_cta, n_tokens)
+    col_base = head * BLOCK_D
+    d_offs = tl.arange(0, BLOCK_D)
+    r_offs = tl.arange(0, BLOCK_R)
+    in_r = r_offs < rank
+    x_dtype = x_ptr.dtype.element_ty
+    if WRITE_DA:
+        da_acc = tl.zeros((BLOCK_R, BLOCK_D), dtype=tl.float32)
+
+    t = t_start
+    while t < t_end:
+        m_offs = t + tl.arange(0, BLOCK_M)
+        in_m = m_offs < t_end
+        m_mask = in_m[:, None]
+        ptrs = m_offs[:, None] * hidden + (col_base + d_offs[None, :])
+        x = tl.load(x_ptr + ptrs, mask=m_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        g = tl.load(gate_ptr + ptrs, mask=m_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        rstd = tl.load(rstd_ptr + m_offs * n_heads + head, mask=in_m, other=0.0, eviction_policy="evict_first")
+        sig = tl.sigmoid(g).to(x_dtype).to(tl.float32)
+        normed = (x * rstd[:, None]).to(x_dtype).to(tl.float32)
+        if WRITE_X or WRITE_GATE:
+            grad = tl.load(grad_ptr + ptrs, mask=m_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            gs = grad * sig
+            if WRITE_X:
+                coeff = rstd * rstd * rstd * (tl.sum(gs * x, axis=1) * inv_head_dim)
+                dx = gs * rstd[:, None] - x * coeff[:, None]
+                tl.store(dx_ptr + ptrs, dx.to(dx_ptr.dtype.element_ty), mask=m_mask, eviction_policy="evict_first")
+            if WRITE_GATE:
+                dgate = gs * normed * (1.0 - sig)
+                tl.store(
+                    dgate_ptr + ptrs, dgate.to(dgate_ptr.dtype.element_ty), mask=m_mask, eviction_policy="evict_first"
+                )
+        if WRITE_DA:
+            gated_tile = (normed * sig).to(x_dtype)
+            dh_mask = m_mask if EVEN_R else (m_mask & in_r[None, :])
+            dh_tile = tl.load(
+                dh_ptr + m_offs[:, None] * rank + r_offs[None, :],
+                mask=dh_mask,
+                other=0.0,
+                eviction_policy="evict_last",
+            ).to(x_dtype)
+            da_acc = tl.dot(tl.trans(dh_tile), gated_tile, acc=da_acc)
+        t += BLOCK_M
+
+    if WRITE_DA:
+        da_base = split_id * rank * hidden
+        da_ptrs = da_base + r_offs[:, None] * hidden + (col_base + d_offs[None, :])
+        if EVEN_R:
+            tl.store(da_part_ptr + da_ptrs, da_acc, eviction_policy="evict_first")
+        else:
+            tl.store(da_part_ptr + da_ptrs, da_acc, mask=in_r[:, None], eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -2052,52 +2208,58 @@ def _input_scaled_norm_unpermute_bwd_kernel(
             tl.store(dnw_part_ptr + pid * hidden + cols, dnw_acc, mask=mask, eviction_policy="evict_first")
         return
 
-    row = pid
-    if row >= n_src:
+    row_start = pid * rows_per_block
+    if row_start >= n_src:
         return
-    token = tl.load(token_idx_ptr + row).to(tl.int64)
-    w = tl.load(weight_sw_ptr + row).to(tl.float32)
-    rstd = tl.load(rstd_ptr + row)
+    row_end = tl.minimum(row_start + rows_per_block, n_src)
     if EVEN_H:
-        grad = tl.load(grad_out_ptr + token * grad_out_stride + cols, eviction_policy="evict_last").to(tl.float32)
-        y = tl.load(y_raw_ptr + row * hidden + cols, eviction_policy="evict_first").to(tl.float32)
         scale = _load_centered_scale(weight_ptr, cols, None, True)
-        z = (y * scale).to(y_dtype).to(tl.float32)
-        if WRITE_SW:
-            normed = (z * rstd).to(y_dtype).to(tl.float32)
-            tl.store(grad_weight_ptr + row, tl.sum(grad * normed, axis=0))
-        if WRITE_Y:
-            d_normed = (grad * w).to(y_dtype).to(tl.float32)
-            coeff = rstd * rstd * rstd * (tl.sum(d_normed * z, axis=0) * inv_hidden)
-            dz = d_normed * rstd - z * coeff
-            tl.store(
-                dy_raw_ptr + row * hidden + cols,
-                (dz * scale).to(dy_raw_ptr.dtype.element_ty),
-                eviction_policy="evict_first",
-            )
+        for row in range(row_start, row_end):
+            token = tl.load(token_idx_ptr + row).to(tl.int64)
+            w = tl.load(weight_sw_ptr + row).to(tl.float32)
+            rstd = tl.load(rstd_ptr + row, eviction_policy="evict_first")
+            grad = tl.load(grad_out_ptr + token * grad_out_stride + cols, eviction_policy="evict_last").to(tl.float32)
+            y = tl.load(y_raw_ptr + row * hidden + cols, eviction_policy="evict_first").to(tl.float32)
+            z = (y * scale).to(y_dtype).to(tl.float32)
+            if WRITE_SW:
+                normed = (z * rstd).to(y_dtype).to(tl.float32)
+                tl.store(grad_weight_ptr + row, tl.sum(grad * normed, axis=0))
+            if WRITE_Y:
+                d_normed = (grad * w).to(y_dtype).to(tl.float32)
+                coeff = rstd * rstd * rstd * (tl.sum(d_normed * z, axis=0) * inv_hidden)
+                dz = d_normed * rstd - z * coeff
+                tl.store(
+                    dy_raw_ptr + row * hidden + cols,
+                    (dz * scale).to(dy_raw_ptr.dtype.element_ty),
+                    eviction_policy="evict_first",
+                )
     else:
         mask = cols < hidden
-        grad = tl.load(
-            grad_out_ptr + token * grad_out_stride + cols, mask=mask, other=0.0, eviction_policy="evict_last"
-        ).to(tl.float32)
-        y = tl.load(y_raw_ptr + row * hidden + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
-            tl.float32
-        )
         scale = _load_centered_scale(weight_ptr, cols, mask, False)
-        z = (y * scale).to(y_dtype).to(tl.float32)
-        if WRITE_SW:
-            normed = (z * rstd).to(y_dtype).to(tl.float32)
-            tl.store(grad_weight_ptr + row, tl.sum(grad * normed, axis=0))
-        if WRITE_Y:
-            d_normed = (grad * w).to(y_dtype).to(tl.float32)
-            coeff = rstd * rstd * rstd * (tl.sum(d_normed * z, axis=0) * inv_hidden)
-            dz = d_normed * rstd - z * coeff
-            tl.store(
-                dy_raw_ptr + row * hidden + cols,
-                (dz * scale).to(dy_raw_ptr.dtype.element_ty),
-                mask=mask,
-                eviction_policy="evict_first",
+        for row in range(row_start, row_end):
+            token = tl.load(token_idx_ptr + row).to(tl.int64)
+            w = tl.load(weight_sw_ptr + row).to(tl.float32)
+            rstd = tl.load(rstd_ptr + row, eviction_policy="evict_first")
+            grad = tl.load(
+                grad_out_ptr + token * grad_out_stride + cols, mask=mask, other=0.0, eviction_policy="evict_last"
+            ).to(tl.float32)
+            y = tl.load(y_raw_ptr + row * hidden + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
             )
+            z = (y * scale).to(y_dtype).to(tl.float32)
+            if WRITE_SW:
+                normed = (z * rstd).to(y_dtype).to(tl.float32)
+                tl.store(grad_weight_ptr + row, tl.sum(grad * normed, axis=0))
+            if WRITE_Y:
+                d_normed = (grad * w).to(y_dtype).to(tl.float32)
+                coeff = rstd * rstd * rstd * (tl.sum(d_normed * z, axis=0) * inv_hidden)
+                dz = d_normed * rstd - z * coeff
+                tl.store(
+                    dy_raw_ptr + row * hidden + cols,
+                    (dz * scale).to(dy_raw_ptr.dtype.element_ty),
+                    mask=mask,
+                    eviction_policy="evict_first",
+                )
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -2213,8 +2375,12 @@ def _centered_rms_norm_fwd_impl(
     even_h = single_pass and hidden == block
     if n_rows > 0:
         rstd_arg = rstd if rstd is not None else x_2d
+        rows_per_cta = _NORM_ROWS_PER_CTA if single_pass else 1
+        grid_x = triton.cdiv(n_rows, rows_per_cta)
         dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
-        align_or = ((x_2d.data_ptr() | w_1d.data_ptr() | out.data_ptr() | rstd_arg.data_ptr()) & 15) | (hidden >> 31)
+        align_or = ((x_2d.data_ptr() | w_1d.data_ptr() | out.data_ptr() | rstd_arg.data_ptr()) & 15) | (
+            (n_rows | hidden | rows_per_cta) >> 31
+        )
         key = (
             _centered_rms_norm_fwd_kernel,
             dev_idx,
@@ -2229,11 +2395,11 @@ def _centered_rms_norm_fwd_impl(
             num_warps,
             centered,
         )
-        args = (x_2d, w_1d, out, rstd_arg, n_rows, hidden, 1.0 / hidden, eps)
-        if not try_direct_launch(_centered_rms_norm_fwd_kernel, n_rows, 1, 1, key, dev_idx, align_or, args):
+        args = (x_2d, w_1d, out, rstd_arg, n_rows, hidden, 1.0 / hidden, eps, rows_per_cta)
+        if not try_direct_launch(_centered_rms_norm_fwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args):
             launch_triton_kernel(
                 _centered_rms_norm_fwd_kernel,
-                (n_rows,),
+                (grid_x,),
                 key,
                 dev_idx,
                 align_or,
@@ -2281,9 +2447,9 @@ def _rms_norm_bwd_impl(
                 dw_part = torch.empty((n_blocks, hidden), device=x_2d.device, dtype=torch.float32)
                 grid_x = n_blocks
             else:
-                rows_per_block = 1
+                rows_per_block = _NORM_ROWS_PER_CTA if single_pass else 1
                 dw_part = x_2d
-                grid_x = n_rows
+                grid_x = triton.cdiv(n_rows, rows_per_block)
             align_or = (
                 (
                     grad_2d.data_ptr()
@@ -2720,6 +2886,8 @@ def _rms_norm_residual_gate_centered_norm_fwd_impl(
     if n_rows > 0:
         r1_arg = rstd1 if rstd1 is not None else x_2d
         r2_arg = rstd2 if rstd2 is not None else x_2d
+        rows_per_cta = _NORM_ROWS_PER_CTA
+        grid_x = triton.cdiv(n_rows, rows_per_cta)
         dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
         align_or = (
             (
@@ -2733,7 +2901,7 @@ def _rms_norm_residual_gate_centered_norm_fwd_impl(
                 | r2_arg.data_ptr()
             )
             & 15
-        ) | (hidden >> 31)
+        ) | ((n_rows | hidden | rows_per_cta) >> 31)
         key = (
             _rms_norm_residual_gate_centered_norm_fwd_kernel,
             dev_idx,
@@ -2764,13 +2932,14 @@ def _rms_norm_residual_gate_centered_norm_fwd_impl(
             gate_eps,
             norm1_eps,
             norm2_eps,
+            rows_per_cta,
         )
         if not try_direct_launch(
-            _rms_norm_residual_gate_centered_norm_fwd_kernel, n_rows, 1, 1, key, dev_idx, align_or, args
+            _rms_norm_residual_gate_centered_norm_fwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args
         ):
             launch_triton_kernel(
                 _rms_norm_residual_gate_centered_norm_fwd_kernel,
-                (n_rows,),
+                (grid_x,),
                 key,
                 dev_idx,
                 align_or,
@@ -2858,8 +3027,8 @@ class _RMSNormResidualGateCenteredNorm(torch.autograd.Function):
                     dalpha_part = res_out
                     dbeta_part = res_out
             else:
-                grid_x = n_rows
-                rows_per_block = 1
+                rows_per_block = _NORM_ROWS_PER_CTA
+                grid_x = triton.cdiv(n_rows, rows_per_block)
                 dpw_part = res_out
                 dg_parts = None
                 dalpha_part = res_out
@@ -3037,6 +3206,8 @@ def _input_scaled_rms_norm_residual_gate_fwd_impl(
     even_h = single_pass and hidden == block
     if n_rows > 0:
         rstd_arg = rstd if rstd is not None else x_2d
+        rows_per_cta = _NORM_ROWS_PER_CTA if single_pass else 1
+        grid_x = triton.cdiv(n_rows, rows_per_cta)
         dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
         align_or = (
             (
@@ -3048,7 +3219,7 @@ def _input_scaled_rms_norm_residual_gate_fwd_impl(
                 | rstd_arg.data_ptr()
             )
             & 15
-        ) | (hidden >> 31)
+        ) | ((n_rows | hidden | rows_per_cta) >> 31)
         key = (
             _input_scaled_rms_norm_residual_gate_fwd_kernel,
             dev_idx,
@@ -3077,13 +3248,14 @@ def _input_scaled_rms_norm_residual_gate_fwd_impl(
             temperature,
             gate_eps,
             norm_eps,
+            rows_per_cta,
         )
         if not try_direct_launch(
-            _input_scaled_rms_norm_residual_gate_fwd_kernel, n_rows, 1, 1, key, dev_idx, align_or, args
+            _input_scaled_rms_norm_residual_gate_fwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args
         ):
             launch_triton_kernel(
                 _input_scaled_rms_norm_residual_gate_fwd_kernel,
-                (n_rows,),
+                (grid_x,),
                 key,
                 dev_idx,
                 align_or,
@@ -3134,8 +3306,8 @@ def _input_scaled_rms_norm_residual_gate_bwd_impl(ctx, grad_out: torch.Tensor):
                 dalpha_part = x_2d
                 dbeta_part = x_2d
         else:
-            grid_x = n_rows
-            rows_per_block = 1
+            rows_per_block = _NORM_ROWS_PER_CTA if single_pass else 1
+            grid_x = triton.cdiv(n_rows, rows_per_block)
             dw_part = x_2d
             dg_parts = None
             dalpha_part = x_2d
@@ -3547,6 +3719,124 @@ def _rms_norm_sigmoid_gate_lora_a_fwd_impl(
         )
     h_out = h_buf if resolved_split == 1 else h_buf.sum(dim=0).to(x_2d.dtype)
     return x_2d, g_2d, out, h_out, rstd, n_tokens, n_heads, head_dim
+
+
+def rms_norm_sigmoid_gate_bwd_lora_da(
+    grad_gated: torch.Tensor | None,
+    x_2d: torch.Tensor,
+    g_2d: torch.Tensor,
+    rstd: torch.Tensor,
+    dh: torch.Tensor | None,
+    *,
+    n_heads: int,
+    head_dim: int,
+    write_x: bool,
+    write_gate: bool,
+    write_da: bool,
+    a_param_dtype: torch.dtype,
+    rank: int,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Fused 1-pass backward for ``rms_norm_sigmoid_gate`` + LoRA ``o_proj`` ``dA`` without saving ``gated``."""
+    n_tokens, hidden = x_2d.shape
+    if not (write_x or write_gate or write_da):
+        return None, None, None
+    if n_tokens == 0:
+        d_x = torch.empty_like(x_2d) if write_x else None
+        d_gate = torch.empty_like(g_2d) if write_gate else None
+        d_a = torch.zeros((rank, hidden), device=x_2d.device, dtype=a_param_dtype) if write_da else None
+        return d_x, d_gate, d_a
+    grad_c = (
+        grad_gated.reshape(n_tokens, hidden).contiguous()
+        if ((write_x or write_gate) and grad_gated is not None)
+        else x_2d
+    )
+    dh_c = dh.reshape(n_tokens, rank).contiguous() if (write_da and dh is not None) else x_2d
+    d_x = torch.empty_like(x_2d) if write_x else x_2d
+    d_gate = torch.empty_like(g_2d) if write_gate else g_2d
+    block_m = 32
+    block_r = max(16, triton.next_power_of_2(rank))
+    even_r = rank == block_r
+    n_splits = min(8, triton.cdiv(n_tokens, block_m))
+    toks_per_cta = triton.cdiv(n_tokens, n_splits)
+    n_splits = triton.cdiv(n_tokens, toks_per_cta)
+    da_part = torch.empty((n_splits, rank, hidden), device=x_2d.device, dtype=torch.float32) if write_da else x_2d
+    dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
+    align_or = (
+        (
+            grad_c.data_ptr()
+            | x_2d.data_ptr()
+            | g_2d.data_ptr()
+            | rstd.data_ptr()
+            | dh_c.data_ptr()
+            | d_x.data_ptr()
+            | d_gate.data_ptr()
+            | da_part.data_ptr()
+        )
+        & 15
+    ) | ((n_tokens | n_heads | hidden | rank | toks_per_cta) >> 31)
+    key = (
+        _rms_norm_sigmoid_gate_bwd_lora_da_kernel,
+        dev_idx,
+        grad_c.dtype,
+        x_2d.dtype,
+        g_2d.dtype,
+        dh_c.dtype,
+        d_x.dtype,
+        d_gate.dtype,
+        da_part.dtype,
+        n_heads,
+        hidden,
+        rank,
+        write_x,
+        write_gate,
+        write_da,
+        even_r,
+        block_m,
+        head_dim,
+        block_r,
+    )
+    args = (
+        grad_c,
+        x_2d,
+        g_2d,
+        rstd,
+        dh_c,
+        d_x,
+        d_gate,
+        da_part,
+        n_tokens,
+        n_heads,
+        hidden,
+        rank,
+        1.0 / head_dim,
+        toks_per_cta,
+    )
+    if not try_direct_launch(
+        _rms_norm_sigmoid_gate_bwd_lora_da_kernel, n_splits, n_heads, 1, key, dev_idx, align_or, args
+    ):
+        launch_triton_kernel(
+            _rms_norm_sigmoid_gate_bwd_lora_da_kernel,
+            (n_splits, n_heads),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "WRITE_X": write_x,
+                "WRITE_GATE": write_gate,
+                "WRITE_DA": write_da,
+                "EVEN_R": even_r,
+                "BLOCK_M": block_m,
+                "BLOCK_D": head_dim,
+                "BLOCK_R": block_r,
+                "num_warps": 4,
+            },
+        )
+    d_a = None
+    if write_da:
+        da_fp32 = da_part[0] if n_splits == 1 else da_part.sum(dim=0)
+        d_a = da_fp32 if a_param_dtype == torch.float32 else da_fp32.to(a_param_dtype)
+    return (d_x if write_x else None), (d_gate if write_gate else None), d_a
 
 
 class _RMSNormSigmoidGateWithLoRAA(torch.autograd.Function):
@@ -4271,8 +4561,8 @@ def _input_scaled_norm_unpermute_bwd_impl(ctx, grad_out: torch.Tensor):
             grid_x, rows_per_block = _weight_grad_grid(n_src)
             dnw_part = torch.empty((grid_x, hidden), device=y_2d.device, dtype=torch.float32)
         else:
-            grid_x = n_src
-            rows_per_block = 1
+            rows_per_block = _NORM_ROWS_PER_CTA
+            grid_x = triton.cdiv(n_src, rows_per_block)
             dnw_part = y_2d
         dev_idx = (y_2d.device.index or 0) if y_2d.is_cuda else -1
         align_or = (
@@ -5627,6 +5917,32 @@ def build_muse_spark_warmup_units(
 
                     _warm_o_lora_split_ng._halo_warmup_weight = 5
                     units.append(_warm_o_lora_split_ng)
+
+            def _warm_o_lora_bwd_da(nq=n_q_heads, hd=head_dim, r=lora_rank):
+                h_dim = nq * hd
+                grad = torch.ones((1, h_dim), device=device, dtype=dtype)
+                x = torch.zeros((1, h_dim), device=device, dtype=dtype)
+                g = torch.zeros((1, h_dim), device=device, dtype=dtype)
+                rstd = torch.ones((nq,), device=device, dtype=torch.float32)
+                dh = torch.zeros((1, r), device=device, dtype=dtype)
+                with torch.no_grad():
+                    rms_norm_sigmoid_gate_bwd_lora_da(
+                        grad,
+                        x,
+                        g,
+                        rstd,
+                        dh,
+                        n_heads=nq,
+                        head_dim=hd,
+                        write_x=True,
+                        write_gate=True,
+                        write_da=True,
+                        a_param_dtype=torch.float32,
+                        rank=r,
+                    )
+
+            _warm_o_lora_bwd_da._halo_warmup_weight = 10
+            units.append(_warm_o_lora_bwd_da)
 
     for entry in sorted(ep_unpermute_layouts, key=str):
         hidden, top_k, eps = entry[0], entry[1], entry[2]

@@ -111,23 +111,58 @@ static inline int encode_tekken_fast_loop(
             unsigned off = (unsigned)(p - blk);
             size_t q;
             if ((space_m >> off) & 1ULL) {
-                if (off + 1u < safe_end && ((lower_m >> (off + 1u)) & 1ULL)) {
+                if (off + 1u >= safe_end) break;
+                if ((lower_m >> (off + 1u)) & 1ULL) {
                     unsigned q_off = off + 1u + (unsigned)__builtin_ctzll(~(lower_m >> (off + 1u)));
                     if (q_off < safe_end) {
                         q = blk + (size_t)q_off;
                     } else {
                         break;
                     }
-                } else if (off + 2u < safe_end && ((upper_m >> (off + 1u)) & 1ULL) &&
-                           !((upper_m >> (off + 2u)) & 1ULL)) {
-                    unsigned q_off = off + 2u + (unsigned)__builtin_ctzll(~(lower_m >> (off + 2u)));
-                    if (q_off < safe_end) {
-                        q = blk + (size_t)q_off;
+                } else if ((upper_m >> (off + 1u)) & 1ULL) {
+                    unsigned u_off = off + 1u + (unsigned)__builtin_ctzll(~(upper_m >> (off + 1u)));
+                    if (u_off < safe_end) {
+                        unsigned q_off = u_off + (unsigned)__builtin_ctzll(~(lower_m >> u_off));
+                        if (q_off < safe_end) {
+                            q = blk + (size_t)q_off;
+                        } else {
+                            break;
+                        }
                     } else {
                         break;
                     }
-                } else if (off + 1u < safe_end && (unsigned)(s[p + 1u] - '0') <= 9u) {
+                } else if ((unsigned)(s[p + 1u] - '0') <= 9u) {
                     q = p + 1u;
+                } else if (ASCII_CLASS[s[p + 1u]] == CC_PUNCT) {
+                    size_t pq = p + 2u;
+                    while (pq < blk_safe && ASCII_CLASS[s[pq]] == CC_PUNCT) pq++;
+                    if (pq < blk_safe) {
+                        if (s[pq] == '\r' || s[pq] == '\n') {
+                            pq++;
+                            while (pq < blk_safe && (s[pq] == '\r' || s[pq] == '\n' || s[pq] == '/')) pq++;
+                        }
+                        if (pq < blk_safe) {
+                            q = pq;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                } else if ((space_m >> (off + 1u)) & 1ULL) {
+                    uint64_t shifted_sp = space_m >> off;
+                    if (shifted_sp != ~0ULL) {
+                        unsigned sp_off = off + (unsigned)__builtin_ctzll(~shifted_sp);
+                        if (sp_off < safe_end && !(ASCII_CLASS[s[blk + sp_off]] & CC_SPACE)) {
+                            q = blk + (size_t)(sp_off - 1u);
+                        } else if (sp_off >= safe_end) {
+                            break;
+                        } else {
+                            q = next_pretoken_tekken(s, p, end, has_nfc);
+                        }
+                    } else {
+                        break;
+                    }
                 } else {
                     q = next_pretoken_tekken(s, p, end, has_nfc);
                 }
@@ -144,30 +179,87 @@ static inline int encode_tekken_fast_loop(
                     break;
                 }
             } else if ((upper_m >> off) & 1ULL) {
-                if (off + 1u < safe_end && !((upper_m >> (off + 1u)) & 1ULL)) {
-                    unsigned q_off = off + 1u + (unsigned)__builtin_ctzll(~(lower_m >> (off + 1u)));
-                    if (q_off < safe_end) {
-                        q = blk + (size_t)q_off;
+                uint64_t shifted_u = upper_m >> off;
+                if (shifted_u != ~0ULL) {
+                    unsigned u_off = off + (unsigned)__builtin_ctzll(~shifted_u);
+                    if (u_off < safe_end) {
+                        unsigned q_off = u_off + (unsigned)__builtin_ctzll(~(lower_m >> u_off));
+                        if (q_off < safe_end) {
+                            q = blk + (size_t)q_off;
+                        } else {
+                            break;
+                        }
                     } else {
                         break;
                     }
                 } else {
-                    q = next_pretoken_tekken(s, p, end, has_nfc);
+                    break;
                 }
-            } else if ((unsigned)(s[p] - '0') <= 9u) {
-                q = p + 1u;
-            } else if (s[p] == '\n') {
-                size_t nl = p + 1u;
-                while (nl < blk_safe && s[nl] == '\n') nl++;
-                if (nl < blk_safe && !(ASCII_CLASS[s[nl]] & CC_SPACE)) {
-                    q = nl;
+            } else {
+                uint8_t c0 = s[p];
+                if ((unsigned)(c0 - '0') <= 9u) {
+                    q = p + 1u;
+                } else if (c0 == '\n') {
+                    size_t nl = p + 1u;
+                    while (nl < blk_safe && s[nl] == '\n') nl++;
+                    if (nl < blk_safe && !(ASCII_CLASS[s[nl]] & CC_SPACE)) {
+                        q = nl;
+                    } else {
+                        q = next_pretoken_tekken(s, p, end, has_nfc);
+                    }
+                } else if (ASCII_CLASS[c0] == CC_PUNCT) {
+                    if (off + 1u >= safe_end) break;
+                    if ((space_m >> (off + 1u)) & 1ULL) {
+                        q = p + 1u;
+                    } else if ((lower_m >> (off + 1u)) & 1ULL) {
+                        unsigned q_off = off + 1u + (unsigned)__builtin_ctzll(~(lower_m >> (off + 1u)));
+                        if (q_off < safe_end) {
+                            q = blk + (size_t)q_off;
+                        } else {
+                            break;
+                        }
+                    } else if ((upper_m >> (off + 1u)) & 1ULL) {
+                        unsigned u_off = off + 1u + (unsigned)__builtin_ctzll(~(upper_m >> (off + 1u)));
+                        if (u_off < safe_end) {
+                            unsigned q_off = u_off + (unsigned)__builtin_ctzll(~(lower_m >> u_off));
+                            if (q_off < safe_end) {
+                                q = blk + (size_t)q_off;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    } else if (ASCII_CLASS[s[p + 1u]] == CC_PUNCT) {
+                        size_t pq = p + 2u;
+                        while (pq < blk_safe && ASCII_CLASS[s[pq]] == CC_PUNCT) pq++;
+                        if (pq < blk_safe) {
+                            if (s[pq] == '\r' || s[pq] == '\n') {
+                                pq++;
+                                while (pq < blk_safe && (s[pq] == '\r' || s[pq] == '\n' || s[pq] == '/')) pq++;
+                            }
+                            if (pq < blk_safe) {
+                                q = pq;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    } else if (s[p + 1u] == '\n' || s[p + 1u] == '\r') {
+                        size_t pq = p + 2u;
+                        while (pq < blk_safe && (s[pq] == '\r' || s[pq] == '\n' || s[pq] == '/')) pq++;
+                        if (pq < blk_safe) {
+                            q = pq;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        q = p + 1u;
+                    }
                 } else {
                     q = next_pretoken_tekken(s, p, end, has_nfc);
                 }
-            } else if (off + 1u < safe_end && ((space_m >> (off + 1u)) & 1ULL) && ASCII_CLASS[s[p]] == CC_PUNCT) {
-                q = p + 1u;
-            } else {
-                q = next_pretoken_tekken(s, p, end, has_nfc);
             }
             if (q > blk_safe) {
                 if (scan_mode > 0) {

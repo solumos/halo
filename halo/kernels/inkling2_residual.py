@@ -5824,6 +5824,363 @@ class _TanhGateBlendFunction(torch.autograd.Function):
         )
 
 
+@triton.jit(do_not_specialize=["num_rows", "hidden"])
+def _tanh_gate_blend_rms_norm_fwd_kernel(
+    h_ptr,
+    msg_ptr,
+    f_ptr,
+    m_ptr,
+    w_ptr,
+    out_ptr,
+    rstd_ptr,
+    num_rows,
+    hidden,
+    eps,
+    SAVE_RSTD: tl.constexpr,
+    SINGLE_PASS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Fused ``RMSNorm((1 - tanh(f)) * h + tanh(m) * msg, w).to(out_dtype)`` without materializing fp32 ``blended``."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= num_rows:
+        return
+    base = row * hidden
+    out_dtype = out_ptr.dtype.element_ty
+    inv_h = 1.0 / hidden
+
+    if SINGLE_PASS:
+        cols = tl.arange(0, BLOCK_H)
+        in_col = cols < hidden
+        h = tl.load(h_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        msg = tl.load(msg_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        tf = tanh(tl.load(f_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32))
+        tm = tanh(tl.load(m_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32))
+        y = (1.0 - tf) * h + tm * msg
+        rstd = tl.rsqrt(tl.sum(y * y, axis=0) * inv_h + eps)
+        if SAVE_RSTD:
+            tl.store(rstd_ptr + row, rstd)
+        w = tl.load(w_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+        tl.store(out_ptr + base + cols, (y * rstd * w).to(out_dtype), mask=in_col, eviction_policy="evict_first")
+    else:
+        sq = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for start in range(0, hidden, BLOCK_H):
+            cols = start + tl.arange(0, BLOCK_H)
+            in_col = cols < hidden
+            h = tl.load(h_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            msg = tl.load(msg_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            tf = tanh(tl.load(f_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32))
+            tm = tanh(tl.load(m_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32))
+            y = (1.0 - tf) * h + tm * msg
+            sq += y * y
+        rstd = tl.rsqrt(tl.sum(sq, axis=0) * inv_h + eps)
+        if SAVE_RSTD:
+            tl.store(rstd_ptr + row, rstd)
+        for start in range(0, hidden, BLOCK_H):
+            cols = start + tl.arange(0, BLOCK_H)
+            in_col = cols < hidden
+            h = tl.load(h_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            msg = tl.load(msg_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            tf = tanh(
+                tl.load(f_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            )
+            tm = tanh(
+                tl.load(m_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            )
+            y = (1.0 - tf) * h + tm * msg
+            w = tl.load(w_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+            tl.store(out_ptr + base + cols, (y * rstd * w).to(out_dtype), mask=in_col, eviction_policy="evict_first")
+
+
+@triton.jit(do_not_specialize=["num_rows", "hidden"])
+def _tanh_gate_blend_rms_norm_bwd_kernel(
+    h_ptr,
+    msg_ptr,
+    f_ptr,
+    m_ptr,
+    w_ptr,
+    rstd_ptr,
+    dy_ptr,
+    dh_ptr,
+    dmsg_ptr,
+    df_ptr,
+    dm_ptr,
+    dw_part_ptr,
+    num_rows,
+    hidden,
+    NEED_H: tl.constexpr,
+    NEED_MSG: tl.constexpr,
+    NEED_F: tl.constexpr,
+    NEED_M: tl.constexpr,
+    NEED_W: tl.constexpr,
+    SINGLE_PASS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    DNW_STRIPES: tl.constexpr,
+):
+    """Fused backward recomputing ``y`` in registers so fp32 ``blended`` is never saved."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= num_rows:
+        return
+    base = row * hidden
+    inv_h = 1.0 / hidden
+    rstd = tl.load(rstd_ptr + row).to(tl.float32)
+    stripe_base = (row % DNW_STRIPES) * hidden
+
+    if SINGLE_PASS:
+        cols = tl.arange(0, BLOCK_H)
+        in_col = cols < hidden
+        h = tl.load(h_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        msg = tl.load(msg_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        tf = tanh(tl.load(f_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32))
+        tm = tanh(tl.load(m_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32))
+        y = (1.0 - tf) * h + tm * msg
+        dy = tl.load(dy_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        if NEED_W:
+            tl.atomic_add(dw_part_ptr + stripe_base + cols, dy * (y * rstd), mask=in_col)
+        if NEED_H or NEED_MSG or NEED_F or NEED_M:
+            w = tl.load(w_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+            dy_w = dy * w
+            coeff = rstd * rstd * rstd * (tl.sum(dy_w * y, axis=0) * inv_h)
+            dy_y = dy_w * rstd - y * coeff
+            if NEED_H:
+                tl.store(
+                    dh_ptr + base + cols,
+                    (dy_y * (1.0 - tf)).to(dh_ptr.dtype.element_ty),
+                    mask=in_col,
+                    eviction_policy="evict_first",
+                )
+            if NEED_MSG:
+                tl.store(
+                    dmsg_ptr + base + cols,
+                    (dy_y * tm).to(dmsg_ptr.dtype.element_ty),
+                    mask=in_col,
+                    eviction_policy="evict_first",
+                )
+            if NEED_F:
+                tl.store(
+                    df_ptr + base + cols,
+                    (-dy_y * h * (1.0 - tf * tf)).to(df_ptr.dtype.element_ty),
+                    mask=in_col,
+                    eviction_policy="evict_first",
+                )
+            if NEED_M:
+                tl.store(
+                    dm_ptr + base + cols,
+                    (dy_y * msg * (1.0 - tm * tm)).to(dm_ptr.dtype.element_ty),
+                    mask=in_col,
+                    eviction_policy="evict_first",
+                )
+    else:
+        dot = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for start in range(0, hidden, BLOCK_H):
+            cols = start + tl.arange(0, BLOCK_H)
+            in_col = cols < hidden
+            h = tl.load(h_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            msg = tl.load(msg_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            tf = tanh(tl.load(f_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32))
+            tm = tanh(tl.load(m_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32))
+            y = (1.0 - tf) * h + tm * msg
+            dy = tl.load(dy_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            if NEED_W:
+                tl.atomic_add(dw_part_ptr + stripe_base + cols, dy * (y * rstd), mask=in_col)
+            if NEED_H or NEED_MSG or NEED_F or NEED_M:
+                w = tl.load(w_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+                dot += (dy * w) * y
+        if NEED_H or NEED_MSG or NEED_F or NEED_M:
+            coeff = rstd * rstd * rstd * (tl.sum(dot, axis=0) * inv_h)
+            for start in range(0, hidden, BLOCK_H):
+                cols = start + tl.arange(0, BLOCK_H)
+                in_col = cols < hidden
+                h = tl.load(h_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                msg = tl.load(msg_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                tf = tanh(
+                    tl.load(f_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                )
+                tm = tanh(
+                    tl.load(m_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                )
+                y = (1.0 - tf) * h + tm * msg
+                dy = tl.load(dy_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                w = tl.load(w_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+                dy_y = (dy * w) * rstd - y * coeff
+                if NEED_H:
+                    tl.store(
+                        dh_ptr + base + cols,
+                        (dy_y * (1.0 - tf)).to(dh_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
+                if NEED_MSG:
+                    tl.store(
+                        dmsg_ptr + base + cols,
+                        (dy_y * tm).to(dmsg_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
+                if NEED_F:
+                    tl.store(
+                        df_ptr + base + cols,
+                        (-dy_y * h * (1.0 - tf * tf)).to(df_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
+                if NEED_M:
+                    tl.store(
+                        dm_ptr + base + cols,
+                        (dy_y * msg * (1.0 - tm * tm)).to(dm_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
+
+
+def _launch_tanh_gate_blend_rms_norm_fwd(
+    hidden: torch.Tensor,
+    message: torch.Tensor,
+    forget_logits: torch.Tensor,
+    message_logits: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    out_dtype: torch.dtype,
+    *,
+    save_rstd: bool,
+):
+    h_dim = hidden.shape[-1]
+    lead_shape = hidden.shape[:-1]
+    num_rows = hidden.numel() // h_dim
+    h_2d = hidden.contiguous().reshape(num_rows, h_dim)
+    msg_2d = message.contiguous().reshape(num_rows, h_dim)
+    f_2d = forget_logits.contiguous().reshape(num_rows, h_dim)
+    m_2d = message_logits.contiguous().reshape(num_rows, h_dim)
+    w_1d = norm_weight.contiguous().reshape(h_dim)
+    out = torch.empty((num_rows, h_dim), device=hidden.device, dtype=out_dtype)
+    rstd = torch.empty((num_rows,), device=hidden.device, dtype=torch.float32) if save_rstd else None
+    if num_rows > 0:
+        single_pass, block_h, num_warps = _dual_norm_launch(h_dim)
+        rstd_arg = rstd if rstd is not None else out
+        _tanh_gate_blend_rms_norm_fwd_kernel[(num_rows,)](
+            h_2d,
+            msg_2d,
+            f_2d,
+            m_2d,
+            w_1d,
+            out,
+            rstd_arg,
+            num_rows,
+            h_dim,
+            float(eps),
+            SAVE_RSTD=save_rstd,
+            SINGLE_PASS=single_pass,
+            BLOCK_H=block_h,
+            num_warps=num_warps,
+        )
+    return out.reshape(*lead_shape, h_dim), h_2d, msg_2d, f_2d, m_2d, w_1d, rstd, num_rows, h_dim
+
+
+class _TanhGateBlendRmsNormFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        hidden: torch.Tensor,
+        message: torch.Tensor,
+        forget_logits: torch.Tensor,
+        message_logits: torch.Tensor,
+        norm_weight: torch.Tensor,
+        eps: float,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        need_any = any(ctx.needs_input_grad[:5])
+        out, h_2d, msg_2d, f_2d, m_2d, w_1d, rstd, num_rows, h_dim = _launch_tanh_gate_blend_rms_norm_fwd(
+            hidden, message, forget_logits, message_logits, norm_weight, eps, out_dtype, save_rstd=need_any
+        )
+        if need_any:
+            ctx.save_for_backward(h_2d, msg_2d, f_2d, m_2d, w_1d, rstd)
+            ctx.meta = (
+                hidden.shape,
+                message.shape,
+                forget_logits.shape,
+                message_logits.shape,
+                norm_weight.shape,
+                num_rows,
+                h_dim,
+            )
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        need_h, need_msg, need_f, need_m, need_w = ctx.needs_input_grad[:5]
+        if not (need_h or need_msg or need_f or need_m or need_w):
+            return None, None, None, None, None, None, None
+        h_2d, msg_2d, f_2d, m_2d, w_1d, rstd = ctx.saved_tensors
+        h_shape, msg_shape, f_shape, m_shape, w_shape, num_rows, h_dim = ctx.meta
+        dh = torch.empty_like(h_2d) if need_h else h_2d
+        dmsg = torch.empty_like(msg_2d) if need_msg else msg_2d
+        df = torch.empty_like(f_2d) if need_f else f_2d
+        dm = torch.empty_like(m_2d) if need_m else m_2d
+        dw_part = torch.zeros((_DNW_STRIPES, h_dim), device=h_2d.device, dtype=torch.float32) if need_w else w_1d
+        if num_rows > 0:
+            dy_2d = grad_out.contiguous().reshape(num_rows, h_dim)
+            single_pass, block_h, num_warps = _dual_norm_launch(h_dim)
+            _tanh_gate_blend_rms_norm_bwd_kernel[(num_rows,)](
+                h_2d,
+                msg_2d,
+                f_2d,
+                m_2d,
+                w_1d,
+                rstd,
+                dy_2d,
+                dh,
+                dmsg,
+                df,
+                dm,
+                dw_part,
+                num_rows,
+                h_dim,
+                NEED_H=need_h,
+                NEED_MSG=need_msg,
+                NEED_F=need_f,
+                NEED_M=need_m,
+                NEED_W=need_w,
+                SINGLE_PASS=single_pass,
+                BLOCK_H=block_h,
+                DNW_STRIPES=_DNW_STRIPES,
+                num_warps=num_warps,
+            )
+        dw = dw_part.sum(dim=0).to(w_1d.dtype).reshape(w_shape) if need_w else None
+        return (
+            dh.reshape(h_shape) if need_h else None,
+            dmsg.reshape(msg_shape) if need_msg else None,
+            df.reshape(f_shape) if need_f else None,
+            dm.reshape(m_shape) if need_m else None,
+            dw,
+            None,
+            None,
+        )
+
+
+def fused_tanh_gate_blend_rms_norm(
+    hidden: torch.Tensor,
+    message: torch.Tensor,
+    forget_logits: torch.Tensor,
+    message_logits: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Fused ``RMSNorm((1 - tanh(f)) * h + tanh(m) * msg, norm_weight).to(out_dtype)`` in one Triton pass."""
+    if not torch.is_grad_enabled():
+        out, *_ = _launch_tanh_gate_blend_rms_norm_fwd(
+            hidden, message, forget_logits, message_logits, norm_weight, eps, out_dtype, save_rstd=False
+        )
+        return out
+    return _TanhGateBlendRmsNormFunction.apply(
+        hidden, message, forget_logits, message_logits, norm_weight, float(eps), out_dtype
+    )
+
+
 def supports_fused_attention_residual(*tensors: torch.Tensor) -> bool:
     return all(t.is_cuda and t.dtype in _SUPPORTED_DTYPES for t in tensors)
 
@@ -6094,6 +6451,15 @@ def warm_inkling2_residual_kernels(
                                 )
                                 torch.autograd.grad(out_rn_both.sum(), rn_targets)
         if with_message_gate:
+            for num_q in sorted(set(query_counts)):
+                for partial_dtype in {block_dtype, torch.float32}:
+                    partial_mg = torch.zeros(1, hidden, device=device, dtype=partial_dtype, requires_grad=True)
+                    blk_mg = torch.zeros(1, hidden, device=device, dtype=block_dtype, requires_grad=True)
+                    q_mg = torch.zeros(num_q, hidden, device=device, dtype=query_dtype)
+                    with torch.no_grad():
+                        fused_attention_residual_blocks(partial_mg.detach(), q_mg, eps, blk_mg.detach())
+                    out_mg = fused_attention_residual_blocks(partial_mg, q_mg, eps, blk_mg)
+                    torch.autograd.grad(out_mg.sum(), (partial_mg, blk_mg))
             for h_dtype in {block_dtype, torch.float32}:
                 h = torch.zeros(1, hidden, device=device, dtype=h_dtype, requires_grad=True)
                 msg = torch.zeros(1, hidden, device=device, dtype=torch.float32, requires_grad=True)
@@ -6104,3 +6470,14 @@ def warm_inkling2_residual_kernels(
                     m_log = torch.zeros(1, hidden, device=device, dtype=proj_dtype, requires_grad=True)
                     blended = fused_tanh_gate_blend(h, msg, f_log, m_log)
                     torch.autograd.grad(blended.sum(), (h, msg, f_log, m_log))
+                    for nw_dtype in {block_dtype, torch.float32}:
+                        nw_mg = torch.ones(hidden, device=device, dtype=nw_dtype)
+                        with torch.no_grad():
+                            fused_tanh_gate_blend_rms_norm(
+                                h.detach(), msg.detach(), f_log.detach(), m_log.detach(), nw_mg, eps, block_dtype
+                            )
+                        for req_w in (False, True):
+                            nw_r = torch.ones(hidden, device=device, dtype=nw_dtype, requires_grad=req_w)
+                            out_bm = fused_tanh_gate_blend_rms_norm(h, msg, f_log, m_log, nw_r, eps, block_dtype)
+                            targs = (h, msg, f_log, m_log, nw_r) if req_w else (h, msg, f_log, m_log)
+                            torch.autograd.grad(out_bm.sum(), targs)

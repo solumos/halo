@@ -47,12 +47,12 @@ from halo.kernels.muse_spark import (
     replay_qk_rms_norm_rope_bthd,
     replay_rms_norm_residual_gate_centered_norm,
     replay_rms_norm_sigmoid_gate,
-    replay_rms_norm_sigmoid_gate_lora_a,
     replay_weighted_rms_norm,
     residual_gate_mix,
     rms_norm_residual_gate,
     rms_norm_residual_gate_centered_norm,
     rms_norm_sigmoid_gate,
+    rms_norm_sigmoid_gate_bwd_lora_da,
     rms_norm_sigmoid_gate_lora_a,
     weighted_rms_norm_with_rstd,
 )
@@ -739,6 +739,182 @@ class _ReplaySingleProjLoRA(torch.autograd.Function):
         return (*_FusedSingleProjLoRA.backward(ctx, grad_out), None, None)
 
 
+def _fused_o_norm_gate_proj_lora_bwd(ctx, grad_out: torch.Tensor):
+    x_2d, g_2d, rstd, h_o, w_base, a_c, b_c = ctx.saved_tensors
+    compute_dtype = ctx.compute_dtype
+    a_param_dtype = ctx.a_param_dtype
+    scale = ctx.scale
+    g_2d_out = grad_out.reshape(-1, w_base.shape[0])
+    if 0 in g_2d_out.stride():
+        g_2d_out = g_2d_out.contiguous()
+    g_lora = g_2d_out if g_2d_out.dtype == compute_dtype else g_2d_out.to(compute_dtype)
+    need_x, need_gate, _, _, need_a, need_b = ctx.needs_input_grad[:6]
+
+    fp32_out = _supports_fp32_out_mm(g_lora.device, compute_dtype, a_param_dtype)
+    zero_1 = _cached_zero_1(g_lora.device, g_lora.dtype) if scale != 1.0 else None
+    zero_fp32 = _cached_zero_1(g_lora.device, torch.float32) if (scale != 1.0 and fp32_out) else None
+
+    dh = None
+    if need_x or need_gate or need_a:
+        dh = torch.mm(g_lora, b_c) if scale == 1.0 else torch.addmm(zero_1, g_lora, b_c, beta=0.0, alpha=scale)
+
+    d_b = None
+    if need_b:
+        if fp32_out:
+            if scale == 1.0:
+                d_b = torch.mm(g_lora.t(), h_o, out_dtype=torch.float32)
+            else:
+                d_b = torch.addmm(zero_fp32, g_lora.t(), h_o, beta=0.0, alpha=scale, out_dtype=torch.float32)
+        else:
+            if scale == 1.0:
+                d_b = torch.mm(g_lora.t(), h_o)
+            else:
+                d_b = torch.addmm(zero_1, g_lora.t(), h_o, beta=0.0, alpha=scale)
+            if d_b.dtype != a_param_dtype:
+                d_b = d_b.to(a_param_dtype)
+
+    d_gated = None
+    if need_x or need_gate:
+        w_m = w_base if w_base.dtype == g_2d_out.dtype else w_base.to(g_2d_out.dtype)
+        if dh is not None and g_2d_out.shape[0] >= 4096 and compute_dtype == g_2d_out.dtype == ctx.x_dtype:
+            d_gated = torch.mm(dh, a_c)
+            d_gated.addmm_(g_2d_out, w_m)
+        else:
+            d_gated = torch.mm(g_2d_out, w_m)
+            if dh is not None:
+                if compute_dtype == d_gated.dtype:
+                    d_gated.addmm_(dh, a_c)
+                else:
+                    d_gated.add_(torch.mm(dh, a_c).to(d_gated.dtype))
+        if d_gated.dtype != ctx.x_dtype:
+            d_gated = d_gated.to(ctx.x_dtype)
+
+    d_x, d_gate, d_a = rms_norm_sigmoid_gate_bwd_lora_da(
+        d_gated,
+        x_2d,
+        g_2d,
+        rstd,
+        dh,
+        n_heads=ctx.n_heads,
+        head_dim=ctx.head_dim,
+        write_x=need_x,
+        write_gate=need_gate,
+        write_da=need_a,
+        a_param_dtype=a_param_dtype,
+        rank=a_c.shape[0],
+    )
+    return (
+        d_x.view(ctx.orig_shape) if d_x is not None else None,
+        d_gate.view(ctx.gate_shape) if d_gate is not None else None,
+        None,
+        None,
+        d_a,
+        d_b,
+    )
+
+
+class _FusedONormGateProjLoRA(torch.autograd.Function):
+    """Fused ``o_norm + sigmoid(gate) + o_proj`` LoRA dropping ``saved_gated`` by recomputing it in backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        attn_output: torch.Tensor,
+        gate_logits: torch.Tensor,
+        w_base: torch.Tensor,
+        b_base: torch.Tensor | None,
+        a_w: torch.Tensor,
+        b_w: torch.Tensor,
+        scale: float,
+        eps: float,
+        input_shape: tuple[int, ...],
+    ) -> torch.Tensor:
+        a_param_dtype = a_w.dtype
+        compute_dtype = _resolve_lora_dtype(attn_output, a_param_dtype)
+        a_c = a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)
+        rstd_box: dict[str, torch.Tensor] = {}
+        gated, h_o = rms_norm_sigmoid_gate_lora_a(attn_output, gate_logits, a_c, eps, rstd_slot=rstd_box)
+        out, _, _, a_c_used, b_c_used, *_ = _fused_single_proj_lora_fwd_impl(
+            gated.reshape(*input_shape, -1), w_base, b_base, a_w, b_w, scale, h_o, a_c
+        )
+        del gated
+        n_heads = attn_output.shape[-2]
+        head_dim = attn_output.shape[-1]
+        hidden = n_heads * head_dim
+        x_2d = attn_output.reshape(-1, hidden).contiguous()
+        g_2d = gate_logits.reshape(-1, hidden).contiguous()
+        ctx.save_for_backward(x_2d, g_2d, rstd_box["rstd"], h_o, w_base, a_c_used, b_c_used)
+        ctx.orig_shape = attn_output.shape
+        ctx.gate_shape = gate_logits.shape
+        ctx.x_dtype = attn_output.dtype
+        ctx.a_param_dtype = a_param_dtype
+        ctx.compute_dtype = compute_dtype
+        ctx.scale = scale
+        ctx.n_heads = n_heads
+        ctx.head_dim = head_dim
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        return (*_fused_o_norm_gate_proj_lora_bwd(ctx, grad_out), None, None, None)
+
+
+class _ReplayONormGateProjLoRA(torch.autograd.Function):
+    """Pass-2 zero-GEMM replay for :class:`_FusedONormGateProjLoRA` without stashing ``gated``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        attn_output: torch.Tensor,
+        gate_logits: torch.Tensor,
+        w_base: torch.Tensor,
+        b_base: torch.Tensor | None,
+        a_w: torch.Tensor,
+        b_w: torch.Tensor,
+        scale: float,
+        saved_h_o: torch.Tensor,
+        saved_rstd: torch.Tensor,
+        saved_out: torch.Tensor,
+        reused_a_c: torch.Tensor | None,
+        reused_b_c: torch.Tensor | None,
+    ) -> torch.Tensor:
+        a_param_dtype = a_w.dtype
+        compute_dtype = _resolve_lora_dtype(attn_output, a_param_dtype)
+        a_c = reused_a_c if reused_a_c is not None else (a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype))
+        b_c = reused_b_c if reused_b_c is not None else (b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype))
+        if attn_output.is_cuda:
+            cur_stream = torch.cuda.current_stream(attn_output.device)
+            saved_h_o.record_stream(cur_stream)
+            saved_rstd.record_stream(cur_stream)
+            saved_out.record_stream(cur_stream)
+            if reused_a_c is not None:
+                a_c.record_stream(cur_stream)
+            if reused_b_c is not None:
+                b_c.record_stream(cur_stream)
+        n_heads = attn_output.shape[-2]
+        head_dim = attn_output.shape[-1]
+        hidden = n_heads * head_dim
+        x_2d = attn_output.reshape(-1, hidden).contiguous()
+        g_2d = gate_logits.reshape(-1, hidden).contiguous()
+        ctx.save_for_backward(x_2d, g_2d, saved_rstd.detach(), saved_h_o.detach(), w_base, a_c, b_c)
+        ctx.orig_shape = attn_output.shape
+        ctx.gate_shape = gate_logits.shape
+        ctx.x_dtype = attn_output.dtype
+        ctx.a_param_dtype = a_param_dtype
+        ctx.compute_dtype = compute_dtype
+        ctx.scale = scale
+        ctx.n_heads = n_heads
+        ctx.head_dim = head_dim
+        out = saved_out.detach()
+        return out.view_as(out)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        return (*_fused_o_norm_gate_proj_lora_bwd(ctx, grad_out), None, None, None, None, None, None)
+
+
 def uses_muse_spark_kernels() -> bool:
     """Read per call so tests and A/B runs toggle without reinstalling."""
     return env_flag("HALO_MUSE_SPARK_KERNELS", True)
@@ -1055,8 +1231,11 @@ def _resolve_spark_replay_margins(
     n_k = k_out // head_dim
     mlp = getattr(layer, "mlp", None)
     moe_hidden = _proj_out_features(getattr(mlp, "pre_expert_proj", None))
+    o_is_lora = getattr(getattr(attn, "o_proj", None), "base_layer", None) is not None
     tier1_per_layer = n_tokens * ((q_out + k_out + v_out + g_out + moe_hidden) * itemsize + (n_q + n_k) * 4)
-    tier2_per_layer = n_tokens * ((o_in + o_out + (hidden if moe_hidden > 0 else 0)) * itemsize + n_q * 4)
+    tier2_per_layer = n_tokens * (
+        ((0 if o_is_lora else o_in) + o_out + (hidden if moe_hidden > 0 else 0)) * itemsize + n_q * 4
+    )
     tier2_margin = rem * tier1_per_layer
     tier3_base_margin = rem * (tier1_per_layer + tier2_per_layer)
     rem_gmm_down = 0
@@ -1186,15 +1365,21 @@ def _project_o_norm_gate_lora(
             if replay_slot is not None and is_recompute and torch.is_grad_enabled():
                 o_entry = replay_slot.pop("o_proj", None)
                 if o_entry is not None:
-                    saved_gated, saved_h_o, saved_rstd, saved_o_out, saved_a_c, saved_b_c, saved_sig, o_lease = o_entry
+                    saved_h_o, saved_rstd, saved_o_out, saved_a_c, saved_b_c, saved_sig, o_lease = o_entry
                     o_lease.release()
+                    n_tokens = attn_output.numel() // (n_heads * head_dim)
                     if (
-                        saved_gated.shape == attn_output.shape
-                        and saved_gated.dtype == attn_output.dtype
-                        and saved_gated.device == attn_output.device
+                        saved_sig == o_param_sig
                         and saved_o_out.shape == (*input_shape, base_w.shape[0])
                         and saved_o_out.dtype == attn_output.dtype
-                        and saved_h_o.shape[-1] == rank
+                        and saved_o_out.device == attn_output.device
+                        and saved_h_o.shape == (n_tokens, rank)
+                        and saved_h_o.dtype == attn_output.dtype
+                        and saved_h_o.device == attn_output.device
+                        and saved_rstd.ndim == 1
+                        and saved_rstd.numel() == n_tokens * n_heads
+                        and saved_rstd.dtype == torch.float32
+                        and saved_rstd.device == attn_output.device
                         and (
                             attn_output.requires_grad
                             or gate_logits.requires_grad
@@ -1202,35 +1387,34 @@ def _project_o_norm_gate_lora(
                             or b_w.requires_grad
                         )
                     ):
-                        gated, h_o = replay_rms_norm_sigmoid_gate_lora_a(
-                            attn_output, gate_logits, saved_gated, saved_h_o, saved_rstd
-                        )
-                        reused_a_c = saved_a_c if saved_sig == o_param_sig else None
-                        reused_b_c = saved_b_c if saved_sig == o_param_sig else None
-                        return _ReplaySingleProjLoRA.apply(
-                            gated.reshape(*input_shape, -1),
+                        return _ReplayONormGateProjLoRA.apply(
+                            attn_output,
+                            gate_logits,
                             base_w,
                             base_b,
                             a_w,
                             b_w,
                             scale,
-                            h_o,
-                            reused_a_c,
+                            saved_h_o,
+                            saved_rstd,
                             saved_o_out,
-                            reused_b_c,
+                            saved_a_c,
+                            saved_b_c,
                         )
-            a_c = a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)
             if not torch.is_grad_enabled():
+                a_c = a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)
                 o_lease = None
                 o_rstd_box: dict[str, torch.Tensor] | None = None
                 if replay_slot is not None and not is_recompute:
+                    prev_o = replay_slot.pop("o_proj", None)
+                    if prev_o is not None and prev_o[-1] is not None:
+                        prev_o[-1].release()
                     n_tokens = attn_output.numel() // (n_heads * head_dim)
                     cast_bytes = (a_c.nbytes if a_w.dtype != compute_dtype else 0) + (
                         b_w.numel() * a_c.element_size() if b_w.dtype != compute_dtype else 0
                     )
                     o_bytes = (
-                        attn_output.nbytes
-                        + n_tokens * base_w.shape[0] * attn_output.element_size()
+                        n_tokens * base_w.shape[0] * attn_output.element_size()
                         + n_tokens * rank * attn_output.element_size()
                         + n_tokens * n_heads * 4
                         + cast_bytes
@@ -1246,13 +1430,13 @@ def _project_o_norm_gate_lora(
                     o_out, _, _, a_c_used, b_c_used, *_ = _fused_single_proj_lora_fwd_impl(
                         gated_view, base_w, base_b, a_w, b_w, scale, h_o, a_c
                     )
+                    del gated, gated_view
                     if o_lease is not None:
                         if o_rstd_box is not None and "rstd" in o_rstd_box:
                             # Never stash views aliasing live FSDP2 weights when dtype == compute_dtype.
                             stashed_a_c = a_c_used.detach() if a_w.dtype != compute_dtype else None
                             stashed_b_c = b_c_used.detach() if b_w.dtype != compute_dtype else None
                             replay_slot["o_proj"] = (
-                                gated.detach(),
                                 h_o.detach(),
                                 o_rstd_box["rstd"].detach(),
                                 o_out.detach(),
@@ -1268,9 +1452,9 @@ def _project_o_norm_gate_lora(
                         o_lease.release()
                     raise
                 return o_out
-            gated, h_o = rms_norm_sigmoid_gate_lora_a(attn_output, gate_logits, a_c, eps)
-            gated_view = gated.reshape(*input_shape, -1)
-            return _FusedSingleProjLoRA.apply(gated_view, base_w, base_b, a_w, b_w, scale, h_o, a_c)
+            return _FusedONormGateProjLoRA.apply(
+                attn_output, gate_logits, base_w, base_b, a_w, b_w, scale, eps, input_shape
+            )
         gated = rms_norm_sigmoid_gate(attn_output, gate_logits, eps).reshape(*input_shape, -1)
         if not torch.is_grad_enabled():
             return _fused_single_proj_lora_fwd_impl(gated, base_w, base_b, a_w, b_w, scale)[0]

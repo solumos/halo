@@ -57,6 +57,7 @@ from halo.kernels.inkling2_residual import (
     fused_attention_residual_blocks_rms_norm,
     fused_dual_norm_cat,
     fused_tanh_gate_blend,
+    fused_tanh_gate_blend_rms_norm,
     replay_attention_residual_blocks_rms_norm,
     supports_fused_attention_residual,
     supports_fused_residual_blocks_rms_norm,
@@ -96,6 +97,7 @@ _TOPK_WEIGHT_NORM_EPS = 1e-20
 UPSTREAM_GET_RELATIVE_DISTANCE = inkling2_modeling.get_relative_distance
 UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAttentionResidual.forward
 UPSTREAM_TEXT_MODEL_FORWARD = inkling2_modeling.Inkling2TextModel.forward
+UPSTREAM_LOOP_TEXT_MODEL_FORWARD = inkling2_loop_modeling.Inkling2LoopTextModel.forward
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
 
@@ -125,6 +127,31 @@ _GATED_O_PROJ_TYPES = (
 _BLOCK_DECODER_LAYER_TYPES = (
     inkling2_modeling.Inkling2SlidingDecoderLayer,
     inkling2_modeling.Inkling2FullDecoderLayer,
+    inkling2_loop_modeling.Inkling2LoopSlidingDecoderLayer,
+    inkling2_loop_modeling.Inkling2LoopFullDecoderLayer,
+    inkling2_loop_modeling.Inkling2LoopSlidingLoopDecoderLayer,
+    inkling2_loop_modeling.Inkling2LoopFullLoopDecoderLayer,
+)
+_NON_LOOP_DECODER_LAYER_TYPES = (
+    inkling2_modeling.Inkling2SlidingDecoderLayer,
+    inkling2_modeling.Inkling2FullDecoderLayer,
+)
+_FULL_DECODER_LAYER_TYPES = (
+    inkling2_modeling.Inkling2FullDecoderLayer,
+    inkling2_loop_modeling.Inkling2LoopFullDecoderLayer,
+    inkling2_loop_modeling.Inkling2LoopFullLoopDecoderLayer,
+)
+_RMS_NORM_TYPES = (
+    inkling2_modeling.Inkling2RMSNorm,
+    inkling2_loop_modeling.Inkling2LoopRMSNorm,
+)
+_BLOCK_RESIDUAL_TYPES = (
+    inkling2_modeling.Inkling2BlockAttentionResidual,
+    inkling2_loop_modeling.Inkling2LoopBlockAttentionResidual,
+)
+_SHORT_CONV_TYPES = (
+    inkling2_modeling.Inkling2ShortConvolution,
+    inkling2_loop_modeling.Inkling2LoopShortConvolution,
 )
 _LOG_SCALED_L2_CLIP_TYPES = (
     inkling2_modeling.Inkling2LogScaledL2Clip,
@@ -140,8 +167,17 @@ _L2_CLIP_TYPES = (
 )
 _EMPTY_MAP = MappingProxyType({})
 _DECODER_RESERVED_KWARGS = frozenset(
-    ("attention_mask", "relative_distance", "conv_mask", "cache", "_detach_frozen_input", "_cross_dx_spec")
+    (
+        "attention_mask",
+        "relative_distance",
+        "conv_mask",
+        "cache",
+        "_detach_frozen_input",
+        "_cross_dx_spec",
+        "_loop_spec",
+    )
 )
+_attn_rem_layers_tls = threading.local()
 # Per-layer topology populated by _text_model_forward:
 # decoder_layer -> (layer_idx, num_layers, prev_mlp_ref, next_mlp_ref); self_attn -> remaining_layers.
 _layer_topology: weakref.WeakKeyDictionary[
@@ -165,6 +201,42 @@ class _CrossLayerDxSpec:
         self.box = box
         self.in_mask = in_mask
         self.out_mask = out_mask
+
+
+class _LoopCallSpec:
+    """Opaque per-call metadata for ``Inkling2LoopTextModel`` (loop pass depth, deferred ``message_input``, topology)."""
+
+    __slots__ = (
+        "num_blocks",
+        "has_messages",
+        "num_prev_blocks",
+        "message_input_ref",
+        "loop_layer_idx",
+        "rem_calls",
+        "prev_mlp_ref",
+        "next_mlp_ref",
+    )
+
+    def __init__(
+        self,
+        num_blocks: int,
+        *,
+        has_messages: bool = False,
+        num_prev_blocks: int = 0,
+        message_input_ref: weakref.ReferenceType[nn.Module] | None = None,
+        loop_layer_idx: int = -1,
+        rem_calls: int = 0,
+        prev_mlp_ref: weakref.ReferenceType[nn.Module] | None = None,
+        next_mlp_ref: weakref.ReferenceType[nn.Module] | None = None,
+    ) -> None:
+        self.num_blocks = num_blocks
+        self.has_messages = has_messages
+        self.num_prev_blocks = num_prev_blocks
+        self.message_input_ref = message_input_ref
+        self.loop_layer_idx = loop_layer_idx
+        self.rem_calls = rem_calls
+        self.prev_mlp_ref = prev_mlp_ref
+        self.next_mlp_ref = next_mlp_ref
 
 
 _zero_scalars: dict[tuple[str, int, torch.dtype], torch.Tensor] = {}
@@ -299,15 +371,84 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     return (1 - forget_gate) * hidden_states + message_gate * message
 
 
+def _apply_message_gate_rms_norm_cast(
+    gate: nn.Module,
+    hidden_states: torch.Tensor,
+    message: torch.Tensor,
+    norm: nn.Module,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Fuse ``MessageGate`` blend + ``Inkling2LoopRMSNorm`` + cast to ``out_dtype`` without fp32 ``blended``."""
+    down_w = getattr(getattr(gate, "down_proj", None), "weight", None)
+    forget_w = getattr(getattr(gate, "forget_gate_proj", None), "weight", None)
+    msg_w = getattr(getattr(gate, "message_gate_proj", None), "weight", None)
+    norm_w = getattr(norm, "weight", None)
+    if (
+        isinstance(gate, inkling2_loop_modeling.Inkling2LoopMessageGate)
+        and isinstance(norm, _RMS_NORM_TYPES)
+        and "forward" not in gate.__dict__
+        and "forward" not in norm.__dict__
+        and not _has_module_hooks(gate)
+        and not _has_module_hooks(gate.norm)
+        and not _has_module_hooks(norm)
+        and type(hidden_states) is torch.Tensor
+        and type(message) is torch.Tensor
+        and type(norm_w) in (torch.Tensor, nn.Parameter)
+        and down_w is not None
+        and forget_w is not None
+        and msg_w is not None
+        and hidden_states.ndim >= 1
+        and hidden_states.shape[-1] > 0
+        and message.shape == hidden_states.shape
+        and norm_w.ndim == 1
+        and norm_w.shape[0] == hidden_states.shape[-1]
+        and message.device == hidden_states.device == norm_w.device
+        and out_dtype in _FUSED_DTYPES
+        and (gate_eps := _unweighted_norm_eps(gate.norm)) is not None
+        and supports_fused_attention_residual(
+            hidden_states,
+            message,
+            down_w,
+            forget_w,
+            msg_w,
+            norm_w,
+        )
+    ):
+        down_dtype = down_w.dtype
+        gate_hidden = gate.down_proj(fused_dual_norm_cat(hidden_states, message, gate_eps, down_dtype))
+        forget_in = gate_hidden if gate_hidden.dtype == forget_w.dtype else gate_hidden.to(forget_w.dtype)
+        msg_in = gate_hidden if gate_hidden.dtype == msg_w.dtype else gate_hidden.to(msg_w.dtype)
+        norm_eps = getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-6))
+        return fused_tanh_gate_blend_rms_norm(
+            hidden_states,
+            message,
+            gate.forget_gate_proj(forget_in),
+            gate.message_gate_proj(msg_in),
+            norm_w,
+            norm_eps,
+            out_dtype,
+        )
+    return _apply_rms_norm_cast(norm, gate(hidden_states, message), out_dtype)
+
+
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
     which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
     eps = _unweighted_norm_eps(self.norm)
     queries = self.query[loop_layer_idx]
-    if eps is not None and supports_fused_attention_residual(block_states, partial_block_states, queries):
-        return fused_attention_residual(block_states, partial_block_states, queries, eps)
-    stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
+    if isinstance(block_states, tuple):
+        if eps is not None and supports_fused_attention_residual(*block_states, partial_block_states, queries):
+            return fused_attention_residual_blocks(partial_block_states, queries, eps, *block_states)
+        stacked_states = (
+            partial_block_states.unsqueeze(-2).float()
+            if not block_states
+            else torch.stack([*block_states, partial_block_states], dim=-2).float()
+        )
+    else:
+        if eps is not None and supports_fused_attention_residual(block_states, partial_block_states, queries):
+            return fused_attention_residual(block_states, partial_block_states, queries, eps)
+        stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
     queries = queries.float()
@@ -1850,7 +1991,7 @@ def _relative_position_bias_forward(upstream):
 def _apply_rms_norm_cast(norm: nn.Module, hidden_states: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
     """Apply ``Inkling2RMSNorm`` and cast to ``out_dtype`` in one Triton pass without an fp32 intermediate."""
     if (
-        isinstance(norm, inkling2_modeling.Inkling2RMSNorm)
+        isinstance(norm, _RMS_NORM_TYPES)
         and not _has_module_hooks(norm)
         and norm.weight is not None
         and out_dtype in _FUSED_DTYPES
@@ -1870,14 +2011,11 @@ def _can_fuse_residual_rms_norm_cast(
 ) -> tuple[float, float, torch.Tensor, tuple[torch.Tensor, ...]] | None:
     """Return ``(res_eps, norm_eps, queries, norm_weights)`` when fused residual+RMSNorm+cast applies, else None."""
     if (
-        isinstance(residual_mod, inkling2_modeling.Inkling2BlockAttentionResidual)
+        isinstance(residual_mod, _BLOCK_RESIDUAL_TYPES)
         and not _has_module_hooks(residual_mod)
         and not _has_module_hooks(residual_mod.norm)
         and (res_eps := _unweighted_norm_eps(residual_mod.norm)) is not None
-        and all(
-            isinstance(n, inkling2_modeling.Inkling2RMSNorm) and not _has_module_hooks(n) and n.weight is not None
-            for n in norms
-        )
+        and all(isinstance(n, _RMS_NORM_TYPES) and not _has_module_hooks(n) and n.weight is not None for n in norms)
     ):
         eps0 = getattr(norms[0], "variance_epsilon", getattr(norms[0], "eps", 1e-6))
         if len(norms) == 1 or all(getattr(n, "variance_epsilon", getattr(n, "eps", 1e-6)) == eps0 for n in norms[1:]):
@@ -2064,7 +2202,7 @@ def _apply_post_conv_residual(
     if (
         cache is None
         and extra.get("seq_idx") is None
-        and isinstance(conv, inkling2_modeling.Inkling2ShortConvolution)
+        and isinstance(conv, _SHORT_CONV_TYPES)
         and type(conv.conv1d) is nn.Conv1d
         and not _has_module_hooks(conv)
         and not _has_module_hooks(conv.conv1d)
@@ -2186,7 +2324,7 @@ def _can_fuse_residual_site_structural(
     fsdp_owned_param_ids: frozenset[int] = frozenset(),
 ) -> bool:
     if (
-        not isinstance(residual_mod, inkling2_modeling.Inkling2BlockAttentionResidual)
+        not isinstance(residual_mod, _BLOCK_RESIDUAL_TYPES)
         or _has_module_hooks(residual_mod)
         or _has_module_hooks(residual_mod.norm)
         or _unweighted_norm_eps(residual_mod.norm) is None
@@ -2203,7 +2341,7 @@ def _can_fuse_residual_site_structural(
     eps0: float | None = None
     w0_dtype: torch.dtype | None = None
     for n in norms:
-        if not isinstance(n, inkling2_modeling.Inkling2RMSNorm) or _has_module_hooks(n) or n.weight is None:
+        if not isinstance(n, _RMS_NORM_TYPES) or _has_module_hooks(n) or n.weight is None:
             return False
         eps = getattr(n, "variance_epsilon", getattr(n, "eps", 1e-6))
         if eps0 is None:
@@ -2322,7 +2460,7 @@ def _can_use_cross_layer_dx_accum(model: nn.Module, inputs_embeds: torch.Tensor,
     blocks_before = 0
     for layer in model.layers:
         if (
-            not isinstance(layer, _BLOCK_DECODER_LAYER_TYPES)
+            not isinstance(layer, _NON_LOOP_DECODER_LAYER_TYPES)
             or "forward" in layer.__dict__
             or layer._backward_hooks
             or layer._backward_pre_hooks
@@ -2374,9 +2512,13 @@ def _can_use_cross_layer_dx_accum(model: nn.Module, inputs_embeds: torch.Tensor,
 
 
 def _decoder_layer_blocks_forward(
-    self, hidden_states: torch.Tensor, blocks: tuple[torch.Tensor, ...], kwargs: dict
+    self,
+    hidden_states: torch.Tensor,
+    blocks: tuple[torch.Tensor, ...],
+    kwargs: dict,
+    extra_pos: tuple[torch.Tensor, ...] = (),
 ) -> torch.Tensor:
-    """Run an Inkling 2 sliding or full decoder layer over zero-copy positional block tensors without ``torch.cat``."""
+    """Run an Inkling 2 / Inkling-2-Loop decoder layer over zero-copy positional block tensors without ``torch.cat``."""
     dtype = hidden_states.dtype
     block_residual = hidden_states
     attention_mask = kwargs.get("attention_mask")
@@ -2384,7 +2526,7 @@ def _decoder_layer_blocks_forward(
     conv_mask = kwargs.get("conv_mask")
     cache = kwargs.get("cache")
     if (
-        (len(kwargs) == 5 or (len(kwargs) == 6 and "_cross_dx_spec" in kwargs))
+        (len(kwargs) == 5 or (len(kwargs) == 6 and ("_cross_dx_spec" in kwargs or "_loop_spec" in kwargs)))
         and "position_ids" in kwargs
         and "attention_mask" in kwargs
         and "relative_distance" in kwargs
@@ -2397,14 +2539,27 @@ def _decoder_layer_blocks_forward(
     grad_enabled = torch.is_grad_enabled()
     cross_spec = kwargs.get("_cross_dx_spec")
     use_cross = grad_enabled and isinstance(cross_spec, _CrossLayerDxSpec) and cross_spec.out_mask != 0
+    loop_spec = kwargs.get("_loop_spec")
+    if not isinstance(loop_spec, _LoopCallSpec):
+        loop_spec = None
+    messages: torch.Tensor | None = None
+    if loop_spec is not None:
+        if loop_spec.has_messages:
+            messages = extra_pos[0]
+        elif loop_spec.message_input_ref is not None:
+            msg_mod = loop_spec.message_input_ref()
+            if msg_mod is None:
+                raise RuntimeError("Deferred message_input module was garbage-collected before recompute.")
+            messages = msg_mod(extra_pos[1:], extra_pos[0], loop_spec.loop_layer_idx)
     detach_frozen_input = bool(kwargs.get("_detach_frozen_input", False))
     if (
         detach_frozen_input
         and grad_enabled
         and not blocks
+        and messages is None
         and hidden_states.grad_fn is None
         and self.attention_input is None
-        and not isinstance(self, inkling2_modeling.Inkling2FullDecoderLayer)
+        and not isinstance(self, _FULL_DECODER_LAYER_TYPES)
         and not self._backward_hooks
         and not self._backward_pre_hooks
         and not self.input_layernorm.weight.requires_grad
@@ -2424,10 +2579,10 @@ def _decoder_layer_blocks_forward(
         cross_box = None
         cross_in_mask = 0
         cross_out_mask = 0
-        attn_accum_box = [None] if (grad_enabled and blocks) else None
+        attn_accum_box = [None] if (grad_enabled and blocks and messages is None) else None
         attn_emit_box = None
         attn_emit_mask = 0
-    attn_skip_box: list[torch.Tensor | None] | None = [None] if grad_enabled else None
+    attn_skip_box: list[torch.Tensor | None] | None = [None] if (grad_enabled and messages is None) else None
     fused_attn_in = False
     attn_inputs_need_grad = False
     n_tokens = hidden_states.shape[0] * hidden_states.shape[1]
@@ -2459,16 +2614,22 @@ def _decoder_layer_blocks_forward(
         and scope.is_recompute
         and has_replayed_frozen_bank(replay_slot, mlp_banks[0], dtype)
     )
-    topo = _layer_topology.get(self)
-    rem_layers = max(0, topo[1] - 1 - topo[0]) if topo is not None else 0
-    prev_mlp_ref = topo[2] if topo is not None else None
-    next_mlp_ref = topo[3] if topo is not None else None
+    if loop_spec is not None:
+        rem_layers = loop_spec.rem_calls
+        prev_mlp_ref = loop_spec.prev_mlp_ref
+        next_mlp_ref = loop_spec.next_mlp_ref
+    else:
+        topo = _layer_topology.get(self)
+        rem_layers = max(0, topo[1] - 1 - topo[0]) if topo is not None else 0
+        prev_mlp_ref = topo[2] if topo is not None else None
+        next_mlp_ref = topo[3] if topo is not None else None
     keep_prefetch_for_bwd = False
     prefetched_next = False
     res_replay_slot: dict | None = None
     res_is_recompute = False
     if (
         cache is None
+        and messages is None
         and scope is not None
         and scope.is_reentrant
         and scope.grad_enabled
@@ -2482,6 +2643,9 @@ def _decoder_layer_blocks_forward(
     n_heads_layer = getattr(getattr(self.self_attn, "config", None), "num_attention_heads", 36)
     res_attn_bytes_est = hidden_bytes + n_tokens * n_heads_layer * 4
     res_replay_margin = rem_layers * (res_attn_bytes_est + 3 * hidden_bytes) + dispatch_headroom
+    q_msg = k_msg = v_msg = mlp_msg = None
+    if messages is not None:
+        q_msg, k_msg, v_msg, mlp_msg = messages.unbind(-2)
     try:
         if cache is None:
             evict_persistent_for_headroom(prefetch_device, early_attn_headroom)
@@ -2506,70 +2670,118 @@ def _decoder_layer_blocks_forward(
                     extra_headroom_bytes=dispatch_headroom + early_attn_headroom,
                     dual_extra_headroom_bytes=dispatch_headroom,
                 )
-        if isinstance(self, inkling2_modeling.Inkling2FullDecoderLayer):
-            if self.attention_input is None:
-                q_in = _apply_rms_norm_cast(self.q_input_layernorm, hidden_states, dtype)
-                k_in = _apply_rms_norm_cast(self.k_input_layernorm, hidden_states, dtype)
-                v_in = _apply_rms_norm_cast(self.v_input_layernorm, hidden_states, dtype)
-            else:
-                (q_in, k_in, v_in), fused_attn_in = _apply_residual_rms_norm_cast(
-                    self.attention_input,
-                    (self.q_input_layernorm, self.k_input_layernorm, self.v_input_layernorm),
-                    blocks,
-                    hidden_states,
-                    dtype,
-                    skip_dxp_box=attn_skip_box,
-                    accum_dx_blocks_box=attn_accum_box,
-                    emit_dx_blocks_box=attn_emit_box,
-                    emit_block_grad_mask=attn_emit_mask,
-                    replay_slot=res_replay_slot,
-                    replay_key="attn_in",
-                    is_recompute=res_is_recompute,
-                    reserve_margin_bytes=res_replay_margin,
+        prev_rem_tls = getattr(_attn_rem_layers_tls, "val", None)
+        if loop_spec is not None:
+            _attn_rem_layers_tls.val = rem_layers
+        try:
+            if isinstance(self, _FULL_DECODER_LAYER_TYPES):
+                if messages is not None:
+                    if self.attention_input is None:
+                        q_res = k_res = v_res = hidden_states
+                    else:
+                        q_res, k_res, v_res = self.attention_input(blocks, hidden_states)
+                    q_in = _apply_message_gate_rms_norm_cast(
+                        self.q_message_gate, q_res, q_msg, self.q_input_layernorm, dtype
+                    )
+                    k_in = _apply_message_gate_rms_norm_cast(
+                        self.k_message_gate, k_res, k_msg, self.k_input_layernorm, dtype
+                    )
+                    v_in = _apply_message_gate_rms_norm_cast(
+                        self.v_message_gate, v_res, v_msg, self.v_input_layernorm, dtype
+                    )
+                    del q_res, k_res, v_res
+                elif self.attention_input is None:
+                    q_in = _apply_rms_norm_cast(self.q_input_layernorm, hidden_states, dtype)
+                    k_in = _apply_rms_norm_cast(self.k_input_layernorm, hidden_states, dtype)
+                    v_in = _apply_rms_norm_cast(self.v_input_layernorm, hidden_states, dtype)
+                else:
+                    (q_in, k_in, v_in), fused_attn_in = _apply_residual_rms_norm_cast(
+                        self.attention_input,
+                        (self.q_input_layernorm, self.k_input_layernorm, self.v_input_layernorm),
+                        blocks,
+                        hidden_states,
+                        dtype,
+                        skip_dxp_box=attn_skip_box,
+                        accum_dx_blocks_box=attn_accum_box,
+                        emit_dx_blocks_box=attn_emit_box,
+                        emit_block_grad_mask=attn_emit_mask,
+                        replay_slot=res_replay_slot,
+                        replay_key="attn_in",
+                        is_recompute=res_is_recompute,
+                        reserve_margin_bytes=res_replay_margin,
+                    )
+                    attn_inputs_need_grad = q_in.requires_grad or k_in.requires_grad or v_in.requires_grad
+                hidden_states, _ = self.self_attn(
+                    hidden_states=q_in,
+                    key_hidden_states=k_in,
+                    value_hidden_states=v_in,
+                    attention_mask=attention_mask,
+                    relative_distance=relative_distance,
+                    conv_mask=conv_mask,
+                    cache=cache,
+                    **extra,
                 )
-                attn_inputs_need_grad = q_in.requires_grad or k_in.requires_grad or v_in.requires_grad
-            hidden_states, _ = self.self_attn(
-                hidden_states=q_in,
-                key_hidden_states=k_in,
-                value_hidden_states=v_in,
-                attention_mask=attention_mask,
-                relative_distance=relative_distance,
-                conv_mask=conv_mask,
-                cache=cache,
-                **extra,
-            )
-            del q_in, k_in, v_in
-            attn_out_needs_grad = hidden_states.requires_grad
-        else:
-            if self.attention_input is None:
-                attn_in = _apply_rms_norm_cast(self.input_layernorm, hidden_states, dtype)
-            else:
-                (attn_in,), fused_attn_in = _apply_residual_rms_norm_cast(
-                    self.attention_input,
-                    (self.input_layernorm,),
-                    blocks,
-                    hidden_states,
-                    dtype,
-                    skip_dxp_box=attn_skip_box,
-                    accum_dx_blocks_box=attn_accum_box,
-                    emit_dx_blocks_box=attn_emit_box,
-                    emit_block_grad_mask=attn_emit_mask,
-                    replay_slot=res_replay_slot,
-                    replay_key="attn_in",
-                    is_recompute=res_is_recompute,
-                    reserve_margin_bytes=res_replay_margin,
+                del q_in, k_in, v_in
+                attn_out_needs_grad = hidden_states.requires_grad
+            elif messages is not None:
+                attn_res = (
+                    hidden_states if self.attention_input is None else self.attention_input(blocks, hidden_states)[0]
                 )
-                attn_inputs_need_grad = attn_in.requires_grad
-            hidden_states, _ = self.self_attn(
-                hidden_states=attn_in,
-                attention_mask=attention_mask,
-                relative_distance=relative_distance,
-                conv_mask=conv_mask,
-                cache=cache,
-                **extra,
-            )
-            del attn_in
-            attn_out_needs_grad = hidden_states.requires_grad
+                q_in = _apply_message_gate_rms_norm_cast(
+                    self.q_message_gate, attn_res, q_msg, self.input_layernorm, dtype
+                )
+                k_in = _apply_message_gate_rms_norm_cast(
+                    self.k_message_gate, attn_res, k_msg, self.input_layernorm, dtype
+                )
+                v_in = _apply_message_gate_rms_norm_cast(
+                    self.v_message_gate, attn_res, v_msg, self.input_layernorm, dtype
+                )
+                del attn_res
+                hidden_states, _ = self.self_attn(
+                    hidden_states=q_in,
+                    key_hidden_states=k_in,
+                    value_hidden_states=v_in,
+                    attention_mask=attention_mask,
+                    relative_distance=relative_distance,
+                    conv_mask=conv_mask,
+                    cache=cache,
+                    **extra,
+                )
+                del q_in, k_in, v_in
+                attn_out_needs_grad = hidden_states.requires_grad
+            else:
+                if self.attention_input is None:
+                    attn_in = _apply_rms_norm_cast(self.input_layernorm, hidden_states, dtype)
+                else:
+                    (attn_in,), fused_attn_in = _apply_residual_rms_norm_cast(
+                        self.attention_input,
+                        (self.input_layernorm,),
+                        blocks,
+                        hidden_states,
+                        dtype,
+                        skip_dxp_box=attn_skip_box,
+                        accum_dx_blocks_box=attn_accum_box,
+                        emit_dx_blocks_box=attn_emit_box,
+                        emit_block_grad_mask=attn_emit_mask,
+                        replay_slot=res_replay_slot,
+                        replay_key="attn_in",
+                        is_recompute=res_is_recompute,
+                        reserve_margin_bytes=res_replay_margin,
+                    )
+                    attn_inputs_need_grad = attn_in.requires_grad
+                hidden_states, _ = self.self_attn(
+                    hidden_states=attn_in,
+                    attention_mask=attention_mask,
+                    relative_distance=relative_distance,
+                    conv_mask=conv_mask,
+                    cache=cache,
+                    **extra,
+                )
+                del attn_in
+                attn_out_needs_grad = hidden_states.requires_grad
+        finally:
+            if loop_spec is not None:
+                _attn_rem_layers_tls.val = prev_rem_tls
         if (
             use_cross
             and self.attention_input is not None
@@ -2622,66 +2834,76 @@ def _decoder_layer_blocks_forward(
                 chain_from_bank=None,
             )
             prefetched = prefetched or retry_launched
-        skip_box: list[torch.Tensor | None] | None = [None] if (grad_enabled and residual.requires_grad) else None
-        mlp_blocks = blocks
-        mlp_accum_box: list[list[torch.Tensor | None] | None] | None = None
-        emit_mask = 0
-        emit_dx_box: list[list[torch.Tensor | None] | None] | None = None
-        emit_last_box: list[torch.Tensor | None] | None = None
-        mlp_spec = _can_fuse_residual_rms_norm_cast(
-            self.mlp_input, (self.post_attention_layernorm,), blocks, hidden_states, dtype
+        skip_box: list[torch.Tensor | None] | None = (
+            [None] if (grad_enabled and residual.requires_grad and messages is None) else None
         )
-        if use_cross:
-            if mlp_spec is None or not residual.requires_grad:
-                raise RuntimeError(
-                    "Cross-layer dx_blocks accumulation expected fused mlp_input with active residual gradients; "
-                    "falling back mid-forward would drop detached block gradients."
-                )
-            mlp_accum_box = cross_box
-            if self.attention_input is not None:
-                emit_mask = cross_out_mask
-                emit_last_box = (
-                    attn_skip_box
-                    if (self.is_block_boundary and blocks and ((cross_out_mask >> (len(blocks) - 1)) & 1))
-                    else None
-                )
-                emit_dx_box = cross_box if cross_in_mask != 0 else None
-                mlp_blocks = tuple(
-                    blk.detach() if ((cross_out_mask >> idx) & 1) else blk for idx, blk in enumerate(blocks)
-                )
-        elif (
-            fused_attn_in
-            and attn_inputs_need_grad
-            and attn_out_needs_grad
-            and grad_enabled
-            and residual.requires_grad
-            and (attn_accum_box is not None or (self.is_block_boundary and attn_skip_box is not None))
-            and mlp_spec is not None
-        ):
-            for idx, blk in enumerate(blocks):
-                if blk.requires_grad:
-                    emit_mask |= 1 << idx
-            if emit_mask != 0:
-                mlp_blocks = tuple(blk.detach() if blk.requires_grad else blk for blk in blocks)
-                emit_dx_box = attn_accum_box
-                emit_last_box = attn_skip_box if self.is_block_boundary else None
-        (mlp_in,), fused_mlp_in = _apply_residual_rms_norm_cast(
-            self.mlp_input,
-            (self.post_attention_layernorm,),
-            mlp_blocks,
-            hidden_states,
-            dtype,
-            skip_dxp_box=skip_box,
-            accum_dx_blocks_box=mlp_accum_box,
-            emit_dx_blocks_box=emit_dx_box,
-            emit_block_grad_mask=emit_mask,
-            emit_last_skip_box=emit_last_box,
-            prechecked_spec=mlp_spec,
-            replay_slot=res_replay_slot,
-            replay_key="mlp_in",
-            is_recompute=res_is_recompute,
-            reserve_margin_bytes=res_replay_margin,
-        )
+        if messages is not None:
+            mlp_res = self.mlp_input(blocks, hidden_states)[0]
+            mlp_in = _apply_message_gate_rms_norm_cast(
+                self.mlp_message_gate, mlp_res, mlp_msg, self.post_attention_layernorm, dtype
+            )
+            del mlp_res
+            fused_mlp_in = False
+        else:
+            mlp_blocks = blocks
+            mlp_accum_box: list[list[torch.Tensor | None] | None] | None = None
+            emit_mask = 0
+            emit_dx_box: list[list[torch.Tensor | None] | None] | None = None
+            emit_last_box: list[torch.Tensor | None] | None = None
+            mlp_spec = _can_fuse_residual_rms_norm_cast(
+                self.mlp_input, (self.post_attention_layernorm,), blocks, hidden_states, dtype
+            )
+            if use_cross:
+                if mlp_spec is None or not residual.requires_grad:
+                    raise RuntimeError(
+                        "Cross-layer dx_blocks accumulation expected fused mlp_input with active residual gradients; "
+                        "falling back mid-forward would drop detached block gradients."
+                    )
+                mlp_accum_box = cross_box
+                if self.attention_input is not None:
+                    emit_mask = cross_out_mask
+                    emit_last_box = (
+                        attn_skip_box
+                        if (self.is_block_boundary and blocks and ((cross_out_mask >> (len(blocks) - 1)) & 1))
+                        else None
+                    )
+                    emit_dx_box = cross_box if cross_in_mask != 0 else None
+                    mlp_blocks = tuple(
+                        blk.detach() if ((cross_out_mask >> idx) & 1) else blk for idx, blk in enumerate(blocks)
+                    )
+            elif (
+                fused_attn_in
+                and attn_inputs_need_grad
+                and attn_out_needs_grad
+                and grad_enabled
+                and residual.requires_grad
+                and (attn_accum_box is not None or (self.is_block_boundary and attn_skip_box is not None))
+                and mlp_spec is not None
+            ):
+                for idx, blk in enumerate(blocks):
+                    if blk.requires_grad:
+                        emit_mask |= 1 << idx
+                if emit_mask != 0:
+                    mlp_blocks = tuple(blk.detach() if blk.requires_grad else blk for blk in blocks)
+                    emit_dx_box = attn_accum_box
+                    emit_last_box = attn_skip_box if self.is_block_boundary else None
+            (mlp_in,), fused_mlp_in = _apply_residual_rms_norm_cast(
+                self.mlp_input,
+                (self.post_attention_layernorm,),
+                mlp_blocks,
+                hidden_states,
+                dtype,
+                skip_dxp_box=skip_box,
+                accum_dx_blocks_box=mlp_accum_box,
+                emit_dx_blocks_box=emit_dx_box,
+                emit_block_grad_mask=emit_mask,
+                emit_last_skip_box=emit_last_box,
+                prechecked_spec=mlp_spec,
+                replay_slot=res_replay_slot,
+                replay_key="mlp_in",
+                is_recompute=res_is_recompute,
+                reserve_margin_bytes=res_replay_margin,
+            )
         mlp_in_needs_grad = mlp_in.requires_grad
         if (
             cache is None
@@ -2886,13 +3108,22 @@ def _decoder_layer_forward(upstream):
             self.post_attention_convolution,
             self.post_mlp_convolution,
         )
-        use_blocks_fast = (
-            isinstance(self, _BLOCK_DECODER_LAYER_TYPES)
-            and args
-            and "block_states" not in kwargs
-            and isinstance(args[0], torch.Tensor)
-            and all(isinstance(b, torch.Tensor) and b.ndim == args[0].ndim for b in args[1:])
-        )
+        loop_spec = kwargs.get("_loop_spec")
+        if isinstance(loop_spec, _LoopCallSpec) and isinstance(self, _BLOCK_DECODER_LAYER_TYPES) and args:
+            use_blocks_fast = True
+            blocks_pos = args[1 : 1 + loop_spec.num_blocks]
+            extra_pos = args[1 + loop_spec.num_blocks :]
+        else:
+            use_blocks_fast = (
+                isinstance(self, _BLOCK_DECODER_LAYER_TYPES)
+                and args
+                and "block_states" not in kwargs
+                and "messages" not in kwargs
+                and isinstance(args[0], torch.Tensor)
+                and all(isinstance(b, torch.Tensor) and b.ndim == args[0].ndim for b in args[1:])
+            )
+            blocks_pos = args[1:]
+            extra_pos = ()
         if (
             use_blocks_fast
             and not torch.nn.modules.module._global_forward_pre_hooks
@@ -2902,14 +3133,14 @@ def _decoder_layer_forward(upstream):
             prev_positions = getattr(_doc_positions_tls, "positions", None)
             _doc_positions_tls.positions = positions
             try:
-                return _decoder_layer_blocks_forward(self, args[0], args[1:], kwargs)
+                return _decoder_layer_blocks_forward(self, args[0], blocks_pos, kwargs, extra_pos)
             finally:
                 _doc_positions_tls.positions = prev_positions
         for convolution in convolutions:
             convolution.document_positions = positions
         try:
             if use_blocks_fast:
-                return _decoder_layer_blocks_forward(self, args[0], args[1:], kwargs)
+                return _decoder_layer_blocks_forward(self, args[0], blocks_pos, kwargs, extra_pos)
             return upstream(self, *args, **kwargs)
         finally:
             for convolution in convolutions:
@@ -3217,6 +3448,426 @@ def _text_model_forward(upstream):
                 self.final_input, (self.norm,), tuple(blocks), hidden_states, inputs_embeds.dtype
             )
         return inkling2_modeling.MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=None)
+
+    return forward
+
+
+def _prepare_loop_text_model_inputs(
+    self,
+    input_ids,
+    attention_mask,
+    position_ids,
+    inputs_embeds,
+):
+    if (input_ids is None) ^ (inputs_embeds is not None):
+        raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+    causal_mask_mapping = attention_mask if isinstance(attention_mask, dict) else None
+    batch_size = input_ids.shape[0] if input_ids is not None else inputs_embeds.shape[0]
+    can_probe_cuda = not torch.compiler.is_compiling() and not (
+        torch.cuda.is_available()
+        and (torch.cuda.is_current_stream_capturing() or torch.cuda.get_sync_debug_mode() != 0)
+    )
+    need_pos_restart_probe = (
+        position_ids is not None
+        and position_ids.is_cuda
+        and position_ids.ndim == 2
+        and position_ids.shape[-1] > 1
+        and (position_ids.shape[0] != 1 or batch_size != 1)
+        and getattr(position_ids, POSITION_RESTARTS_ATTR, None) is None
+        and can_probe_cuda
+    )
+    deferred_mask_probe = (
+        causal_mask_mapping is None
+        and self.config._attn_implementation == INKLING2_RELATIVE_FLEX
+        and isinstance(attention_mask, torch.Tensor)
+        and attention_mask.ndim == 2
+        and (not attention_mask.is_cuda or can_probe_cuda)
+        and has_active_mask_probe(attention_mask)
+    )
+    if not deferred_mask_probe:
+        if (
+            causal_mask_mapping is None
+            and self.config._attn_implementation == INKLING2_RELATIVE_FLEX
+            and (attention_mask is None or (isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2))
+        ):
+            can_probe_mask = attention_mask is not None and (not attention_mask.is_cuda or can_probe_cuda)
+            if attention_mask is None:
+                all_ones = True
+                if need_pos_restart_probe:
+                    setattr(position_ids, POSITION_RESTARTS_ATTR, bool((position_ids[..., 1:] == 0).any()))
+            elif (
+                can_probe_mask
+                and need_pos_restart_probe
+                and attention_mask.is_cuda
+                and attention_mask.device == position_ids.device
+            ):
+                mask_ok, pos_rst = torch.stack(
+                    ((attention_mask == 1).all(), (position_ids[..., 1:] == 0).any())
+                ).tolist()
+                all_ones = bool(mask_ok)
+                setattr(position_ids, POSITION_RESTARTS_ATTR, bool(pos_rst))
+            else:
+                all_ones = bool((attention_mask == 1).all()) if can_probe_mask else False
+                if need_pos_restart_probe:
+                    setattr(position_ids, POSITION_RESTARTS_ATTR, bool((position_ids[..., 1:] == 0).any()))
+            causal_mask_mapping = (
+                {"full_attention": None, "sliding_attention": None, "linear_attention": None}
+                if all_ones
+                else {
+                    "full_attention": attention_mask,
+                    "sliding_attention": attention_mask,
+                    "linear_attention": attention_mask.bool().contiguous(),
+                }
+            )
+        elif need_pos_restart_probe:
+            setattr(position_ids, POSITION_RESTARTS_ATTR, bool((position_ids[..., 1:] == 0).any()))
+    from_embed_tokens = inputs_embeds is None
+    if inputs_embeds is None:
+        inputs_embeds = self.embed_tokens(input_ids)
+    if deferred_mask_probe:
+        probed_all_ones, probed_pos_restarts = consume_mask_and_pos_probe(attention_mask, position_ids)
+        if (
+            probed_all_ones is None
+            and need_pos_restart_probe
+            and attention_mask.is_cuda
+            and attention_mask.device == position_ids.device
+        ):
+            mask_ok, pos_rst = torch.stack(((attention_mask == 1).all(), (position_ids[..., 1:] == 0).any())).tolist()
+            all_ones = bool(mask_ok)
+            setattr(position_ids, POSITION_RESTARTS_ATTR, bool(pos_rst))
+        else:
+            all_ones = bool((attention_mask == 1).all()) if probed_all_ones is None else probed_all_ones
+            if need_pos_restart_probe:
+                pos_rst = (
+                    probed_pos_restarts
+                    if probed_pos_restarts is not None
+                    else bool((position_ids[..., 1:] == 0).any())
+                )
+                setattr(position_ids, POSITION_RESTARTS_ATTR, pos_rst)
+        causal_mask_mapping = (
+            {"full_attention": None, "sliding_attention": None, "linear_attention": None}
+            if all_ones
+            else {
+                "full_attention": attention_mask,
+                "sliding_attention": attention_mask,
+                "linear_attention": attention_mask.bool().contiguous(),
+            }
+        )
+    embed_w = getattr(self.embed_tokens, "weight", None)
+    embed_norm = getattr(self.embed_tokens, "embed_norm", None)
+    embed_norm_w = getattr(embed_norm, "weight", None) if embed_norm is not None else None
+    frozen_embed_leaf = (
+        torch.is_grad_enabled()
+        and (from_embed_tokens or is_text_only_input_ids_active())
+        and inputs_embeds.requires_grad
+        and inputs_embeds.grad_fn is None
+        and not isinstance(inputs_embeds, nn.Parameter)
+        and not getattr(inputs_embeds, "_backward_hooks", None)
+        and embed_w is not None
+        and not embed_w.requires_grad
+        and (embed_norm_w is None or not embed_norm_w.requires_grad)
+        and not self.embed_tokens._backward_hooks
+        and not self.embed_tokens._backward_pre_hooks
+        and (embed_norm is None or (not embed_norm._backward_hooks and not embed_norm._backward_pre_hooks))
+        and not torch.nn.modules.module._global_backward_hooks
+        and not torch.nn.modules.module._global_backward_pre_hooks
+    )
+    if position_ids is None:
+        position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
+        setattr(position_ids, POSITION_RESTARTS_ATTR, False)
+        setattr(position_ids, POSITION_IS_ARANGE_ATTR, True)
+    if causal_mask_mapping is None:
+        mask_kwargs = {
+            "config": self.config,
+            "inputs_embeds": inputs_embeds,
+            "attention_mask": attention_mask,
+            "cache": None,
+            "position_ids": position_ids,
+        }
+        causal_mask_mapping = {
+            "full_attention": inkling2_loop_modeling.create_causal_mask(**mask_kwargs),
+            "sliding_attention": inkling2_loop_modeling.create_sliding_window_causal_mask(**mask_kwargs),
+            "linear_attention": inkling2_loop_modeling.create_recurrent_attention_mask(**mask_kwargs),
+        }
+    relative_distance_mapping = {
+        "full_attention": inkling2_loop_modeling.get_relative_distance(inputs_embeds, None, is_sliding=False),
+        "sliding_attention": inkling2_loop_modeling.get_relative_distance(inputs_embeds, None, is_sliding=True),
+    }
+    conv_mask = causal_mask_mapping["linear_attention"]
+    if conv_mask is not None and (conv_mask.dtype != torch.bool or not conv_mask.is_contiguous()):
+        conv_mask = conv_mask.bool().contiguous()
+    return inputs_embeds, position_ids, causal_mask_mapping, relative_distance_mapping, conv_mask, frozen_embed_leaf
+
+
+def _loop_text_model_forward(upstream):
+    """Zero-copy block-state loop model forward with RNG-free GC, deferred in-checkpoint ``message_input`` (saves
+    24x ``[B, L, 4, H]`` fp32 checkpoint pins on single-GPU/non-FSDP LoRA), and fused final residual norm."""
+
+    @takes_legacy_cache_names
+    @functools.wraps(upstream)
+    def forward(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        cache=None,
+        inputs_embeds=None,
+        use_cache=None,
+        **kwargs,
+    ):
+        effective_use_cache = (
+            bool(getattr(self.config, "use_cache", False)) and not (self.gradient_checkpointing and self.training)
+            if use_cache is None
+            else bool(use_cache)
+        )
+        needs_capture = any(
+            kwargs.get(flag) or getattr(self.config, flag, False)
+            for flag in ("output_hidden_states", "output_attentions", "output_router_logits")
+        )
+        return_dict = kwargs.get("return_dict")
+        if return_dict is None:
+            return_dict = getattr(self.config, "return_dict", True)
+        if cache is not None or effective_use_cache or needs_capture or not return_dict:
+            return upstream(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
+        inputs_embeds, position_ids, causal_mask_mapping, relative_distance_mapping, conv_mask, frozen_embed_leaf = (
+            _prepare_loop_text_model_inputs(self, input_ids, attention_mask, position_ids, inputs_embeds)
+        )
+        loop_start = self.config.loop_layer_index_start
+        loop_end = self.config.loop_layer_index_end
+        num_loop_layers = loop_end - loop_start
+        loop_num_passes = self.config.loop_num_passes
+        grad_enabled = torch.is_grad_enabled()
+
+        # Build execution schedule of layers so rem_calls and prev/next MLP refs match the exact unrolled loop order.
+        exec_layers: list[nn.Module] = list(self.layers[:loop_start])
+        for _ in range(loop_num_passes):
+            exec_layers.extend(self.layers[loop_start:loop_end])
+        exec_layers.extend(self.layers[loop_end:])
+        total_calls = len(exec_layers)
+        mlp_refs = [None if (m := getattr(lay, "mlp", None)) is None else weakref.ref(m) for lay in exec_layers]
+
+        if grad_enabled:
+            for dec in self.layers:
+                if getattr(dec, "gradient_checkpointing", False):
+                    _maybe_disable_ckpt_rng_state(dec)
+
+        hidden_states = inputs_embeds
+        blocks: list[torch.Tensor] = []
+        call_idx = 0
+
+        # Pre-loop layers
+        for layer_idx, decoder_layer in enumerate(self.layers[:loop_start]):
+            if blocks and blocks[-1].device != hidden_states.device:
+                blocks = [b.to(hidden_states.device) for b in blocks]
+            spec = _LoopCallSpec(
+                len(blocks),
+                rem_calls=total_calls - 1 - call_idx,
+                prev_mlp_ref=mlp_refs[call_idx - 1] if call_idx > 0 else None,
+                next_mlp_ref=mlp_refs[call_idx + 1] if call_idx + 1 < total_calls else None,
+            )
+            call_idx += 1
+            if layer_idx == 0 and frozen_embed_leaf:
+                new_hidden_states = decoder_layer(
+                    hidden_states,
+                    *blocks,
+                    attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+                    relative_distance=relative_distance_mapping[decoder_layer.attention_type],
+                    conv_mask=conv_mask,
+                    cache=None,
+                    position_ids=position_ids,
+                    _detach_frozen_input=True,
+                    _loop_spec=spec,
+                    **kwargs,
+                )
+            else:
+                new_hidden_states = decoder_layer(
+                    hidden_states,
+                    *blocks,
+                    attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+                    relative_distance=relative_distance_mapping[decoder_layer.attention_type],
+                    conv_mask=conv_mask,
+                    cache=None,
+                    position_ids=position_ids,
+                    _loop_spec=spec,
+                    **kwargs,
+                )
+            if decoder_layer.is_block_boundary:
+                if layer_idx == 0 and frozen_embed_leaf and not blocks and new_hidden_states.requires_grad:
+                    blocks.append(hidden_states.detach())
+                else:
+                    blocks.append(hidden_states)
+            hidden_states = new_hidden_states
+
+        pre_loop_hidden_states = hidden_states
+        pre_loop_blocks = tuple(blocks)
+        num_pre_loop_blocks = len(pre_loop_blocks)
+
+        # Pass 0 over loop layers (messages=None)
+        for decoder_layer in self.layers[loop_start:loop_end]:
+            if blocks and blocks[-1].device != hidden_states.device:
+                blocks = [b.to(hidden_states.device) for b in blocks]
+            spec = _LoopCallSpec(
+                len(blocks),
+                rem_calls=total_calls - 1 - call_idx,
+                prev_mlp_ref=mlp_refs[call_idx - 1] if call_idx > 0 else None,
+                next_mlp_ref=mlp_refs[call_idx + 1] if call_idx + 1 < total_calls else None,
+            )
+            call_idx += 1
+            new_hidden_states = decoder_layer(
+                hidden_states,
+                *blocks,
+                attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+                relative_distance=relative_distance_mapping[decoder_layer.attention_type],
+                conv_mask=conv_mask,
+                cache=None,
+                position_ids=position_ids,
+                _loop_spec=spec,
+                **kwargs,
+            )
+            if decoder_layer.is_block_boundary:
+                blocks.append(hidden_states)
+            hidden_states = new_hidden_states
+
+        # Passes 1..loop_num_passes-1: restart from pre-loop states with messages from previous pass.
+        can_defer_msg_model = (
+            self.gradient_checkpointing
+            and self.training
+            and grad_enabled
+            and getattr(self, "_get_fsdp_state", None) is None
+            and "forward" not in self.message_input.__dict__
+            and not hasattr(self.message_input.query, "_local_tensor")
+            and not _has_module_hooks(self.message_input)
+            and not _has_module_hooks(self.message_input.norm)
+            and not torch.nn.modules.module._global_forward_hooks
+            and not torch.nn.modules.module._global_forward_pre_hooks
+        )
+        msg_input_ref = weakref.ref(self.message_input) if can_defer_msg_model else None
+        for loop_idx in range(1, loop_num_passes):
+            previous_blocks = tuple(blocks[num_pre_loop_blocks + 1 :])
+            previous_hidden_states = hidden_states
+            hidden_states = pre_loop_hidden_states
+            blocks = list(pre_loop_blocks)
+            cache_offset = self.config.num_hidden_layers + (loop_idx - 1) * num_loop_layers - loop_start
+            for loop_layer_idx, decoder_layer in enumerate(self.layers[loop_start:loop_end]):
+                if blocks and blocks[-1].device != hidden_states.device:
+                    blocks = [b.to(hidden_states.device) for b in blocks]
+                msg_grad_safe = (
+                    not self.message_input.query.requires_grad
+                    or hidden_states.requires_grad
+                    or previous_hidden_states.requires_grad
+                    or any(b.requires_grad for b in blocks)
+                    or any(b.requires_grad for b in previous_blocks)
+                )
+                defer_msg = (
+                    can_defer_msg_model
+                    and msg_grad_safe
+                    and getattr(decoder_layer, "gradient_checkpointing", False)
+                    and getattr(decoder_layer, "_get_fsdp_state", None) is None
+                )
+                if defer_msg:
+                    prev_h = (
+                        previous_hidden_states
+                        if previous_hidden_states.device == hidden_states.device
+                        else previous_hidden_states.to(hidden_states.device)
+                    )
+                    prev_bs = (
+                        previous_blocks
+                        if (not previous_blocks or previous_blocks[-1].device == hidden_states.device)
+                        else tuple(b.to(hidden_states.device) for b in previous_blocks)
+                    )
+                    spec = _LoopCallSpec(
+                        len(blocks),
+                        has_messages=False,
+                        num_prev_blocks=len(prev_bs),
+                        message_input_ref=msg_input_ref,
+                        loop_layer_idx=loop_layer_idx,
+                        rem_calls=total_calls - 1 - call_idx,
+                        prev_mlp_ref=mlp_refs[call_idx - 1] if call_idx > 0 else None,
+                        next_mlp_ref=mlp_refs[call_idx + 1] if call_idx + 1 < total_calls else None,
+                    )
+                    call_idx += 1
+                    new_hidden_states = decoder_layer(
+                        hidden_states,
+                        *blocks,
+                        prev_h,
+                        *prev_bs,
+                        attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+                        relative_distance=relative_distance_mapping[decoder_layer.attention_type],
+                        conv_mask=conv_mask,
+                        cache=None,
+                        cache_offset=cache_offset,
+                        position_ids=position_ids,
+                        _loop_spec=spec,
+                        **kwargs,
+                    )
+                else:
+                    messages = self.message_input(previous_blocks, previous_hidden_states, loop_layer_idx)
+                    spec = _LoopCallSpec(
+                        len(blocks),
+                        has_messages=True,
+                        rem_calls=total_calls - 1 - call_idx,
+                        prev_mlp_ref=mlp_refs[call_idx - 1] if call_idx > 0 else None,
+                        next_mlp_ref=mlp_refs[call_idx + 1] if call_idx + 1 < total_calls else None,
+                    )
+                    call_idx += 1
+                    new_hidden_states = decoder_layer(
+                        hidden_states,
+                        *blocks,
+                        messages,
+                        attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+                        relative_distance=relative_distance_mapping[decoder_layer.attention_type],
+                        conv_mask=conv_mask,
+                        cache=None,
+                        cache_offset=cache_offset,
+                        position_ids=position_ids,
+                        _loop_spec=spec,
+                        **kwargs,
+                    )
+                if decoder_layer.is_block_boundary:
+                    blocks.append(hidden_states)
+                hidden_states = new_hidden_states
+
+        # Post-loop layers
+        for decoder_layer in self.layers[loop_end:]:
+            if blocks and blocks[-1].device != hidden_states.device:
+                blocks = [b.to(hidden_states.device) for b in blocks]
+            spec = _LoopCallSpec(
+                len(blocks),
+                rem_calls=total_calls - 1 - call_idx,
+                prev_mlp_ref=mlp_refs[call_idx - 1] if call_idx > 0 else None,
+                next_mlp_ref=mlp_refs[call_idx + 1] if call_idx + 1 < total_calls else None,
+            )
+            call_idx += 1
+            new_hidden_states = decoder_layer(
+                hidden_states,
+                *blocks,
+                attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+                relative_distance=relative_distance_mapping[decoder_layer.attention_type],
+                conv_mask=conv_mask,
+                cache=None,
+                position_ids=position_ids,
+                _loop_spec=spec,
+                **kwargs,
+            )
+            if decoder_layer.is_block_boundary:
+                blocks.append(hidden_states)
+            hidden_states = new_hidden_states
+
+        if blocks and blocks[-1].device != hidden_states.device:
+            blocks = [b.to(hidden_states.device) for b in blocks]
+        (hidden_states,), _ = _apply_residual_rms_norm_cast(
+            self.final_input, (self.norm,), tuple(blocks), hidden_states, inputs_embeds.dtype
+        )
+        return inkling2_loop_modeling.MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=None)
 
     return forward
 
@@ -3655,6 +4306,8 @@ class _AttnFusionPlan(NamedTuple):
     o_slot: _AttnFusionSlot | None = None
     k_kv_slots: tuple[_AttnFusionSlot, _AttnFusionSlot] | None = None
     v_kv_slots: tuple[_AttnFusionSlot, _AttnFusionSlot] | None = None
+    k_lin_slot: _AttnFusionSlot | None = None
+    v_lin_slot: _AttnFusionSlot | None = None
 
 
 _ATTN_SLOT_MAP = MappingProxyType({"q": 0, "k": 1, "k_wp": 2, "v": 3, "v_wp": 4, "rel": 5, "sink": 6, "gate": 7})
@@ -3777,6 +4430,8 @@ def _try_run_attn_fusion_plan(
         tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, torch.dtype] | None,
         list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, torch.dtype]] | None,
         list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, torch.dtype]] | None,
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, torch.dtype] | None,
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, torch.dtype] | None,
     ]
     | None
 ):
@@ -3860,6 +4515,40 @@ def _try_run_attn_fusion_plan(
             return None
         v_kv_specs = [s0, s1]
 
+    k_lin_spec = None
+    if plan.k_lin_slot is not None:
+        if (
+            not plan.k_lin_slot.is_lora
+            or key_hidden_states is None
+            or key_hidden_states.device != dev
+            or key_hidden_states.dtype != x_dtype
+            or key_hidden_states.shape[:-1] != hidden_states.shape[:-1]
+            or type(key_hidden_states) not in (torch.Tensor, nn.Parameter)
+            or key_hidden_states.ndim != 3
+            or key_hidden_states.numel() == 0
+        ):
+            return None
+        k_lin_spec = _validate_attn_fusion_slot(plan.k_lin_slot, dev, x_dtype, strict_dtype, compute_dtype)
+        if k_lin_spec is None:
+            return None
+
+    v_lin_spec = None
+    if plan.v_lin_slot is not None:
+        if (
+            not plan.v_lin_slot.is_lora
+            or value_hidden_states is None
+            or value_hidden_states.device != dev
+            or value_hidden_states.dtype != x_dtype
+            or value_hidden_states.shape[:-1] != hidden_states.shape[:-1]
+            or type(value_hidden_states) not in (torch.Tensor, nn.Parameter)
+            or value_hidden_states.ndim != 3
+            or value_hidden_states.numel() == 0
+        ):
+            return None
+        v_lin_spec = _validate_attn_fusion_slot(plan.v_lin_slot, dev, x_dtype, strict_dtype, compute_dtype)
+        if v_lin_spec is None:
+            return None
+
     return (
         _apply_fused_shared_projections(
             hidden_states,
@@ -3873,6 +4562,8 @@ def _try_run_attn_fusion_plan(
         o_spec,
         k_kv_specs,
         v_kv_specs,
+        k_lin_spec,
+        v_lin_spec,
     )
 
 
@@ -3959,8 +4650,11 @@ def _run_fused_gated_attention_body(
     o_spec = None
     k_kv_specs = None
     v_kv_specs = None
+    k_lin_spec = None
+    v_lin_spec = None
     slot_pos = (-1, -1, -1, -1, -1, -1, -1, -1)
-    rem_layers = _attn_remaining_layers.get(attn_mod, 0)
+    rem_tls = getattr(_attn_rem_layers_tls, "val", None)
+    rem_layers = _attn_remaining_layers.get(attn_mod, 0) if rem_tls is None else rem_tls
     n_heads_attn = getattr(getattr(attn_mod, "config", None), "num_attention_heads", 36)
     attn_bytes_est = hidden_states.nbytes + (hidden_states.numel() // hidden_states.shape[-1]) * n_heads_attn * 4
     shared_replay_margin = (rem_layers + 1) * attn_bytes_est
@@ -4004,7 +4698,9 @@ def _run_fused_gated_attention_body(
                 dropped = attn_replay_slot.pop("shared", None)
                 if dropped is not None and dropped[-1] is not None:
                     dropped[-1].release()
-    cached_plan = getattr(attn_mod, "_inkling2_attn_fusion_plan", None)
+    plan_bucket_key = (same_k, same_v)
+    cached_plans = getattr(attn_mod, "_inkling2_attn_fusion_plans", None)
+    cached_plan = cached_plans.get(plan_bucket_key) if isinstance(cached_plans, dict) else None
     if cached_plan is not None:
         plan_res = _try_run_attn_fusion_plan(
             cached_plan,
@@ -4018,7 +4714,7 @@ def _run_fused_gated_attention_body(
             reserve_margin_bytes=shared_replay_margin,
         )
         if plan_res is not None:
-            raw_outs, o_spec, k_kv_specs, v_kv_specs = plan_res
+            raw_outs, o_spec, k_kv_specs, v_kv_specs, k_lin_spec, v_lin_spec = plan_res
             slot_pos = cached_plan.slot_pos
 
     checked_fsdp_groups: set[int] | None = None
@@ -4181,9 +4877,51 @@ def _run_fused_gated_attention_body(
                     v_kv_specs = [v_ls, v_ws]
                     v_plan_sconv = v_sconv
 
+            k_lin_slot: _AttnFusionSlot | None = None
+            if (
+                not same_k
+                and k_kv_slots is None
+                and key_hidden_states.ndim == 3
+                and key_hidden_states.shape[:-1] == input_shape
+                and key_hidden_states.device == hidden_states.device
+                and key_hidden_states.dtype == hidden_states.dtype
+                and _is_plain_wrapper(k_mod, _KV_PROJ_TYPES)
+                and type(k_sconv) not in _DYNAMIC_SCONV_TYPES
+            ):
+                k_lp = _extract_fused_lora_params(
+                    k_mod.linear, key_hidden_states, autocast_dtype=ac_dtype, checked_fsdp_groups=checked_fsdp_groups
+                )
+                if k_lp is not None and k_lp[4] == compute_dtype:
+                    hook_mods.append(k_mod)
+                    k_lin_spec = k_lp
+                    k_lin_slot = _build_attn_fusion_slot(k_mod.linear, k_lp, fsdp_groups, fsdp_seen, hook_mods)
+
+            v_lin_slot: _AttnFusionSlot | None = None
+            if (
+                not same_v
+                and v_kv_slots is None
+                and value_hidden_states.ndim == 3
+                and value_hidden_states.shape[:-1] == input_shape
+                and value_hidden_states.device == hidden_states.device
+                and value_hidden_states.dtype == hidden_states.dtype
+                and _is_plain_wrapper(v_mod, _KV_PROJ_TYPES)
+                and type(v_sconv) not in _DYNAMIC_SCONV_TYPES
+            ):
+                v_lp = _extract_fused_lora_params(
+                    v_mod.linear, value_hidden_states, autocast_dtype=ac_dtype, checked_fsdp_groups=checked_fsdp_groups
+                )
+                if v_lp is not None and v_lp[4] == compute_dtype:
+                    hook_mods.append(v_mod)
+                    v_lin_spec = v_lp
+                    v_lin_slot = _build_attn_fusion_slot(v_mod.linear, v_lp, fsdp_groups, fsdp_seen, hook_mods)
+
             slot_pos = tuple(pos_list)
             dedup_hooks = tuple({id(m): m for m in hook_mods}.values())
-            attn_mod._inkling2_attn_fusion_plan = _AttnFusionPlan(
+            plans_map = getattr(attn_mod, "_inkling2_attn_fusion_plans", None)
+            if not isinstance(plans_map, dict):
+                plans_map = {}
+                attn_mod._inkling2_attn_fusion_plans = plans_map
+            plans_map[plan_bucket_key] = _AttnFusionPlan(
                 key=plan_key,
                 mod_refs=mod_refs,
                 slots=tuple(plan_slots),
@@ -4197,9 +4935,13 @@ def _run_fused_gated_attention_body(
                 o_slot=o_slot,
                 k_kv_slots=k_kv_slots,
                 v_kv_slots=v_kv_slots,
+                k_lin_slot=k_lin_slot,
+                v_lin_slot=v_lin_slot,
             )
         else:
-            attn_mod._inkling2_attn_fusion_plan = None
+            plans_map = getattr(attn_mod, "_inkling2_attn_fusion_plans", None)
+            if isinstance(plans_map, dict):
+                plans_map.pop(plan_bucket_key, None)
 
     q_i, k_i, k_wp_i, v_i, v_wp_i, rel_i, sink_i, gate_i = slot_pos
     raw_outs_list: list[torch.Tensor | None] = list(raw_outs) if raw_outs is not None else []
@@ -4275,6 +5017,33 @@ def _run_fused_gated_attention_body(
             reserve_margin_bytes=shared_replay_margin,
         )
         del k_states, k_dyn
+    elif k_lin_spec is not None:
+        k_raw = _apply_fused_frozen_base_lora_linear(
+            key_hidden_states,
+            *k_lin_spec,
+            replay_slot=attn_replay_slot,
+            replay_key="k_lin",
+            is_recompute=is_recompute,
+            reserve_margin_bytes=shared_replay_margin,
+        )
+        k_states = k_mod.sconv(
+            k_raw,
+            key_hidden_states,
+            cache=None,
+            conv_mask=conv_mask,
+            cache_offset=cache_offset,
+            **kwargs,
+        )
+        del k_raw
+        key_states = _apply_head_norm_transposed(
+            k_mod.norm,
+            k_states.view(*input_shape, -1, k_mod.head_dim),
+            replay_slot=attn_replay_slot,
+            replay_key="k_norm",
+            is_recompute=is_recompute,
+            reserve_margin_bytes=shared_replay_margin,
+        )
+        del k_states
     else:
         key_states = _run_fused_kv_projection(
             k_mod,
@@ -4340,6 +5109,33 @@ def _run_fused_gated_attention_body(
             reserve_margin_bytes=shared_replay_margin,
         )
         del v_states, v_dyn
+    elif v_lin_spec is not None:
+        v_raw = _apply_fused_frozen_base_lora_linear(
+            value_hidden_states,
+            *v_lin_spec,
+            replay_slot=attn_replay_slot,
+            replay_key="v_lin",
+            is_recompute=is_recompute,
+            reserve_margin_bytes=shared_replay_margin,
+        )
+        v_states = v_mod.sconv(
+            v_raw,
+            value_hidden_states,
+            cache=None,
+            conv_mask=conv_mask,
+            cache_offset=cache_offset,
+            **kwargs,
+        )
+        del v_raw
+        value_states = _apply_head_norm_transposed(
+            v_mod.norm,
+            v_states.view(*input_shape, -1, v_mod.head_dim),
+            replay_slot=attn_replay_slot,
+            replay_key="v_norm",
+            is_recompute=is_recompute,
+            reserve_margin_bytes=shared_replay_margin,
+        )
+        del v_states
     else:
         value_states = _run_fused_kv_projection(
             v_mod,
@@ -4844,6 +5640,46 @@ def apply_inkling2_patches() -> None:
             )
         patch_layer_forward(text_model, _text_model_forward(text_model.forward))
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
+    loop_text_model = inkling2_loop_modeling.Inkling2LoopTextModel
+    if loop_text_model.forward is UPSTREAM_LOOP_TEXT_MODEL_FORWARD:
+        verify_upstream_parameters(
+            loop_text_model.forward,
+            ("self", "input_ids", "attention_mask", "position_ids", "cache", "inputs_embeds", "use_cache", "kwargs"),
+            "_loop_text_model_forward",
+        )
+        for layer_name in ("Inkling2LoopSlidingDecoderLayer", "Inkling2LoopFullDecoderLayer"):
+            verify_upstream_parameters(
+                getattr(inkling2_loop_modeling, layer_name).forward,
+                (
+                    "self",
+                    "hidden_states",
+                    "block_states",
+                    "attention_mask",
+                    "relative_distance",
+                    "conv_mask",
+                    "cache",
+                    "kwargs",
+                ),
+                "_decoder_layer_blocks_forward",
+            )
+        for layer_name in ("Inkling2LoopSlidingLoopDecoderLayer", "Inkling2LoopFullLoopDecoderLayer"):
+            verify_upstream_parameters(
+                getattr(inkling2_loop_modeling, layer_name).forward,
+                (
+                    "self",
+                    "hidden_states",
+                    "block_states",
+                    "messages",
+                    "attention_mask",
+                    "relative_distance",
+                    "conv_mask",
+                    "cache",
+                    "cache_offset",
+                    "kwargs",
+                ),
+                "_decoder_layer_blocks_forward",
+            )
+        patch_layer_forward(loop_text_model, _loop_text_model_forward(loop_text_model.forward))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
     if message_residual.forward is not _message_attention_residual_forward:
