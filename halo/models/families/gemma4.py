@@ -13,7 +13,7 @@ from torch.autograd.function import once_differentiable
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.gemma4 import modeling_gemma4
 
-from halo.env import uses_gemma4_fused_gate_up, uses_gemma4_fused_layer
+from halo.env import uses_direct_flash_replay, uses_gemma4_fused_gate_up, uses_gemma4_fused_layer
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.fused_rotary import (
     fused_rotary_bshd_to_bhsd,
@@ -40,7 +40,12 @@ from halo.kernels.gemma4_norms import (
     triple_rmsnorm,
     warm_gemma4_norm_kernels,
 )
-from halo.models.attention.backend_setup import is_memoized_all_ones_mask, mark_unpacked_position_ids
+from halo.kernels.grouped_mm import grouped_mm_output_replay
+from halo.models.attention.backend_setup import (
+    is_memoized_all_ones_mask,
+    mark_unpacked_position_ids,
+    reserve_recompute_replay_bytes,
+)
 from halo.models.attention.inkling2_relative_flex import consume_mask_probe
 from halo.models.attention.sdpa_flex_sliding import (
     FLEX_BLOCK_TILE,
@@ -63,6 +68,11 @@ UPSTREAM_MODEL_FORWARD = modeling_gemma4.Gemma4Model.forward
 # Measured faster on 4xH200 FSDP2 from N>=4,096 (below 4k, double-concatenating 23.8 MiB weights in fwd+bwd
 # exceeds the saved activation read on Gemma 4's H=2816, M=2112 dense MLP).
 _FUSED_GATE_UP_MIN_ROWS = 4096
+# Safety margin above the Step 3+ replay cap for MoE grouped_mm output replay under skewed EP routing.
+_MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES = 4 * 1024**3
+_reserve_gemma4_gmm_replay_bytes = functools.partial(
+    reserve_recompute_replay_bytes, reserve_margin_bytes=_MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES
+)
 _GLU_MUL_ATTR = "_halo_glu_mul"
 _PATCHED_ATTR = "_halo_gemma4_patched"
 _ROTARY_CACHE_ATTR = "_halo_gemma4_rotary_cache"
@@ -788,6 +798,36 @@ def _can_fuse_triple_rmsnorm(layer, residual: torch.Tensor, *, fused_layer: bool
     )
 
 
+def _run_gemma4_experts(
+    layer: nn.Module,
+    moe_in: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+) -> torch.Tensor:
+    """Run ``layer.experts``, wrapping Pass-1/Pass-2 ``grouped_mm_output_replay`` under reentrant EP>1 GC."""
+    scope = active_recompute_scope() if getattr(layer, "gradient_checkpointing", False) else None
+    experts = layer.experts
+    if (
+        scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and uses_direct_flash_replay()
+        and getattr(experts, "ep_size", 1) > 1
+        and getattr(experts, "_use_grouped_mm", False)
+        and getattr(getattr(experts, "expert_lora_dropout", None), "p", 0.0) == 0.0
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and not (moe_in.is_cuda and torch.cuda.is_current_stream_capturing())
+    ):
+        with grouped_mm_output_replay(
+            scope.slot(layer, "gmm_replay"),
+            is_recompute=scope.is_recompute,
+            reserve_fn=_reserve_gemma4_gmm_replay_bytes,
+        ):
+            return experts(moe_in, top_k_index, top_k_weights)
+    return experts(moe_in, top_k_index, top_k_weights)
+
+
 @takes_legacy_cache_names
 def _gemma4_decoder_layer_forward(
     self,
@@ -834,7 +874,9 @@ def _gemma4_decoder_layer_forward(
         _, top_k_weights, top_k_index = _router_project_and_select(
             self.router, router_scaled.reshape(-1, router_scaled.shape[-1]), fused_layer=fused_layer
         )
-        hidden_states_2 = self.experts(moe_in.reshape(-1, moe_in.shape[-1]), top_k_index, top_k_weights)
+        hidden_states_2 = _run_gemma4_experts(
+            self, moe_in.reshape(-1, moe_in.shape[-1]), top_k_index, top_k_weights
+        )
         hidden_states_2 = self.post_feedforward_layernorm_2(hidden_states_2.reshape(residual.shape))
         hidden_states = hidden_states_1 + hidden_states_2
     else:
@@ -860,33 +902,35 @@ def _gemma4_decoder_layer_forward(
             else:
                 _, top_k_weights, top_k_index = self.router(hidden_states_flat)
             hidden_states_2 = self.pre_feedforward_layernorm_2(hidden_states_flat)
-            hidden_states_2 = self.experts(hidden_states_2, top_k_index, top_k_weights)
+            hidden_states_2 = _run_gemma4_experts(self, hidden_states_2, top_k_index, top_k_weights)
             hidden_states_2 = hidden_states_2.reshape(residual.shape)
             hidden_states_2 = self.post_feedforward_layernorm_2(hidden_states_2)
             hidden_states = hidden_states_1 + hidden_states_2
 
     hidden_states = self.post_feedforward_layernorm(hidden_states)
-    scope = active_recompute_scope()
-    skip_terminal = (
-        scope is not None
-        and scope.is_recompute
-        and scope.is_reentrant
-        and self.training
-        and torch.is_grad_enabled()
-        and getattr(self, "gradient_checkpointing", False)
-        and getattr(getattr(self, "_gradient_checkpointing_func", None), "_ep_scoped", False)
-        and cache is None
-        and not kwargs.get("use_cache")
-        and not kwargs.get("output_hidden_states")
-        and not kwargs.get("output_attentions")
-        and not kwargs.get("output_router_logits")
-        and not getattr(getattr(self, "config", None), "output_hidden_states", False)
-        and not getattr(getattr(self, "config", None), "output_attentions", False)
-        and not getattr(getattr(self, "config", None), "output_router_logits", False)
-        and not torch.compiler.is_compiling()
-        and not torch.is_anomaly_enabled()
-        and has_only_chaining_safe_hooks(self)
-    )
+    if not getattr(self, "gradient_checkpointing", False):
+        skip_terminal = False
+    else:
+        scope = active_recompute_scope()
+        skip_terminal = (
+            scope is not None
+            and scope.is_recompute
+            and scope.is_reentrant
+            and self.training
+            and torch.is_grad_enabled()
+            and getattr(getattr(self, "_gradient_checkpointing_func", None), "_ep_scoped", False)
+            and cache is None
+            and not kwargs.get("use_cache")
+            and not kwargs.get("output_hidden_states")
+            and not kwargs.get("output_attentions")
+            and not kwargs.get("output_router_logits")
+            and not getattr(getattr(self, "config", None), "output_hidden_states", False)
+            and not getattr(getattr(self, "config", None), "output_attentions", False)
+            and not getattr(getattr(self, "config", None), "output_router_logits", False)
+            and not torch.compiler.is_compiling()
+            and not torch.is_anomaly_enabled()
+            and has_only_chaining_safe_hooks(self)
+        )
     if self.hidden_size_per_layer_input:
         hidden_states = residual + hidden_states
         residual = hidden_states

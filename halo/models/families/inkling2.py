@@ -1189,7 +1189,7 @@ def _release_inkling2_proj_replay_slot(slot: dict | None) -> None:
 
 
 @contextlib.contextmanager
-def _inkling2_proj_replay_scope(attn_mod: nn.Module):
+def _inkling2_proj_replay_scope(attn_mod: nn.Module, *, is_cuda: bool = False):
     scope = active_recompute_scope()
     if (
         scope is None
@@ -1198,7 +1198,7 @@ def _inkling2_proj_replay_scope(attn_mod: nn.Module):
         or not uses_direct_flash_replay()
         or torch.compiler.is_compiling()
         or torch.is_inference_mode_enabled()
-        or torch.cuda.is_current_stream_capturing()
+        or (is_cuda and torch.cuda.is_current_stream_capturing())
     ):
         yield None, False
         return
@@ -3703,7 +3703,7 @@ def _run_fused_gated_attention(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Fuse shared-input attention projections (packed LoRA A + in-place ``grad_x.addmm_``) and ``o_proj.gate_proj``
     sigmoid gating into the Triton attention epilogue."""
-    with _inkling2_proj_replay_scope(attn_mod) as (attn_replay_slot, is_recompute):
+    with _inkling2_proj_replay_scope(attn_mod, is_cuda=hidden_states.is_cuda) as (attn_replay_slot, is_recompute):
         return _run_fused_gated_attention_body(
             attn_mod,
             hidden_states,
