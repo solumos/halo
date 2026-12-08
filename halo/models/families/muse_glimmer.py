@@ -1328,9 +1328,7 @@ def _project_single_with_replay(
             stash: dict = {}
             out = _project_single_lora(proj, x, replay_spec=("stash", stash) if can_stash else None)
             if can_stash:
-                _commit_stash_to_slot(
-                    slot, slot_key, stash, x.device, reserve_margin_bytes=reserve_margin_bytes
-                )
+                _commit_stash_to_slot(slot, slot_key, stash, x.device, reserve_margin_bytes=reserve_margin_bytes)
             return out
         out = proj(x) if scope.is_reentrant else linear_or_replay_non_reentrant(proj, x, replay_out=None)
         can_stash_plain = (
@@ -1650,9 +1648,7 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
             and gu_spec[0] == "stash"
             and (scope.is_reentrant or lora_outs[0].requires_grad or lora_outs[1].requires_grad)
         ):
-            _commit_stash_to_slot(
-                mlp_slot, "gate_up", gu_stash, x.device, reserve_margin_bytes=gate_up_margin
-            )
+            _commit_stash_to_slot(mlp_slot, "gate_up", gu_stash, x.device, reserve_margin_bytes=gate_up_margin)
         act = _SILU_MUL(lora_outs[0], lora_outs[1])
         if is_chained_down:
             return _project_single_lora(self.down_proj, act, skip_fwd=skip_lora_fwd)
@@ -1679,9 +1675,7 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
             and gu_spec[0] == "stash"
             and (scope.is_reentrant or out_req)
         ):
-            _commit_stash_to_slot(
-                mlp_slot, "gate_up", gu_stash, x.device, reserve_margin_bytes=gate_up_margin
-            )
+            _commit_stash_to_slot(mlp_slot, "gate_up", gu_stash, x.device, reserve_margin_bytes=gate_up_margin)
         if is_chained_down:
             return _apply_terminal_down_proj(self.down_proj, act)
         return _project_single_with_replay(self.down_proj, act, scope=scope, slot=mlp_slot, slot_key="down")
@@ -1709,9 +1703,7 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
             and gu_spec[0] == "stash"
             and (scope.is_reentrant or out_req)
         ):
-            _commit_stash_to_slot(
-                mlp_slot, "gate_up", gu_stash, x.device, reserve_margin_bytes=gate_up_margin
-            )
+            _commit_stash_to_slot(mlp_slot, "gate_up", gu_stash, x.device, reserve_margin_bytes=gate_up_margin)
         if is_chained_down:
             return _apply_terminal_down_proj(self.down_proj, act)
         return _project_single_with_replay(self.down_proj, act, scope=scope, slot=mlp_slot, slot_key="down")
@@ -1893,9 +1885,7 @@ def _attention_forward(
             sq, sk, sr = qk_box["qk_out"]
             qkv_bytes = _stash_nbytes(proj_stash) + sq.nbytes + sk.nbytes + sr.nbytes
             qkv_lease = (
-                reserve_recompute_replay_bytes(
-                    hidden_states.device, qkv_bytes, reserve_margin_bytes=qkv_margin
-                )
+                reserve_recompute_replay_bytes(hidden_states.device, qkv_bytes, reserve_margin_bytes=qkv_margin)
                 if qkv_bytes > 0
                 else None
             )
@@ -2855,9 +2845,7 @@ def _build_model_forward(original):
                     if lease is None:
                         break
                     tp_leases.append(lease)
-            limits = torch.tensor(
-                [max_ckpt_chains, len(tp_leases)], device=hidden_states.device, dtype=torch.int64
-            )
+            limits = torch.tensor([max_ckpt_chains, len(tp_leases)], device=hidden_states.device, dtype=torch.int64)
             dist_mod.all_reduce(limits, op=dist_mod.ReduceOp.MIN, group=tp_group)
             max_ckpt_chains = int(limits[0].item())
             agreed_tp_slots = int(limits[1].item())
@@ -2871,7 +2859,9 @@ def _build_model_forward(original):
             for i in range(n_layers - 1):
                 if _can_chain_boundary(layers[i], layers[i + 1], hidden_states):
                     next_is_ckpt = (
-                        grad_enabled and getattr(layers[i + 1], "gradient_checkpointing", False) and layers[i + 1].training
+                        grad_enabled
+                        and getattr(layers[i + 1], "gradient_checkpointing", False)
+                        and layers[i + 1].training
                     )
                     rp = (not next_is_ckpt) or (ckpt_chained < max_ckpt_chains)
                     if rp:
@@ -2883,7 +2873,9 @@ def _build_model_forward(original):
         ckpt_from = [0] * (n_layers + 1)
         for i in range(n_layers - 1, -1, -1):
             is_ckpt_i = (
-                1 if (grad_enabled and getattr(layers[i], "gradient_checkpointing", False) and layers[i].training) else 0
+                1
+                if (grad_enabled and getattr(layers[i], "gradient_checkpointing", False) and layers[i].training)
+                else 0
             )
             ckpt_from[i] = ckpt_from[i + 1] + is_ckpt_i
             unchained_from[i] = unchained_from[i + 1] + (is_ckpt_i if not return_pair_flags[i] else 0)
@@ -2900,9 +2892,7 @@ def _build_model_forward(original):
         tp_world = tp_probe[1].size() if (tp_probe is not None and hasattr(tp_probe[1], "size")) else 1
         local_q = max(1, n_q_heads // max(1, tp_world)) if n_q_heads > 0 else 0
         local_kv = max(1, n_kv_heads // max(1, tp_world)) if n_kv_heads > 0 else 0
-        qkv_per_layer = n_tokens * (
-            ((2 * local_q + 2 * local_kv) * head_dim) * itemsize + (local_q + local_kv) * 4
-        )
+        qkv_per_layer = n_tokens * (((2 * local_q + 2 * local_kv) * head_dim) * itemsize + (local_q + local_kv) * 4)
         fa_per_layer = n_tokens * (local_q * head_dim * itemsize + local_q * 4)
 
         step_state = {

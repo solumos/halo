@@ -4189,9 +4189,7 @@ def weighted_rms_norm_with_rstd(
     """Weighted RMSNorm ``(x.float() * rstd * weight.float()).to(x.dtype)`` storing Pass-1 ``rstd`` for replay."""
     hidden = weight.numel()
     x_2d = x.reshape(-1, hidden)
-    _, _, out, rstd = _centered_rms_norm_fwd_impl(
-        x_2d, weight, eps, write_rstd=rstd_slot is not None, centered=False
-    )
+    _, _, out, rstd = _centered_rms_norm_fwd_impl(x_2d, weight, eps, write_rstd=rstd_slot is not None, centered=False)
     if rstd_slot is not None and rstd is not None:
         rstd_slot["rstd"] = rstd
     return out.view(x.shape)
@@ -4680,6 +4678,7 @@ def build_muse_spark_warmup_units(
     )
 
     for hidden, eps in sorted(weighted_layouts):
+
         def _warm_weighted_fwd(h=hidden, e=eps):
             x = torch.zeros(1, h, device=device, dtype=dtype)
             w = torch.zeros(h, device=device, dtype=weight_dtype)
