@@ -91,6 +91,7 @@ _IS_RELU2_ATTR = "_halo_nemotron_h_is_relu2"
 _INTER_LAYER_CHAIN_STEP1_MIN_FREE_BYTES = 24 * 1024**3
 _INTER_LAYER_CHAIN_MIN_FREE_BYTES = 16 * 1024**3
 _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES = 12 * 1024**3
+_NEMOTRON_LINEAR_REPLAY_MIN_TOKENS = 2048
 _WARM_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _INERT_DIRECT_FLASH_KWARGS = frozenset(
@@ -667,12 +668,14 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
     if attention_mask is not None:
         hidden_states = nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask)
     scope = active_recompute_scope()
+    n_tokens = hidden_states.numel() // hidden_states.shape[-1] if hidden_states.ndim >= 2 else 0
     in_proj_replay_slot = (
         scope.slot(self, "in_proj_replay")
         if (
             scope is not None
             and scope.is_reentrant
             and scope.grad_enabled
+            and n_tokens >= _NEMOTRON_LINEAR_REPLAY_MIN_TOKENS
             and uses_mamba2_replay()
             and is_plain_replay_linear(self.in_proj, hidden_states)
             and not torch.compiler.is_compiling()
@@ -1051,10 +1054,12 @@ def _patch_mlp_relu2() -> None:
         if use_relu2 and x.is_cuda:
             scope = active_recompute_scope()
             up_out: torch.Tensor | None = None
+            n_tokens = x.numel() // x.shape[-1] if x.ndim >= 2 else 0
             if (
                 scope is not None
                 and scope.is_reentrant
                 and scope.grad_enabled
+                and n_tokens >= _NEMOTRON_LINEAR_REPLAY_MIN_TOKENS
                 and uses_mamba2_replay()
                 and is_plain_replay_linear(self.up_proj, x)
                 and not torch.compiler.is_compiling()
@@ -1344,12 +1349,14 @@ def _patch_attention_direct_flash() -> None:
                 if _can_use_fused_qkv_linear(self, hidden_states):
                     w_q, w_k, w_v = self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
                     scope = active_recompute_scope()
+                    n_tokens = hidden_states.numel() // hidden_states.shape[-1] if hidden_states.ndim >= 2 else 0
                     qkv_slot = (
                         scope.slot(self, "nope_qkv_replay")
                         if (
                             scope is not None
                             and scope.is_reentrant
                             and scope.grad_enabled
+                            and n_tokens >= _NEMOTRON_LINEAR_REPLAY_MIN_TOKENS
                             and uses_mamba2_replay()
                             and is_plain_replay_linear(self.q_proj, hidden_states)
                             and is_plain_replay_linear(self.k_proj, hidden_states)
