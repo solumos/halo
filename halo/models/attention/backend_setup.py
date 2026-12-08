@@ -871,6 +871,11 @@ _ALLOWED_DIRECT_FLASH_KWARGS = frozenset(
     (
         "position_ids",
         "output_attentions",
+        "output_hidden_states",
+        "output_router_logits",
+        "return_dict",
+        "use_cache",
+        "cache_position",
         "head_mask",
         "is_causal",
         "cu_seq_lens_q",
@@ -1438,7 +1443,7 @@ def resolve_direct_flash_call(
         return None
     has_varlen_keys = False
     if kwargs:
-        if kwargs.get("output_attentions") or kwargs.get("head_mask") is not None:
+        if kwargs.get("output_attentions") or kwargs.get("use_cache") or kwargs.get("head_mask") is not None:
             return None
         for key in kwargs:
             if key not in _ALLOWED_DIRECT_FLASH_KWARGS:
