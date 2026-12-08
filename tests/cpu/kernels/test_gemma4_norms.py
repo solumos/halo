@@ -13,6 +13,8 @@ from halo.kernels.gemma4_norms import (
     fused_geglu_packed,
     fused_kv_packed_rmsnorm,
     fused_kv_shared_rmsnorm_bhsd,
+    fused_qk_shared_rmsnorm_rotary,
+    fused_qkv_rmsnorm_rotary,
     fused_residual_add_scale,
     fused_router_norm_scale,
     fused_router_renorm_scale,
@@ -415,6 +417,65 @@ def test_gemma4_conditional_generation_model_patch_parity_and_kv_shared_guard():
     assert torch.equal(cand_kv, ref_kv)
     # Rotary cache must have populated on language_model through Gemma4Model.forward.
     assert getattr(cand_vlm.model.language_model, _ROTARY_CACHE_ATTR, None) is not None
+
+
+@pytest.mark.parametrize("layout", ("bhsd", "bshd", "gh_bhsd"))
+@pytest.mark.parametrize("shared_kv", (False, True))
+def test_fused_qkv_and_qk_shared_rmsnorm_rotary_cpu_fallback_parity(layout: str, shared_kv: bool):
+    torch.manual_seed(31)
+    batch, seq_len, q_heads, kv_heads, head_dim = 2, 7, 4, 2, 16
+    eps = 1e-6
+    total_heads = (q_heads + kv_heads) if shared_kv else (q_heads + 2 * kv_heads)
+    packed = torch.randn(batch, seq_len, total_heads * head_dim, dtype=torch.bfloat16, requires_grad=True)
+    wq = torch.randn(head_dim, dtype=torch.bfloat16, requires_grad=True)
+    wk = torch.randn(head_dim, dtype=torch.bfloat16, requires_grad=True)
+    angles = torch.randn(1, seq_len, head_dim, dtype=torch.float32)
+    cos = angles.cos().to(torch.bfloat16)
+    sin = angles.sin().to(torch.bfloat16)
+
+    packed_ref = packed.detach().clone().requires_grad_(True)
+    wq_ref = wq.detach().clone().requires_grad_(True)
+    wk_ref = wk.detach().clone().requires_grad_(True)
+
+    fn = fused_qk_shared_rmsnorm_rotary if shared_kv else fused_qkv_rmsnorm_rotary
+    qo, ko, vo = fn(packed, wq, wk, cos, sin, eps, q_heads, kv_heads, head_dim, layout=layout)
+
+    q_w, kv_w = q_heads * head_dim, kv_heads * head_dim
+    if shared_kv:
+        qr, kr = packed_ref.split((q_w, kv_w), dim=-1)
+        vr = kr
+    else:
+        qr, kr, vr = packed_ref.split((q_w, kv_w, kv_w), dim=-1)
+    qn = torch.nn.functional.rms_norm(qr.view(batch, seq_len, q_heads, head_dim), (head_dim,), wq_ref, eps)
+    kn = torch.nn.functional.rms_norm(kr.view(batch, seq_len, kv_heads, head_dim), (head_dim,), wk_ref, eps)
+    vn = torch.nn.functional.rms_norm(vr.view(batch, seq_len, kv_heads, head_dim), (head_dim,), None, eps)
+    qr_ref = modeling_gemma4.apply_rotary_pos_emb(qn, cos, sin, unsqueeze_dim=2)
+    kr_ref = modeling_gemma4.apply_rotary_pos_emb(kn, cos, sin, unsqueeze_dim=2)
+    if layout == "gh_bhsd":
+        qr_ref = qr_ref.view(batch, seq_len, kv_heads, q_heads // kv_heads, head_dim).transpose(1, 2).contiguous()
+        kr_ref = kr_ref.transpose(1, 2).contiguous()
+        vn_ref = vn.transpose(1, 2).contiguous()
+    else:
+        qr_ref = qr_ref.transpose(1, 2)
+        kr_ref = kr_ref.transpose(1, 2)
+        vn_ref = vn.transpose(1, 2)
+
+    assert torch.equal(qo, qr_ref)
+    assert torch.equal(ko, kr_ref)
+    assert torch.equal(vo, vn_ref)
+    if layout == "bshd":
+        assert qo.transpose(1, 2).is_contiguous()
+        assert ko.transpose(1, 2).is_contiguous()
+        assert vo.transpose(1, 2).is_contiguous()
+    else:
+        assert qo.is_contiguous() and ko.is_contiguous() and vo.is_contiguous()
+
+    gq, gk, gv = torch.randn_like(qo), torch.randn_like(ko), torch.randn_like(vo)
+    (qo * gq).sum().add((ko * gk).sum()).add((vo * gv).sum()).backward()
+    (qr_ref * gq).sum().add((kr_ref * gk).sum()).add((vn_ref * gv).sum()).backward()
+    assert torch.equal(packed.grad, packed_ref.grad)
+    assert torch.equal(wq.grad, wq_ref.grad)
+    assert torch.equal(wk.grad, wk_ref.grad)
 
 
 if __name__ == "__main__":

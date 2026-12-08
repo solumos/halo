@@ -23,10 +23,15 @@ from halo.kernels.fused_rotary import (
     warm_fused_rotary_kernels,
 )
 from halo.kernels.gemma4_norms import (
+    QKV_ROTARY_DTYPES,
+    QKV_ROTARY_MAX_HEAD_DIM,
+    QKV_ROTARY_MIN_HEAD_DIM,
     fused_geglu,
     fused_geglu_packed,
     fused_kv_packed_rmsnorm,
     fused_kv_shared_rmsnorm_bhsd,
+    fused_qk_shared_rmsnorm_rotary,
+    fused_qkv_rmsnorm_rotary,
     fused_residual_add_scale,
     fused_router_norm_scale,
     fused_router_renorm_scale,
@@ -177,11 +182,16 @@ class _FusedStackedLinear(torch.autograd.Function):
                     torch.addmm(dx_2d, part, w, out=dx_2d)
                 dx = dx_2d.view_as(x)
         needs_w = ctx.needs_input_grad[1:]
-        if any(needs_w):
+        if all(needs_w):
             x_2d = x.reshape(-1, x.shape[-1])
             dw_cat = torch.mm(go_2d.T, x_2d)
-            dw_parts = dw_cat.split(ctx.out_sizes, dim=0)
-            d_weights = tuple(part if req else None for part, req in zip(dw_parts, needs_w, strict=True))
+            d_weights = dw_cat.split(ctx.out_sizes, dim=0)
+        elif any(needs_w):
+            x_2d = x.reshape(-1, x.shape[-1])
+            go_parts = go_2d.split(ctx.out_sizes, dim=-1)
+            d_weights = tuple(
+                torch.mm(part.T, x_2d) if req else None for part, req in zip(go_parts, needs_w, strict=True)
+            )
         else:
             d_weights = (None,) * len(weights)
         return (dx, *d_weights)
@@ -319,6 +329,118 @@ def _apply_rotary_bshd_to_bhsd(states: torch.Tensor, cos: torch.Tensor, sin: tor
     return modeling_gemma4.apply_rotary_pos_emb(states, cos, sin, unsqueeze_dim=2).transpose(1, 2)
 
 
+def _can_use_fused_qkv_norm_rotary(
+    attn,
+    hidden_states: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, float] | None:
+    """Return ``(q_weight, k_weight, eps)`` when ``q_norm/k_norm/v_norm`` and ``(cos, sin)`` qualify for 0-ULP fused
+    norm+RoPE+layout store, else ``None``."""
+    head_dim = attn.head_dim
+    dtype = hidden_states.dtype
+    if (
+        hidden_states.ndim != 3
+        or dtype not in QKV_ROTARY_DTYPES
+        or not (QKV_ROTARY_MIN_HEAD_DIM <= head_dim <= QKV_ROTARY_MAX_HEAD_DIM)
+        or (head_dim & (head_dim - 1)) != 0
+        or not (cos.is_cuda and sin.is_cuda)
+        or cos.device != hidden_states.device
+        or sin.device != hidden_states.device
+        or cos.dtype != dtype
+        or sin.dtype != dtype
+        or cos.ndim != 3
+        or sin.ndim != 3
+        or cos.shape != sin.shape
+        or cos.shape[-1] != head_dim
+        or cos.shape[1] != hidden_states.shape[1]
+        or cos.shape[0] not in (1, hidden_states.shape[0])
+        or cos.stride(-1) != 1
+        or sin.stride(-1) != 1
+        or cos.stride() != sin.stride()
+        or cos.requires_grad
+        or sin.requires_grad
+    ):
+        return None
+    q_norm, k_norm, v_norm = attn.q_norm, attn.k_norm, attn.v_norm
+    q_weight = getattr(q_norm, "weight", None)
+    k_weight = getattr(k_norm, "weight", None)
+    q_eps = getattr(q_norm, "eps", getattr(q_norm, "variance_epsilon", None))
+    k_eps = getattr(k_norm, "eps", getattr(k_norm, "variance_epsilon", None))
+    v_eps = getattr(v_norm, "eps", getattr(v_norm, "variance_epsilon", None))
+    if (
+        q_weight is None
+        or k_weight is None
+        or q_weight.dtype != dtype
+        or k_weight.dtype != dtype
+        or type(q_weight.data) is not torch.Tensor
+        or type(k_weight.data) is not torch.Tensor
+        or q_weight.shape != (head_dim,)
+        or k_weight.shape != (head_dim,)
+        or _has_module_hooks(q_norm)
+        or _has_module_hooks(k_norm)
+        or _has_module_hooks(v_norm)
+        or "forward" in vars(q_norm)
+        or "forward" in vars(k_norm)
+        or "forward" in vars(v_norm)
+        or not getattr(q_norm, "with_scale", True)
+        or not getattr(k_norm, "with_scale", True)
+        or getattr(v_norm, "with_scale", True)
+        or getattr(v_norm, "weight", None) is not None
+        or q_eps is None
+        or q_eps != k_eps
+        or q_eps != v_eps
+    ):
+        return None
+    return q_weight, k_weight, float(q_eps)
+
+
+def _resolve_qkv_target_layout(
+    attn,
+    is_flex_sliding: bool,
+    batch: int,
+    seq_len: int,
+    q_heads: int,
+    kv_heads: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    attention_mask: torch.Tensor | None,
+    dropout: float,
+    kwargs: dict,
+) -> str:
+    if is_flex_sliding and uses_gh_tiled_wide(
+        attn,
+        batch,
+        seq_len,
+        q_heads,
+        kv_heads,
+        attn.head_dim,
+        dtype,
+        device,
+        attention_mask,
+        attn.sliding_window,
+        dropout,
+        kwargs,
+    ):
+        return "gh_bhsd"
+    if is_flex_sliding and uses_bshd_sliding_flash(
+        attn,
+        batch,
+        seq_len,
+        q_heads,
+        kv_heads,
+        attn.head_dim,
+        dtype,
+        device,
+        attention_mask,
+        attn.sliding_window,
+        dropout,
+        kwargs,
+    ):
+        return "bshd"
+    return "bhsd"
+
+
 @takes_legacy_cache_names
 def _gemma4_attention_forward(
     self,
@@ -350,103 +472,181 @@ def _gemma4_attention_forward(
         key_states, value_states = shared_kv_states[self.layer_type]
     else:
         fused_layer = uses_gemma4_fused_layer()
+        is_flex_sliding = (
+            attention_interface is flex_sliding_attention and cache is None and not self.store_full_length_kv
+        )
+        rotary_done = False
         if (
             self.v_proj is not None
             and fused_layer
             and _can_use_fused_projs(hidden_states, self.q_proj, self.k_proj, self.v_proj)
         ):
-            k_weight = getattr(self.k_norm, "weight", None)
-            k_eps = getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", None))
-            v_eps = getattr(self.v_norm, "eps", getattr(self.v_norm, "variance_epsilon", None))
+            q_out = self.q_proj.weight.shape[0]
             k_out, v_out = self.k_proj.weight.shape[0], self.v_proj.weight.shape[0]
-            if (
-                _can_alias_cat_dim0(self.k_proj.weight, self.v_proj.weight)
-                and k_out == v_out
-                and k_out % self.head_dim == 0
-                and 1 <= self.head_dim <= _KV_PACKED_MAX_HEAD_DIM
-                and (self.head_dim & (self.head_dim - 1)) == 0
-                and k_weight is not None
-                and k_weight.dtype == hidden_states.dtype
-                and type(k_weight.data) is torch.Tensor
-                and not _has_module_hooks(self.k_norm)
-                and not _has_module_hooks(self.v_norm)
-                and "forward" not in vars(self.k_norm)
-                and "forward" not in vars(self.v_norm)
-                and getattr(self.k_norm, "with_scale", True)
-                and not getattr(self.v_norm, "with_scale", True)
-                and getattr(self.v_norm, "weight", None) is None
-                and k_eps is not None
-                and k_eps == v_eps
-            ):
-                q_raw, kv_packed = _FusedQAndStackedKVLinear.apply(
+            qkv_norm_spec = (
+                _can_use_fused_qkv_norm_rotary(self, hidden_states, cos, sin)
+                if (
+                    k_out == v_out
+                    and q_out % self.head_dim == 0
+                    and k_out % self.head_dim == 0
+                    and _can_alias_cat_dim0(self.q_proj.weight, self.k_proj.weight, self.v_proj.weight)
+                )
+                else None
+            )
+            if qkv_norm_spec is not None:
+                q_weight, k_weight, q_eps = qkv_norm_spec
+                q_heads, kv_heads = q_out // self.head_dim, k_out // self.head_dim
+                target_layout = _resolve_qkv_target_layout(
+                    self,
+                    is_flex_sliding,
+                    input_shape[0],
+                    input_shape[1],
+                    q_heads,
+                    kv_heads,
+                    hidden_states.dtype,
+                    hidden_states.device,
+                    attention_mask,
+                    dropout,
+                    kwargs,
+                )
+                qkv_packed = _FusedStackedLinear.apply(
                     hidden_states, self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
                 )
-                query_states = self.q_norm(q_raw.view(hidden_shape))
-                key_normed, value_bshd = fused_kv_packed_rmsnorm(
-                    kv_packed, k_weight, k_eps, k_out // self.head_dim, self.head_dim
+                query_states, key_states, value_states = fused_qkv_rmsnorm_rotary(
+                    qkv_packed,
+                    q_weight,
+                    k_weight,
+                    cos,
+                    sin,
+                    q_eps,
+                    q_heads,
+                    kv_heads,
+                    self.head_dim,
+                    layout=target_layout,
                 )
-                value_states = value_bshd.transpose(1, 2)
+                rotary_done = True
             else:
-                q_raw, k_raw, v_raw = _FusedMultiProjLinear.apply(
-                    hidden_states, self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
-                )
-                query_states = self.q_norm(q_raw.view(hidden_shape))
-                key_normed = self.k_norm(k_raw.view(hidden_shape))
-                value_states = self.v_norm(v_raw.view(hidden_shape)).transpose(1, 2)
+                k_weight = getattr(self.k_norm, "weight", None)
+                k_eps = getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", None))
+                v_eps = getattr(self.v_norm, "eps", getattr(self.v_norm, "variance_epsilon", None))
+                if (
+                    _can_alias_cat_dim0(self.k_proj.weight, self.v_proj.weight)
+                    and k_out == v_out
+                    and k_out % self.head_dim == 0
+                    and 1 <= self.head_dim <= _KV_PACKED_MAX_HEAD_DIM
+                    and (self.head_dim & (self.head_dim - 1)) == 0
+                    and k_weight is not None
+                    and k_weight.dtype == hidden_states.dtype
+                    and type(k_weight.data) is torch.Tensor
+                    and not _has_module_hooks(self.k_norm)
+                    and not _has_module_hooks(self.v_norm)
+                    and "forward" not in vars(self.k_norm)
+                    and "forward" not in vars(self.v_norm)
+                    and getattr(self.k_norm, "with_scale", True)
+                    and not getattr(self.v_norm, "with_scale", True)
+                    and getattr(self.v_norm, "weight", None) is None
+                    and k_eps is not None
+                    and k_eps == v_eps
+                ):
+                    q_raw, kv_packed = _FusedQAndStackedKVLinear.apply(
+                        hidden_states, self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
+                    )
+                    query_states = self.q_norm(q_raw.view(hidden_shape))
+                    key_normed, value_bshd = fused_kv_packed_rmsnorm(
+                        kv_packed, k_weight, k_eps, k_out // self.head_dim, self.head_dim
+                    )
+                    value_states = value_bshd.transpose(1, 2)
+                else:
+                    q_raw, k_raw, v_raw = _FusedMultiProjLinear.apply(
+                        hidden_states, self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
+                    )
+                    query_states = self.q_norm(q_raw.view(hidden_shape))
+                    key_normed = self.k_norm(k_raw.view(hidden_shape))
+                    value_states = self.v_norm(v_raw.view(hidden_shape)).transpose(1, 2)
         else:
-            if self.v_proj is None and fused_layer and _can_use_fused_projs(hidden_states, self.q_proj, self.k_proj):
-                q_raw, k_raw = _FusedMultiProjLinear.apply(hidden_states, self.q_proj.weight, self.k_proj.weight)
-                query_states = self.q_norm(q_raw.view(hidden_shape))
-                key_states = k_raw.view(hidden_shape)
-            else:
-                query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape))
-                key_states = self.k_proj(hidden_states).view(hidden_shape)
-            k_weight = getattr(self.k_norm, "weight", None)
-            k_eps = getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", None))
-            v_eps = getattr(self.v_norm, "eps", getattr(self.v_norm, "variance_epsilon", None))
+            qk_norm_spec = None
             if (
                 self.v_proj is None
-                and key_states.is_cuda
                 and fused_layer
-                and k_weight is not None
-                and k_weight.dtype == key_states.dtype
-                and type(k_weight.data) is torch.Tensor
-                and not _has_module_hooks(self.k_norm)
-                and not _has_module_hooks(self.v_norm)
-                and "forward" not in vars(self.k_norm)
-                and "forward" not in vars(self.v_norm)
-                and getattr(self.k_norm, "with_scale", True)
-                and not getattr(self.v_norm, "with_scale", True)
-                and getattr(self.v_norm, "weight", None) is None
-                and k_eps is not None
-                and k_eps == v_eps
+                and _can_use_fused_projs(hidden_states, self.q_proj, self.k_proj)
+                and _can_alias_cat_dim0(self.q_proj.weight, self.k_proj.weight)
+                and self.q_proj.weight.shape[0] % self.head_dim == 0
+                and self.k_proj.weight.shape[0] % self.head_dim == 0
             ):
-                key_normed, value_states = fused_kv_shared_rmsnorm_bhsd(key_states, k_weight, k_eps)
+                qk_norm_spec = _can_use_fused_qkv_norm_rotary(self, hidden_states, cos, sin)
+            if qk_norm_spec is not None:
+                q_weight, k_weight, q_eps = qk_norm_spec
+                q_heads = self.q_proj.weight.shape[0] // self.head_dim
+                kv_heads = self.k_proj.weight.shape[0] // self.head_dim
+                target_layout = _resolve_qkv_target_layout(
+                    self,
+                    is_flex_sliding,
+                    input_shape[0],
+                    input_shape[1],
+                    q_heads,
+                    kv_heads,
+                    hidden_states.dtype,
+                    hidden_states.device,
+                    attention_mask,
+                    dropout,
+                    kwargs,
+                )
+                qk_packed = _FusedStackedLinear.apply(hidden_states, self.q_proj.weight, self.k_proj.weight)
+                query_states, key_states, value_states = fused_qk_shared_rmsnorm_rotary(
+                    qk_packed,
+                    q_weight,
+                    k_weight,
+                    cos,
+                    sin,
+                    q_eps,
+                    q_heads,
+                    kv_heads,
+                    self.head_dim,
+                    layout=target_layout,
+                )
+                rotary_done = True
             else:
-                value_states = self.v_proj(hidden_states).view(hidden_shape) if self.v_proj is not None else key_states
-                key_normed = self.k_norm(key_states)
-                value_states = self.v_norm(value_states).transpose(1, 2)
+                if (
+                    self.v_proj is None
+                    and fused_layer
+                    and _can_use_fused_projs(hidden_states, self.q_proj, self.k_proj)
+                ):
+                    q_raw, k_raw = _FusedMultiProjLinear.apply(hidden_states, self.q_proj.weight, self.k_proj.weight)
+                    query_states = self.q_norm(q_raw.view(hidden_shape))
+                    key_states = k_raw.view(hidden_shape)
+                else:
+                    query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape))
+                    key_states = self.k_proj(hidden_states).view(hidden_shape)
+                k_weight = getattr(self.k_norm, "weight", None)
+                k_eps = getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", None))
+                v_eps = getattr(self.v_norm, "eps", getattr(self.v_norm, "variance_epsilon", None))
+                if (
+                    self.v_proj is None
+                    and key_states.is_cuda
+                    and fused_layer
+                    and k_weight is not None
+                    and k_weight.dtype == key_states.dtype
+                    and type(k_weight.data) is torch.Tensor
+                    and not _has_module_hooks(self.k_norm)
+                    and not _has_module_hooks(self.v_norm)
+                    and "forward" not in vars(self.k_norm)
+                    and "forward" not in vars(self.v_norm)
+                    and getattr(self.k_norm, "with_scale", True)
+                    and not getattr(self.v_norm, "with_scale", True)
+                    and getattr(self.v_norm, "weight", None) is None
+                    and k_eps is not None
+                    and k_eps == v_eps
+                ):
+                    key_normed, value_states = fused_kv_shared_rmsnorm_bhsd(key_states, k_weight, k_eps)
+                else:
+                    value_states = (
+                        self.v_proj(hidden_states).view(hidden_shape) if self.v_proj is not None else key_states
+                    )
+                    key_normed = self.k_norm(key_states)
+                    value_states = self.v_norm(value_states).transpose(1, 2)
 
-        is_flex_sliding = (
-            attention_interface is flex_sliding_attention and cache is None and not self.store_full_length_kv
-        )
-        if is_flex_sliding and uses_gh_tiled_wide(
-            self,
-            query_states.shape[0],
-            query_states.shape[1],
-            query_states.shape[2],
-            key_normed.shape[2],
-            self.head_dim,
-            query_states.dtype,
-            query_states.device,
-            attention_mask,
-            self.sliding_window,
-            dropout,
-            kwargs,
-        ):
-            query_states, key_states = fused_rotary_qk_bshd_to_gh_bhsd(query_states, key_normed, cos, sin)
-        else:
-            emit_bshd = is_flex_sliding and uses_bshd_sliding_flash(
+        if not rotary_done:
+            if is_flex_sliding and uses_gh_tiled_wide(
                 self,
                 query_states.shape[0],
                 query_states.shape[1],
@@ -459,10 +659,26 @@ def _gemma4_attention_forward(
                 self.sliding_window,
                 dropout,
                 kwargs,
-            )
-            query_states, key_states = fused_rotary_qk_bshd_to_bhsd(
-                query_states, key_normed, cos, sin, contiguous_bshd=emit_bshd
-            )
+            ):
+                query_states, key_states = fused_rotary_qk_bshd_to_gh_bhsd(query_states, key_normed, cos, sin)
+            else:
+                emit_bshd = is_flex_sliding and uses_bshd_sliding_flash(
+                    self,
+                    query_states.shape[0],
+                    query_states.shape[1],
+                    query_states.shape[2],
+                    key_normed.shape[2],
+                    self.head_dim,
+                    query_states.dtype,
+                    query_states.device,
+                    attention_mask,
+                    self.sliding_window,
+                    dropout,
+                    kwargs,
+                )
+                query_states, key_states = fused_rotary_qk_bshd_to_bhsd(
+                    query_states, key_normed, cos, sin, contiguous_bshd=emit_bshd
+                )
 
         if cache is not None:
             key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)

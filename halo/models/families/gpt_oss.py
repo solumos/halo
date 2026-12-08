@@ -444,9 +444,14 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                     )
                     query_states = query_states.transpose(1, 2)
                     key_states = key_states.transpose(1, 2)
-                attn_output = run_replayed_direct_flash(
-                    self, attn_impl, flash_fn, query_states, key_states, value_states, call_kwargs
-                )
+                if active_recompute_scope() is None:
+                    attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
+                    if isinstance(attn_output, tuple):
+                        attn_output = attn_output[0]
+                else:
+                    attn_output = run_replayed_direct_flash(
+                        self, attn_impl, flash_fn, query_states, key_states, value_states, call_kwargs
+                    )
                 attn_output = attn_output.reshape(*input_shape, -1)
                 if not attn_output.is_contiguous():
                     attn_output = attn_output.contiguous()
@@ -929,11 +934,12 @@ def patch_gpt_oss_topk_router() -> None:
 
     @functools.wraps(original_forward)
     def forward(self, hidden_states: torch.Tensor):
-        if not uses_gptoss_fused_router():
+        if (
+            hidden_states.numel() // hidden_states.shape[-1] < _MIN_FUSED_ROUTER_TOKENS
+            or not uses_gptoss_fused_router()
+        ):
             return original_forward(self, hidden_states)
         flat = hidden_states if hidden_states.ndim == 2 else hidden_states.reshape(-1, hidden_states.shape[-1])
-        if flat.shape[0] < _MIN_FUSED_ROUTER_TOKENS:
-            return original_forward(self, hidden_states)
         router_logits = F.linear(flat, self.weight, self.bias)
         if supports_fused_topk_softmax(router_logits, self.top_k):
             router_indices, router_scores = fused_topk_softmax(
