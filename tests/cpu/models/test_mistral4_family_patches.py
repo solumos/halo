@@ -600,53 +600,71 @@ def test_mistral4_recompute_terminal_skips_shared_down_proj_and_matches_grads(mo
 
 
 def test_reserve_recompute_replay_bytes_caps_step1_and_step2_and_releases(monkeypatch):
-    """Step-1 rejects oversized per-layer stashes (>1/128 VRAM) and stays capped at 1/12 VRAM even if ``reserved``
-    crosses 60% mid-Step-1, Step-2+ uses frozen completed step peak (never ratchets live), ``reserve_margin_bytes``
-    preserves priority slots, and leases auto-release."""
+    """Steps 1–2 reject oversized per-layer stashes (>1/128 VRAM) and stay capped at 1/16 VRAM even if ``reserved``
+    crosses 60% before Step-2 lazy AdamW states settle; Step 3+ uses frozen completed step peak against
+    ``max(reserved, peak_alloc)`` (never ratchets live), ``reserve_margin_bytes`` preserves priority slots, and leases
+    auto-release."""
     gib = 1024**3
     total = 144 * gib
-    state = {"alloc": 50 * gib, "resv": 95 * gib}
+    state = {"alloc": 50 * gib, "resv": 95 * gib, "peak": 50 * gib}
     fake_dev = SimpleNamespace(type="cuda", index=7)
     monkeypatch.setattr(backend_setup, "_device_total_memory", lambda _idx: total)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _idx: state["alloc"])
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _idx: state["resv"])
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _idx: state["peak"])
     backend_setup._replay_live_bytes.pop(7, None)
     backend_setup._replay_current_peak_bytes.pop(7, None)
     backend_setup._replay_completed_peak_bytes.pop(7, None)
+    backend_setup._replay_completed_steps.pop(7, None)
 
     try:
         # Step 1 rejects giant single-layer stashes (> 144 // 128 = 1.125 GiB) before backward peak is measured.
         assert backend_setup.reserve_recompute_replay_bytes(fake_dev, 2 * gib) is None
-        # Step 1 (no completed peak yet): even with reserved > 60%, cap stays 12 GiB (144 // 12).
-        leases = [backend_setup.reserve_recompute_replay_bytes(fake_dev, 1 * gib) for _ in range(11)]
+        # Step 1 (completed_steps == 0): even with reserved > 60%, cap stays 9 GiB (144 // 16).
+        leases = [backend_setup.reserve_recompute_replay_bytes(fake_dev, 1 * gib) for _ in range(8)]
         assert all(lease is not None for lease in leases)
         # Priority reserve_margin_bytes=4 GiB refuses a 1 GiB low-priority request when only 1 GiB remains.
         assert backend_setup.reserve_recompute_replay_bytes(fake_dev, 1 * gib, reserve_margin_bytes=4 * gib) is None
-        # High-priority (margin=0) 1 GiB request fits cleanly; further requests exceed 12 GiB cap.
+        # High-priority (margin=0) 1 GiB request fits cleanly; further requests exceed 9 GiB cap.
         hi = backend_setup.reserve_recompute_replay_bytes(fake_dev, 1 * gib)
         assert hi is not None
         assert backend_setup.reserve_recompute_replay_bytes(fake_dev, 1 * gib) is None
-        assert backend_setup._replay_live_bytes[7] == 12 * gib
+        assert backend_setup._replay_live_bytes[7] == 9 * gib
         hi.release()
         for lease in leases:
             lease.release()
         assert backend_setup._replay_live_bytes[7] == 0
-        assert backend_setup._replay_completed_peak_bytes[7] == 12 * gib
+        assert backend_setup._replay_completed_peak_bytes[7] == 9 * gib
+        assert backend_setup._replay_completed_steps[7] == 1
 
-        # Step 2+ anti-ratchet check: reserved=120 GiB (24 GiB unreserved), completed_peak=12 GiB -> cap pinned at
-        # 12 + 24 - 20 = 16 GiB. Crossing 12 GiB live must NOT ratchet cap upward.
-        state["resv"] = 120 * gib
-        s2_leases = [backend_setup.reserve_recompute_replay_bytes(fake_dev, 2 * gib) for _ in range(8)]
-        assert all(lease is not None for lease in s2_leases)
-        assert backend_setup._replay_live_bytes[7] == 16 * gib
+        # Step 2 (completed_steps == 1, lazy AdamW states still arriving): STILL rejects >1/128 and caps at 9 GiB.
         assert backend_setup.reserve_recompute_replay_bytes(fake_dev, 2 * gib) is None
-        del s2_leases
+        s2_leases = [backend_setup.reserve_recompute_replay_bytes(fake_dev, 1 * gib) for _ in range(9)]
+        assert all(lease is not None for lease in s2_leases)
+        assert backend_setup.reserve_recompute_replay_bytes(fake_dev, 1 * gib) is None
+        for lease in s2_leases:
+            lease.release()
         assert backend_setup._replay_live_bytes[7] == 0
-        assert backend_setup._replay_completed_peak_bytes[7] == 16 * gib
+        assert backend_setup._replay_completed_steps[7] == 2
+
+        # Step 3+ anti-ratchet check: effective_used=max(115, 120)=120 GiB (24 GiB headroom), completed_peak=9 GiB ->
+        # cap pinned at 9 + 24 - 20 = 13 GiB. Crossing 9 GiB live must NOT ratchet cap upward.
+        state["resv"] = 115 * gib
+        state["peak"] = 120 * gib
+        s3_leases = [backend_setup.reserve_recompute_replay_bytes(fake_dev, 2 * gib) for _ in range(6)]
+        assert all(lease is not None for lease in s3_leases)
+        assert backend_setup.reserve_recompute_replay_bytes(fake_dev, 1 * gib) is not None
+        assert backend_setup._replay_live_bytes[7] == 13 * gib
+        assert backend_setup.reserve_recompute_replay_bytes(fake_dev, 1 * gib) is None
+        del s3_leases
+        assert backend_setup._replay_live_bytes[7] == 0
+        assert backend_setup._replay_completed_peak_bytes[7] == 13 * gib
+        assert backend_setup._replay_completed_steps[7] == 3
     finally:
         backend_setup._replay_live_bytes.pop(7, None)
         backend_setup._replay_current_peak_bytes.pop(7, None)
         backend_setup._replay_completed_peak_bytes.pop(7, None)
+        backend_setup._replay_completed_steps.pop(7, None)
 
 
 def test_mistral4_fused_and_replay_linear_grad_parity():

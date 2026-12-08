@@ -683,7 +683,7 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
             g_2d = g_2d.contiguous()
         g_lora = g_2d if g_2d.dtype == compute_dtype else g_2d.to(compute_dtype)
 
-        need_x, _, need_a, need_b, _, _ = ctx.needs_input_grad
+        need_x, _, need_a, need_b = ctx.needs_input_grad[:4]
         fp32_out = _supports_fp32_out_mm(x_lora.device, compute_dtype, a_param_dtype)
         zero_1 = _cached_zero_1(x_lora.device, x_lora.dtype) if scale != 1.0 else None
         zero_fp32 = _cached_zero_1(x_lora.device, torch.float32) if (scale != 1.0 and fp32_out) else None
@@ -734,6 +734,8 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
             if dx_2d.dtype != ctx.x_dtype:
                 dx_2d = dx_2d.to(ctx.x_dtype)
             dx = dx_2d.view(ctx.x_shape)
+        if len(ctx.needs_input_grad) == 5:
+            return dx, None, d_a, d_b, None
         return dx, None, d_a, d_b, None, None
 
 
