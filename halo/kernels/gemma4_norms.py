@@ -2983,7 +2983,11 @@ def _format_qkv_layout(
         kv_heads = k_bshd.shape[2]
         q_gh = q_bshd.view(batch, seq_len, kv_heads, q_heads // kv_heads, head_dim).transpose(1, 2).contiguous()
         return q_gh, k_bshd.transpose(1, 2).contiguous(), v_bshd.transpose(1, 2).contiguous()
-    return q_bshd.transpose(1, 2).contiguous(), k_bshd.transpose(1, 2).contiguous(), v_bshd.transpose(1, 2).contiguous()
+    return (
+        q_bshd.transpose(1, 2).contiguous(),
+        k_bshd.transpose(1, 2).contiguous(),
+        v_bshd.transpose(1, 2).contiguous(),
+    )
 
 
 def fused_qkv_rmsnorm_rotary(
@@ -3000,9 +3004,7 @@ def fused_qkv_rmsnorm_rotary(
     layout: str = "bhsd",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """0-ULP fused Q/K/V RMSNorm + exact RoPE + attention-layout store over stacked ``[B, S, (H_q+2*H_kv)*D]``."""
-    if _supports_qkv_norm_rotary(
-        qkv_packed, w_q, w_k, cos, sin, q_heads, kv_heads, head_dim, layout, shared_kv=False
-    ):
+    if _supports_qkv_norm_rotary(qkv_packed, w_q, w_k, cos, sin, q_heads, kv_heads, head_dim, layout, shared_kv=False):
         return _FusedQKVNormRotary.apply(
             qkv_packed, w_q, w_k, cos, sin, eps, q_heads, kv_heads, head_dim, layout, False
         )
@@ -3040,12 +3042,8 @@ def fused_qk_shared_rmsnorm_rotary(
     layout: str = "bhsd",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """0-ULP fused Q/K/V-shared RMSNorm + exact RoPE + layout store over stacked ``[B, S, (H_q+H_kv)*D]``."""
-    if _supports_qkv_norm_rotary(
-        qk_packed, w_q, w_k, cos, sin, q_heads, kv_heads, head_dim, layout, shared_kv=True
-    ):
-        return _FusedQKVNormRotary.apply(
-            qk_packed, w_q, w_k, cos, sin, eps, q_heads, kv_heads, head_dim, layout, True
-        )
+    if _supports_qkv_norm_rotary(qk_packed, w_q, w_k, cos, sin, q_heads, kv_heads, head_dim, layout, shared_kv=True):
+        return _FusedQKVNormRotary.apply(qk_packed, w_q, w_k, cos, sin, eps, q_heads, kv_heads, head_dim, layout, True)
     batch, seq_len = qk_packed.shape[0], qk_packed.shape[1]
     q_w, kv_w = q_heads * head_dim, kv_heads * head_dim
     q_raw, k_raw = qk_packed.split((q_w, kv_w), dim=-1)
