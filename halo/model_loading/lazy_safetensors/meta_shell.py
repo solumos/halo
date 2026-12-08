@@ -19,7 +19,7 @@ from halo.model_loading.buffer_repair import repair_meta_nonpersistent_buffers
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.model_preparation import find_generation_config
 from halo.models.attention.selection import resolve_build_attn_implementation
-from halo.models.introspection.config_access import config_sources
+from halo.models.introspection.config_access import has_quantization_config
 from halo.models.introspection.model_classes import mapped_model_class
 from halo.models.introspection.param_roles import fp32_pin_matches
 
@@ -108,13 +108,6 @@ def _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_co
     if hasattr(model, "tie_weights"):
         model.tie_weights()
     _apply_fp32_dtype_plan(model, dtype)
-    # Persistent buffers come from the checkpoint; move them back to meta so stranded_on_meta still catches a missed
-    # buffer and large persistent tables allocate no CPU RAM, while non-persistent buffers stay real.
-    for module in model.modules():
-        non_persistent = module._non_persistent_buffers_set
-        for attr, buf in list(module._buffers.items()):
-            if buf is not None and not buf.is_meta and attr not in non_persistent:
-                module._buffers[attr] = buf.to("meta")
     return model
 
 
@@ -302,24 +295,6 @@ def _materialize_nonpersistent_buffers_from_config_twin(
     )
 
 
-def _has_quantization_config(config) -> bool:
-    """True when ``config`` or any nested sub-config (text, vision, audio, etc.) declares ``quantization_config``."""
-    stack = list(config_sources(config))
-    seen: set[int] = set()
-    while stack:
-        level = stack.pop()
-        if level is None or id(level) in seen:
-            continue
-        seen.add(id(level))
-        if getattr(level, "quantization_config", None) is not None:
-            return True
-        for name in getattr(level, "sub_configs", None) or ():
-            sub = getattr(level, name, None)
-            if sub is not None:
-                stack.append(sub)
-    return False
-
-
 def _supports_config_only_meta_shell(
     model_name_or_path: str,
     model_class,
@@ -332,7 +307,7 @@ def _supports_config_only_meta_shell(
     buffers."""
     if (
         (trust_remote_code and bool(getattr(config, "auto_map", None)))
-        or _has_quantization_config(config)
+        or has_quantization_config(config)
         or not isinstance(model_name_or_path, str)
         or resolve_cached_sharded_dir(
             model_name_or_path,
@@ -400,6 +375,14 @@ def instantiate_on_meta(
                 f"falling back to from_pretrained(device_map='meta')."
             )
         else:
+            # Persistent buffers come from the checkpoint; move them to meta only on this checkpoint-loading fast path
+            # (never on random-init build_config_meta_shell / config_only=True) so stranded_on_meta catches a missed
+            # buffer while non-persistent buffers stay real.
+            for module in model.modules():
+                non_persistent = module._non_persistent_buffers_set
+                for attr, buf in list(module._buffers.items()):
+                    if buf is not None and not buf.is_meta and attr not in non_persistent:
+                        module._buffers[attr] = buf.to("meta")
             model.eval()
             _apply_shell_path_metadata(model, model_name_or_path, allow_repo_id=True)
             _restore_checkpoint_generation_config(model, model_name_or_path, revision)

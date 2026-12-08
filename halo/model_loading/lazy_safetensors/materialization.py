@@ -13,7 +13,7 @@ import threading
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
@@ -529,9 +529,10 @@ class SafetensorsWeightLoader:
                     if not run or self._h2d is None:
                         return
                     specs = [spec for _, spec in run]
-                    for (run_plan, _), loaded in zip(run, self._h2d.iter_pread_multi_fd_to_cuda(specs), strict=True):
-                        _advance_advise(shard_index_by_name[run_plan.shard_file])
-                        expert_sharded += _install(run_plan, loaded, already_cast=True)
+                    with closing(self._h2d.iter_pread_multi_fd_to_cuda(specs)) as stream_iter:
+                        for (run_plan, _), loaded in zip(run, stream_iter, strict=True):
+                            _advance_advise(shard_index_by_name[run_plan.shard_file])
+                            expert_sharded += _install(run_plan, loaded, already_cast=True)
                     run.clear()
 
                 # Stream direct-readable tensors across shards in one continuous ring-buffer pipeline, flushing only

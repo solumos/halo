@@ -445,5 +445,37 @@ def test_fast_sharded_tp_loader_matches_stock_from_pretrained_bit_for_bit(tmp_pa
                 assert torch.equal(out_fast, out_ref), f"{label} rank {rank} logits mismatch"
 
 
+def test_fast_sharded_cpu_loader_honors_fp32_pinned_persistent_buffers(tmp_path) -> None:
+    """A sharded checkpoint storing a ``_keep_in_fp32_modules_strict`` persistent buffer in bf16 must load it in fp32,
+    matching stock ``from_pretrained`` bit-for-bit."""
+
+    class _PinnedBufLlama(LlamaForCausalLM):
+        _keep_in_fp32_modules_strict = ["e_score_correction_bias"]
+
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            self.register_buffer("e_score_correction_bias", torch.arange(4, dtype=torch.bfloat16), persistent=True)
+
+    cfg = LlamaConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        vocab_size=32,
+        tie_word_embeddings=True,
+        dtype=torch.bfloat16,
+    )
+    src = _PinnedBufLlama(cfg).to(torch.bfloat16)
+    src.e_score_correction_bias = src.e_score_correction_bias.to(torch.bfloat16)
+    src.save_pretrained(tmp_path, safe_serialization=True, max_shard_size="1KB")
+    stock = _PinnedBufLlama.from_pretrained(str(tmp_path), dtype=torch.bfloat16)
+    loaded = _try_fast_sharded_cpu_load(_PinnedBufLlama, str(tmp_path), {"dtype": torch.bfloat16})
+    assert loaded is not None
+    assert stock.e_score_correction_bias.dtype == torch.float32
+    assert loaded.e_score_correction_bias.dtype == stock.e_score_correction_bias.dtype
+    assert torch.equal(loaded.e_score_correction_bias, stock.e_score_correction_bias)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

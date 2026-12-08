@@ -1251,7 +1251,7 @@ def _check_wave13a_rms_norm_cuda_head_and_direct_cuda_load():
                 return out
 
             pread_calls = 0
-            orig_pread = checkpoint_reading.pread_into_buffer
+            orig_pread = checkpoint_reading._submit_pread_into_buffer
 
             def _counting_pread(*a, _orig=orig_pread, **kw):
                 nonlocal pread_calls
@@ -1259,13 +1259,13 @@ def _check_wave13a_rms_norm_cuda_head_and_direct_cuda_load():
                 return _orig(*a, **kw)
 
             checkpoint_coverage._try_fast_sharded_cpu_load = _spy_fast
-            checkpoint_reading.pread_into_buffer = _counting_pread
+            checkpoint_reading._submit_pread_into_buffer = _counting_pread
             try:
                 m_fast = from_pretrained_verified(
                     AutoModelForCausalLM, tmpdir, dtype=load_dt, device_map={"": 0}, local_files_only=True
                 )
             finally:
-                checkpoint_reading.pread_into_buffer = orig_pread
+                checkpoint_reading._submit_pread_into_buffer = orig_pread
                 checkpoint_coverage._try_fast_sharded_cpu_load = orig_fast
             assert fast_hits == 1, "from_pretrained_verified fell back to stock from_pretrained on tied-weight shards"
             assert getattr(m_fast, "hf_device_map", None) == {"": 0}
@@ -1389,8 +1389,6 @@ def _check_whole_backbone_unpad():
     finally:
         delattr(backend_setup._UnpadScatter, "apply")
         delattr(liger_ce._PackedKeptSelect, "apply")
-
-
 @gpu_test_main(exact_world_size=1, prefix="muse_spark_kernels", partial_state=False)
 def run(ctx) -> dict:
     apply_muse_spark_patches()

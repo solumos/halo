@@ -4540,7 +4540,6 @@ def build_muse_spark_warmup_units(
             w_cat3 = torch.zeros((3 * ne, h), device=device, dtype=torch.bfloat16)
             with torch.no_grad():
                 split3_fp32_linear(x, w_cat3, 1.0)
-            _warmed_split3_router.add((ne, h, device.type, device.index, k))
 
         def _warm_ep_router_bwd(ne=num_experts, h=hidden, k=k_eff):
             x = torch.zeros((1, h), device=device, dtype=torch.bfloat16, requires_grad=True)

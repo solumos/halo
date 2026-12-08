@@ -4,6 +4,7 @@ rank."""
 
 from __future__ import annotations
 
+import copy
 import logging
 import math
 import os
@@ -11,7 +12,7 @@ import re
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 
 import torch
 import torch.nn as nn
@@ -39,7 +40,7 @@ from halo.hardware import available_cpu_count
 from halo.model_loading.dtype import DTYPE_BY_NAME
 from halo.model_loading.remote_code import reject_untieable_list_ties
 from halo.models.attention.selection import resolve_build_attn_implementation
-from halo.models.introspection.config_access import drop_toolkit_stamps
+from halo.models.introspection.config_access import drop_toolkit_stamps, has_quantization_config
 from halo.models.introspection.param_roles import fp32_pin_matches
 from halo.models.upstream.conversion_overrides import verify_conversion_overrides_intact
 from halo.runtime.ranks import get_local_rank, get_local_world_size
@@ -399,7 +400,7 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
         except Exception:
             return None
         drop_toolkit_stamps(config)
-    if getattr(config, "auto_map", None) or getattr(config, "quantization_config", None) is not None:
+    if getattr(config, "auto_map", None) or has_quantization_config(config):
         return None
 
     concrete_cls = model_class
@@ -453,23 +454,19 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
         build_kwargs["attn_implementation"] = resolve_build_attn_implementation(config, kwargs["attn_implementation"])
     try:
         with init_empty_weights(include_buffers=False):
-            model = concrete_cls._from_config(config, **build_kwargs)
+            model = concrete_cls._from_config(copy.deepcopy(config), **build_kwargs)
         # ``init_empty_weights`` wraps ``register_parameter`` with ``param.to("meta")``, breaking meta-tensor identity
         # between tied weights (e.g. ``lm_head.weight`` / ``embed_tokens.weight``); re-tie on meta before checking keys.
         model.tie_weights()
     except Exception:
         return None
 
-    fp32_pins = set(
-        fp32_pin_matches(
-            (name for name, _ in model.named_parameters(remove_duplicate=False)), model._get_dtype_plan(load_dtype)
-        )
-    )
-    for name in fp32_pins:
-        param = model.get_parameter(name)
-        param.data = param.data.to(torch.float32)
-
     state = model.state_dict(keep_vars=True)
+    fp32_pins = set(fp32_pin_matches(state.keys(), model._get_dtype_plan(load_dtype)))
+    for name in fp32_pins:
+        tensor = state[name]
+        if isinstance(tensor, nn.Parameter):
+            tensor.data = tensor.data.to(torch.float32)
     aliases_by_id: dict[int, list[str]] = defaultdict(list)
     for key, tensor in state.items():
         aliases_by_id[id(tensor)].append(key)
@@ -545,12 +542,17 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
         if src_dtype is None or shape != tuple(tensor.shape):
             return None
         nbytes = rel_end - rel_start
-        if nbytes != tensor.numel() * src_dtype.itemsize:
+        if rel_start < 0 or nbytes != tensor.numel() * src_dtype.itemsize:
             return None
         seen_ids.add(id(tensor))
         is_param = isinstance(tensor, nn.Parameter)
-        target_dtype = tensor.dtype if is_param else src_dtype
         aliases = aliases_by_id[id(tensor)]
+        if is_param:
+            target_dtype = tensor.dtype
+        elif src_dtype.is_floating_point and any(alias in fp32_pins for alias in aliases):
+            target_dtype = torch.float32
+        else:
+            target_dtype = src_dtype
         tp_spec: tuple[str, tuple | None, type | None] = _PLAIN_TP_SPEC
         if tp_plan is not None and tp_mesh is not None:
             resolved_spec: tuple[str, tuple | None, type | None] | None = None
@@ -688,12 +690,11 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
             def _flush_pending(pending_items: list, pending_specs: list, on_yield_idx=None) -> None:
                 if not pending_items:
                     return
-                for (p_shard_idx, p_item), p_tensor in zip(
-                    pending_items, h2d.iter_pread_multi_fd_to_cuda(pending_specs), strict=True
-                ):
-                    if on_yield_idx is not None:
-                        on_yield_idx(p_shard_idx)
-                    _install_loaded(p_item[0], p_tensor, p_item[6], p_item[7], p_item[3], p_item[8])
+                with closing(h2d.iter_pread_multi_fd_to_cuda(pending_specs)) as stream_iter:
+                    for (p_shard_idx, p_item), p_tensor in zip(pending_items, stream_iter, strict=True):
+                        if on_yield_idx is not None:
+                            on_yield_idx(p_shard_idx)
+                        _install_loaded(p_item[0], p_tensor, p_item[6], p_item[7], p_item[3], p_item[8])
                 pending_items.clear()
                 pending_specs.clear()
 
@@ -905,7 +906,7 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
     model.name_or_path = model_name_or_path
     if config_was_none or not getattr(model.config, "_name_or_path", None):
         model.config._name_or_path = model_name_or_path
-    if os.path.isfile(os.path.join(local_dir, "generation_config.json")):
+    if model.can_generate() and os.path.isfile(os.path.join(local_dir, "generation_config.json")):
         model.generation_config = GenerationConfig.from_pretrained(local_dir, local_files_only=True)
     if hf_device_map is not None:
         model.hf_device_map = hf_device_map

@@ -749,6 +749,24 @@ def _rms_norm_fwd(
         rstd = x2d.new_empty((0,), dtype=torch.float32) if save_rstd else None
         return x2d.new_empty(shape, dtype=out_dtype), x2d, w, rstd, x_row_stride
 
+    # Contiguous same-dtype gemma-mode CUDA inputs use ATen's exact 0-ULP forward while keeping our faster Triton
+    # backward kernels (both faster than Triton fwd on narrow QK-norms and bit-identical to F.rms_norm).
+    if (
+        not llama_cast
+        and not offset_one
+        and x2d.is_cuda
+        and w.ndim == 1
+        and x2d.dtype == w.dtype
+        and out_dtype == x2d.dtype
+        and x_row_stride == hidden
+    ):
+        with torch.no_grad():
+            y2d, rstd_2d = torch.ops.aten._fused_rms_norm(x2d, (hidden,), w, float(eps))
+        rstd_out = rstd_2d.reshape(n_rows) if save_rstd else None
+        if rstd_out is not None and rstd_out.dtype != torch.float32:
+            rstd_out = rstd_out.to(torch.float32)
+        return y2d.view(shape), x2d, w, rstd_out, x_row_stride
+
     y = torch.empty(shape, device=x2d.device, dtype=out_dtype)
     rstd = torch.empty((n_rows,), device=x2d.device, dtype=torch.float32) if save_rstd else x2d
     block_m, block_h, num_warps = _launch_shape(hidden)

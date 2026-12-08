@@ -12,6 +12,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import flex_attention
 from transformers import Gemma4ForCausalLM, Gemma4TextConfig, GptOssConfig, MistralConfig, MistralForCausalLM
 
+from halo.kernels import tiled_gqa_causal_attention as tiled_attn
 from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.backend_setup import patch_sdpa_for_wide_heads
 from halo.models.attention.sdpa_flex_sliding import (
@@ -263,6 +264,25 @@ def test_global_logits_stay_fp32_at_gemma4_scale():
         )
     assert tiled_calls == [1], "past the matmul budget the call must take the tiled GQA causal path"
 
+    saved_calls = []
+    recompute_calls = []
+    saved_kernel_path = _counting(tiled_attn._saved_probs_to_d_scores, saved_calls)
+    recompute_kernel_path = _counting(tiled_attn._softmax_bwd_tile, recompute_calls)
+    with (
+        patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
+        patch.object(tiled_attn, "_SAVE_PROBS_MIN_ELEMS", 1),
+        patch.object(tiled_attn, "_has_cuda_headroom", lambda _dev, _need: True),
+        patch.object(tiled_attn, "_saved_probs_to_d_scores", saved_kernel_path),
+        patch.object(tiled_attn, "_softmax_bwd_tile", recompute_kernel_path),
+    ):
+        tiled_saved = errors(
+            sdpa_flex_sliding.flex_sliding_attention(
+                causal_attention(heads, kv_heads, dim), q, k, v, None, scaling=1.0
+            )[0]
+        )
+    assert len(saved_calls) > 0, "forced saved-probs tiled GQA path must execute _saved_probs_to_d_scores"
+    assert recompute_calls == [], "forced saved-probs tiled GQA path must not recompute softmax in backward"
+
     calls = []
     matmul_path = _counting(sdpa_flex_sliding._matmul_global_attention, calls)
     with patch.object(sdpa_flex_sliding, "_matmul_global_attention", matmul_path):
@@ -278,9 +298,59 @@ def test_global_logits_stay_fp32_at_gemma4_scale():
                 q, k.repeat_interleave(group, 1), v.repeat_interleave(group, 1), is_causal=True, scale=1.0
             ).transpose(1, 2)
         )
-    for label, candidate in (("tiled", tiled), ("matmul", matmul)):
+    for label, candidate in (("tiled", tiled), ("tiled_saved_probs", tiled_saved), ("matmul", matmul)):
         for name, got, floor in zip(("output", "query grad", "key grad", "value grad"), candidate, sdpa, strict=True):
             assert got <= 1.5 * floor, f"{label} {name}: error {got:.2e} against mem-efficient SDPA's {floor:.2e}"
+
+
+def test_tiled_gqa_saved_probs_matches_recompute_and_partial_grads():
+    """Saved lower-triangular bf16 probs must match recompute across non-unit/int scales, multi-K-block causal tiles,
+    odd seq lengths, partial input-grad masks, and low-headroom fallback."""
+    generator = torch.Generator(device="cuda").manual_seed(17)
+    for batch, seq, heads, kv_heads, dim, scale, trainable, block_k in (
+        (2, 600, 8, 2, 128, 0.125, (True, True, True), 256),
+        (1, 273, 16, 2, 512, 1, (True, False, False), None),
+        (1, 273, 16, 2, 512, 1.0, (False, True, False), None),
+        (1, 273, 16, 2, 512, 1.0, (False, False, True), None),
+    ):
+        q0 = torch.randn(batch, heads, seq, dim, device="cuda", dtype=torch.bfloat16, generator=generator)
+        k0 = torch.randn(batch, kv_heads, seq, dim, device="cuda", dtype=torch.bfloat16, generator=generator)
+        v0 = torch.randn(batch, kv_heads, seq, dim, device="cuda", dtype=torch.bfloat16, generator=generator)
+        grad = torch.randn(batch, seq, heads, dim, device="cuda", dtype=torch.bfloat16, generator=generator)
+
+        qr, kr, vr = (t.clone().requires_grad_(r) for t, r in zip((q0, k0, v0), trainable, strict=True))
+        qs, ks, vs = (t.clone().requires_grad_(r) for t, r in zip((q0, k0, v0), trainable, strict=True))
+
+        with patch.object(tiled_attn, "_has_cuda_headroom", lambda _dev, _need: False):
+            out_r = tiled_attn.tiled_gqa_causal_attention(qr, kr, vr, scale)
+            out_r.backward(grad)
+
+        saved_calls = []
+        recompute_calls = []
+        saved_kernel_path = _counting(tiled_attn._saved_probs_to_d_scores, saved_calls)
+        recompute_kernel_path = _counting(tiled_attn._softmax_bwd_tile, recompute_calls)
+        bwd_block_k = tiled_attn._BWD_BLOCK_K if block_k is None else block_k
+        with (
+            patch.object(tiled_attn, "_SAVE_PROBS_MIN_ELEMS", 1),
+            patch.object(tiled_attn, "_has_cuda_headroom", lambda _dev, _need: True),
+            patch.object(tiled_attn, "_BWD_BLOCK_K", bwd_block_k),
+            patch.object(tiled_attn, "_saved_probs_to_d_scores", saved_kernel_path),
+            patch.object(tiled_attn, "_softmax_bwd_tile", recompute_kernel_path),
+        ):
+            out_s = tiled_attn.tiled_gqa_causal_attention(qs, ks, vs, scale)
+            out_s.backward(grad)
+
+        assert torch.equal(out_s, out_r), "saved-probs forward must be bit-identical to recompute forward"
+        assert recompute_calls == [], f"saved-probs backward must skip _softmax_bwd_tile for trainable={trainable}"
+        if trainable[0] or trainable[1]:
+            assert len(saved_calls) > 0, "saved-probs backward must invoke _saved_probs_to_d_scores"
+        else:
+            assert saved_calls == [], "V-only backward must skip _saved_probs_to_d_scores"
+        for got, want, req in zip((qs.grad, ks.grad, vs.grad), (qr.grad, kr.grad, vr.grad), trainable, strict=True):
+            if req:
+                assert fro_rel_err(got, want) < 1e-2, f"saved-probs grad drift for trainable={trainable}"
+            else:
+                assert got is None
 
 
 def test_global_matmul_saves_the_budgeted_bytes():
@@ -846,6 +916,11 @@ def run(ctx) -> dict:
     )
     record_check(checks, "global_layers_leave_matmul_past_the_budget", test_global_layers_leave_matmul_past_the_budget)
     record_check(checks, "global_logits_stay_fp32_at_gemma4_scale", test_global_logits_stay_fp32_at_gemma4_scale)
+    record_check(
+        checks,
+        "tiled_gqa_saved_probs_matches_recompute_and_partial_grads",
+        test_tiled_gqa_saved_probs_matches_recompute_and_partial_grads,
+    )
     record_check(checks, "global_matmul_saves_the_budgeted_bytes", test_global_matmul_saves_the_budgeted_bytes)
     record_check(
         checks, "global_layers_without_a_mask_attend_as_sdpa", test_global_layers_without_a_mask_attend_as_sdpa

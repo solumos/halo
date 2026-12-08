@@ -79,6 +79,7 @@ _PARALLEL_STAGE_MIN_BYTES = 8 * 2**20
 _COALESCE_ITEM_MAX_BYTES = 16 * 2**20
 _COALESCE_MAX_SPAN_BYTES = _PINNED_CHUNK_BYTES
 _COALESCE_MAX_GAP_BYTES = 64 * 1024
+_MAX_SAFETENSORS_HEADER_BYTES = 100 * 2**20
 
 
 def _copy_byte_slice(dst: torch.Tensor, src: torch.Tensor, start: int, end: int) -> None:
@@ -1191,7 +1192,12 @@ def parse_safetensors_header(shard_path: str) -> SafetensorsHeader | None:
             if len(raw_len) != 8:
                 return None
             header_len = struct.unpack("<Q", raw_len)[0]
-            header = json.loads(fh.read(header_len))
+            if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
+                return None
+            header_bytes = fh.read(header_len)
+            if len(header_bytes) != header_len:
+                return None
+            header = json.loads(header_bytes)
     except (OSError, ValueError, struct.error):
         return None
     if not isinstance(header, dict):

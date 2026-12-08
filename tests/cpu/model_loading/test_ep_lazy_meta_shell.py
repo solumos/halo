@@ -476,6 +476,36 @@ def test_sharded_local_checkpoint_skips_from_pretrained_meta_load(monkeypatch, t
     )
     assert not meta_shell._supports_config_only_meta_shell(str(tmp_path), GptOssForCausalLM, vision_quant, False, {})
 
+    # Random-init shells (build_config_meta_shell / config_only=True) must keep persistent buffers real, while the
+    # checkpoint-loading fast path moves persistent buffers to meta so stranded_on_meta still catches a missed buffer.
+    class _PersistentBufLlama(LlamaForCausalLM):
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            self.register_buffer("e_score_correction_bias", torch.zeros(4, dtype=torch.float32), persistent=True)
+
+    pb_dir = tmp_path / "persistent_buf"
+    _PersistentBufLlama(tied_cfg).to(torch.bfloat16).save_pretrained(
+        pb_dir, safe_serialization=True, max_shard_size="1KB"
+    )
+    rand_shell = meta_shell.build_config_meta_shell(
+        _PersistentBufLlama, tied_cfg, torch.bfloat16, trust_remote_code=False
+    )
+    assert not rand_shell.e_score_correction_bias.is_meta
+    cfg_only_shell = instantiate_on_meta(
+        str(pb_dir), _PersistentBufLlama, tied_cfg, dtype=torch.bfloat16, trust_remote_code=False, config_only=True
+    )
+    assert not cfg_only_shell.e_score_correction_bias.is_meta
+    ckpt_shell = instantiate_on_meta(
+        str(pb_dir), _PersistentBufLlama, tied_cfg, dtype=torch.bfloat16, trust_remote_code=False
+    )
+    assert ckpt_shell.e_score_correction_bias.is_meta
+    assert all(
+        not buf.is_meta
+        for mod in ckpt_shell.modules()
+        for attr, buf in mod._buffers.items()
+        if buf is not None and attr in mod._non_persistent_buffers_set
+    )
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

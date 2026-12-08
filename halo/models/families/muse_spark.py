@@ -824,7 +824,12 @@ def _rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         weight = getattr(self, "weight", None) if getattr(self, "with_scale", True) else None
         if weight is None:
             return F.rms_norm(hidden_states, (hidden_states.shape[-1],), None, self.eps)
-        if _is_plain_tensor(weight) and weight.is_cuda and weight.dtype == hidden_states.dtype:
+        if (
+            _is_plain_tensor(weight)
+            and weight.is_cuda
+            and weight.device == hidden_states.device
+            and weight.dtype == hidden_states.dtype
+        ):
             return F.rms_norm(hidden_states, (hidden_states.shape[-1],), weight, self.eps)
     return UPSTREAM_RMS_NORM_FORWARD(self, hidden_states)
 

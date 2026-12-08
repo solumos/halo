@@ -428,6 +428,12 @@ def coordinated_dataset_operation(
     In a main-first block ``ensure_cache_dir``'s barrier would run on the main rank alone, skewing the store joins."""
     cache_dir = ensure_cache_dir()
 
+    # Run the CUDA-live consensus unconditionally outside any rank-local num_proc check (coordinated_pack caps
+    # num_proc by per-rank batch count, and heterogeneous nodes can differ in available_cpu_count).
+    cuda_mod = getattr(sys.modules.get("torch"), "cuda", None)
+    cuda_live = bool(cuda_mod is not None and cuda_mod.is_initialized())
+    any_cuda = rank_consensus(cuda_live).any_ok
+
     # Cap large worker counts proportionally on small datasets (e.g. 2k-row Offline GRPO splits) BEFORE follower
     # division so load rank and followers agree on unsharded vs sharded cache paths and avoid spawning 64 workers.
     # Also run medium (<= 4096-row) post-CUDA splits in-process to avoid forking multi-hundred-GiB CUDA/EP page tables.
@@ -437,13 +443,11 @@ def coordinated_dataset_operation(
             if isinstance(dataset, DatasetDict)
             else (len(dataset) if hasattr(dataset, "__len__") else 0)
         )
-        if 0 < total_rows <= 256:
+        if total_rows <= 256:
             num_proc = 1
-        elif 256 < total_rows <= 4096:
-            torch_mod = sys.modules.get("torch")
-            cuda_live = bool(torch_mod is not None and torch_mod.cuda.is_initialized())
-            num_proc = 1 if rank_consensus(cuda_live).any_ok else min(num_proc, max(8, total_rows // 256))
-        elif total_rows > 4096:
+        elif total_rows <= 4096:
+            num_proc = 1 if any_cuda else min(num_proc, max(8, total_rows // 256))
+        else:
             num_proc = min(num_proc, max(8, total_rows // 256))
     # A follower computes only on a per-rank key, when all the node's followers map at once, so each takes its share.
     if _maps_in_workers(num_proc) and not is_fs_load_rank():

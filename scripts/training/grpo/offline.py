@@ -10,6 +10,7 @@ from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
 from halo.data.chat_render import render_chat_template
 from halo.data.conversation import chat_template_kwargs, reject_image_content, template_column_kwargs
+from halo.data.jinja_render_worker import worker_source_digest
 from halo.data.pipeline.coordinated_map import (
     coordinated_dataset_transform,
     coordinated_map,
@@ -49,6 +50,7 @@ from halo.model_loading.parallel.frozen_models import load_frozen_reference_mode
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
 from halo.models.kernel_warmups import KernelWarmupScope, kernel_warmup_scope, warmup_hints_scope
 from halo.runtime.collectives import barrier
+from halo.runtime.consensus import rank_consensus
 from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
@@ -274,6 +276,7 @@ def main():
                 "chat_template": template_str,
                 "special_tokens": special_tokens,
                 "render_fn": function_cache_id(render_offline_grpo_split_from_spec),
+                "worker_digest": worker_source_digest(),
             }
             return coordinated_dataset_transform(
                 split_ds,
@@ -305,9 +308,13 @@ def main():
         if not dataset_presharded
         else {}
     )
-    if any(spec is not None for spec in sub_specs.values()):
+    agreed_specs = {
+        split_name: (sub_specs[split_name] if rank_consensus(sub_specs[split_name] is not None).all_ok else None)
+        for split_name in sorted(sub_specs)
+    }
+    if any(spec is not None for spec in agreed_specs.values()):
         ds_processed = {
-            split_name: _render_split(split_name, split_ds, sub_specs.get(split_name))
+            split_name: _render_split(split_name, split_ds, agreed_specs.get(split_name))
             for split_name, split_ds in ds.items()
         }
     else:

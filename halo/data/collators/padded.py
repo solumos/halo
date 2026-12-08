@@ -515,8 +515,16 @@ class DataCollatorForCausalLMWithPadding(DataCollatorForLanguageModeling):
             )
             if fast is not None:
                 return fast
-        examples = [dict(ex) for ex in examples]  # pop must not mutate the caller's rows
-        batch = collate_preserving_precomputed_labels(super().torch_call, examples, self.tokenizer)
+        # Copy rows so pop cannot mutate caller inputs; widen uint8 before super().torch_call writes -100.
+        safe_examples = []
+        for ex in examples:
+            row = dict(ex)
+            for key in ("input_ids", "labels"):
+                val = row.get(key)
+                if isinstance(val, torch.Tensor) and val.dtype == torch.uint8:
+                    row[key] = val.to(torch.long)
+            safe_examples.append(row)
+        batch = collate_preserving_precomputed_labels(super().torch_call, safe_examples, self.tokenizer)
         for key in ("input_ids", "attention_mask", "labels"):
             val = batch.get(key)
             if isinstance(val, torch.Tensor) and val.dtype != torch.long and not val.is_floating_point():
