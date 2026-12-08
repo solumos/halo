@@ -1159,7 +1159,7 @@ class _TiledGQACausalAttention(torch.autograd.Function):
             kv_heads = key.shape[1]
             group = heads // kv_heads
             q_gh = query.view(batch, kv_heads, group, seq, dim).transpose(2, 3).contiguous()
-        records_grad = torch.is_grad_enabled() and any(ctx.needs_input_grad[:3])
+        records_grad = (not replay_headroom) and any(ctx.needs_input_grad[:3])
         wide = wide_dtype(query.dtype)
         use_tc_out_dtype = gemm_dtype(query) != torch.float32
 
@@ -1432,10 +1432,13 @@ def tiled_gqa_causal_attention(
 ) -> torch.Tensor:
     """Causal or packed-document GQA attention for ``[B, H, S, D]`` (or pre-transposed ``[B, H_kv, S, group, D]``)
     queries and ``[B, H_kv, S, D]`` keys/values. Returns ``[B, S, H, D]``."""
+    record_replay = (
+        (not torch.is_grad_enabled()) and (not is_recompute) and (replay_slot is not None) and replay_headroom
+    )
     query, key, value = to_autocast_dtype(query, key, value)
     with torch.autocast(query.device.type, enabled=False):
         return _TiledGQACausalAttention.apply(
-            query, key, value, doc_ids, scaling, replay_slot, is_recompute, replay_headroom
+            query, key, value, doc_ids, scaling, replay_slot, is_recompute, record_replay
         )
 
 
