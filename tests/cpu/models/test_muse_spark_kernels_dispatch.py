@@ -503,7 +503,9 @@ def test_muse_spark_replay_lora_and_step2_replay_budget_parity(monkeypatch):
         qr, kr, vr, gr = family._FusedAttnProjLoRA.apply(
             xr, wq, wk, wv, wg, None, None, None, None, *as_r, *bs_r, scales
         )
-        (qr.view_as(gq) * gq).sum().add((kr.view_as(gk) * gk).sum()).add((vr * gv).sum()).add((gr * gg).sum()).backward()
+        (
+            (qr.view_as(gq) * gq).sum() + (kr.view_as(gk) * gk).sum() + (vr * gv).sum() + (gr * gg).sum()
+        ).backward()
 
         with torch.no_grad():
             (_, _, sv, sg), _, h_all, *_ = family._fused_attn_proj_lora_fwd_impl(

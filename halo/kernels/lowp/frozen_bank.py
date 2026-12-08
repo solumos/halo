@@ -119,6 +119,7 @@ class _AutoReplayLease:
     def __del__(self) -> None:
         self.release()
 
+
 # (format, K) of the CUDA banks already reported on the eager path.
 _eager_cuda_banks_warned: set[tuple[QuantFormat, int]] = set()
 # Bounded weight cache shared from checkpoint recompute into immediate backward (process-wide with lock so reentrant

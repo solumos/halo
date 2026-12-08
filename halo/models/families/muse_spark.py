@@ -933,9 +933,7 @@ def _project_o_norm_gate_lora(
                     o_lease = reserve_recompute_replay_bytes(attn_output.device, o_bytes)
                     if o_lease is not None:
                         o_rstd_box = {}
-                gated, h_o = rms_norm_sigmoid_gate_lora_a(
-                    attn_output, gate_logits, a_c, eps, rstd_slot=o_rstd_box
-                )
+                gated, h_o = rms_norm_sigmoid_gate_lora_a(attn_output, gate_logits, a_c, eps, rstd_slot=o_rstd_box)
                 gated_view = gated.reshape(*input_shape, -1)
                 o_out = _fused_single_proj_lora_fwd_impl(gated_view, base_w, base_b, a_w, b_w, scale, h_o, a_c)[0]
                 if o_lease is not None:
