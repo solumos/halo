@@ -140,13 +140,10 @@ for name, b, hq, hk, s, r, unsqueeze_dim, dtype, k_grad in (
         if not torch.allclose(a, b_t, rtol=tol[0], atol=tol[1]):
             findings.append(f"{{name}} {{tag}}: max={{(a.float()-b_t.float()).abs().max().item():.3e}}")
 
-# 4. Half-width cos/sin Q/K (GptOss) in both BSHD (unsqueeze_dim=2) and BHSD (unsqueeze_dim=1) layouts,
-# including GptOss's h_q=16, h_k=8 (HEADS_PER_CTA=8, EVEN_H=True, CONTIG_FULL=True) and EVEN_H=True + EVEN_HALF=False.
+# 4. Half-width cos/sin Q/K (GptOss) in both BSHD (unsqueeze_dim=2) and BHSD (unsqueeze_dim=1) layouts.
 for name, b, hq, hk, s, d, unsqueeze_dim, dtype, k_grad in (
     ("gptoss_bshd_bf16", 2, 8, 2, 9, 64, 2, torch.bfloat16, True),
     ("gptoss_bhsd_fp32_frozen_k", 2, 6, 2, 7, 48, 1, torch.float32, False),
-    ("gptoss_evenh_oddhalf_fp32", 2, 16, 8, 5, 48, 2, torch.float32, True),
-    ("gptoss_even8_contig_bf16", 2, 16, 8, 7, 64, 2, torch.bfloat16, True),
 ):
     if unsqueeze_dim == 2:
         qkv = torch.randn(b, s, (hq + 2 * hk) * d, dtype=dtype)
