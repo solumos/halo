@@ -69,6 +69,7 @@ from halo.models.kernel_warmups import (
 )
 from halo.models.recompute_terminal import (
     ReplayLinear,
+    SkipFwdLinear,
     has_only_chaining_safe_hooks,
     is_plain_replay_linear,
     linear_or_replay_non_reentrant,
@@ -95,8 +96,11 @@ _LORA_FIRST_MIN_ROWS = 4096
 # MLP gate+up weights are 532 MiB combined at H=6656, M=19968; stacking only pays off once activation traffic dominates.
 _FUSED_MLP_STACK_MIN_ROWS = 16384
 _SWIGLU_LORA_FWD_MIN_ROWS = 2048
-# Below 2048 tokens, per-layer replay allocator/bookkeeping overhead exceeds the tiny Pass-2 GEMM savings.
+# Below 2048 tokens, per-layer replay allocator/bookkeeping overhead exceeds the tiny Pass-2 GEMM savings;
+# TP rowwise projections skip a full-hidden AllReduce in addition to the GEMM, so they pay off from 1024 tokens.
 _MIN_PROJ_REPLAY_TOKENS = 2048
+_MIN_TP_ROWWISE_REPLAY_TOKENS = 1024
+_glimmer_replay_tls = threading.local()
 _FLASH_EXPLICIT_KEYS = frozenset(("is_causal", "sliding_window", "dropout", "softmax_scale", "layer_idx", "head_mask"))
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _PATCHED_ATTR = "_halo_muse_glimmer_patched"
@@ -1060,9 +1064,11 @@ class _FusedSwiGLUDownProjLoRA(torch.autograd.Function):
         return dg, du, None, d_a, d_b, None
 
 
-def _can_use_glimmer_replay(scope, module: nn.Module, n_tokens: int) -> bool:
+def _can_use_glimmer_replay(
+    scope, module: nn.Module, n_tokens: int, *, min_tokens: int = _MIN_PROJ_REPLAY_TOKENS
+) -> bool:
     return (
-        n_tokens >= _MIN_PROJ_REPLAY_TOKENS
+        n_tokens >= min_tokens
         and uses_direct_flash_replay()
         and scope is not None
         and scope.grad_enabled
@@ -1073,16 +1079,141 @@ def _can_use_glimmer_replay(scope, module: nn.Module, n_tokens: int) -> bool:
     )
 
 
-def _commit_stash_to_slot(slot: dict, key: str, stash: dict, device: torch.device) -> None:
+def _commit_stash_to_slot(
+    slot: dict, key: str, stash: dict, device: torch.device, *, reserve_margin_bytes: int = 0
+) -> None:
     """Reserve exact replay bytes AFTER computing candidate tensors so failed/ineligible paths never acquire+release."""
     if "kind" not in stash:
         return
     nbytes = _stash_nbytes(stash)
     if nbytes <= 0:
         return
-    lease = reserve_recompute_replay_bytes(device, nbytes)
+    lease = reserve_recompute_replay_bytes(device, nbytes, reserve_margin_bytes=reserve_margin_bytes)
     if lease is not None:
         slot[key] = (stash, lease)
+
+
+def _extract_tp_rowwise_probe(proj: nn.Module) -> tuple[object, object] | None:
+    """Inspect a rowwise TP linear before FSDP2 unsharding (1-D ``(tp,)`` or 2-D ``(dp, tp)`` DTensor) and return
+    ``(dist_mod, tp_group)`` for rank-uniform step-level replay/chain agreement."""
+    if type(proj) is not nn.Linear or proj.bias is not None or _has_any_hooks(proj):
+        return None
+    fwd = vars(proj).get("forward")
+    fn = getattr(fwd, "__func__", None)
+    if (
+        fn is None
+        or getattr(fn, "__module__", "") != "halo.distributed.tensor_parallel.local_linears"
+        or getattr(fn, "__name__", "") != "forward"
+    ):
+        return None
+    dist_mod = fn.__globals__.get("dist")
+    if dist_mod is None or not hasattr(dist_mod, "all_reduce") or not hasattr(dist_mod, "ReduceOp"):
+        return None
+    w = proj.weight
+    w_mesh = getattr(w, "device_mesh", None)
+    placements = getattr(w, "placements", None)
+    if (
+        not hasattr(w, "_local_tensor")
+        or not hasattr(w, "to_local")
+        or not w.is_cuda
+        or w_mesh is None
+        or placements is None
+    ):
+        return None
+    if w_mesh.ndim == 1:
+        if len(placements) != 1 or type(placements[0]).__name__ != "Shard" or getattr(placements[0], "dim", None) != 1:
+            return None
+        if w_mesh.size() <= 1:
+            return None
+        return dist_mod, w_mesh.get_group()
+    dim_names = getattr(w_mesh, "mesh_dim_names", None)
+    if dim_names is None or "tp" not in dim_names:
+        return None
+    tp_idx = dim_names.index("tp")
+    if (
+        tp_idx >= len(placements)
+        or type(placements[tp_idx]).__name__ != "Shard"
+        or getattr(placements[tp_idx], "dim", None) != 1
+    ):
+        return None
+    tp_mesh = w_mesh["tp"]
+    if tp_mesh.size() <= 1:
+        return None
+    return dist_mod, tp_mesh.get_group()
+
+
+def _extract_tp_rowwise(x: torch.Tensor, proj: nn.Module) -> tuple[object, object, torch.Tensor] | None:
+    """When ``proj`` is a bias-free, hook-free, unsplit rowwise TP linear installed by ``local_linears`` on a 1-D TP
+    mesh (already FSDP2-unsharded), return ``(dist_mod, tp_group, local_weight)``."""
+    if not x.is_cuda or torch.is_autocast_enabled("cuda") or torch.compiler.is_compiling():
+        return None
+    if type(proj) is not nn.Linear or proj.bias is not None or _has_any_hooks(proj):
+        return None
+    fwd = vars(proj).get("forward")
+    fn = getattr(fwd, "__func__", None)
+    if (
+        fn is None
+        or getattr(fn, "__module__", "") != "halo.distributed.tensor_parallel.local_linears"
+        or getattr(fn, "__name__", "") != "forward"
+    ):
+        return None
+    dist_mod = fn.__globals__.get("dist")
+    if dist_mod is None or not hasattr(dist_mod, "all_reduce"):
+        return None
+    w = proj.weight
+    w_mesh = getattr(w, "device_mesh", None)
+    placements = getattr(w, "placements", None)
+    if (
+        not hasattr(w, "_local_tensor")
+        or not hasattr(w, "to_local")
+        or not w.is_cuda
+        or w_mesh is None
+        or w_mesh.ndim != 1
+        or w_mesh.size() <= 1
+        or placements is None
+        or len(placements) != 1
+        or type(placements[0]).__name__ != "Shard"
+        or getattr(placements[0], "dim", None) != 1
+        or w.dtype != x.dtype
+    ):
+        return None
+    w_local = w.to_local()
+    # Reject rowwise_split_input (whose input width is world * w_local.shape[1]).
+    if x.shape[-1] != w_local.shape[1]:
+        return None
+    return dist_mod, w_mesh.get_group(), w_local
+
+
+class _FusedTPRowwiseLinear(torch.autograd.Function):
+    """Same-arity bias-free rowwise TP linear for non-reentrant and reentrant checkpoint recompute: Pass 1 runs local
+    ``F.linear`` + TP ``all_reduce``, while Pass 2 replays Pass-1's post-AllReduce output or skips the discarded
+    terminal output — saving the identical ``(x, w_local)`` pair in both passes (backward of SUM is identity)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_local: torch.Tensor,
+        dist_mod,
+        tp_group,
+        replay_out: torch.Tensor | None,
+        skip_fwd: bool,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(x, w_local)
+        if skip_fwd:
+            return torch.empty((*x.shape[:-1], w_local.shape[0]), dtype=x.dtype, device=x.device)
+        if replay_out is not None:
+            return _detach_replay_view(replay_out)
+        with torch.amp.autocast(x.device.type, enabled=False):
+            out = F.linear(x, w_local)
+        dist_mod.all_reduce(out, group=tp_group)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        dx, dw = SkipFwdLinear.backward(ctx, grad_out)
+        return dx, dw, None, None, None, None
 
 
 def _project_single_lora(
@@ -1106,11 +1237,16 @@ def _project_single_lora(
         a_c = w_a if w_a.dtype == compute_dtype else w_a.to(compute_dtype)
         b_c = w_b if w_b.dtype == compute_dtype else w_b.to(compute_dtype)
         h = F.linear(x_lora, a_c)
-        out = F.linear(x_2d, w_base)
-        if b_c.dtype == out.dtype:
-            out.addmm_(h, b_c.t(), beta=1.0, alpha=scale)
+        if x_2d.shape[0] >= _LORA_FIRST_MIN_ROWS and b_c.dtype == x_2d.dtype == w_base.dtype:
+            zero_1 = _cached_zero_1(x_2d.device, x_2d.dtype)
+            out = torch.mm(h, b_c.t()) if scale == 1.0 else torch.addmm(zero_1, h, b_c.t(), beta=0.0, alpha=scale)
+            out.addmm_(x_2d, w_base.t())
         else:
-            out = out + (F.linear(h, b_c) * scale).to(out.dtype)
+            out = F.linear(x_2d, w_base)
+            if b_c.dtype == out.dtype:
+                out.addmm_(h, b_c.t(), beta=1.0, alpha=scale)
+            else:
+                out = out + (F.linear(h, b_c) * scale).to(out.dtype)
         out_view = out.view(*x_shape[:-1], w_base.shape[0])
         if not skip_fwd and replay_spec is not None and replay_spec[0] == "stash":
             stash = replay_spec[1]
@@ -1129,22 +1265,61 @@ def _project_single_with_replay(
     scope,
     slot: dict | None,
     slot_key: str,
+    reserve_margin_bytes: int = 0,
 ) -> torch.Tensor:
     """Dispatch a single projection (``o_proj`` or unchained ``down_proj``) with budgeted Pass-1->Pass-2 replay for
-    both PEFT LoRA and plain ``nn.Linear`` (non-reentrant and reentrant GC)."""
+    PEFT LoRA, plain ``nn.Linear``, and rank-uniform rowwise TP ``nn.Linear`` (non-reentrant and reentrant GC)."""
     info = _extract_fusable_lora_proj(proj) if (x.is_cuda and x.numel() > 0) else None
     is_lora = info is not None and info[1] is None
     if slot is None or scope is None:
         if is_lora:
             return _project_single_lora(proj, x)
         return proj(x)
+    tp_row = None if is_lora else _extract_tp_rowwise(x, proj)
+    if tp_row is not None:
+        dist_mod, tp_group, w_local = tp_row
+        if not scope.is_recompute:
+            out = _FusedTPRowwiseLinear.apply(x, w_local, dist_mod, tp_group, None, False)
+            step_state = getattr(_glimmer_replay_tls, "state", None)
+            tp_leases = step_state["tp_leases"] if step_state is not None else None
+            can_stash_tp = (
+                tp_leases is not None
+                and len(tp_leases) > 0
+                and out.shape == (*x.shape[:-1], w_local.shape[0])
+                and (scope.is_reentrant or x.requires_grad or proj.weight.requires_grad)
+            )
+            if can_stash_tp:
+                tp_lease = tp_leases.pop()
+                slot[slot_key] = ({"kind": "tp_rowwise", "out": out.detach()}, tp_lease)
+            return out
+        entry = slot.pop(slot_key, None)
+        saved_out = None
+        if entry is not None:
+            stash, lease = entry
+            lease.release()
+            if (
+                stash.get("kind") == "tp_rowwise"
+                and torch.is_grad_enabled()
+                and (x.requires_grad or proj.weight.requires_grad)
+            ):
+                cand = stash.get("out")
+                if (
+                    cand is not None
+                    and cand.shape == (*x.shape[:-1], w_local.shape[0])
+                    and cand.dtype == x.dtype
+                    and cand.device == x.device
+                ):
+                    saved_out = cand
+        return _FusedTPRowwiseLinear.apply(x, w_local, dist_mod, tp_group, saved_out, False)
     if not scope.is_recompute:
         if is_lora and info is not None:
             can_stash = scope.is_reentrant or x.requires_grad or info[2].requires_grad or info[3].requires_grad
             stash: dict = {}
             out = _project_single_lora(proj, x, replay_spec=("stash", stash) if can_stash else None)
             if can_stash:
-                _commit_stash_to_slot(slot, slot_key, stash, x.device)
+                _commit_stash_to_slot(
+                    slot, slot_key, stash, x.device, reserve_margin_bytes=reserve_margin_bytes
+                )
             return out
         out = proj(x) if scope.is_reentrant else linear_or_replay_non_reentrant(proj, x, replay_out=None)
         can_stash_plain = (
@@ -1153,7 +1328,13 @@ def _project_single_with_replay(
             and (scope.is_reentrant or x.requires_grad or proj.weight.requires_grad)
         )
         if can_stash_plain:
-            _commit_stash_to_slot(slot, slot_key, {"kind": "plain", "out": out.detach()}, x.device)
+            _commit_stash_to_slot(
+                slot,
+                slot_key,
+                {"kind": "plain", "out": out.detach()},
+                x.device,
+                reserve_margin_bytes=reserve_margin_bytes,
+            )
         return out
     entry = slot.pop(slot_key, None)
     stash = None
@@ -1186,10 +1367,15 @@ def _project_single_with_replay(
 
 
 def _apply_terminal_down_proj(proj: nn.Module, act: torch.Tensor) -> torch.Tensor:
-    """Dispatch ``mlp.down_proj`` honoring any active chained terminal checkpoint-recompute skip."""
+    """Dispatch ``mlp.down_proj`` honoring any active chained terminal checkpoint-recompute skip (plain and TP)."""
     term = getattr(_terminal_mlp_tls, "state", None)
     if term is not None and term[0] == id(proj):
         _, is_reentrant, skip_fwd = term
+        tp_row = _extract_tp_rowwise(act, proj)
+        if tp_row is not None:
+            dist_mod, tp_group, w_local = tp_row
+            do_skip = skip_fwd and (act.requires_grad or proj.weight.requires_grad)
+            return _FusedTPRowwiseLinear.apply(act, w_local, dist_mod, tp_group, None, do_skip)
         if not is_reentrant:
             return linear_or_skip_non_reentrant(proj, act, skip_fwd=skip_fwd)
         if skip_fwd:
@@ -1255,14 +1441,24 @@ def _project_multi_lora(
             a_cat = torch.cat(lora_a, dim=0)
         h_all = F.linear(x_lora, a_cat)
         h_parts = h_all.split(ranks, dim=-1)
+        use_lora_first = x_2d.shape[0] >= _LORA_FIRST_MIN_ROWS
+        zero_1 = _cached_zero_1(x_2d.device, x_2d.dtype) if use_lora_first else None
         outs = []
         for w_base, h_i, b_w, scale_i in zip(base_w, h_parts, lora_b, scales, strict=True):
             b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
-            out_i = F.linear(x_2d, w_base)
-            if b_c.dtype == out_i.dtype:
-                out_i.addmm_(h_i, b_c.t(), beta=1.0, alpha=scale_i)
+            if use_lora_first and b_c.dtype == x_2d.dtype == w_base.dtype:
+                out_i = (
+                    torch.mm(h_i, b_c.t())
+                    if scale_i == 1.0
+                    else torch.addmm(zero_1, h_i, b_c.t(), beta=0.0, alpha=scale_i)
+                )
+                out_i.addmm_(x_2d, w_base.t())
             else:
-                out_i = out_i + (F.linear(h_i, b_c) * scale_i).to(out_i.dtype)
+                out_i = F.linear(x_2d, w_base)
+                if b_c.dtype == out_i.dtype:
+                    out_i.addmm_(h_i, b_c.t(), beta=1.0, alpha=scale_i)
+                else:
+                    out_i = out_i + (F.linear(h_i, b_c) * scale_i).to(out_i.dtype)
             outs.append(out_i.view(*x_shape[:-1], w_base.shape[0]))
         for w_f in frozen_w:
             x_f = x_2d if x_2d.dtype == w_f.dtype else x_2d.to(w_f.dtype)
@@ -1402,14 +1598,29 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
 
     scope = active_recompute_scope()
     n_tokens = x.numel() // x.shape[-1]
-    mlp_slot = scope.slot(self, "mlp_proj_replay") if _can_use_glimmer_replay(scope, self, n_tokens) else None
+    step_state = getattr(_glimmer_replay_tls, "state", None)
+    has_tp_replay = (step_state is not None and step_state["has_tp"]) or (
+        scope is not None and scope.is_recompute and "forward" in vars(self.down_proj)
+    )
+    mlp_slot = (
+        scope.slot(self, "mlp_proj_replay")
+        if _can_use_glimmer_replay(
+            scope,
+            self,
+            n_tokens,
+            min_tokens=_MIN_TP_ROWWISE_REPLAY_TOKENS if has_tp_replay else _MIN_PROJ_REPLAY_TOKENS,
+        )
+        else None
+    )
+    can_gu_replay = mlp_slot is not None and n_tokens >= _MIN_PROJ_REPLAY_TOKENS
+    gate_up_margin = step_state["gate_up_margin"] if step_state is not None else 0
     term = getattr(_terminal_mlp_tls, "state", None)
     is_chained_down = term is not None and term[0] == id(self.down_proj)
     skip_lora_fwd = is_chained_down and term[2]
 
     gu_spec: tuple | None = None
     gu_stash: dict | None = None
-    if mlp_slot is not None and scope is not None:
+    if can_gu_replay and mlp_slot is not None and scope is not None:
         if not scope.is_recompute:
             gu_stash = {}
             gu_spec = ("stash", gu_stash, (False, False))
@@ -1423,13 +1634,16 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
     lora_outs = _project_multi_lora((self.gate_proj, self.up_proj), x, replay_spec=gu_spec)
     if lora_outs is not None:
         if (
-            mlp_slot is not None
+            can_gu_replay
+            and mlp_slot is not None
             and gu_stash is not None
             and gu_spec is not None
             and gu_spec[0] == "stash"
             and (scope.is_reentrant or lora_outs[0].requires_grad or lora_outs[1].requires_grad)
         ):
-            _commit_stash_to_slot(mlp_slot, "gate_up", gu_stash, x.device)
+            _commit_stash_to_slot(
+                mlp_slot, "gate_up", gu_stash, x.device, reserve_margin_bytes=gate_up_margin
+            )
         act = _SILU_MUL(lora_outs[0], lora_outs[1])
         if is_chained_down:
             return _project_single_lora(self.down_proj, act, skip_fwd=skip_lora_fwd)
@@ -1449,13 +1663,16 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
                 act = _SILU_MUL(gate, up)
                 out_req = gate.requires_grad or up.requires_grad
         if (
-            mlp_slot is not None
+            can_gu_replay
+            and mlp_slot is not None
             and gu_stash is not None
             and gu_spec is not None
             and gu_spec[0] == "stash"
             and (scope.is_reentrant or out_req)
         ):
-            _commit_stash_to_slot(mlp_slot, "gate_up", gu_stash, x.device)
+            _commit_stash_to_slot(
+                mlp_slot, "gate_up", gu_stash, x.device, reserve_margin_bytes=gate_up_margin
+            )
         if is_chained_down:
             return _apply_terminal_down_proj(self.down_proj, act)
         return _project_single_with_replay(self.down_proj, act, scope=scope, slot=mlp_slot, slot_key="down")
@@ -1476,14 +1693,19 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
                 act = _SILU_MUL(gate, up)
                 out_req = gate.requires_grad or up.requires_grad
         if (
-            mlp_slot is not None
+            can_gu_replay
+            and mlp_slot is not None
             and gu_stash is not None
             and gu_spec is not None
             and gu_spec[0] == "stash"
             and (scope.is_reentrant or out_req)
         ):
-            _commit_stash_to_slot(mlp_slot, "gate_up", gu_stash, x.device)
-        return self.down_proj(act)
+            _commit_stash_to_slot(
+                mlp_slot, "gate_up", gu_stash, x.device, reserve_margin_bytes=gate_up_margin
+            )
+        if is_chained_down:
+            return _apply_terminal_down_proj(self.down_proj, act)
+        return _project_single_with_replay(self.down_proj, act, scope=scope, slot=mlp_slot, slot_key="down")
     gate = self.gate_proj(x)
     up = self.up_proj(x)
     act = _SILU_MUL(gate, up) if gate.dtype in _SUPPORTED_DTYPES and up.dtype == gate.dtype else self.act_fn(gate) * up
@@ -1613,18 +1835,30 @@ def _attention_forward(
 
     scope = active_recompute_scope()
     n_tokens = hidden_states.shape[0] * hidden_states.shape[1]
+    step_state = getattr(_glimmer_replay_tls, "state", None)
+    has_tp_replay = (step_state is not None and step_state["has_tp"]) or (
+        scope is not None and scope.is_recompute and "forward" in vars(self.o_proj)
+    )
     attn_slot = (
         scope.slot(self, "attn_proj_replay")
         if (
-            _can_use_glimmer_replay(scope, self, n_tokens)
+            _can_use_glimmer_replay(
+                scope,
+                self,
+                n_tokens,
+                min_tokens=_MIN_TP_ROWWISE_REPLAY_TOKENS if has_tp_replay else _MIN_PROJ_REPLAY_TOKENS,
+            )
             and cache is None
             and q_scale != 0.0
             and not (self.training and getattr(self, "attention_dropout", 0.0) != 0.0)
         )
         else None
     )
+    can_qkv_replay = attn_slot is not None and n_tokens >= _MIN_PROJ_REPLAY_TOKENS
+    qkv_margin = step_state["qkv_margin"] if step_state is not None else 0
+    o_proj_margin = step_state["o_proj_margin"] if step_state is not None else 0
 
-    if attn_slot is not None and scope is not None and not scope.is_recompute:
+    if can_qkv_replay and attn_slot is not None and scope is not None and not scope.is_recompute:
         proj_stash: dict = {}
         qk_box: dict = {}
         q_raw, k_raw, v_raw, gate_logits = _project_attn_qkv_gate(
@@ -1651,10 +1885,22 @@ def _attention_forward(
         if can_commit_qkv:
             sq, sk, sr = qk_box["qk_out"]
             qkv_bytes = _stash_nbytes(proj_stash) + sq.nbytes + sk.nbytes + sr.nbytes
-            qkv_lease = reserve_recompute_replay_bytes(hidden_states.device, qkv_bytes) if qkv_bytes > 0 else None
+            qkv_lease = (
+                reserve_recompute_replay_bytes(
+                    hidden_states.device, qkv_bytes, reserve_margin_bytes=qkv_margin
+                )
+                if qkv_bytes > 0
+                else None
+            )
             if qkv_lease is not None:
                 attn_slot["qkv"] = (proj_stash, qk_box["qk_out"], qkv_lease)
-    elif attn_slot is not None and scope is not None and scope.is_recompute and torch.is_grad_enabled():
+    elif (
+        can_qkv_replay
+        and attn_slot is not None
+        and scope is not None
+        and scope.is_recompute
+        and torch.is_grad_enabled()
+    ):
         qkv_entry = attn_slot.pop("qkv", None)
         proj_stash = None
         qk_replay = None
@@ -1796,7 +2042,14 @@ def _attention_forward(
     # Measured on H200 at [4096, 4096]: eager PyTorch sigmoid*mul (0.208 ms) beats Triton fused_sigmoid_gate_mul
     # (0.258 ms, -24%) because the elementwise op is small enough that eager CUDA vectorization wins.
     attn_output = attn_output * torch.sigmoid(gate_logits)
-    attn_output = _project_single_with_replay(self.o_proj, attn_output, scope=scope, slot=attn_slot, slot_key="o_proj")
+    attn_output = _project_single_with_replay(
+        self.o_proj,
+        attn_output,
+        scope=scope,
+        slot=attn_slot,
+        slot_key="o_proj",
+        reserve_margin_bytes=o_proj_margin,
+    )
     return attn_output, attn_weights
 
 
@@ -2564,60 +2817,150 @@ def _build_model_forward(original):
         can_chain_any = n_layers > 1 and hidden_states.is_cuda and hidden_states.numel() > 0
         max_ckpt_chains = _resolve_inter_layer_chain_count(self, layers, hidden_states) if can_chain_any else 0
 
+        # Rank-uniform TP agreement for inter-layer chaining and rowwise (o_proj/down_proj) Pass-2 replay, plus
+        # remaining-layers ROI margins so 312-1248 MiB gate_up stashes never starve 21.4 TFLOP/GiB unchained down_proj.
+        n_tokens = hidden_states.shape[0] * hidden_states.shape[1] if hidden_states.ndim >= 2 else 0
+        out_bytes = hidden_states.numel() * hidden_states.element_size()
+        tp_probe = (
+            _extract_tp_rowwise_probe(layers[0].mlp.down_proj)
+            if (
+                n_layers > 0
+                and grad_enabled
+                and hidden_states.is_cuda
+                and hidden_states.numel() > 0
+                and cache is None
+                and not torch.compiler.is_compiling()
+                and not torch.is_inference_mode_enabled()
+                and not torch.cuda.is_current_stream_capturing()
+            )
+            else None
+        )
+        tp_leases: list = []
+        has_tp = tp_probe is not None
+        if tp_probe is not None:
+            dist_mod, tp_group = tp_probe
+            n_ckpt_layers = sum(1 for layer in layers if getattr(layer, "gradient_checkpointing", False))
+            if n_ckpt_layers > 0 and n_tokens >= _MIN_TP_ROWWISE_REPLAY_TOKENS and uses_direct_flash_replay():
+                for _ in range(2 * n_ckpt_layers):
+                    lease = reserve_recompute_replay_bytes(hidden_states.device, out_bytes)
+                    if lease is None:
+                        break
+                    tp_leases.append(lease)
+            limits = torch.tensor(
+                [max_ckpt_chains, len(tp_leases)], device=hidden_states.device, dtype=torch.int64
+            )
+            dist_mod.all_reduce(limits, op=dist_mod.ReduceOp.MIN, group=tp_group)
+            max_ckpt_chains = int(limits[0].item())
+            agreed_tp_slots = int(limits[1].item())
+            while len(tp_leases) > agreed_tp_slots:
+                tp_leases.pop().release()
+
+        # Precompute deterministic per-layer chaining flags so remaining unchained down_proj counts are exact.
+        return_pair_flags = [False] * n_layers
+        ckpt_chained = 0
+        if can_chain_any:
+            for i in range(n_layers - 1):
+                if _can_chain_boundary(layers[i], layers[i + 1], hidden_states):
+                    next_is_ckpt = grad_enabled and getattr(layers[i + 1], "gradient_checkpointing", False)
+                    rp = (not next_is_ckpt) or (ckpt_chained < max_ckpt_chains)
+                    if rp:
+                        return_pair_flags[i] = True
+                        if next_is_ckpt:
+                            ckpt_chained += 1
+
+        unchained_from = [0] * (n_layers + 1)
+        ckpt_from = [0] * (n_layers + 1)
+        for i in range(n_layers - 1, -1, -1):
+            is_ckpt_i = 1 if (grad_enabled and getattr(layers[i], "gradient_checkpointing", False)) else 0
+            ckpt_from[i] = ckpt_from[i + 1] + is_ckpt_i
+            unchained_from[i] = unchained_from[i + 1] + (is_ckpt_i if not return_pair_flags[i] else 0)
+
+        if tp_leases:
+            needed_tp_slots = ckpt_from[0] + unchained_from[0]
+            while len(tp_leases) > needed_tp_slots:
+                tp_leases.pop().release()
+
+        itemsize = hidden_states.element_size()
+        head_dim = int(getattr(self.config, "head_dim", 128) or 128)
+        n_q_heads = int(getattr(self.config, "num_attention_heads", 0) or 0)
+        n_kv_heads = int(getattr(self.config, "num_key_value_heads", 0) or 0)
+        tp_world = tp_probe[1].size() if (tp_probe is not None and hasattr(tp_probe[1], "size")) else 1
+        local_q = max(1, n_q_heads // max(1, tp_world)) if n_q_heads > 0 else 0
+        local_kv = max(1, n_kv_heads // max(1, tp_world)) if n_kv_heads > 0 else 0
+        qkv_per_layer = n_tokens * (
+            ((2 * local_q + 2 * local_kv) * head_dim) * itemsize + (local_q + local_kv) * 4
+        )
+        fa_per_layer = n_tokens * (local_q * head_dim * itemsize + local_q * 4)
+
+        step_state = {
+            "has_tp": has_tp,
+            "tp_leases": tp_leases,
+            "qkv_margin": 0,
+            "gate_up_margin": 0,
+            "o_proj_margin": 0,
+        }
+        prev_step_state = getattr(_glimmer_replay_tls, "state", None)
+        _glimmer_replay_tls.state = step_state
         prev_mlp_out: torch.Tensor | None = None
         prev_post_ffn_norm: nn.Module | None = None
-        ckpt_chained = 0
-        for i, decoder_layer in enumerate(layers):
-            if grad_enabled and getattr(decoder_layer, "gradient_checkpointing", False):
-                _install_rng_free_ckpt(decoder_layer)
-            layer_mask = causal_mask_mapping[self.config.layer_types[i]]
-            layer_pos_emb = position_embeddings if self.config.layer_rope_theta[i] else None
-            return_pair = False
-            if can_chain_any and i < n_layers - 1 and _can_chain_boundary(decoder_layer, layers[i + 1], hidden_states):
-                next_is_ckpt = grad_enabled and getattr(layers[i + 1], "gradient_checkpointing", False)
-                return_pair = (not next_is_ckpt) or (ckpt_chained < max_ckpt_chains)
-                if return_pair and next_is_ckpt:
-                    ckpt_chained += 1
-            if prev_mlp_out is not None:
-                # Pass prev_mlp_out as a top-level positional tensor so reentrant CheckpointFunction saves both
-                # residual inputs and propagates gradients through both branches.
-                out = decoder_layer(
-                    hidden_states,
-                    layer_pos_emb,
-                    layer_mask,
-                    layer_position_ids,
-                    cache,
-                    prev_mlp_out,
-                    _return_residual_pair=return_pair,
-                    _prev_post_ffn_norm=prev_post_ffn_norm,
-                    **layer_kwargs,
-                )
-            elif return_pair:
-                out = decoder_layer(
-                    hidden_states,
-                    attention_mask=layer_mask,
-                    position_embeddings=layer_pos_emb,
-                    position_ids=layer_position_ids,
-                    cache=cache,
-                    _return_residual_pair=True,
-                    **layer_kwargs,
-                )
-            else:
-                out = decoder_layer(
-                    hidden_states,
-                    attention_mask=layer_mask,
-                    position_embeddings=layer_pos_emb,
-                    position_ids=layer_position_ids,
-                    cache=cache,
-                    **layer_kwargs,
-                )
-            if return_pair:
-                hidden_states, prev_mlp_out = out
-                prev_post_ffn_norm = decoder_layer.post_feedforward_layernorm
-            else:
-                hidden_states = out
-                prev_mlp_out = None
-                prev_post_ffn_norm = None
+        try:
+            for i, decoder_layer in enumerate(layers):
+                if grad_enabled and getattr(decoder_layer, "gradient_checkpointing", False):
+                    _install_rng_free_ckpt(decoder_layer)
+                rem_ckpt_layers = ckpt_from[i + 1]
+                rem_unchained = unchained_from[i]
+                down_reserve = rem_unchained * out_bytes
+                step_state["qkv_margin"] = down_reserve
+                tier3_margin = down_reserve + rem_ckpt_layers * (qkv_per_layer + fa_per_layer)
+                step_state["gate_up_margin"] = tier3_margin
+                step_state["o_proj_margin"] = tier3_margin
+                layer_mask = causal_mask_mapping[self.config.layer_types[i]]
+                layer_pos_emb = position_embeddings if self.config.layer_rope_theta[i] else None
+                return_pair = return_pair_flags[i]
+                if prev_mlp_out is not None:
+                    # Pass prev_mlp_out as a top-level positional tensor so reentrant CheckpointFunction saves both
+                    # residual inputs and propagates gradients through both branches.
+                    out = decoder_layer(
+                        hidden_states,
+                        layer_pos_emb,
+                        layer_mask,
+                        layer_position_ids,
+                        cache,
+                        prev_mlp_out,
+                        _return_residual_pair=return_pair,
+                        _prev_post_ffn_norm=prev_post_ffn_norm,
+                        **layer_kwargs,
+                    )
+                elif return_pair:
+                    out = decoder_layer(
+                        hidden_states,
+                        attention_mask=layer_mask,
+                        position_embeddings=layer_pos_emb,
+                        position_ids=layer_position_ids,
+                        cache=cache,
+                        _return_residual_pair=True,
+                        **layer_kwargs,
+                    )
+                else:
+                    out = decoder_layer(
+                        hidden_states,
+                        attention_mask=layer_mask,
+                        position_embeddings=layer_pos_emb,
+                        position_ids=layer_position_ids,
+                        cache=cache,
+                        **layer_kwargs,
+                    )
+                if return_pair:
+                    hidden_states, prev_mlp_out = out
+                    prev_post_ffn_norm = decoder_layer.post_feedforward_layernorm
+                else:
+                    hidden_states = out
+                    prev_mlp_out = None
+                    prev_post_ffn_norm = None
+        finally:
+            _glimmer_replay_tls.state = prev_step_state
+            while tp_leases:
+                tp_leases.pop().release()
 
         hidden_states = self.norm(hidden_states)
         if unpad_indices is not None:

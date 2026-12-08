@@ -105,7 +105,16 @@ class ReplayLinear(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, weight: torch.Tensor, saved_out: torch.Tensor) -> torch.Tensor:
-        ctx.save_for_backward(x, weight)
+        save_x = ctx.needs_input_grad[1]
+        if save_x:
+            ctx.save_for_backward(x, weight)
+        else:
+            ctx.save_for_backward(weight)
+        ctx.saved_x = save_x
+        ctx.x_shape = x.shape
+        ctx.x_numel = x.numel()
+        ctx.x_dtype = x.dtype
+        ctx.x_device = x.device
         out = saved_out.detach()
         if out.is_cuda:
             out.record_stream(torch.cuda.current_stream(out.device))
@@ -114,8 +123,24 @@ class ReplayLinear(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        dx, dw = SkipFwdLinear.backward(ctx, grad_out)
-        return dx, dw, None
+        if ctx.saved_x:
+            dx, dw = SkipFwdLinear.backward(ctx, grad_out)
+            return dx, dw, None
+        (weight,) = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None, None, None
+        if ctx.x_numel == 0:
+            return torch.empty(ctx.x_shape, dtype=ctx.x_dtype, device=ctx.x_device), None, None
+        with torch.amp.autocast(weight.device.type, enabled=False):
+            g2d = grad_out.reshape(-1, weight.shape[0])
+            if 0 in g2d.stride():
+                g2d = g2d.contiguous()
+            if g2d.dtype != weight.dtype:
+                g2d = g2d.to(weight.dtype)
+            dx = torch.mm(g2d, weight).view(ctx.x_shape)
+            if dx.dtype != ctx.x_dtype:
+                dx = dx.to(ctx.x_dtype)
+        return dx, None, None
 
 
 class ReplayDualLinear(torch.autograd.Function):

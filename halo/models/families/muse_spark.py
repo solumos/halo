@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import functools
 import logging
+import threading
 from collections.abc import Callable
+from types import MethodType
 
 import torch
 import torch.nn.functional as F
@@ -44,11 +46,13 @@ from halo.kernels.muse_spark import (
     replay_qk_rms_norm_rope_bthd,
     replay_rms_norm_sigmoid_gate,
     replay_rms_norm_sigmoid_gate_lora_a,
+    replay_weighted_rms_norm,
     residual_gate_mix,
     rms_norm_residual_gate,
     rms_norm_residual_gate_centered_norm,
     rms_norm_sigmoid_gate,
     rms_norm_sigmoid_gate_lora_a,
+    weighted_rms_norm_with_rstd,
 )
 from halo.kernels.selective_log_softmax import build_true_indices_sync_free
 from halo.log import warn_once
@@ -973,14 +977,116 @@ def _project_single_lora(proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
     return proj(x)
 
 
-def _reserve_spark_attn_replay_bytes(device: torch.device, extra_bytes: int):
+_LATENT_REPLAY_FWD_ATTR = "_halo_muse_spark_latent_replay_fwd"
+_latent_replay_tls = threading.local()
+
+
+def _proj_out_features(proj: nn.Module | None) -> int:
+    if proj is None:
+        return 0
+    return int(getattr(getattr(proj, "base_layer", proj), "out_features", 0) or 0)
+
+
+def _proj_in_features(proj: nn.Module | None) -> int:
+    if proj is None:
+        return 0
+    return int(getattr(getattr(proj, "base_layer", proj), "in_features", 0) or 0)
+
+
+def _resolve_spark_replay_margins(layer: nn.Module, n_tokens: int, hidden: int, itemsize: int) -> tuple[int, int]:
+    """Return ``(tier2_margin, tier3_base_margin)`` protecting remaining layers' higher-ROI Pass-2 replays."""
+    attn = getattr(layer, "self_attn", None)
+    n_layers = getattr(getattr(attn, "config", None), "num_hidden_layers", 0) or 0
+    layer_idx = getattr(attn, "layer_idx", None)
+    if n_layers <= 0 or not isinstance(layer_idx, int) or layer_idx >= n_layers - 1 or n_tokens <= 0:
+        return 0, 0
+    rem = n_layers - 1 - layer_idx
+    q_out = _proj_out_features(getattr(attn, "q_proj", None))
+    k_out = _proj_out_features(getattr(attn, "k_proj", None))
+    v_out = _proj_out_features(getattr(attn, "v_proj", None))
+    g_out = _proj_out_features(getattr(attn, "gate_proj", None))
+    o_in = _proj_in_features(getattr(attn, "o_proj", None))
+    o_out = _proj_out_features(getattr(attn, "o_proj", None)) or hidden
+    head_dim = int(getattr(attn, "head_dim", 128) or 128)
+    n_q = q_out // head_dim
+    n_k = k_out // head_dim
+    moe_hidden = _proj_out_features(getattr(getattr(layer, "mlp", None), "pre_expert_proj", None))
+    tier1_per_layer = n_tokens * ((q_out + k_out + v_out + g_out + moe_hidden) * itemsize + (n_q + n_k) * 4)
+    tier2_per_layer = n_tokens * ((o_in + o_out + (hidden if moe_hidden > 0 else 0)) * itemsize + n_q * 4)
+    return rem * tier1_per_layer, rem * (tier1_per_layer + tier2_per_layer)
+
+
+def _latent_replay_linear_forward(self: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+    state = getattr(_latent_replay_tls, "state", None)
+    if state is None:
+        return nn.Linear.forward(self, x)
+    mod_id = id(self)
+    is_pre = mod_id == state["pre_proj_id"]
+    if not is_pre and mod_id != state["post_proj_id"]:
+        return nn.Linear.forward(self, x)
+    if (
+        self.bias is not None
+        or _has_any_hooks(self)
+        or not _is_plain_tensor(self.weight)
+        or not x.is_cuda
+        or not self.weight.is_cuda
+        or self.weight.device != x.device
+        or self.weight.dtype != x.dtype
+        or x.dtype not in _SUPPORTED_DTYPES
+        or torch.is_autocast_enabled("cuda")
+        or torch.compiler.is_compiling()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return nn.Linear.forward(self, x)
+    slot = state["slot"]
+    key = "pre_proj" if is_pre else "post_proj"
+    if state["is_recompute"] and torch.is_grad_enabled():
+        entry = slot.pop(key, None)
+        if entry is not None:
+            saved_out, lease = entry
+            lease.release()
+            if (
+                saved_out.shape == (*x.shape[:-1], self.weight.shape[0])
+                and saved_out.dtype == x.dtype
+                and saved_out.device == x.device
+                and (x.requires_grad or self.weight.requires_grad)
+            ):
+                return ReplayLinear.apply(x, self.weight, saved_out)
+        return nn.Linear.forward(self, x)
+    if not state["is_recompute"] and not torch.is_grad_enabled():
+        with torch.amp.autocast(x.device.type, enabled=False):
+            out = F.linear(x, self.weight)
+        margin = 0 if is_pre else state["tier2_margin"]
+        lease = _reserve_spark_attn_replay_bytes(x.device, out.nbytes, reserve_margin_bytes=margin)
+        if lease is not None:
+            slot[key] = (out.detach(), lease)
+        return out
+    return nn.Linear.forward(self, x)
+
+
+setattr(_latent_replay_linear_forward, _LATENT_REPLAY_FWD_ATTR, True)
+
+
+def _ensure_latent_replay_linear(proj: nn.Module | None, ref_tensor: torch.Tensor) -> bool:
+    """Idempotently install the deepcopy-safe bound Pass-2 replay forward on a plain MoE latent projection."""
+    if proj is None:
+        return False
+    if getattr(proj.forward, _LATENT_REPLAY_FWD_ATTR, False):
+        return True
+    if not is_plain_replay_linear(proj, ref_tensor) or proj.weight.dtype not in _SUPPORTED_DTYPES:
+        return False
+    proj.forward = MethodType(_latent_replay_linear_forward, proj)
+    return True
+
+
+def _reserve_spark_attn_replay_bytes(device: torch.device, extra_bytes: int, *, reserve_margin_bytes: int = 0):
     """Protect NVFP4 persistent-bank calibration/pinning on Steps 1-5; fall back to normal replay budget on BF16."""
     if extra_bytes <= 0:
         return None
     spare = resolve_post_budget_replay_spare_bytes(device)
     if spare is None:
-        return reserve_recompute_replay_bytes(device, extra_bytes)
-    return reserve_post_budget_replay_bytes(device, extra_bytes)
+        return reserve_recompute_replay_bytes(device, extra_bytes, reserve_margin_bytes=reserve_margin_bytes)
+    return reserve_post_budget_replay_bytes(device, extra_bytes, reserve_margin_bytes=reserve_margin_bytes)
 
 
 def _project_o_norm_gate_lora(
@@ -992,6 +1098,7 @@ def _project_o_norm_gate_lora(
     *,
     replay_slot: dict | None = None,
     is_recompute: bool = False,
+    reserve_margin_bytes: int = 0,
 ) -> torch.Tensor:
     parts = _extract_fusable_lora_proj(o_proj)
     if parts is not None and attn_output.dtype == parts[0].dtype:
@@ -1054,7 +1161,9 @@ def _project_o_norm_gate_lora(
                         + n_tokens * rank * attn_output.element_size()
                         + n_tokens * n_heads * 4
                     )
-                    o_lease = _reserve_spark_attn_replay_bytes(attn_output.device, o_bytes)
+                    o_lease = _reserve_spark_attn_replay_bytes(
+                        attn_output.device, o_bytes, reserve_margin_bytes=reserve_margin_bytes
+                    )
                     if o_lease is not None:
                         o_rstd_box = {}
                 try:
@@ -1122,7 +1231,9 @@ def _project_o_norm_gate_lora(
             rstd = o_rstd_box.get("rstd")
             if rstd is not None:
                 o_lease = _reserve_spark_attn_replay_bytes(
-                    attn_output.device, gated.nbytes + o_out.nbytes + rstd.nbytes
+                    attn_output.device,
+                    gated.nbytes + o_out.nbytes + rstd.nbytes,
+                    reserve_margin_bytes=reserve_margin_bytes,
                 )
                 if o_lease is not None:
                     replay_slot["o_proj_plain"] = (gated.detach(), rstd.detach(), o_out.detach(), o_lease)
@@ -1195,6 +1306,39 @@ def _rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
             and weight.device == hidden_states.device
             and weight.dtype == hidden_states.dtype
         ):
+            state = getattr(_latent_replay_tls, "state", None)
+            if (
+                state is not None
+                and id(self) == state["pre_norm_id"]
+                and not weight.requires_grad
+                and weight.ndim == 1
+                and hidden_states.shape[-1] == weight.shape[0]
+                and weight.shape[0] <= MAX_SINGLE_PASS_NORM
+                and not torch.compiler.is_compiling()
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                if not state["is_recompute"] and not torch.is_grad_enabled():
+                    rstd_box: dict[str, torch.Tensor] = {}
+                    out = weighted_rms_norm_with_rstd(hidden_states, weight, self.eps, rstd_slot=rstd_box)
+                    rstd = rstd_box.get("rstd")
+                    if rstd is not None:
+                        state["slot"]["pre_norm_rstd"] = rstd.detach()
+                    return out
+                if (
+                    state["is_recompute"]
+                    and torch.is_grad_enabled()
+                    and state["can_skip_pre_norm_out"]
+                    and hidden_states.requires_grad
+                ):
+                    saved_rstd = state["slot"].pop("pre_norm_rstd", None)
+                    if (
+                        saved_rstd is not None
+                        and saved_rstd.ndim == 1
+                        and saved_rstd.numel() == hidden_states.numel() // weight.shape[0]
+                        and saved_rstd.dtype == torch.float32
+                        and saved_rstd.device == hidden_states.device
+                    ):
+                        return replay_weighted_rms_norm(hidden_states, weight, saved_rstd)
             return F.rms_norm(hidden_states, (hidden_states.shape[-1],), weight, self.eps)
     return UPSTREAM_RMS_NORM_FORWARD(self, hidden_states)
 
@@ -1324,6 +1468,18 @@ def _decoder_layer_forward(
             else ()
         )
         bwd_replay_active = bool(mlp_banks) and has_all_replayed_frozen_banks(replay_slot, mlp_banks, dtype)
+    layer_tokens = hidden_states.shape[0] * hidden_states.shape[1]
+    tier2_margin, tier3_base_margin = (
+        _resolve_spark_replay_margins(self, layer_tokens, hidden_states.shape[-1], dtype.itemsize)
+        if (
+            scope is not None
+            and scope.is_reentrant
+            and scope.grad_enabled
+            and not scope.is_recompute
+            and cache is None
+        )
+        else (0, 0)
+    )
     try:
         if has_frozen and cache is None:
             evict_persistent_for_headroom(prefetch_device, early_attn_headroom)
@@ -1352,14 +1508,19 @@ def _decoder_layer_forward(
                     prefetched = launched > 0
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
-        hidden_states, _ = self.self_attn(
-            hidden_states=hidden_states,
-            position_embeddings=position_embeddings,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            cache=cache,
-            **kwargs,
-        )
+        prev_o_margin = getattr(_latent_replay_tls, "o_proj_margin", 0)
+        _latent_replay_tls.o_proj_margin = tier2_margin
+        try:
+            hidden_states, _ = self.self_attn(
+                hidden_states=hidden_states,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                **kwargs,
+            )
+        finally:
+            _latent_replay_tls.o_proj_margin = prev_o_margin
         if _can_fuse_attn_residual_pre_ffn(self, residual, hidden_states, check_env=False):
             width = self.post_attention_residual_gate.gate.numel()
             residual_out, normed_out = rms_norm_residual_gate_centered_norm(
@@ -1402,30 +1563,87 @@ def _decoder_layer_forward(
             prefetched = prefetched or (retry_launched > 0)
         if has_frozen and cache is None:
             evict_persistent_for_headroom(prefetch_device, dispatch_headroom)
-        if replay_slot is not None and scope is not None:
-            with frozen_bank_output_replay(replay_slot, is_recompute=scope.is_recompute):
-                hidden_states = self.mlp(hidden_states)
-        elif (
-            not has_frozen
-            and scope is not None
+        latent_state: dict | None = None
+        if (
+            scope is not None
             and scope.is_reentrant
             and scope.grad_enabled
             and uses_direct_flash_replay()
-            and getattr(self.mlp, "ep_size", 1) > 1
-            and getattr(self.mlp, "_use_grouped_mm", False)
-            and getattr(getattr(self.mlp, "expert_lora_dropout", None), "p", 0.0) == 0.0
+            and cache is None
             and not torch.compiler.is_compiling()
             and not torch.is_inference_mode_enabled()
             and not torch.cuda.is_current_stream_capturing()
         ):
-            with grouped_mm_output_replay(
-                scope.slot(self, "gmm_replay"),
-                is_recompute=scope.is_recompute,
-                reserve_fn=reserve_recompute_replay_bytes,
+            pre_proj = getattr(self.mlp, "pre_expert_proj", None)
+            post_proj = getattr(self.mlp, "post_expert_proj", None)
+            pre_norm = getattr(self.mlp, "pre_expert_norm", None)
+            pre_ok = _ensure_latent_replay_linear(pre_proj, hidden_states)
+            post_ok = _ensure_latent_replay_linear(post_proj, hidden_states)
+            dispatcher = getattr(self.mlp, "dispatcher", None)
+            can_skip_pre_norm_out = (
+                isinstance(pre_norm, _UPSTREAM_RMS_NORM_CLS)
+                and getattr(pre_norm, "with_scale", True)
+                and getattr(pre_norm, "weight", None) is not None
+                and not pre_norm.weight.requires_grad
+                and getattr(self.mlp, "ep_size", 1) > 1
+                and getattr(self.mlp, "expert_tp_size", 1) == 1
+                and dispatcher is not None
+                and not getattr(dispatcher, "_noop", True)
+            )
+            if pre_ok or post_ok or can_skip_pre_norm_out:
+                latent_state = {
+                    "slot": scope.slot(self, "latent_replay"),
+                    "is_recompute": scope.is_recompute,
+                    "pre_proj_id": id(pre_proj) if pre_ok else 0,
+                    "post_proj_id": id(post_proj) if post_ok else 0,
+                    "pre_norm_id": id(pre_norm) if can_skip_pre_norm_out else 0,
+                    "tier2_margin": tier2_margin,
+                    "can_skip_pre_norm_out": can_skip_pre_norm_out,
+                }
+        prev_latent_state = getattr(_latent_replay_tls, "state", None)
+        if latent_state is not None:
+            _latent_replay_tls.state = latent_state
+        try:
+            if replay_slot is not None and scope is not None:
+                with frozen_bank_output_replay(replay_slot, is_recompute=scope.is_recompute):
+                    hidden_states = self.mlp(hidden_states)
+            elif (
+                not has_frozen
+                and scope is not None
+                and scope.is_reentrant
+                and scope.grad_enabled
+                and uses_direct_flash_replay()
+                and getattr(self.mlp, "ep_size", 1) > 1
+                and getattr(self.mlp, "_use_grouped_mm", False)
+                and getattr(getattr(self.mlp, "expert_lora_dropout", None), "p", 0.0) == 0.0
+                and not torch.compiler.is_compiling()
+                and not torch.is_inference_mode_enabled()
+                and not torch.cuda.is_current_stream_capturing()
             ):
+                gate_up_extra = (2 << 30) if tier3_base_margin > 0 else 0
+
+                def _reserve_gmm_replay(
+                    dev: torch.device,
+                    nbytes: int,
+                    call_idx: int,
+                    _base: int = tier3_base_margin,
+                    _extra: int = gate_up_extra,
+                ):
+                    return reserve_recompute_replay_bytes(
+                        dev, nbytes, reserve_margin_bytes=_base + (_extra if call_idx == 0 else 0)
+                    )
+
+                with grouped_mm_output_replay(
+                    scope.slot(self, "gmm_replay"),
+                    is_recompute=scope.is_recompute,
+                    call_reserve_fn=_reserve_gmm_replay,
+                ):
+                    hidden_states = self.mlp(hidden_states)
+            else:
                 hidden_states = self.mlp(hidden_states)
-        else:
-            hidden_states = self.mlp(hidden_states)
+        finally:
+            if latent_state is not None:
+                _latent_replay_tls.state = prev_latent_state
     except BaseException:
         if prefetched or retry_banks or keep_prefetch_for_bwd:
             clear_prefetched_frozen_bank(prefetch_device)
@@ -1788,6 +2006,7 @@ def _attention_forward(
         input_shape,
         replay_slot=attn_replay_slot,
         is_recompute=bool(scope is not None and scope.is_recompute),
+        reserve_margin_bytes=getattr(_latent_replay_tls, "o_proj_margin", 0),
     )
     return attn_output, attn_weights
 
@@ -2282,11 +2501,11 @@ def _collect_muse_spark_warmup_units(model: nn.Module) -> list[Callable[[], None
         or hints.needs_full_logits is not None
     )
     default_dev: torch.device | None = None
-    by_device: dict[tuple[torch.device, torch.dtype], tuple[set, set, set, set, set, set, set, set]] = {}
+    by_device: dict[tuple[torch.device, torch.dtype], tuple[set, set, set, set, set, set, set, set, set]] = {}
     ep_routers_by_device: dict[torch.device, set[tuple[int, int, int]]] = {}
 
     def _bucket(device: torch.device, dtype: torch.dtype):
-        return by_device.setdefault((device, dtype), (set(), set(), set(), set(), set(), set(), set(), set()))
+        return by_device.setdefault((device, dtype), (set(), set(), set(), set(), set(), set(), set(), set(), set()))
 
     def _target_dev(tensor: torch.Tensor) -> torch.device | None:
         nonlocal default_dev
@@ -2408,6 +2627,21 @@ def _collect_muse_spark_warmup_units(model: nn.Module) -> list[Callable[[], None
                     if getattr(module, "_use_grouped_mm", False):
                         fused_submodules.add(id(pen))
                     _bucket(dev, act_dtype)[7].add((pen_w.numel(), top_k, float(pen.eps), pen_w.dtype))
+                pre_norm = getattr(module, "pre_expert_norm", None)
+                pre_norm_w = getattr(pre_norm, "weight", None)
+                if (
+                    isinstance(pre_norm, _UPSTREAM_RMS_NORM_CLS)
+                    and getattr(pre_norm, "with_scale", True)
+                    and pre_norm_w is not None
+                    and not pre_norm_w.is_meta
+                    and not pre_norm_w.requires_grad
+                    and pre_norm_w.dtype in _SUPPORTED_DTYPES
+                    and _is_plain_tensor(pre_norm_w)
+                    and pre_norm_w.ndim == 1
+                    and pre_norm_w.numel() <= MAX_SINGLE_PASS_NORM
+                    and (dev := _target_dev(pre_norm_w)) is not None
+                ):
+                    _bucket(dev, pre_norm_w.dtype)[8].add((pre_norm_w.numel(), float(pre_norm.eps)))
                 gate = getattr(module, "gate", None)
                 gw = getattr(gate, "weight", None)
                 if (
@@ -2461,6 +2695,7 @@ def _collect_muse_spark_warmup_units(model: nn.Module) -> list[Callable[[], None
         attn_heads,
         attn_res_pre_ffn,
         ep_unpermute,
+        weighted_norms,
     ) in sorted(by_device.items(), key=str):
         if hints.use_peft is True:
             warm_trainable, warm_frozen = False, True
@@ -2508,6 +2743,7 @@ def _collect_muse_spark_warmup_units(model: nn.Module) -> list[Callable[[], None
                 ffn_res,
                 attn_heads,
                 attn_res_pre_ffn,
+                weighted_layouts=weighted_norms,
                 ep_unpermute_layouts=ep_unpermute,
                 ep_router_layouts=ep_routers,
                 warm_trainable=warm_trainable,
