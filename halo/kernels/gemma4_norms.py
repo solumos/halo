@@ -3417,7 +3417,7 @@ class _FusedPostFfnNormResScale(torch.autograd.Function):
                 dev_idx,
                 align,
                 args,
-                {"SAVE_RSTD": save_rstd, "ALIGNED_H": aligned_h, "BLOCK_H": block_h, "num_warps": 4},
+                {"SAVE_RSTD": save_rstd, "ALIGNED_H": aligned_h, "BLOCK_H": block_h, "num_warps": _NORM_WARPS},
             )
         if save_rstd:
             ctx.save_for_backward(m1_2d, m2_2d, w1_c, w2_c, w3_c, scale_c, rstd1, rstd2, rstd3)
@@ -3444,14 +3444,14 @@ class _FusedPostFfnNormResScale(torch.autograd.Function):
         dres_2d = torch.empty_like(dout_2d) if needs_res else dout_2d
         dev_idx = m1_2d.device.index
         sm_count = device_sm_count(dev_idx)
-        n_ctas = min(sm_count * 2, max(1, triton.cdiv(n_rows, 8)))
+        n_ctas = min(sm_count, max(1, triton.cdiv(n_rows, 8)))
         rows_per_cta = triton.cdiv(n_rows, n_ctas)
         dw1_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=m1_2d.device) if needs_w1 else rstd1
         dw2_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=m1_2d.device) if needs_w2 else rstd1
         dw3_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=m1_2d.device) if needs_w3 else rstd1
         block_h = triton.next_power_of_2(hidden)
         aligned_h = (hidden & 7) == 0
-        bwd_warps = _NORM_WARPS
+        bwd_warps = 16 if block_h >= 4096 else _NORM_WARPS
         key = (
             "g4_pffn_norm_res_scale_bwd",
             dev_idx,
