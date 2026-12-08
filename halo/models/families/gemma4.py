@@ -25,15 +25,11 @@ from halo.kernels.gemma4_norms import (
     fused_kv_shared_rmsnorm_bhsd,
     fused_residual_add_scale,
     fused_router_renorm_scale,
-    residual_add_triple_rmsnorm,
-    supports_residual_add_triple_rmsnorm,
-    supports_residual_add_triple_rmsnorm_input,
     supports_triple_rmsnorm,
     supports_triple_rmsnorm_input,
     triple_rmsnorm,
     warm_gemma4_norm_kernels,
 )
-from halo.kernels.rms_norm import residual_add_rms_norm, supports_residual_add_rms_norm
 from halo.models.attention.sdpa_flex_sliding import (
     flex_sliding_attention,
     uses_bshd_sliding_flash,
@@ -46,7 +42,6 @@ from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify
 
 UPSTREAM_ATTENTION_FORWARD = modeling_gemma4.Gemma4TextAttention.forward
 UPSTREAM_DECODER_LAYER_FORWARD = modeling_gemma4.Gemma4TextDecoderLayer.forward
-_UPSTREAM_GEMMA4_RMS_NORM_CLS = modeling_gemma4.Gemma4RMSNorm
 
 # Measured faster on 4xH200 FSDP2 from N>=4,096 (below 4k, double-concatenating 23.8 MiB weights in fwd+bwd
 # exceeds the saved activation read on Gemma 4's H=2816, M=2112 dense MLP).
@@ -383,7 +378,9 @@ def _router_project_and_select(
     return router_probabilities, top_k_weights, top_k_index
 
 
-def _can_fuse_triple_rmsnorm_modules(layer) -> bool:
+def _can_fuse_triple_rmsnorm(layer, residual: torch.Tensor, *, fused_layer: bool) -> bool:
+    if not fused_layer or not layer.enable_moe_block or not supports_triple_rmsnorm_input(residual):
+        return False
     ln1, router, ln2 = layer.pre_feedforward_layernorm, layer.router, layer.pre_feedforward_layernorm_2
     if (
         _has_module_hooks(ln1)
@@ -399,93 +396,14 @@ def _can_fuse_triple_rmsnorm_modules(layer) -> bool:
         return False
     eps1 = getattr(ln1, "eps", getattr(ln1, "variance_epsilon", None))
     eps2 = getattr(ln2, "eps", getattr(ln2, "variance_epsilon", None))
-    return eps1 is not None and eps1 == router.eps and eps1 == eps2
-
-
-def _can_fuse_triple_rmsnorm(layer, residual: torch.Tensor, *, fused_layer: bool) -> bool:
-    if not fused_layer or not layer.enable_moe_block or not supports_triple_rmsnorm_input(residual):
-        return False
-    if not _can_fuse_triple_rmsnorm_modules(layer):
+    if eps1 is None or eps1 != router.eps or eps1 != eps2:
         return False
     return supports_triple_rmsnorm(
         residual,
-        getattr(layer.pre_feedforward_layernorm, "weight", None),
-        getattr(layer.pre_feedforward_layernorm_2, "weight", None),
-        getattr(layer.router, "scale", None),
-        getattr(layer.router, "scalar_root_size", None),
-    )
-
-
-def _can_fuse_residual_add_triple_rmsnorm(
-    layer, residual: torch.Tensor, hidden: torch.Tensor, *, fused_layer: bool
-) -> bool:
-    if (
-        not fused_layer
-        or not layer.enable_moe_block
-        or not supports_residual_add_triple_rmsnorm_input(residual, hidden)
-    ):
-        return False
-    if not _can_fuse_triple_rmsnorm_modules(layer):
-        return False
-    return supports_residual_add_triple_rmsnorm(
-        residual,
-        hidden,
-        getattr(layer.pre_feedforward_layernorm, "weight", None),
-        getattr(layer.pre_feedforward_layernorm_2, "weight", None),
-        getattr(layer.router, "scale", None),
-        getattr(layer.router, "scalar_root_size", None),
-    )
-
-
-def _can_fuse_gemma4_post_ffn_res_norm(
-    norm_mod: nn.Module, h1: torch.Tensor, h2: torch.Tensor, *, fused_layer: bool
-) -> bool:
-    weight = getattr(norm_mod, "weight", None)
-    return (
-        fused_layer
-        and type(h1) is torch.Tensor
-        and type(h2) is torch.Tensor
-        and h1.shape == h2.shape
-        and h1.dtype == h2.dtype
-        and h1.device == h2.device
-        and type(norm_mod) in (_UPSTREAM_GEMMA4_RMS_NORM_CLS, modeling_gemma4.Gemma4RMSNorm)
-        and getattr(norm_mod, "with_scale", True)
-        and "forward" not in vars(norm_mod)
-        and not _has_module_hooks(norm_mod)
-        and weight is not None
-        and type(weight.data) is torch.Tensor
-        and weight.device == h1.device
-        and supports_residual_add_rms_norm(h1, weight, casting_mode="gemma")
-    )
-
-
-def _apply_post_ffn_residual_norm(
-    norm_mod: nn.Module, h1: torch.Tensor, h2: torch.Tensor, *, fused_layer: bool
-) -> torch.Tensor:
-    if _can_fuse_gemma4_post_ffn_res_norm(norm_mod, h1, h2, fused_layer=fused_layer):
-        post_eps = getattr(norm_mod, "eps", getattr(norm_mod, "variance_epsilon", 1e-6))
-        _, out = residual_add_rms_norm(h1, h2, norm_mod.weight, post_eps, casting_mode="gemma")
-        return out
-    return norm_mod(h1 + h2)
-
-
-def _run_gemma4_moe_branches(
-    layer,
-    mlp_in: torch.Tensor,
-    moe_in: torch.Tensor,
-    router_scaled: torch.Tensor,
-    residual: torch.Tensor,
-    *,
-    fused_layer: bool,
-) -> torch.Tensor:
-    hidden_states_1 = layer.post_feedforward_layernorm_1(_run_gemma4_mlp(layer.mlp, mlp_in, fused_layer=fused_layer))
-    _, top_k_weights, top_k_index = _router_project_and_select(
-        layer.router, router_scaled.reshape(-1, router_scaled.shape[-1]), fused_layer=fused_layer
-    )
-    hidden_states_2 = layer.experts(moe_in.reshape(-1, moe_in.shape[-1]), top_k_index, top_k_weights)
-    hidden_states_2 = layer.post_feedforward_layernorm_2(hidden_states_2.reshape(residual.shape))
-    return _apply_post_ffn_residual_norm(
-        layer.post_feedforward_layernorm, hidden_states_1, hidden_states_2, fused_layer=fused_layer
+        getattr(ln1, "weight", None),
+        getattr(ln2, "weight", None),
+        getattr(router, "scale", None),
+        getattr(router, "scalar_root_size", None),
     )
 
 
@@ -501,8 +419,8 @@ def _gemma4_decoder_layer_forward(
     cache=None,
     **kwargs,
 ) -> torch.Tensor:
-    """Upstream ``Gemma4TextDecoderLayer.forward`` with fused residual+triple-RMSNorm, FSDP2-safe fused ``gate_up``
-    MLP, fused post-FFN residual RMSNorm, and vectorized residual-scale."""
+    """Upstream ``Gemma4TextDecoderLayer.forward`` with 0-ULP triple-RMSNorm, FSDP2-safe fused ``gate_up`` MLP,
+    and vectorized residual-add-scale."""
     if self.training and getattr(self, "gradient_checkpointing", False):
         install_rng_free_ckpt(self)
     residual = hidden_states
@@ -517,71 +435,58 @@ def _gemma4_decoder_layer_forward(
         **kwargs,
     )
     hidden_states = self.post_attention_layernorm(hidden_states)
+    hidden_states = residual + hidden_states
 
+    residual = hidden_states
     fused_layer = uses_gemma4_fused_layer()
-    if _can_fuse_residual_add_triple_rmsnorm(self, residual, hidden_states, fused_layer=fused_layer):
-        mlp_in, moe_in, router_scaled, residual = residual_add_triple_rmsnorm(
+    if _can_fuse_triple_rmsnorm(self, residual, fused_layer=fused_layer):
+        mlp_in, moe_in, router_scaled, residual = triple_rmsnorm(
             residual,
-            hidden_states,
             self.pre_feedforward_layernorm.weight,
             self.pre_feedforward_layernorm_2.weight,
             self.router.eps,
             router_scale=self.router.scale,
             router_root_size=self.router.scalar_root_size,
+            return_residual=True,
         )
-        hidden_states = _run_gemma4_moe_branches(
-            self, mlp_in, moe_in, router_scaled, residual, fused_layer=fused_layer
+        hidden_states_1 = self.post_feedforward_layernorm_1(_run_gemma4_mlp(self.mlp, mlp_in, fused_layer=fused_layer))
+        _, top_k_weights, top_k_index = _router_project_and_select(
+            self.router, router_scaled.reshape(-1, router_scaled.shape[-1]), fused_layer=fused_layer
         )
+        hidden_states_2 = self.experts(moe_in.reshape(-1, moe_in.shape[-1]), top_k_index, top_k_weights)
+        hidden_states_2 = self.post_feedforward_layernorm_2(hidden_states_2.reshape(residual.shape))
+        hidden_states = hidden_states_1 + hidden_states_2
     else:
-        hidden_states = residual + hidden_states
-        residual = hidden_states
-        if _can_fuse_triple_rmsnorm(self, residual, fused_layer=fused_layer):
-            mlp_in, moe_in, router_scaled, residual = triple_rmsnorm(
-                residual,
-                self.pre_feedforward_layernorm.weight,
-                self.pre_feedforward_layernorm_2.weight,
-                self.router.eps,
-                router_scale=self.router.scale,
-                router_root_size=self.router.scalar_root_size,
-                return_residual=True,
-            )
-            hidden_states = _run_gemma4_moe_branches(
-                self, mlp_in, moe_in, router_scaled, residual, fused_layer=fused_layer
-            )
-        else:
-            hidden_states = self.pre_feedforward_layernorm(hidden_states)
-            hidden_states = _run_gemma4_mlp(self.mlp, hidden_states, fused_layer=fused_layer)
+        hidden_states = self.pre_feedforward_layernorm(hidden_states)
+        hidden_states = _run_gemma4_mlp(self.mlp, hidden_states, fused_layer=fused_layer)
 
-            if self.enable_moe_block:
-                hidden_states_1 = self.post_feedforward_layernorm_1(hidden_states)
-                hidden_states_flat = residual.reshape(-1, residual.shape[-1])
-                if (
-                    hidden_states_flat.is_cuda
-                    and fused_layer
-                    and not _has_module_hooks(self.router)
-                    and "forward" not in vars(self.router)
-                    and type(self.router).forward is modeling_gemma4.Gemma4TextRouter.forward
-                ):
-                    router_scaled = (
-                        F.rms_norm(hidden_states_flat, (hidden_states_flat.shape[-1],), None, self.router.eps)
-                        * self.router.scale
-                        * self.router.scalar_root_size
-                    )
-                    _, top_k_weights, top_k_index = _router_project_and_select(
-                        self.router, router_scaled, fused_layer=fused_layer
-                    )
-                else:
-                    _, top_k_weights, top_k_index = self.router(hidden_states_flat)
-                hidden_states_2 = self.pre_feedforward_layernorm_2(hidden_states_flat)
-                hidden_states_2 = self.experts(hidden_states_2, top_k_index, top_k_weights)
-                hidden_states_2 = hidden_states_2.reshape(residual.shape)
-                hidden_states_2 = self.post_feedforward_layernorm_2(hidden_states_2)
-                hidden_states = _apply_post_ffn_residual_norm(
-                    self.post_feedforward_layernorm, hidden_states_1, hidden_states_2, fused_layer=fused_layer
+        if self.enable_moe_block:
+            hidden_states_1 = self.post_feedforward_layernorm_1(hidden_states)
+            hidden_states_flat = residual.reshape(-1, residual.shape[-1])
+            if (
+                hidden_states_flat.is_cuda
+                and fused_layer
+                and not _has_module_hooks(self.router)
+                and "forward" not in vars(self.router)
+                and type(self.router).forward is modeling_gemma4.Gemma4TextRouter.forward
+            ):
+                router_scaled = (
+                    F.rms_norm(hidden_states_flat, (hidden_states_flat.shape[-1],), None, self.router.eps)
+                    * self.router.scale
+                    * self.router.scalar_root_size
+                )
+                _, top_k_weights, top_k_index = _router_project_and_select(
+                    self.router, router_scaled, fused_layer=fused_layer
                 )
             else:
-                hidden_states = self.post_feedforward_layernorm(hidden_states)
+                _, top_k_weights, top_k_index = self.router(hidden_states_flat)
+            hidden_states_2 = self.pre_feedforward_layernorm_2(hidden_states_flat)
+            hidden_states_2 = self.experts(hidden_states_2, top_k_index, top_k_weights)
+            hidden_states_2 = hidden_states_2.reshape(residual.shape)
+            hidden_states_2 = self.post_feedforward_layernorm_2(hidden_states_2)
+            hidden_states = hidden_states_1 + hidden_states_2
 
+    hidden_states = self.post_feedforward_layernorm(hidden_states)
     scope = active_recompute_scope()
     skip_terminal = (
         scope is not None
@@ -661,20 +566,6 @@ def _warm_gemma4_kernels(model: torch.nn.Module) -> None:
                 router_num_experts=router_num_experts,
                 kv_shared_head_dim=kv_shared_head_dim,
             )
-            if (
-                uses_gemma4_fused_layer()
-                and dtype in (torch.bfloat16, torch.float16, torch.float32)
-                and 0 < hidden_size <= 8192
-            ):
-                w = torch.ones((hidden_size,), dtype=dtype, device=device, requires_grad=True)
-                for rows in (32, 4096):
-                    r = torch.zeros((rows, hidden_size), dtype=dtype, device=device, requires_grad=True)
-                    d = torch.zeros((rows, hidden_size), dtype=dtype, device=device, requires_grad=True)
-                    with torch.no_grad():
-                        residual_add_rms_norm(r, d, w, 1e-6, casting_mode="gemma")
-                    with torch.enable_grad():
-                        _, norm_only = residual_add_rms_norm(r, d, w, 1e-6, casting_mode="gemma")
-                        torch.autograd.grad(norm_only.sum(), (r, d, w))
 
 
 def apply_gemma4_patches() -> None:
