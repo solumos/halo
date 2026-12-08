@@ -26,9 +26,12 @@ _MAX_HEAD_DIM = 256
 # recompute), and upgrade the factorized chunk budget to 800/1600 MiB when >=6/7.5(no_grad)-14(grad) GiB free so
 # 16k/32k avoid under-subscribed split_g=2 chunks on 160-SM Blackwell GPUs.
 _FACTORIZED_BIAS_DEFAULT_BUDGET_BYTES = 512 * 1024 * 1024
+_FACTORIZED_BIAS_LOW_VRAM_BUDGET_BYTES = 256 * 1024 * 1024
+_FACTORIZED_BIAS_LOW_VRAM_MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024
 _FACTORIZED_BIAS_BUDGET_BYTES = _FACTORIZED_BIAS_DEFAULT_BUDGET_BYTES
 _FACTORIZED_BIAS_LARGE_BUDGET_BYTES = 800 * 1024 * 1024
-_FACTORIZED_BIAS_LARGE_MIN_FREE_BYTES = 6 * 1024 * 1024 * 1024
+_FACTORIZED_BIAS_LARGE_NOGRAD_MIN_FREE_BYTES = 4 * 1024 * 1024 * 1024
+_FACTORIZED_BIAS_LARGE_GRAD_MIN_FREE_BYTES = 8 * 1024 * 1024 * 1024
 _FACTORIZED_BIAS_XL_BUDGET_BYTES = 1600 * 1024 * 1024
 _FACTORIZED_BIAS_XL_NOGRAD_MIN_FREE_BYTES = (15 << 30) // 2
 _FACTORIZED_BIAS_XL_GRAD_MIN_FREE_BYTES = 14 * 1024 * 1024 * 1024
@@ -200,7 +203,11 @@ def should_factorize_relative_bias(
     ):
         return True
     if nbytes <= _FACTORIZED_BIAS_LARGE_BUDGET_BYTES:
-        min_free = _FACTORIZED_BIAS_LARGE_MIN_FREE_BYTES
+        min_free = (
+            _FACTORIZED_BIAS_LARGE_GRAD_MIN_FREE_BYTES
+            if torch.is_grad_enabled()
+            else _FACTORIZED_BIAS_LARGE_NOGRAD_MIN_FREE_BYTES
+        )
     elif nbytes <= _FACTORIZED_BIAS_XL_BUDGET_BYTES:
         min_free = (
             _FACTORIZED_BIAS_XL_GRAD_MIN_FREE_BYTES
@@ -224,21 +231,22 @@ def _resolve_active_factorized_budget_bytes(device: torch.device | None, *, grad
         and not torch.cuda.is_current_stream_capturing()
     ):
         use_grad = torch.is_grad_enabled() if grad_enabled is None else grad_enabled
+        large_min_free = (
+            _FACTORIZED_BIAS_LARGE_GRAD_MIN_FREE_BYTES if use_grad else _FACTORIZED_BIAS_LARGE_NOGRAD_MIN_FREE_BYTES
+        )
         xl_min_free = (
             _FACTORIZED_BIAS_XL_GRAD_MIN_FREE_BYTES if use_grad else _FACTORIZED_BIAS_XL_NOGRAD_MIN_FREE_BYTES
         )
         free_bytes = _estimate_free_vram_bytes(device, xl_min_free)
         if free_bytes >= xl_min_free:
             return max(_FACTORIZED_BIAS_BUDGET_BYTES, _FACTORIZED_BIAS_XL_BUDGET_BYTES)
-        if (
-            _FACTORIZED_BIAS_LARGE_MIN_FREE_BYTES - (1 << 30)
-            <= free_bytes
-            < _FACTORIZED_BIAS_LARGE_MIN_FREE_BYTES + (2 << 30)
-        ):
-            if _has_bias_headroom(device, _FACTORIZED_BIAS_LARGE_MIN_FREE_BYTES):
+        if large_min_free - (1 << 30) <= free_bytes < large_min_free + (2 << 30):
+            if _has_bias_headroom(device, large_min_free):
                 return max(_FACTORIZED_BIAS_BUDGET_BYTES, _FACTORIZED_BIAS_LARGE_BUDGET_BYTES)
-        elif free_bytes >= _FACTORIZED_BIAS_LARGE_MIN_FREE_BYTES:
+        elif free_bytes >= large_min_free:
             return max(_FACTORIZED_BIAS_BUDGET_BYTES, _FACTORIZED_BIAS_LARGE_BUDGET_BYTES)
+        if free_bytes < _FACTORIZED_BIAS_LOW_VRAM_MIN_FREE_BYTES:
+            return min(_FACTORIZED_BIAS_BUDGET_BYTES, _FACTORIZED_BIAS_LOW_VRAM_BUDGET_BYTES)
     return _FACTORIZED_BIAS_BUDGET_BYTES
 
 
@@ -727,10 +735,11 @@ def _inkling2_attn_fwd_kernel(
                     k = tl.load(k_base + k_off, mask=d_in[None, :], other=0.0)
                     v = tl.load(v_base + v_off, mask=d_in[None, :], other=0.0)
             if HAS_FAR:
-                dist = offs_m[:, None] - offs_n[None, :]
-                valid_pair = (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
+                valid_pair = (offs_m[:, None] >= offs_n[None, :]) & (offs_n[None, :] >= first_q[:, None])
                 bias = tl.load(
-                    bias_row_ptrs - offs_n[None, :].to(tl.int64), mask=valid_pair & (dist < extent), other=0.0
+                    bias_row_ptrs - offs_n[None, :].to(tl.int64),
+                    mask=valid_pair & ((offs_m - extent)[:, None] < offs_n[None, :]),
+                    other=0.0,
                 )
             else:
                 valid_pair = (offs_m[:, None] >= offs_n[None, :]) & (offs_n[None, :] >= first_q[:, None])
@@ -792,18 +801,18 @@ def _inkling2_attn_fwd_kernel(
                     )
                     s_log2 = tl.where(valid_pair, s_log2, float("-inf"))
             else:
-                dist = offs_m[:, None] - offs_n[None, :]
+                ge0 = offs_m[:, None] >= offs_n[None, :]
                 if EVEN_L:
-                    valid_pair = (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
+                    valid_pair = ge0 & (offs_n[None, :] >= first_q[:, None])
                 else:
-                    valid_pair = q_in[:, None] & (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
+                    valid_pair = q_in[:, None] & ge0 & (offs_n[None, :] >= first_q[:, None])
                 if HAS_PAD_MASK:
                     if EVEN_L:
                         valid_k = tl.load(valid_base + offs_n) > 0
                     else:
                         valid_k = tl.load(valid_base + offs_n, mask=k_in, other=0) > 0
                     valid_pair = valid_pair & valid_k[None, :]
-                bias = tl.load(bias_ptrs, mask=valid_pair & (dist < extent), other=0.0)
+                bias = tl.load(bias_ptrs, mask=valid_pair & ((offs_m - extent)[:, None] < offs_n[None, :]), other=0.0)
                 qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
                 s_log2 = tl.where(valid_pair, qk * scale_log2 + bias.to(tl.float32) * _RCP_LN2, float("-inf"))
             m_ij = tl.maximum(m_i, tl.max(s_log2, axis=1))
@@ -1326,11 +1335,7 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
                         k = tl.load(k_base + k_off, mask=k_in[:, None] & d_in[None, :], other=0.0)
                         v = tl.load(v_base + v_off, mask=k_in[:, None] & d_in[None, :], other=0.0)
 
-            if HAS_FAR:
-                dist = offs_m[:, None] - offs_n[None, :]
-                ge0 = dist >= 0
-            else:
-                ge0 = offs_m[:, None] >= offs_n[None, :]
+            ge0 = offs_m[:, None] >= offs_n[None, :]
             if EVEN_L:
                 valid_pair = ge0 & (offs_n[None, :] >= first_q[:, None])
             else:
@@ -1345,7 +1350,7 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
             # Issue bias load in input dtype BEFORE both WGMMAs without keeping 64-bit bias_ptrs live across qk/dp WGMMAs.
             # On sliding layers (not HAS_FAR), offs_n >= first_q guarantees q - k < extent, deferring store_mask until after
             # both WGMMAs so neither dist nor store_mask occupies registers across qk/dp.
-            bias_load_mask = (valid_pair & (dist < extent)) if HAS_FAR else valid_pair
+            bias_load_mask = (valid_pair & ((offs_m - extent)[:, None] < offs_n[None, :])) if HAS_FAR else valid_pair
             bias = tl.load(bias_row_ptrs - offs_n[None, :].to(tl.int64), mask=bias_load_mask, other=0.0)
 
             qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
@@ -1359,15 +1364,12 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
             if COMPUTE_DQ:
                 dq = tl.dot(ds_k, k, acc=dq, input_precision=INPUT_PRECISION)
             if COMPUTE_DBIAS:
-                if HAS_FAR:
-                    store_mask = (ge0 & (dist < extent)) if EVEN_L else (q_in[:, None] & ge0 & (dist < extent))
-                else:
-                    store_dist = offs_m[:, None] - offs_n[None, :]
-                    store_mask = (
-                        (store_dist >= 0) & (store_dist < extent)
-                        if EVEN_L
-                        else (q_in[:, None] & (store_dist >= 0) & (store_dist < extent))
-                    )
+                in_ext = (offs_m - extent)[:, None] < offs_n[None, :]
+                store_mask = (
+                    (offs_m[:, None] >= offs_n[None, :]) & in_ext
+                    if EVEN_L
+                    else (q_in[:, None] & (offs_m[:, None] >= offs_n[None, :]) & in_ext)
+                )
                 # Each (b, h, q, q - k) maps 1-to-1 to a unique (b, h, q, k): plain coalesced store, zero atomics.
                 # Under store_mask (dist < extent), p=exp2(-inf)=0 wherever valid_pair is False so ds is already 0.
                 if IN_PLACE_DBIAS:
@@ -1509,6 +1511,7 @@ def _inkling2_attn_bwd_dkv_kernel(
     WARP_SPECIALIZE: tl.constexpr = False,
     SAME_QDO_STRIDE: tl.constexpr = False,
     TRANSPOSE_DKV: tl.constexpr = False,
+    INT32_OFFS: tl.constexpr = False,
 ):
     if SWAP_GRID:
         pid_n = tl.program_id(0)
@@ -1524,7 +1527,8 @@ def _inkling2_attn_bwd_dkv_kernel(
     g_end = g_start + group_chunk
 
     k0 = pid_n * BLOCK_N
-    offs_n = k0 + tl.arange(0, BLOCK_N)
+    offs_n_local = tl.arange(0, BLOCK_N)
+    offs_n = k0 + offs_n_local
     offs_d = tl.arange(0, HEAD_DIM_PADDED)
     if not EVEN_L:
         k_in = offs_n < seq_len
@@ -1540,8 +1544,7 @@ def _inkling2_attn_bwd_dkv_kernel(
         k = tl.load(k_ptrs, mask=k_in[:, None], other=0.0)
     else:
         k = tl.load(k_ptrs, mask=k_in[:, None] & d_in[None, :], other=0.0)
-    if TRANSPOSE_DKV:
-        k_t = tl.trans(k)
+    k_t = tl.trans(k)
     if COMPUTE_DK:
         v_ptrs = v_ptr + b * stride_vb + kv_h * stride_vh + offs_n[:, None].to(tl.int64) * stride_vl + offs_d[None, :]
         if EVEN_L and EVEN_D:
@@ -1552,8 +1555,7 @@ def _inkling2_attn_bwd_dkv_kernel(
             v = tl.load(v_ptrs, mask=k_in[:, None], other=0.0)
         else:
             v = tl.load(v_ptrs, mask=k_in[:, None] & d_in[None, :], other=0.0)
-        if TRANSPOSE_DKV:
-            v_t = tl.trans(v)
+        v_t = tl.trans(v)
 
     if HAS_PAD_MASK:
         if EVEN_L:
@@ -1582,7 +1584,6 @@ def _inkling2_attn_bwd_dkv_kernel(
         dk = tl.zeros([BLOCK_N, HEAD_DIM_PADDED], dtype=tl.float32)
         dv = tl.zeros([BLOCK_N, HEAD_DIM_PADDED], dtype=tl.float32)
     first_base = first_ptr + b * seq_len
-    offs_n_i64 = offs_n[None, :].to(tl.int64)
     stride_bq_p1 = stride_bq + 1
     scale_log2 = scaling * _RCP_LN2
     fast_far_block = tl.full((), False, dtype=tl.int1)
@@ -1618,7 +1619,7 @@ def _inkling2_attn_bwd_dkv_kernel(
         h = kv_h * group_size + g
         q_base = q_ptr + b * stride_qb + h * stride_qh
         do_base = do_ptr + b * stride_dob + h * stride_doh
-        bias_col_base = bias_ptr + b * stride_bb + h * stride_bh - offs_n_i64
+        bias_base_h = bias_ptr + b * stride_bb + h * stride_bh - k0
         lse_base = b * stride_lb + h * seq_len
         delta_base = b * stride_db_s + h * seq_len
         if USE_TMA:
@@ -1633,10 +1634,14 @@ def _inkling2_attn_bwd_dkv_kernel(
                     q = q_desc.load([row_base + q_i, 0])
                     do = do_desc.load([row_base + q_i, 0])
                 else:
-                    q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
-                    do_off = (
-                        q_off if SAME_QDO_STRIDE else (offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :])
-                    )
+                    if INT32_OFFS:
+                        q_off = offs_m[:, None] * stride_ql + offs_d[None, :]
+                        do_off = q_off if SAME_QDO_STRIDE else (offs_m[:, None] * stride_dol + offs_d[None, :])
+                    else:
+                        q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
+                        do_off = (
+                            q_off if SAME_QDO_STRIDE else (offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :])
+                        )
                     if EVEN_D:
                         q = tl.load(q_base + q_off)
                         do = tl.load(do_base + do_off)
@@ -1646,11 +1651,15 @@ def _inkling2_attn_bwd_dkv_kernel(
                 lse_log2 = tl.load(lse_ptr + lse_base + offs_m)
                 if COMPUTE_DK:
                     delta = tl.load(delta_ptr + delta_base + offs_m)
-                bias = tl.load(bias_col_base + offs_m[:, None].to(tl.int64) * stride_bq_p1)
+                if INT32_OFFS:
+                    bias_off = offs_m[:, None] * stride_bq_p1 - offs_n_local[None, :]
+                else:
+                    bias_off = offs_m[:, None].to(tl.int64) * stride_bq_p1 - offs_n_local[None, :].to(tl.int64)
+                bias = tl.load(bias_base_h + bias_off)
 
-                qk = tl.dot(q, k_t if TRANSPOSE_DKV else tl.trans(k), input_precision=INPUT_PRECISION)
+                qk = tl.dot(q, k_t, input_precision=INPUT_PRECISION)
                 if COMPUTE_DK:
-                    dp = tl.dot(do, v_t if TRANSPOSE_DKV else tl.trans(v), input_precision=INPUT_PRECISION)
+                    dp = tl.dot(do, v_t, input_precision=INPUT_PRECISION)
                 p = tl.math.exp2(qk * scale_log2 + (bias.to(tl.float32) * _RCP_LN2 - lse_log2[:, None]))
                 if COMPUTE_DV:
                     p_cast = p.to(do.dtype)
@@ -1676,10 +1685,14 @@ def _inkling2_attn_bwd_dkv_kernel(
                     q = q_desc.load([row_base + q0, 0])
                     do = do_desc.load([row_base + q0, 0])
                 else:
-                    q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
-                    do_off = (
-                        q_off if SAME_QDO_STRIDE else (offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :])
-                    )
+                    if INT32_OFFS:
+                        q_off = offs_m[:, None] * stride_ql + offs_d[None, :]
+                        do_off = q_off if SAME_QDO_STRIDE else (offs_m[:, None] * stride_dol + offs_d[None, :])
+                    else:
+                        q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
+                        do_off = (
+                            q_off if SAME_QDO_STRIDE else (offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :])
+                        )
                     if EVEN_D:
                         q = tl.load(q_base + q_off)
                         do = tl.load(do_base + do_off)
@@ -1691,10 +1704,14 @@ def _inkling2_attn_bwd_dkv_kernel(
                 if COMPUTE_DK:
                     delta = tl.load(delta_ptr + delta_base + offs_m)
                 valid_pair = (offs_m[:, None] >= offs_n[None, :]) & (offs_n[None, :] >= first_q[:, None])
-                bias = tl.load(bias_col_base + offs_m[:, None].to(tl.int64) * stride_bq_p1, mask=valid_pair, other=0.0)
-                qk = tl.dot(q, k_t if TRANSPOSE_DKV else tl.trans(k), input_precision=INPUT_PRECISION)
+                if INT32_OFFS:
+                    bias_off = offs_m[:, None] * stride_bq_p1 - offs_n_local[None, :]
+                else:
+                    bias_off = offs_m[:, None].to(tl.int64) * stride_bq_p1 - offs_n_local[None, :].to(tl.int64)
+                bias = tl.load(bias_base_h + bias_off, mask=valid_pair, other=0.0)
+                qk = tl.dot(q, k_t, input_precision=INPUT_PRECISION)
                 if COMPUTE_DK:
-                    dp = tl.dot(do, v_t if TRANSPOSE_DKV else tl.trans(v), input_precision=INPUT_PRECISION)
+                    dp = tl.dot(do, v_t, input_precision=INPUT_PRECISION)
                 s_shifted = qk * scale_log2 + (bias.to(tl.float32) * _RCP_LN2 - lse_log2[:, None])
                 p = tl.math.exp2(tl.where(valid_pair, s_shifted, float("-inf")))
                 if COMPUTE_DV:
@@ -1722,10 +1739,14 @@ def _inkling2_attn_bwd_dkv_kernel(
                     q = q_desc.load([row_base + q0, 0])
                     do = do_desc.load([row_base + q0, 0])
                 else:
-                    q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
-                    do_off = (
-                        q_off if SAME_QDO_STRIDE else (offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :])
-                    )
+                    if INT32_OFFS:
+                        q_off = offs_m[:, None] * stride_ql + offs_d[None, :]
+                        do_off = q_off if SAME_QDO_STRIDE else (offs_m[:, None] * stride_dol + offs_d[None, :])
+                    else:
+                        q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
+                        do_off = (
+                            q_off if SAME_QDO_STRIDE else (offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :])
+                        )
                     if EVEN_L and EVEN_D:
                         q = tl.load(q_base + q_off)
                         do = tl.load(do_base + do_off)
@@ -1752,11 +1773,7 @@ def _inkling2_attn_bwd_dkv_kernel(
                     if COMPUTE_DK:
                         delta = tl.load(delta_ptr + delta_base + offs_m, mask=q_in, other=0.0)
 
-                if HAS_FAR:
-                    dist = offs_m[:, None] - offs_n[None, :]
-                    causal = dist >= 0
-                else:
-                    causal = offs_m[:, None] >= offs_n[None, :]
+                causal = offs_m[:, None] >= offs_n[None, :]
                 if EVEN_L and not HAS_PAD_MASK:
                     valid_pair = causal & (offs_n[None, :] >= first_q[:, None])
                 elif EVEN_L:
@@ -1765,13 +1782,16 @@ def _inkling2_attn_bwd_dkv_kernel(
                     valid_pair = q_in[:, None] & k_active[None, :] & causal & (offs_n[None, :] >= first_q[:, None])
 
                 # Issue bias load in input dtype BEFORE qk WGMMA to hide HBM latency behind q/do arrival and qk math.
-                bias_mask = (valid_pair & (dist < extent)) if HAS_FAR else valid_pair
-                bias_ptrs = bias_col_base + offs_m[:, None].to(tl.int64) * stride_bq_p1
-                bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0)
+                bias_mask = (valid_pair & ((offs_m - extent)[:, None] < offs_n[None, :])) if HAS_FAR else valid_pair
+                if INT32_OFFS:
+                    bias_off = offs_m[:, None] * stride_bq_p1 - offs_n_local[None, :]
+                else:
+                    bias_off = offs_m[:, None].to(tl.int64) * stride_bq_p1 - offs_n_local[None, :].to(tl.int64)
+                bias = tl.load(bias_base_h + bias_off, mask=bias_mask, other=0.0)
 
-                qk = tl.dot(q, k_t if TRANSPOSE_DKV else tl.trans(k), input_precision=INPUT_PRECISION)
+                qk = tl.dot(q, k_t, input_precision=INPUT_PRECISION)
                 if COMPUTE_DK:
-                    dp = tl.dot(do, v_t if TRANSPOSE_DKV else tl.trans(v), input_precision=INPUT_PRECISION)
+                    dp = tl.dot(do, v_t, input_precision=INPUT_PRECISION)
                 s_shifted = qk * scale_log2 + (bias.to(tl.float32) * _RCP_LN2 - lse_log2[:, None])
                 p = tl.math.exp2(tl.where(valid_pair, s_shifted, float("-inf")))
                 if COMPUTE_DV:
@@ -1803,10 +1823,16 @@ def _inkling2_attn_bwd_dkv_kernel(
                         q = q_desc.load([row_base + q_i, 0])
                         do = do_desc.load([row_base + q_i, 0])
                     else:
-                        q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
-                        do_off = (
-                            q_off if SAME_QDO_STRIDE else (offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :])
-                        )
+                        if INT32_OFFS:
+                            q_off = offs_m[:, None] * stride_ql + offs_d[None, :]
+                            do_off = q_off if SAME_QDO_STRIDE else (offs_m[:, None] * stride_dol + offs_d[None, :])
+                        else:
+                            q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
+                            do_off = (
+                                q_off
+                                if SAME_QDO_STRIDE
+                                else (offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :])
+                            )
                         if EVEN_D:
                             q = tl.load(q_base + q_off)
                             do = tl.load(do_base + do_off)
@@ -1818,9 +1844,9 @@ def _inkling2_attn_bwd_dkv_kernel(
                     if COMPUTE_DK:
                         delta = tl.load(delta_ptr + delta_base + offs_m)
 
-                    qk = tl.dot(q, k_t if TRANSPOSE_DKV else tl.trans(k), input_precision=INPUT_PRECISION)
+                    qk = tl.dot(q, k_t, input_precision=INPUT_PRECISION)
                     if COMPUTE_DK:
-                        dp = tl.dot(do, v_t if TRANSPOSE_DKV else tl.trans(v), input_precision=INPUT_PRECISION)
+                        dp = tl.dot(do, v_t, input_precision=INPUT_PRECISION)
                     p = tl.math.exp2(qk * scale_log2 - lse_log2[:, None])
                     if COMPUTE_DV:
                         p_cast = p.to(do.dtype)
@@ -1844,10 +1870,16 @@ def _inkling2_attn_bwd_dkv_kernel(
                         q = q_desc.load([row_base + q0, 0])
                         do = do_desc.load([row_base + q0, 0])
                     else:
-                        q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
-                        do_off = (
-                            q_off if SAME_QDO_STRIDE else (offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :])
-                        )
+                        if INT32_OFFS:
+                            q_off = offs_m[:, None] * stride_ql + offs_d[None, :]
+                            do_off = q_off if SAME_QDO_STRIDE else (offs_m[:, None] * stride_dol + offs_d[None, :])
+                        else:
+                            q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
+                            do_off = (
+                                q_off
+                                if SAME_QDO_STRIDE
+                                else (offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :])
+                            )
                         if EVEN_L and EVEN_D:
                             q = tl.load(q_base + q_off)
                             do = tl.load(do_base + do_off)
@@ -1872,9 +1904,9 @@ def _inkling2_attn_bwd_dkv_kernel(
                         if COMPUTE_DK:
                             delta = tl.load(delta_ptr + delta_base + offs_m, mask=q_in, other=0.0)
 
-                    qk = tl.dot(q, k_t if TRANSPOSE_DKV else tl.trans(k), input_precision=INPUT_PRECISION)
+                    qk = tl.dot(q, k_t, input_precision=INPUT_PRECISION)
                     if COMPUTE_DK:
-                        dp = tl.dot(do, v_t if TRANSPOSE_DKV else tl.trans(v), input_precision=INPUT_PRECISION)
+                        dp = tl.dot(do, v_t, input_precision=INPUT_PRECISION)
                     p = tl.math.exp2(
                         tl.where(offs_m[:, None] < q_end, qk * scale_log2 - lse_log2[:, None], float("-inf"))
                     )
@@ -1899,10 +1931,16 @@ def _inkling2_attn_bwd_dkv_kernel(
                         q = q_desc.load([row_base + q0, 0])
                         do = do_desc.load([row_base + q0, 0])
                     else:
-                        q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
-                        do_off = (
-                            q_off if SAME_QDO_STRIDE else (offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :])
-                        )
+                        if INT32_OFFS:
+                            q_off = offs_m[:, None] * stride_ql + offs_d[None, :]
+                            do_off = q_off if SAME_QDO_STRIDE else (offs_m[:, None] * stride_dol + offs_d[None, :])
+                        else:
+                            q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
+                            do_off = (
+                                q_off
+                                if SAME_QDO_STRIDE
+                                else (offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :])
+                            )
                         if EVEN_L and EVEN_D:
                             q = tl.load(q_base + q_off)
                             do = tl.load(do_base + do_off)
@@ -1934,9 +1972,9 @@ def _inkling2_attn_bwd_dkv_kernel(
                             delta = tl.load(delta_ptr + delta_base + offs_m, mask=q_in, other=0.0)
                         valid_pair = q_in[:, None] & k_active[None, :] & (offs_n[None, :] >= first_q[:, None])
 
-                    qk = tl.dot(q, k_t if TRANSPOSE_DKV else tl.trans(k), input_precision=INPUT_PRECISION)
+                    qk = tl.dot(q, k_t, input_precision=INPUT_PRECISION)
                     if COMPUTE_DK:
-                        dp = tl.dot(do, v_t if TRANSPOSE_DKV else tl.trans(v), input_precision=INPUT_PRECISION)
+                        dp = tl.dot(do, v_t, input_precision=INPUT_PRECISION)
                     p = tl.math.exp2(tl.where(valid_pair, qk * scale_log2 - lse_log2[:, None], float("-inf")))
                     if COMPUTE_DV:
                         p_cast = p.to(do.dtype)
@@ -2772,6 +2810,12 @@ def _launch_bwd_dkv_chunk(
     )
     same_qdo_stride = (not use_tma) and (sq2 == sdo2)
     transpose_dkv = warp_spec or (dev_idx >= 0 and _device_cc(dev_idx) >= 100)
+    int32_offs = (
+        sq2 >= 0
+        and sdo2 >= 0
+        and sb2 >= 0
+        and ((seq_len + dkv_bm) * max(sq2, sdo2, sb2 + 1) + head_dim_padded) < (1 << 31)
+    )
     dkv_key = (
         _inkling2_attn_bwd_dkv_kernel,
         dev_idx,
@@ -2802,6 +2846,7 @@ def _launch_bwd_dkv_chunk(
         warp_spec,
         same_qdo_stride,
         transpose_dkv,
+        int32_offs,
         dkv_warps,
         dkv_stages,
     )
@@ -2878,6 +2923,7 @@ def _launch_bwd_dkv_chunk(
                 "WARP_SPECIALIZE": warp_spec,
                 "SAME_QDO_STRIDE": same_qdo_stride,
                 "TRANSPOSE_DKV": transpose_dkv,
+                "INT32_OFFS": int32_offs,
                 "num_warps": dkv_warps,
                 "num_stages": dkv_stages,
             },
