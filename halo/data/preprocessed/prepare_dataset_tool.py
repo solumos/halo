@@ -51,7 +51,7 @@ from halo.data.sources.parquet_reader import (
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
-from halo.env import is_accelerate_launch
+from halo.env import has_accelerate_env
 from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 from halo.models.segment_markers import has_dense_packing_leak
@@ -65,15 +65,22 @@ _DEFAULT_AUTO_TOKENIZER_LOAD = AutoTokenizer.from_pretrained
 _DEFAULT_AUTO_CONFIG = AutoConfig
 _DEFAULT_AUTO_CONFIG_LOAD = AutoConfig.from_pretrained
 _DEFAULT_PARTIAL_STATE = PartialState
-_DIST_LAUNCHER_ENV_VARS = (
+# Env vars set by multi-process launchers; when all are absent and PartialState is unpatched,
+# PartialState().num_processes is 1 without probing accelerator devices.
+_DIST_LAUNCHER_ENV_VARS: tuple[str, ...] = (
     "WORLD_SIZE",
     "RANK",
     "LOCAL_RANK",
+    "GROUP_RANK",
     "SLURM_NTASKS",
     "SLURM_STEP_NUM_TASKS",
     "SLURM_PROCID",
-    "OMPI_COMM_WORLD_SIZE",
     "PMI_SIZE",
+    "PMIX_SIZE",
+    "OMPI_COMM_WORLD_SIZE",
+    "MV2_COMM_WORLD_SIZE",
+    "PJRT_DEVICE",
+    "SM_HOSTS",
 )
 # Known model_types whose PretrainedConfig.__init__ never synthesizes compressed-KV or unmarked linear-attention
 # layer_types when reading config.json directly; every other family falls back to AutoConfig.from_pretrained.
@@ -437,8 +444,8 @@ def publish_remote_output(staged: str, output_type: str, output_key: str, args: 
 
 
 def _has_distributed_launcher_env() -> bool:
-    """True when multi-process launcher markers, accelerate launch, or active ``torch.distributed`` is present."""
-    if is_accelerate_launch() or any(os.environ.get(var) for var in _DIST_LAUNCHER_ENV_VARS):
+    """True when multi-process launcher markers, accelerate env, or active ``torch.distributed`` is present."""
+    if has_accelerate_env() or any(var in os.environ for var in _DIST_LAUNCHER_ENV_VARS):
         return True
     dist_mod = sys.modules.get("torch.distributed")
     return dist_mod is not None and bool(dist_mod.is_available() and dist_mod.is_initialized())

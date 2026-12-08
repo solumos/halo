@@ -416,25 +416,22 @@ def mask_batch_to_completion_spans(
                 np.cumsum([s.size for s in slices], out=offs[1:])
                 sb = span_bounds or SpanBounds()
                 inj = sb.injected_block
-                built = (
-                    None
-                    if sb.segment_closer is not None
-                    else build_chat_labels_array(
-                        flat_i32,
-                        offs,
-                        response_token_ids=response_token_ids,
-                        eos_token_ids=eos_token_ids,
-                        include_marker=bool(span_policy.get("include_marker", True)),
-                        bound_by_next_start=bool(span_policy.get("bound_by_next_start", True)),
-                        eos_fallback_to_end=bool(span_policy.get("eos_fallback_to_end", False)),
-                        train_on_last_assistant_only=train_on_last_assistant_only,
-                        turn_opener=sb.turn_opener,
-                        inj_opener=inj.opener if inj is not None else None,
-                        inj_head=inj.head if inj is not None else None,
-                        inj_closer=inj.closer if inj is not None else None,
-                        ignore_index=LABEL_IGNORE_INDEX,
-                        num_threads=1,
-                    )
+                built = build_chat_labels_array(
+                    flat_i32,
+                    offs,
+                    response_token_ids=response_token_ids,
+                    eos_token_ids=eos_token_ids,
+                    include_marker=bool(span_policy.get("include_marker", True)),
+                    bound_by_next_start=bool(span_policy.get("bound_by_next_start", True)),
+                    eos_fallback_to_end=bool(span_policy.get("eos_fallback_to_end", False)),
+                    train_on_last_assistant_only=train_on_last_assistant_only,
+                    turn_opener=sb.turn_opener,
+                    inj_opener=inj.opener if inj is not None else None,
+                    inj_head=inj.head if inj is not None else None,
+                    inj_closer=inj.closer if inj is not None else None,
+                    segment_closer=sb.segment_closer,
+                    ignore_index=LABEL_IGNORE_INDEX,
+                    num_threads=1,
                 )
                 if built is not None:
                     labels_i32, miss_u8 = built

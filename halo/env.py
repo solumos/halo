@@ -181,3 +181,8 @@ def is_accelerate_fsdp_launch() -> bool:
 def is_accelerate_launch() -> bool:
     """``accelerate launch`` sets ``ACCELERATE_MIXED_PRECISION`` for every config; torchrun never does."""
     return env_str("ACCELERATE_MIXED_PRECISION") is not None or is_accelerate_fsdp_launch()
+
+
+def has_accelerate_env() -> bool:
+    """Whether any ``ACCELERATE_*`` launch variable is set in the process environment."""
+    return any(key.startswith("ACCELERATE_") for key in os.environ)

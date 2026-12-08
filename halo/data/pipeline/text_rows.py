@@ -341,6 +341,8 @@ def build_chat_batch_processor(
     eos_token_ids: frozenset[int],
 ) -> Callable[[dict[str, list]], dict[str, list]]:
     """Batched equivalent of :func:`build_chat_row_processor`, rendering and tokenizing conversations in bulk."""
+    if not add_generation_prompt:
+        warn_if_reply_misses_generation_prompt(tokenizer)
     none_example = build_rejection_row(tokenizer, truncation=True, padding=False, max_length=max_length)
     return functools.partial(
         _process_chat_batch,

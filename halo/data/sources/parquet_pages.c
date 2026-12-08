@@ -1,5 +1,5 @@
 /*
- * Parquet page decoder and pthread chunk worker (compiled at -O0; hot Snappy loop lives in parquet_decode.c).
+ * Parquet page decoder and pthread chunk worker (Snappy & CRC32 live in parquet_decode.c; RLE in parquet_rle.c).
  */
 #define _DEFAULT_SOURCE
 #include "parquet_pages.h"
@@ -74,7 +74,7 @@ static void write_validity_bits_local(uint8_t *dst_bm, int64_t r0, int64_t num_v
     }
 }
 
-static int decode_chunk_job(const WorkerCtx *ctx, int32_t jid, uint8_t *scratch) {
+static int decode_chunk_job(const WorkerCtx *ctx, int32_t jid, uint8_t *comp_buf, uint8_t *scratch) {
     const ChunkJob *job = &ctx->jobs[jid];
     ParquetOutChunk *out = &ctx->out_chunks[jid];
     out->col_idx = job->col_idx;
@@ -106,7 +106,16 @@ static int decode_chunk_job(const WorkerCtx *ctx, int32_t jid, uint8_t *scratch)
 
     for (int32_t pi = job->page_begin; pi < job->page_end; pi++) {
         const PageDesc *pt = &ctx->pages[ctx->sorted_page_ids[pi]];
-        const uint8_t *raw = ctx->file_base + pt->file_off;
+        uint8_t *read_dst = comp_buf;
+        if (pt->page_type == PQ_PAGE_DATA && pt->codec == PQ_CODEC_UNCOMPRESSED) {
+            if (pt->compressed_size != pt->uncompressed_size) { rc = PQ_ERR_CORRUPT; goto fail; }
+            read_dst = scratch;
+        }
+        if (pt->compressed_size > 0 && pq_pread_full(ctx->fd, read_dst, pt->compressed_size, pt->file_off) != 0) {
+            rc = PQ_ERR_IO;
+            goto fail;
+        }
+        const uint8_t *raw = read_dst;
         if (pt->has_crc) {
             uint32_t actual = pq_crc32_ieee(raw, pt->compressed_size);
             if ((int32_t)actual != pt->crc) { rc = PQ_ERR_CORRUPT; goto fail; }
@@ -210,6 +219,19 @@ static int decode_chunk_job(const WorkerCtx *ctx, int32_t jid, uint8_t *scratch)
                         pos += 4u;
                         if (slen > vlen - pos) { rc = PQ_ERR_CORRUPT; goto fail; }
                         offs64[row_cur + i] = (int64_t)write_off;
+                        if (slen > 0) {
+                            memcpy(data + write_off, vsrc + pos, slen);
+                            write_off += slen;
+                            pos += slen;
+                        }
+                    }
+                } else if (write_off <= (size_t)INT32_MAX && vlen <= (size_t)INT32_MAX - write_off) {
+                    for (int32_t i = 0; i < nv; i++) {
+                        if (vlen - pos < 4u) { rc = PQ_ERR_CORRUPT; goto fail; }
+                        uint32_t slen = pq_read_le32(vsrc + pos);
+                        pos += 4u;
+                        if (slen > vlen - pos) { rc = PQ_ERR_CORRUPT; goto fail; }
+                        offs32[row_cur + i] = (int32_t)write_off;
                         if (slen > 0) {
                             memcpy(data + write_off, vsrc + pos, slen);
                             write_off += slen;
@@ -321,9 +343,13 @@ fail:
 
 void *pq_chunk_worker(void *arg) {
     WorkerCtx *ctx = (WorkerCtx *)arg;
-    size_t cap = ctx->max_uncomp_size ? ctx->max_uncomp_size : 1u;
-    uint8_t *scratch = (uint8_t *)malloc(cap);
-    if (!scratch) {
+    size_t ucap = ctx->max_uncomp_size ? ctx->max_uncomp_size : 1u;
+    size_t ccap = ctx->max_comp_size ? ctx->max_comp_size : 1u;
+    uint8_t *scratch = (uint8_t *)malloc(ucap);
+    uint8_t *comp_buf = (uint8_t *)malloc(ccap);
+    if (!scratch || !comp_buf) {
+        free(scratch);
+        free(comp_buf);
         int32_t expected = PQ_OK;
         __atomic_compare_exchange_n(&ctx->error_code, &expected, PQ_ERR_OOM, 0,
                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED);
@@ -332,10 +358,10 @@ void *pq_chunk_worker(void *arg) {
 
     for (;;) {
         if (__atomic_load_n(&ctx->error_code, __ATOMIC_ACQUIRE) != PQ_OK) break;
-        int32_t j = __atomic_fetch_add(&ctx->next_job, 1, __ATOMIC_RELAXED);
-        if (j >= ctx->num_jobs) break;
-        int32_t jid = ctx->job_order ? ctx->job_order[j] : j;
-        int rc = decode_chunk_job(ctx, jid, scratch);
+        int32_t slot = __atomic_fetch_add(&ctx->next_job, 1, __ATOMIC_RELAXED);
+        if (slot >= ctx->num_jobs) break;
+        int32_t j = ctx->job_order ? ctx->job_order[slot] : slot;
+        int rc = decode_chunk_job(ctx, j, comp_buf, scratch);
         if (rc != PQ_OK) {
             int32_t expected = PQ_OK;
             __atomic_compare_exchange_n(&ctx->error_code, &expected, rc, 0,
@@ -344,6 +370,7 @@ void *pq_chunk_worker(void *arg) {
         }
     }
 
+    free(comp_buf);
     free(scratch);
     return NULL;
 }

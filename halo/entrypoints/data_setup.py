@@ -29,6 +29,8 @@ from halo.data.conversation import template_column_kwargs
 from halo.data.pipeline.coordinated_map import (
     coordinated_dataset_operation,
     coordinated_map_and_filter,
+    is_default_pack_batches,
+    pack_arrow_table_batches,
     resolve_map_num_proc,
     run_load_rank_first,
 )
@@ -89,6 +91,7 @@ _DEFAULT_COORDINATED_MAP_AND_FILTER = coordinated_map_and_filter
 _DEFAULT_BUILD_CHAT_ROW_PROCESSOR = build_chat_row_processor
 _DEFAULT_BUILD_CHAT_BATCH_PROCESSOR = build_chat_batch_processor
 _FAST_CHAT_FEATURES = Features({"input_ids": Sequence(Value("int32")), "attention_mask": Sequence(Value("int8"))})
+_FAST_CHAT_PACKED_FEATURES = Features({"input_ids": Sequence(Value("int32")), "seq_lengths": Sequence(Value("int32"))})
 # Rows read per batch when a split is scanned for media placeholder ids.
 PLACEHOLDER_SCAN_ROWS = 4096
 
@@ -678,11 +681,14 @@ def _tokenize_chat_split_cached(
     cache_file_path: str | None,
     cache_key_name: str,
     load_from_cache_file: bool,
+    pack_strategy: str | None = None,
+    pre_pack_counts: dict[str, int] | None = None,
 ) -> Dataset:
-    """Tokenize one chat split via COW-fork + C99 BPE and reuse or atomically write ``cache_file_path``."""
+    """Tokenize (and optionally BFD/wrapped pack) one chat split via COW-fork + C99 BPE and cache atomically."""
     caching = datasets.is_caching_enabled()
     if caching and load_from_cache_file and cache_file_path and os.path.isfile(cache_file_path):
         return Dataset.from_file(cache_file_path, split=split_ds.split)
+    will_pack = pack_strategy is not None
     table = tokenize_chat_split_to_table(
         split_ds,
         tokenizer,
@@ -690,11 +696,22 @@ def _tokenize_chat_split_cached(
         eos_token_ids=eos_token_ids,
         render_kwargs=render_kwargs,
         num_proc=num_proc,
+        include_attention_mask=not will_pack,
     )
+    if pre_pack_counts is not None:
+        pre_pack_counts[split_name] = table.num_rows
+    if will_pack:
+        assert pack_strategy is not None
+        table = pack_arrow_table_batches(table, max_length, pack_strategy, num_workers=num_proc)
+        features = _FAST_CHAT_PACKED_FEATURES
+    else:
+        features = _FAST_CHAT_FEATURES
+    if table.schema != features.arrow_schema:
+        table = table.cast(features.arrow_schema)
     if caching and cache_file_path:
         tmp_path = f"{cache_file_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         try:
-            with ArrowWriter(path=tmp_path, features=_FAST_CHAT_FEATURES) as writer:
+            with ArrowWriter(path=tmp_path, features=features) as writer:
                 writer.write_table(table)
                 writer.finalize()
             os.replace(tmp_path, cache_file_path)
@@ -706,24 +723,51 @@ def _tokenize_chat_split_cached(
     fingerprint = hashlib.md5(f"{cache_key_name}:{split_name}".encode()).hexdigest()
     return Dataset(
         InMemoryTable(table),
-        info=DatasetInfo(features=_FAST_CHAT_FEATURES),
+        info=DatasetInfo(features=features),
         split=split_ds.split,
         fingerprint=fingerprint,
     )
 
 
 def prepare_chat_text_split(
-    ds, tokenizer, args, training_config, model_config, generation_config, *, desc: str, teacher_tokenizer=None
+    ds,
+    tokenizer,
+    args,
+    training_config,
+    model_config,
+    generation_config,
+    *,
+    desc: str,
+    teacher_tokenizer=None,
+    pack_strategy: str | None = None,
+    pack_eval: bool = True,
 ):
     """COLLECTIVE: ``(train, eval)`` chat-templated and tokenized once; a row over ``max_length`` is dropped, never
     truncated mid-turn, and a last assistant turn the template leaves open is closed against the terminators the model
-    and generation configs name. ``desc`` keys the map's cache. A ``teacher_tokenizer`` adds its tokens of each row and
-    their alignment to the student's (:func:`~halo.data.pipeline.text_rows.build_chat_row_processor`)."""
+    and generation configs name. A ``teacher_tokenizer`` adds its tokens of each row and their alignment to the
+    student's (:func:`~halo.data.pipeline.text_rows.build_chat_row_processor`). When ``pack_strategy`` is set
+    (``bfd``/``bfd_split``/``wrapped``) and the native fast path applies, packing is fused into the same coordinated
+    operation to avoid intermediate Arrow IPC disk I/O. ``desc`` keys the map's cache."""
     render_kwargs = text_render_kwargs(args)
+    warn_if_reply_misses_generation_prompt(tokenizer)
     eos_token_ids = resolve_eos_token_ids(tokenizer, model_config, generation_config)
     # sorted: this list feeds the coordinated-map cache key, and set order is hash-randomized per process.
     remove_columns = sorted(set(ds["train"].column_names))
-    cache_key_extras = {**render_kwargs, "add_generation_prompt": False, "eos_token_ids": sorted(eos_token_ids)}
+    fuse_pack = pack_strategy in ("bfd", "bfd_split", "wrapped") and is_default_pack_batches()
+    base_cache_key_extras = {
+        **render_kwargs,
+        "add_generation_prompt": False,
+        "eos_token_ids": sorted(eos_token_ids),
+    }
+    fast_cache_key_extras = (
+        {
+            **base_cache_key_extras,
+            "pack_strategy": "wrapped_documents" if pack_strategy == "wrapped" else pack_strategy,
+            "pack_eval": pack_eval,
+        }
+        if fuse_pack
+        else base_cache_key_extras
+    )
     num_proc = resolve_map_num_proc(training_config.dataset_num_proc)
 
     local_fast = (
@@ -746,7 +790,7 @@ def prepare_chat_text_split(
     if rank_consensus(local_fast).all_ok:
         original_size = dataset_total_size(ds)
         cache_file_name = map_cache_file_name(
-            "fast_chat",
+            "fast_chat_packed" if fuse_pack else "fast_chat",
             _tokenize_chat_split_cached,
             ds,
             desc,
@@ -754,8 +798,9 @@ def prepare_chat_text_split(
                 "remove_columns": remove_columns,
                 "fn_kwargs": {"tokenizer": tokenizer, "max_length": training_config.max_length},
             },
-            cache_key_extras=cache_key_extras,
+            cache_key_extras=fast_cache_key_extras,
         )
+        pre_pack_counts: dict[str, int] = {}
 
         def run_fast(**operation_kwargs) -> DatasetDict:
             cache_map = operation_kwargs.get("cache_file_names") or {}
@@ -774,6 +819,8 @@ def prepare_chat_text_split(
                         cache_file_path=cache_map.get(name),
                         cache_key_name=cache_file_name,
                         load_from_cache_file=load_cache,
+                        pack_strategy=(pack_strategy if (fuse_pack and (name != "test" or pack_eval)) else None),
+                        pre_pack_counts=pre_pack_counts if fuse_pack else None,
                     )
                     for name, split_ds in ds.items()
                 }
@@ -786,7 +833,10 @@ def prepare_chat_text_split(
             num_proc=num_proc,
             cache_file_name=cache_file_name,
         )
-        report_rejected_rows(original_size, dataset_total_size(ds), "processing (checked via input_ids)")
+        if not fuse_pack:
+            report_rejected_rows(original_size, dataset_total_size(ds), "processing (checked via input_ids)")
+        elif len(pre_pack_counts) == len(ds):
+            report_rejected_rows(original_size, sum(pre_pack_counts.values()), "processing (checked via input_ids)")
         return ds["train"], ds["test"]
 
     use_batched = teacher_tokenizer is None and build_chat_row_processor is _DEFAULT_BUILD_CHAT_ROW_PROCESSOR
@@ -808,7 +858,7 @@ def prepare_chat_text_split(
         processor_fn,
         remove_columns=remove_columns,
         desc=desc,
-        cache_key_extras=cache_key_extras,
+        cache_key_extras=base_cache_key_extras,
         num_proc=num_proc,
         batched=use_batched,
     )

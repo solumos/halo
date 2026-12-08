@@ -620,8 +620,10 @@ BpeBatchesResult *bpe_encode_batches_mt(
         qsort(ordered, (size_t)res->num_batches, sizeof(BatchSizeOrder), cmp_batch_order_desc);
     }
 
+    int32_t tail_cap = (workers + 1) / 2;
+    if (tail_cap < 2) tail_cap = 2;
     int32_t tail_want = (pack_mode != 0 && workers > 1 && res->num_batches > workers)
-        ? ((res->num_batches < 2 * workers) ? res->num_batches : 2 * workers)
+        ? ((res->num_batches < tail_cap) ? res->num_batches : tail_cap)
         : 0;
     TailBatchState *tail_batches = tail_want > 0
         ? (TailBatchState *)calloc((size_t)tail_want, sizeof(TailBatchState))

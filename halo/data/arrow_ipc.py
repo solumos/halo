@@ -15,7 +15,7 @@ from halo.hardware import available_cpu_count
 
 # Minimum Arrow table size before splitting a single split's IPC output across parallel writer threads.
 FAST_IPC_MIN_SHARD_BYTES = 8 * 1024 * 1024
-FAST_IPC_MAX_SHARDS = 8
+FAST_IPC_MAX_SHARDS = 16
 
 
 def _is_simple_scalar_arrow_type(dt: pa.DataType) -> bool:
@@ -111,7 +111,8 @@ def write_arrow_ipc_split(
 
     batches = table.to_batches()
     if num_workers > 1 and table.nbytes >= min_shard_bytes and table.num_rows >= 4:
-        target_files = min(FAST_IPC_MAX_SHARDS, num_workers, table.num_rows)
+        size_cap = max(1, table.nbytes // max(1, min_shard_bytes))
+        target_files = min(FAST_IPC_MAX_SHARDS, num_workers, table.num_rows, size_cap)
         if len(batches) < target_files:
             chunk_rows = max(1, (table.num_rows + target_files - 1) // target_files)
             batches = table.to_batches(max_chunksize=chunk_rows)

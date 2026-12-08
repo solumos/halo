@@ -22,7 +22,12 @@ from halo.data.collators.collator_rules import (
 from halo.data.collators.factory import select_data_collator
 from halo.data.collators.tree_packing import DataCollatorWithTreePacking
 from halo.data.collators.vlm import PreprocessedVLMDataCollator
-from halo.data.pipeline.coordinated_map import coordinated_map_and_filter, coordinated_pack, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import (
+    coordinated_map_and_filter,
+    coordinated_pack,
+    is_default_pack_batches,
+    resolve_map_num_proc,
+)
 from halo.data.pipeline.text_rows import build_chat_batch_processor, text_render_kwargs
 from halo.data.pipeline.tree_rows import prepare_tree_dataset
 from halo.data.preprocessed.metadata import (
@@ -88,6 +93,8 @@ from halo.trainers.sft_rules import (
 )
 
 logger = logging.getLogger(__name__)
+_DEFAULT_COORDINATED_PACK = coordinated_pack
+_DEFAULT_PREPARE_CHAT_TEXT_SPLIT = prepare_chat_text_split
 
 
 def _reject_empty_split(dataset, split: str, max_length: int) -> None:
@@ -146,16 +153,30 @@ def _prepare_raw_text_splits(ds, args, sft_config, tokenizer, hf_config, generat
             ds, args, sft_config, tokenizer, hf_config, generation_config, **render_kwargs, num_proc=num_proc
         )
     else:
+        can_fuse_pack = (
+            sft_config.packing
+            and sft_config.packing_strategy in ("bfd", "bfd_split", "wrapped")
+            and coordinated_pack is _DEFAULT_COORDINATED_PACK
+            and prepare_chat_text_split is _DEFAULT_PREPARE_CHAT_TEXT_SPLIT
+            and is_default_pack_batches()
+        )
+        fuse_kwargs = (
+            {"pack_strategy": sft_config.packing_strategy, "pack_eval": sft_config.eval_packing is not False}
+            if can_fuse_pack
+            else {}
+        )
         train_dataset, eval_dataset = prepare_chat_text_split(
-            ds, tokenizer, args, sft_config, hf_config, generation_config, desc="Processing dataset"
+            ds, tokenizer, args, sft_config, hf_config, generation_config, desc="Processing dataset", **fuse_kwargs
         )
     _reject_empty_split(train_dataset, "training", sft_config.max_length)
     if sft_config.packing:
         pack = {"seq_length": sft_config.max_length, "strategy": sft_config.packing_strategy, "num_proc": num_proc}
-        train_dataset = coordinated_pack(train_dataset, **pack, split="train")
+        if "seq_lengths" not in train_dataset.column_names:
+            train_dataset = coordinated_pack(train_dataset, **pack, split="train")
         if sft_config.eval_packing is not False:
             _reject_empty_split(eval_dataset, "evaluation", sft_config.max_length)
-            eval_dataset = coordinated_pack(eval_dataset, **pack, split="eval")
+            if "seq_lengths" not in eval_dataset.column_names:
+                eval_dataset = coordinated_pack(eval_dataset, **pack, split="eval")
     return train_dataset, eval_dataset, generate_dataset
 
 

@@ -2457,5 +2457,186 @@ def test_split_builder_runtime_so_specialized_families_and_failure_eviction(
         assert bpe_encoder_mod._active_split_handles == set()
 
 
+def test_added_8p_lcp_guard_preserves_parity_with_reserved_storm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """8+-byte added-token bucket split + per-bucket LCP guard must match Rust LeftmostLongest across 2,048+
+    shared-prefix reserved tokens, overlapping 1..25+-byte prefixes, partial prefix misses, and string ends."""
+    tok = _build_real_bpe_backend(_REGEX_BY_NAME["o200k"], nfc=False)
+    tok.add_special_tokens(
+        [
+            AddedToken("<", special=True),
+            AddedToken("<|", special=True),
+            AddedToken("<|r", special=True),
+            AddedToken("<|eot|>", special=True),
+            AddedToken("<|rea|>", special=True),
+            AddedToken("<|reason", special=True),
+            AddedToken("<|reasoning|>", special=True),
+            AddedToken("<|reasoning_end|>", special=True),
+            AddedToken("<|header_start|>", special=True),
+            *(AddedToken(f"<|reserved_special_token_{i}|>", special=True) for i in range(2048)),
+        ]
+    )
+    enc = build_native_bpe_encoder(tok, num_threads=2)
+    assert enc is not None
+    try:
+
+        def _forbid_fallbacks(*_args, **_kwargs):
+            raise AssertionError("Simple 8+-byte added tokens must emit inline in C99 without fallback")
+
+        docs = [
+            "<|header_start|>assistant<|reasoning|>step 1<|reasoning_end|>done<|eot|>",
+            "<|reserved_special_token_0|> mid <|reserved_special_token_1023|> end <|reserved_special_token_2047|>",
+            "<|reserved_special_token_ <|reserved_special_token_99999|> <|reservXYZ <|reason_no <|rea|> <|r",
+            "<|reasoning|><|reasoning_end|><|reason<|eot|><|<",
+            "tail trunc <|reason",
+            "tail trunc <|reserved_special_token_",
+            "short <|r|> and <|rea|> and <|eot|>",
+        ]
+        with monkeypatch.context() as mp:
+            mp.setattr(enc, "_resolve_fallbacks", _forbid_fallbacks)
+            with enc.worker_cache() as cache:
+                got = enc.encode_arrow_array(
+                    pa.array(docs, type=pa.string()),
+                    tok,
+                    cache,
+                    eos_id=None,
+                    append_eos=False,
+                    truncate=False,
+                    max_length=256,
+                ).to_pylist()
+        assert got == [tok.encode(d, add_special_tokens=False).ids for d in docs]
+    finally:
+        enc.close()
+
+
+def test_single_2b_prefix_avx2_filter_preserves_exact_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When every added token shares a 2-byte prefix (e.g. ``<|`` on Meta Muse), the 2-byte AVX2 filter must skip
+    lone ``<`` bytes without missing any ``<|...`` token or non-ASCII byte across all 32-byte chunk boundaries."""
+    tok = _build_real_bpe_backend(_REGEX_BY_NAME["o200k"], nfc=False)
+    # Remove default non-'<|' added tokens by building a fresh o200k tokenizer whose added tokens all start with '<|'.
+    raw = json.loads(tok.to_str())
+    raw["added_tokens"] = []
+    tok = Tokenizer.from_str(json.dumps(raw))
+    tok.add_special_tokens(
+        [
+            AddedToken("<|eot|>", special=True),
+            AddedToken("<|reasoning|>", special=True),
+            AddedToken("<|header_start|>", special=True),
+            *(AddedToken(f"<|reserved_special_token_{i}|>", special=True) for i in range(512)),
+        ]
+    )
+    enc = build_native_bpe_encoder(tok, num_threads=2)
+    assert enc is not None
+    try:
+
+        def _forbid_fallbacks(*_args, **_kwargs):
+            raise AssertionError("Pure '<|' added tokens must run inline in C99 without fallback")
+
+        # Exercise every alignment offset 0..35 for '<|reasoning|>' (including straddling byte 31/32!) surrounded
+        # by dense '<' HTML/math noise and non-ASCII UTF-8 bytes.
+        docs = [f"{'a' * pad}<div class='x'>x < y && a <= b</div><|reasoning|>step {pad}<|eot|>" for pad in range(36)]
+        docs.extend(
+            [
+                "<" * 64 + "<|reserved_special_token_511|>" + "<" * 33,
+                "a" * 31 + "<|header_start|>café<|eot|>",
+                "a" * 30 + "é<|reasoning|>ok",
+                "a" * 32 + "<|not_a_token|><|eot|>",
+                "tail <",
+                "tail <|",
+            ]
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(enc, "_resolve_fallbacks", _forbid_fallbacks)
+            with enc.worker_cache() as cache:
+                got = enc.encode_arrow_array(
+                    pa.array(docs, type=pa.string()),
+                    tok,
+                    cache,
+                    eos_id=None,
+                    append_eos=False,
+                    truncate=False,
+                    max_length=256,
+                ).to_pylist()
+        assert got == [tok.encode(d, add_special_tokens=False).ids for d in docs]
+    finally:
+        enc.close()
+
+
+def test_o200k_ascii_whitespace_and_tab_word_attachment_matches_rust() -> None:
+    """O200K inline ASCII whitespace fast-path preserves exact Rust parity on tab/vtab/ff-prefixed words
+    (where ``[^\\r\\n\\p{L}\\p{N}]?\\p{L}+`` attaches the tab to the word) and multi-space/newline runs."""
+    o200k_pattern = (
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+        r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    )
+    # Include merges across tab/vtab/ff + ASCII letters AND multi-whitespace pairs so any wrong pretoken boundary
+    # produces distinct token IDs and fails loudly.
+    vocab: dict[str, int] = {_B2U[b]: b for b in range(256)}
+    merges: list[tuple[str, str]] = []
+    next_id = 256
+    for lb, rb in (
+        (b"\t", b"h"),
+        (b"\th", b"e"),
+        (b"\t", b"r"),
+        (b"\v", b"W"),
+        (b"\f", b"F"),
+        (b" ", b" "),
+        (b"  ", b" "),
+        (b"\t", b"\t"),
+        (b" ", b"\t"),
+        (b"\r", b"\n"),
+        (b"\n", b"\n"),
+        (b" ", b"\n"),
+        (b"\t", b"\n"),
+    ):
+        ls, rs = _bl(lb), _bl(rb)
+        for piece in (ls, rs, ls + rs):
+            if piece not in vocab:
+                vocab[piece] = next_id
+                next_id += 1
+        merges.append((ls, rs))
+    tok = Tokenizer(models.BPE(vocab=vocab, merges=merges))
+    tok.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(o200k_pattern), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, trim_offsets=False, use_regex=False),
+        ]
+    )
+    enc = build_native_bpe_encoder(tok, num_threads=2)
+    assert enc is not None
+    try:
+        docs = [
+            "\thello",
+            "\t\treturn x\n",
+            "\vWord\fFoo",
+            "\r\n  bar",
+            "   foo",
+            "  123",
+            "  !",
+            "  é",
+            "\t123\t!  \n\t\thello's world   ",
+            " \t\n  \r\n\t  x",
+            "   ",
+            "\t",
+            "\t\t",
+            "\r\n",
+        ]
+        with enc.worker_cache() as cache:
+            got = enc.encode_arrow_array(
+                pa.array(docs, type=pa.string()),
+                tok,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=256,
+            ).to_pylist()
+        assert got == [tok.encode(d, add_special_tokens=False).ids for d in docs]
+    finally:
+        enc.close()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

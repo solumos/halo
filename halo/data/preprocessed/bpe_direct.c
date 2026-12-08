@@ -26,6 +26,31 @@ static int decode_bytelevel_bytes(
     }
     return (int)out;
 }
+
+static int decode_bytelevel_ascii_only(
+    const int16_t cp_to_byte[324], const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap
+) {
+    size_t i = 0, out = 0;
+    while (i < src_len) {
+        if (out >= dst_cap) return -1;
+        uint32_t cp;
+        uint8_t c = src[i];
+        if (c < 0x80u) {
+            cp = c;
+            i++;
+        } else if ((c & 0xE0u) == 0xC0u && i + 1 < src_len && (src[i + 1] & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(src[i + 1] & 0x3Fu);
+            i += 2;
+        } else {
+            return -1;
+        }
+        if (cp >= 324u) return -1;
+        int16_t b = cp_to_byte[cp];
+        if (b < 0 || b >= 0x80) return -1;
+        dst[out++] = (uint8_t)b;
+    }
+    return (int)out;
+}
 #endif
 
 #if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
@@ -51,18 +76,36 @@ void bpe_direct_seg_insert(
     DirectVocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
     const uint8_t *arena, uint32_t off, uint32_t len, int32_t id, uint64_t h
 ) {
+    if (len == 0u || len > 255u) return;
     uint32_t base = ((uint32_t)(h >> 60) & seg_and) << seg_shift;
     uint32_t pos = (uint32_t)h & seg_mask;
+    if (__builtin_expect(len <= 8u, 1)) {
+        uint64_t k64 = bpe_load_u64_zpad(arena + off, (size_t)len);
+        for (;;) {
+            DirectVocabSlot *sl = &slots[base + pos];
+            if (sl->off_len == 0u) {
+                sl->data = k64;
+                sl->off_len = len;
+                sl->id = id;
+                return;
+            }
+            if (sl->off_len == len && sl->data == k64) {
+                sl->id = id;
+                return;
+            }
+            pos = (pos + 1u) & seg_mask;
+        }
+    }
     uint32_t off_len = (off << 8) | len;
     for (;;) {
         DirectVocabSlot *sl = &slots[base + pos];
-        if (sl->hash == 0) {
-            sl->hash = h;
+        if (sl->off_len == 0u) {
+            sl->data = h;
             sl->off_len = off_len;
             sl->id = id;
             return;
         }
-        if (sl->hash == h && (sl->off_len & 0xFFu) == len &&
+        if (sl->data == h && (sl->off_len & 0xFFu) == len &&
             memcmp(arena + (sl->off_len >> 8), arena + off, len) == 0) {
             sl->id = id;
             return;
@@ -83,6 +126,7 @@ void *bpe_direct_decode_worker(void *arg) {
         return NULL;
     }
     size_t d_count = 0;
+    int ascii_only_verify = (t->verify_merges && !t->is_sp_mode && t->model->ascii_pair != NULL);
     for (size_t i = 0; i < vs->count; i++) {
         uint32_t rlen = vs->recs[i].len;
         if (rlen == 0) continue;
@@ -95,16 +139,17 @@ void *bpe_direct_decode_worker(void *arg) {
 #if !defined(BPE_ACTIVE_FAMILY)
         dlen = t->is_sp_mode
             ? decode_sp_bytes(t->v_arena + base_off + vs->recs[i].off, rlen, dec_buf.buf, dec_buf.cap)
-            : decode_bytelevel_bytes(
+            : (ascii_only_verify ? decode_bytelevel_ascii_only : decode_bytelevel_bytes)(
                   t->cp_to_byte, t->v_arena + base_off + vs->recs[i].off, rlen, dec_buf.buf, dec_buf.cap
               );
 #elif BPE_ACTIVE_FAMILY == 5
+        (void)ascii_only_verify;
         if (t->is_sp_mode) {
             dlen = decode_sp_bytes(t->v_arena + base_off + vs->recs[i].off, rlen, dec_buf.buf, dec_buf.cap);
         }
 #else
         if (!t->is_sp_mode) {
-            dlen = decode_bytelevel_bytes(
+            dlen = (ascii_only_verify ? decode_bytelevel_ascii_only : decode_bytelevel_bytes)(
                 t->cp_to_byte, t->v_arena + base_off + vs->recs[i].off, rlen, dec_buf.buf, dec_buf.cap
             );
         }
@@ -116,8 +161,11 @@ void *bpe_direct_decode_worker(void *arg) {
                 const BpeModel *m = t->model;
                 int out_n;
                 uint8_t hi = 0;
-                for (int j = 0; j < dlen; j++) hi |= dec_buf.buf[j];
+                if (!ascii_only_verify) {
+                    for (int j = 0; j < dlen; j++) hi |= dec_buf.buf[j];
+                }
                 if ((hi & 0x80u) == 0u && m->ascii_pair != NULL) {
+                    if (dlen == 2) continue;
                     out_n = bpe_merge_stack_ascii(m, dec_buf.buf, dlen, syms);
                 } else if (t->is_sp_mode) {
 #if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
@@ -128,8 +176,8 @@ void *bpe_direct_decode_worker(void *arg) {
                     continue;
 #endif
                 } else {
-                    for (int j = 0; j < dlen; j++) syms[j] = m->byte_to_id[dec_buf.buf[j]];
-                    out_n = bpe_merge_stack_ids(m, syms, dlen);
+                    /* Optional cache under verify_merges: skip non-ASCII tokens (halves load time & L3 footprint). */
+                    continue;
                 }
                 if (out_n != 1 || syms[0] != vs->recs[i].id) continue;
             } else if (dlen > 255) {

@@ -10,6 +10,7 @@ import inspect
 import logging
 import os
 import shutil
+import sys
 import types
 import uuid
 from collections.abc import Callable
@@ -427,6 +428,27 @@ def coordinated_dataset_operation(
     In a main-first block ``ensure_cache_dir``'s barrier would run on the main rank alone, skewing the store joins."""
     cache_dir = ensure_cache_dir()
 
+    # Run the CUDA-live consensus unconditionally outside any rank-local num_proc check (coordinated_pack caps
+    # num_proc by per-rank batch count, and heterogeneous nodes can differ in available_cpu_count).
+    cuda_mod = getattr(sys.modules.get("torch"), "cuda", None)
+    cuda_live = bool(cuda_mod is not None and cuda_mod.is_initialized())
+    any_cuda = rank_consensus(cuda_live).any_ok
+
+    # Cap large worker counts proportionally on small datasets (e.g. 2k-row Offline GRPO splits) BEFORE follower
+    # division so load rank and followers agree on unsharded vs sharded cache paths and avoid spawning 64 workers.
+    # Also run medium (<= 4096-row) post-CUDA splits in-process to avoid forking multi-hundred-GiB CUDA/EP page tables.
+    if _maps_in_workers(num_proc) and num_proc > 8:
+        total_rows = (
+            sum(len(split_ds) for split_ds in dataset.values())
+            if isinstance(dataset, DatasetDict)
+            else (len(dataset) if hasattr(dataset, "__len__") else 0)
+        )
+        if total_rows <= 256:
+            num_proc = 1
+        elif total_rows <= 4096:
+            num_proc = 1 if any_cuda else min(num_proc, max(8, total_rows // 256))
+        else:
+            num_proc = min(num_proc, max(8, total_rows // 256))
     # A follower computes only on a per-rank key, when all the node's followers map at once, so each takes its share.
     if _maps_in_workers(num_proc) and not is_fs_load_rank():
         num_proc = max(1, num_proc // get_local_world_size())
@@ -778,6 +800,38 @@ def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strate
 
 
 _DEFAULT_PACK_BATCHES = _pack_batches
+
+
+def is_default_pack_batches() -> bool:
+    """Whether ``_pack_batches`` has not been monkeypatched by a test."""
+    return _pack_batches is _DEFAULT_PACK_BATCHES
+
+
+def pack_arrow_table_batches(table: pa.Table, seq_length: int, strategy: str, num_workers: int = 1) -> pa.Table:
+    """Pack an in-memory Arrow table in exact ``PACK_BATCH_ROWS`` batches matching :func:`coordinated_pack` bit-for-bit."""
+    if strategy not in _TRL_PACKERS:
+        raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
+    if "attention_mask" in table.column_names:
+        table = table.drop(["attention_mask"])
+    n_rows = table.num_rows
+    if n_rows == 0:
+        empty_cols = [pa.array([], type=table.schema.field(name).type) for name in table.column_names]
+        empty_cols.append(pa.array([], type=pa.list_(pa.int32())))
+        return pa.Table.from_arrays(empty_cols, names=[*table.column_names, "seq_lengths"])
+    bounds = [(start, min(PACK_BATCH_ROWS, n_rows - start)) for start in range(0, n_rows, PACK_BATCH_ROWS)]
+    workers = min(max(1, num_workers), len(bounds))
+    if workers > 1:
+        if strategy in ("bfd", "bfd_split"):
+            warm_native_chat_pack()
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            packed_slices = list(
+                pool.map(lambda span: pack_arrow_table(table.slice(span[0], span[1]), seq_length, strategy), bounds)
+            )
+    else:
+        packed_slices = [
+            pack_arrow_table(table.slice(start, length), seq_length, strategy) for start, length in bounds
+        ]
+    return packed_slices[0] if len(packed_slices) == 1 else pa.concat_tables(packed_slices)
 
 
 def _extract_backing_arrow_table(dataset: Dataset) -> tuple[pa.Table, pa.Array | None] | None:

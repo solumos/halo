@@ -63,7 +63,38 @@ static inline int bpe_merge_stack_loop(
             pair_merged[i] = pair_merged[i + 1];
         }
         n--;
-        if (best_pos > 0) {
+        int has_left = (best_pos > 0);
+        int has_right = (best_pos < n - 1);
+        if (has_left && has_right) {
+            uint64_t kl = ((uint64_t)(uint32_t)syms[best_pos - 1] << 32) | (uint32_t)syms[best_pos];
+            uint64_t kr = ((uint64_t)(uint32_t)syms[best_pos] << 32) | (uint32_t)syms[best_pos + 1];
+            uint64_t hl = hash_u64(kl);
+            uint64_t hr = hash_u64(kr);
+#if defined(__GNUC__) || defined(__clang__)
+            __builtin_prefetch(
+                &m->merges[(((uint32_t)(hl >> 60) & m->merge_seg_and) << m->merge_seg_shift) + ((uint32_t)hl & m->merge_seg_mask)],
+                0, 0
+            );
+            __builtin_prefetch(
+                &m->merges[(((uint32_t)(hr >> 60) & m->merge_seg_and) << m->merge_seg_shift) + ((uint32_t)hr & m->merge_seg_mask)],
+                0, 0
+            );
+#endif
+            uint32_t r;
+            int32_t nid;
+            if (merge_lookup_h(m, kl, hl, &r, &nid)) {
+                pair_rank[best_pos - 1] = r;
+                pair_merged[best_pos - 1] = nid;
+            } else {
+                pair_rank[best_pos - 1] = UINT32_MAX;
+            }
+            if (merge_lookup_h(m, kr, hr, &r, &nid)) {
+                pair_rank[best_pos] = r;
+                pair_merged[best_pos] = nid;
+            } else {
+                pair_rank[best_pos] = UINT32_MAX;
+            }
+        } else if (has_left) {
             uint32_t r;
             int32_t nid;
             if (merge_lookup(m, syms[best_pos - 1], syms[best_pos], &r, &nid)) {
@@ -72,8 +103,7 @@ static inline int bpe_merge_stack_loop(
             } else {
                 pair_rank[best_pos - 1] = UINT32_MAX;
             }
-        }
-        if (best_pos < n - 1) {
+        } else if (has_right) {
             uint32_t r;
             int32_t nid;
             if (merge_lookup(m, syms[best_pos], syms[best_pos + 1], &r, &nid)) {
@@ -91,10 +121,25 @@ int bpe_merge_stack_ids(const BpeModel *m, int32_t *syms, int n) {
     if (n <= 1) return n;
     uint32_t pair_rank[STACK_BPE_LIMIT];
     int32_t pair_merged[STACK_BPE_LIMIT];
-    for (int i = 0; i < n - 1; i++) {
+    uint64_t ks[STACK_BPE_LIMIT];
+    uint64_t hs[STACK_BPE_LIMIT];
+    int np = n - 1;
+    for (int i = 0; i < np; i++) {
+        uint64_t k = ((uint64_t)(uint32_t)syms[i] << 32) | (uint32_t)syms[i + 1];
+        uint64_t h = hash_u64(k);
+        ks[i] = k;
+        hs[i] = h;
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(
+            &m->merges[(((uint32_t)(h >> 60) & m->merge_seg_and) << m->merge_seg_shift) + ((uint32_t)h & m->merge_seg_mask)],
+            0, 0
+        );
+#endif
+    }
+    for (int i = 0; i < np; i++) {
         uint32_t r;
         int32_t nid;
-        if (merge_lookup(m, syms[i], syms[i + 1], &r, &nid)) {
+        if (merge_lookup_h(m, ks[i], hs[i], &r, &nid)) {
             pair_rank[i] = r;
             pair_merged[i] = nid;
         } else {
@@ -116,6 +161,36 @@ int bpe_merge_stack_ascii(const BpeModel *m, const uint8_t *word, int n, int32_t
         }
         syms[0] = a2id[word[0]];
         syms[1] = a2id[word[1]];
+        return 2;
+    }
+    if (n == 3) {
+        AsciiPairMerge ap0 = tbl[((uint32_t)word[0] << 7) | (uint32_t)word[1]];
+        AsciiPairMerge ap1 = tbl[((uint32_t)word[1] << 7) | (uint32_t)word[2]];
+        if (ap0.rank == UINT32_MAX && ap1.rank == UINT32_MAX) {
+            syms[0] = a2id[word[0]];
+            syms[1] = a2id[word[1]];
+            syms[2] = a2id[word[2]];
+            return 3;
+        }
+        uint32_t r;
+        int32_t nid;
+        if (ap0.rank <= ap1.rank) {
+            int32_t s2 = a2id[word[2]];
+            if (merge_lookup(m, ap0.merged, s2, &r, &nid)) {
+                syms[0] = nid;
+                return 1;
+            }
+            syms[0] = ap0.merged;
+            syms[1] = s2;
+            return 2;
+        }
+        int32_t s0 = a2id[word[0]];
+        if (merge_lookup(m, s0, ap1.merged, &r, &nid)) {
+            syms[0] = nid;
+            return 1;
+        }
+        syms[0] = s0;
+        syms[1] = ap1.merged;
         return 2;
     }
     uint32_t pair_rank[STACK_BPE_LIMIT];
