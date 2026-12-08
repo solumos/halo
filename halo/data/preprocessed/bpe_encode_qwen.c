@@ -69,20 +69,37 @@ int bpe_encode_segment_qwen3_llama3(
     IdVec *out, int64_t stop_at_len, int has_nfc, int max_digits
 ) {
     size_t p = start;
-    if (__builtin_expect(stop_at_len < 0 && cache != NULL, 1)) {
-        if (idvec_reserve(out, (int64_t)(end - start)) != 0) return -1;
+    if (__builtin_expect(cache != NULL, 1)) {
+        int use_ap = (!m->ignore_merges && m->ascii_pair != NULL);
         int32_t *wp = out->data + out->len;
+        int32_t *wp_end = out->data + out->cap;
+        PretokLookahead8 batch[8];
+        int stopped = 0;
         if (max_digits == 1) {
-            while (p < end) {
-                size_t q = next_pretoken_qwen3_llama3(s, p, end, 1, has_nfc);
-                if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
-                p = q;
+            while (p < end && !stopped) {
+                if (stop_at_len >= 0 && (int64_t)(wp - out->data) >= stop_at_len) break;
+                int n = 0;
+                for (; n < 8 && p < end; n++) {
+                    size_t q = next_pretoken_qwen3_llama3(s, p, end, 1, has_nfc);
+                    pretok8_fill_one(m, cache, s, p, q, end, use_ap, &batch[n]);
+                    p = q;
+                }
+                if (pretok8_emit_batch(m, cache, s, end, batch, n, 0, stop_at_len, out, &wp, &wp_end, &stopped) != 0) {
+                    return -1;
+                }
             }
         } else {
-            while (p < end) {
-                size_t q = next_pretoken_qwen3_llama3(s, p, end, 3, has_nfc);
-                if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
-                p = q;
+            while (p < end && !stopped) {
+                if (stop_at_len >= 0 && (int64_t)(wp - out->data) >= stop_at_len) break;
+                int n = 0;
+                for (; n < 8 && p < end; n++) {
+                    size_t q = next_pretoken_qwen3_llama3(s, p, end, 3, has_nfc);
+                    pretok8_fill_one(m, cache, s, p, q, end, use_ap, &batch[n]);
+                    p = q;
+                }
+                if (pretok8_emit_batch(m, cache, s, end, batch, n, 0, stop_at_len, out, &wp, &wp_end, &stopped) != 0) {
+                    return -1;
+                }
             }
         }
         out->len = (int64_t)(wp - out->data);

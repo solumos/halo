@@ -4,6 +4,7 @@ logits from the last hidden state applies the :class:`HeadTransform`, or it scor
 from __future__ import annotations
 
 import copy
+import json
 from dataclasses import dataclass
 
 import torch
@@ -154,6 +155,41 @@ def build_head_transform_spec_map() -> dict[str, type[HeadTransformSpec]]:
 
 
 _HEAD_TRANSFORM_SPEC_MAP = build_head_transform_spec_map()
+_verified_head_transforms: dict[tuple[type, str, int, int, int], HeadTransform] = {}
+
+
+def _shrink_probe_config(config):
+    """Return a 1-layer copy of ``config`` so meta-shell probing never instantiates 50+ decoder/vision layers."""
+    shrunk = copy.deepcopy(config)
+    for sub in (
+        shrunk,
+        getattr(shrunk, "text_config", None),
+        getattr(shrunk, "vision_config", None),
+        getattr(shrunk, "audio_config", None),
+    ):
+        if sub is None:
+            continue
+        if isinstance(getattr(sub, "num_hidden_layers", None), int) and sub.num_hidden_layers > 1:
+            sub.num_hidden_layers = 1
+            for list_field in ("layer_types", "layer_rope_theta", "hybrid_override_pattern"):
+                val = getattr(sub, list_field, None)
+                if isinstance(val, (list, str)) and len(val) > 1:
+                    setattr(sub, list_field, val[:1])
+    return shrunk
+
+
+def _head_transform_cache_key(model_class: type, config) -> tuple[type, str, int, int, int] | None:
+    try:
+        payload = json.dumps(config.to_dict(), sort_keys=True, default=str)
+    except Exception:
+        return None
+    return (
+        model_class,
+        payload,
+        id(getattr(model_class, "forward", None)),
+        id(resolve_head_transform_spec),
+        id(_probe_logits),
+    )
 
 
 def resolve_head_transform_spec(model_class: type) -> type[HeadTransformSpec]:
@@ -180,7 +216,12 @@ class _ProbeBackboneOutput(BaseModelOutputWithPast):
 def _probe_logits(model_class: type, config, declared: HeadTransform) -> tuple[torch.Tensor, torch.Tensor] | None:
     """``(forward logits, declared logits)`` from a meta-device shell with a stand-in head; ``None`` without a head."""
     with torch.device("meta"):
-        shell = model_class._from_config(copy.deepcopy(config), dtype=torch.float32, attn_implementation="eager")
+        try:
+            shell = model_class._from_config(
+                _shrink_probe_config(config), dtype=torch.float32, attn_implementation="eager"
+            )
+        except Exception:
+            shell = model_class._from_config(copy.deepcopy(config), dtype=torch.float32, attn_implementation="eager")
     head = shell.get_output_embeddings()
     if head is None:
         return None
@@ -220,6 +261,9 @@ def _probe_logits(model_class: type, config, declared: HeadTransform) -> tuple[t
 
 def verify_head_transform(model_class: type, config) -> HeadTransform:
     """Reads the class and the config, never a weight, so every rank and pipeline stage reaches the same verdict."""
+    cache_key = _head_transform_cache_key(model_class, config)
+    if cache_key is not None and cache_key in _verified_head_transforms:
+        return _verified_head_transforms[cache_key]
     try:
         declared = resolve_head_transform_spec(model_class).transform(config)
         # Only the last pipeline stage re-verifies when built; a probe advancing the global generator would leave that
@@ -233,6 +277,8 @@ def verify_head_transform(model_class: type, config) -> HeadTransform:
             f"stage) need that verdict; run without them."
         ) from e
     if probe is None:
+        if cache_key is not None:
+            _verified_head_transforms[cache_key] = IDENTITY_HEAD_TRANSFORM
         return IDENTITY_HEAD_TRANSFORM
     logits, expected = probe
     # The same fp32 function in possibly different op forms (``x / s`` against ``x * (1 / s)``) agrees to rounding; a
@@ -255,6 +301,8 @@ def verify_head_transform(model_class: type, config) -> HeadTransform:
             f"different distribution than the model's own forward. Declare the family's transform on a "
             f"HeadTransformSpec, or run without those paths."
         )
+    if cache_key is not None:
+        _verified_head_transforms[cache_key] = declared
     return declared
 
 

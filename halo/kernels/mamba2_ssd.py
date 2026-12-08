@@ -1790,6 +1790,7 @@ def mamba2_ssd_forward(
         device.type == "cuda"
         and not triton.knobs.runtime.interpret
         and not torch.cuda.is_current_stream_capturing()
+        and not torch.compiler.is_compiling()
         and nchunks >= 8
     )
     if overlap_s4:
@@ -2168,6 +2169,7 @@ def mamba2_ssd_backward(
         device.type == "cuda"
         and not triton.knobs.runtime.interpret
         and not torch.cuda.is_current_stream_capturing()
+        and not torch.compiler.is_compiling()
         and nchunks >= 8
     )
     if overlap_b3:

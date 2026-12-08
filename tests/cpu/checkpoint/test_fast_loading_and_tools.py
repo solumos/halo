@@ -11,19 +11,33 @@ import pytest
 import torch
 import torch.nn as nn
 from safetensors.torch import save_file
-from transformers import LlamaConfig, LlamaForCausalLM
+from torch.distributed.tensor import DTensor
+from transformers import (
+    AutoConfig,
+    AutoModelForImageTextToText,
+    DistributedConfig,
+    LlamaConfig,
+    LlamaForCausalLM,
+    Qwen3Config,
+    Qwen3ForCausalLM,
+)
 from transformers.core_model_loading import Inkling2LoopDequantizeExperts
 
 from halo.checkpoint.reading import load_full_state_dict, resolve_checkpoint_weights
 from halo.checkpoint.tools.adapter_stream_merge import _linear_folds, _LinearAdapter, _lora_layer
 from halo.checkpoint.tools.fp8_dequant import _dequantize_static_fp8, dequantize_block_fp8
 from halo.checkpoint.tools.model_merge import _merge_linear, _merge_slerp, _merge_task_arithmetic, _merge_ties
+from halo.distributed.tensor_parallel.hf_plan import finish_hf_tp_load, toolkit_tp_plan
 from halo.kernels.lowp.block_fp8 import BLOCK, quantize_block_fp8
+from halo.model_loading.checkpoint_coverage import _try_fast_sharded_cpu_load
 from halo.model_loading.lazy_safetensors import meta_shell
 from halo.model_loading.lazy_safetensors.conversion import DequantizeLoopExperts
 from halo.model_loading.lazy_safetensors.materialization import SafetensorsWeightLoader, WeightAction, WeightPlan
 from halo.model_loading.lazy_safetensors.meta_shell import instantiate_on_meta
+from halo.model_loading.parallel import tp as tp_loading
 from halo.models.peft_adapters import lora_folded
+from tests.common.distributed import fake_process_group_mesh
+from tests.common.tiny_models import TINY_DENSE_FAMILIES, build_tiny_family_checkpoint
 
 
 def _ref_dequantize_block_fp8(
@@ -291,6 +305,176 @@ def test_static_fp8_and_loop_expert_dequant_preserve_inputs_and_match_reference(
         torch.set_default_dtype(old_dtype)
     assert got_nv_i8.dtype == torch.float32
     assert torch.equal(got_nv_i8, ref_nv)
+
+
+def test_fast_sharded_tp_loader_matches_stock_from_pretrained_bit_for_bit(tmp_path, monkeypatch) -> None:
+    """Fast sharded TP loader reproduces stock ``from_pretrained(..., distributed_config=...)`` across Shard(0),
+    Shard(1), tied & untied embeddings, ``replicated_with_grad_allreduce`` (Qwen3), composite VLMs (Muse Glimmer),
+    buffers, ``install_forward`` hooks, ``_device_mesh``, RNG stability, and ``finish_hf_tp_load`` on both TP ranks."""
+    monkeypatch.setattr(tp_loading, "current_device", lambda: torch.device("cpu"))
+    dist_cfg = DistributedConfig(tp_plan="auto", tp_size=2)
+
+    cases: list[tuple[str, type, object, object]] = []
+    # 1. Tied Llama
+    llama_tied_dir = tmp_path / "llama_tied"
+    llama_tied_cfg = LlamaConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        tie_word_embeddings=True,
+    )
+    torch.manual_seed(17)
+    LlamaForCausalLM(llama_tied_cfg).save_pretrained(llama_tied_dir, safe_serialization=True, max_shard_size="8KB")
+    cases.append(("llama_tied", LlamaForCausalLM, llama_tied_cfg, llama_tied_dir))
+
+    # 2. Untied Llama (embed_tokens -> replicate via toolkit_tp_plan)
+    llama_untied_dir = tmp_path / "llama_untied"
+    llama_untied_cfg = LlamaConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        tie_word_embeddings=False,
+    )
+    torch.manual_seed(18)
+    LlamaForCausalLM(llama_untied_cfg).save_pretrained(llama_untied_dir, safe_serialization=True, max_shard_size="8KB")
+    cases.append(("llama_untied", LlamaForCausalLM, llama_untied_cfg, llama_untied_dir))
+
+    # 3. Qwen3 (replicated_with_grad_allreduce on q_norm/k_norm -> tests retarget_hf_replicated_grad_hooks)
+    qwen3_dir = tmp_path / "qwen3"
+    qwen3_cfg = Qwen3Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        tie_word_embeddings=True,
+    )
+    torch.manual_seed(19)
+    Qwen3ForCausalLM(qwen3_cfg).save_pretrained(qwen3_dir, safe_serialization=True, max_shard_size="8KB")
+    cases.append(("qwen3", Qwen3ForCausalLM, qwen3_cfg, qwen3_dir))
+
+    # 4. Composite Muse Glimmer VLM (sharded via max_shard_size)
+    glimmer_raw_dir = tmp_path / "glimmer_raw"
+    glimmer_dir = tmp_path / "glimmer_sharded"
+    build_tiny_family_checkpoint(TINY_DENSE_FAMILIES["muse_glimmer"], str(glimmer_raw_dir))
+    glimmer_cfg = AutoConfig.from_pretrained(str(glimmer_raw_dir))
+    AutoModelForImageTextToText.from_pretrained(str(glimmer_raw_dir), dtype=torch.float32).save_pretrained(
+        glimmer_dir, safe_serialization=True, max_shard_size="32KB"
+    )
+    cases.append(("muse_glimmer", AutoModelForImageTextToText, glimmer_cfg, glimmer_dir))
+
+    # Without _toolkit_tp_mesh hook, fast TP loader must cleanly fall back (return None).
+    assert (
+        _try_fast_sharded_cpu_load(
+            LlamaForCausalLM,
+            str(llama_tied_dir),
+            {"config": llama_tied_cfg, "distributed_config": dist_cfg, "dtype": torch.float32},
+        )
+        is None
+    )
+
+    for label, model_cls, cfg, ckpt_dir in cases:
+        assert (ckpt_dir / "model.safetensors.index.json").is_file(), label
+        for rank in (0, 1):
+            with (
+                fake_process_group_mesh(rank, 2) as mesh,
+                toolkit_tp_plan(model_cls, cfg),
+                tp_loading._toolkit_tp_mesh(mesh, mesh),
+            ):
+                rng_before = torch.get_rng_state()
+                fast = _try_fast_sharded_cpu_load(
+                    model_cls,
+                    str(ckpt_dir),
+                    {"config": cfg, "distributed_config": dist_cfg, "dtype": torch.float32},
+                )
+                assert torch.equal(torch.get_rng_state(), rng_before), f"{label} rank {rank} mutated CPU RNG"
+                assert fast is not None, f"fast TP loader unexpectedly returned None on {label} rank {rank}"
+                ref = model_cls.from_pretrained(
+                    str(ckpt_dir), config=cfg, distributed_config=dist_cfg, dtype=torch.float32
+                )
+                assert fast._tp_plan == ref._tp_plan, label
+                assert fast._device_mesh is mesh, label
+                if getattr(getattr(cfg, "text_config", cfg), "tie_word_embeddings", False):
+                    assert fast.get_output_embeddings().weight is fast.get_input_embeddings().weight, label
+
+                fast_params = dict(fast.named_parameters(remove_duplicate=False))
+                ref_params = dict(ref.named_parameters(remove_duplicate=False))
+                assert set(fast_params) == set(ref_params), label
+                saw_shard0 = False
+                saw_shard1 = False
+                for name, fp in fast_params.items():
+                    rp = ref_params[name]
+                    assert isinstance(fp, DTensor) == isinstance(rp, DTensor), f"{label}:{name}"
+                    if isinstance(fp, DTensor):
+                        assert fp.placements == rp.placements, f"{label}:{name}"
+                        assert fp.shape == rp.shape, f"{label}:{name}"
+                        assert fp.stride() == rp.stride(), f"{label}:{name}"
+                        assert torch.equal(fp.to_local(), rp.to_local()), f"{label}:{name} rank {rank}"
+                        if fp.placements[0].is_shard(0):
+                            saw_shard0 = True
+                        elif fp.placements[0].is_shard(1):
+                            saw_shard1 = True
+                    else:
+                        assert torch.equal(fp.data, rp.data), f"{label}:{name} rank {rank}"
+                assert saw_shard0 and saw_shard1, f"{label}: test must cover both Shard(0) and Shard(1)"
+
+                fast_bufs = dict(fast.named_buffers(remove_duplicate=False))
+                ref_bufs = dict(ref.named_buffers(remove_duplicate=False))
+                assert set(fast_bufs) == set(ref_bufs), label
+                for bname, fb in fast_bufs.items():
+                    assert torch.equal(fb, ref_bufs[bname]), f"{label} buffer {bname}"
+
+                fast_fwd_wrapped = {n for n, m in fast.named_modules() if "forward" in vars(m)}
+                ref_fwd_wrapped = {n for n, m in ref.named_modules() if "forward" in vars(m)}
+                assert fast_fwd_wrapped == ref_fwd_wrapped, f"{label} forward wrappers differ"
+
+                finish_hf_tp_load(fast, mesh, 2)
+                finish_hf_tp_load(ref, mesh, 2)
+                ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+                with torch.no_grad():
+                    out_fast = fast(input_ids=ids, use_cache=False).logits
+                    out_ref = ref(input_ids=ids, use_cache=False).logits
+                assert torch.equal(out_fast, out_ref), f"{label} rank {rank} logits mismatch"
+
+
+def test_fast_sharded_cpu_loader_honors_fp32_pinned_persistent_buffers(tmp_path) -> None:
+    """A sharded checkpoint storing a ``_keep_in_fp32_modules_strict`` persistent buffer in bf16 must load it in fp32,
+    matching stock ``from_pretrained`` bit-for-bit."""
+
+    class _PinnedBufLlama(LlamaForCausalLM):
+        _keep_in_fp32_modules_strict = ["e_score_correction_bias"]
+
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            self.register_buffer("e_score_correction_bias", torch.arange(4, dtype=torch.bfloat16), persistent=True)
+
+    cfg = LlamaConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        vocab_size=32,
+        tie_word_embeddings=True,
+        dtype=torch.bfloat16,
+    )
+    src = _PinnedBufLlama(cfg).to(torch.bfloat16)
+    src.e_score_correction_bias = src.e_score_correction_bias.to(torch.bfloat16)
+    src.save_pretrained(tmp_path, safe_serialization=True, max_shard_size="1KB")
+    stock = _PinnedBufLlama.from_pretrained(str(tmp_path), dtype=torch.bfloat16)
+    loaded = _try_fast_sharded_cpu_load(_PinnedBufLlama, str(tmp_path), {"dtype": torch.bfloat16})
+    assert loaded is not None
+    assert stock.e_score_correction_bias.dtype == torch.float32
+    assert loaded.e_score_correction_bias.dtype == stock.e_score_correction_bias.dtype
+    assert torch.equal(loaded.e_score_correction_bias, stock.e_score_correction_bias)
 
 
 if __name__ == "__main__":

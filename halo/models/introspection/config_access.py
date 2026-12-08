@@ -246,3 +246,21 @@ def apply_config_overrides(model_config, overrides: dict | None) -> None:
             setattr(target, key, value)
         if is_global_main_process():
             logger.info(f"  Set {key} = {value} on {', '.join(type(t).__name__ for t in targets)}")
+
+
+def has_quantization_config(config) -> bool:
+    """True when ``config`` or any reachable sub-config declares a non-``None`` ``quantization_config``."""
+    stack = list(config_sources(config))
+    seen: set[int] = set()
+    while stack:
+        level = stack.pop()
+        if level is None or id(level) in seen:
+            continue
+        seen.add(id(level))
+        if getattr(level, "quantization_config", None) is not None:
+            return True
+        for name in getattr(level, "sub_configs", None) or ():
+            sub = getattr(level, name, None)
+            if sub is not None:
+                stack.append(sub)
+    return False

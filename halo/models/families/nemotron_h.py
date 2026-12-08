@@ -180,6 +180,7 @@ def _call_maybe_skip_linear(proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
     if (
         getattr(_skip_terminal_tls, "target_id", 0) == id(proj)
         and type(proj) is nn.Linear
+        and "forward" not in proj.__dict__
         and proj.bias is None
         and type(x) is torch.Tensor
         and x.dtype == proj.weight.dtype
@@ -1368,7 +1369,13 @@ def _can_skip_recompute_terminal(block: nn.Module, cache, use_cache: bool, kwarg
         if isinstance(shared, nemotron_modeling.NemotronHMLP) and not _has_module_hooks(shared):
             target = getattr(shared, "down_proj", None)
 
-    if target is not None and type(target) is nn.Linear and target.bias is None and not _has_module_hooks(target):
+    if (
+        target is not None
+        and type(target) is nn.Linear
+        and "forward" not in target.__dict__
+        and target.bias is None
+        and not _has_module_hooks(target)
+    ):
         return True, id(target)
     return True, 0
 

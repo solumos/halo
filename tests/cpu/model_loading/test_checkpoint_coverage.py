@@ -230,5 +230,22 @@ print("FINDINGS:" + ("" if getattr(dynamic_module_utils.shutil, "_halo_whole_cop
     assert not probe_findings(script, "FINDINGS:")
 
 
+def test_resolve_single_device_map_accepts_single_cuda_and_rejects_multi_device():
+    resolve = checkpoint_coverage._resolve_single_device_map
+    assert resolve(None) == (torch.device("cpu"), None)
+    assert resolve("cpu") == (torch.device("cpu"), {"": "cpu"})
+    assert resolve({"": "cpu"}) == (torch.device("cpu"), {"": "cpu"})
+    assert resolve({"": 0}) == (torch.device("cuda:0"), {"": 0})
+    assert resolve({"": "cuda:1"}) == (torch.device("cuda:1"), {"": "cuda:1"})
+    assert resolve("cuda:0") == (torch.device("cuda:0"), {"": "cuda:0"})
+    assert resolve("cuda") == (torch.device("cuda"), {"": "cuda"})
+    assert resolve(torch.device("cuda", 2)) == (torch.device("cuda:2"), {"": torch.device("cuda:2")})
+    assert resolve("cuda_auto") is None
+    assert resolve({"": "cuda_bad"}) is None
+    assert resolve("auto") is None
+    assert resolve({"": "auto"}) is None
+    assert resolve({"model.embed_tokens": 0, "lm_head": 1}) is None
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -44,6 +44,7 @@ from halo.models.attention.sdpa_flex_sliding import (
     register_flex_sliding_attention,
     warm_flex_sliding_kernels,
 )
+from halo.models.kernel_warmups import KernelWarmupScope, kernel_warmup_scope
 from tests.common.attention_stubs import PACKED_ROWS, CompileCountingCute, install_compile_counting_cute
 from tests.common.flex_sliding import FLEX_ROWS, flex_layers, flex_sliding_on_cpu, no_device_check, train_row
 from tests.common.models import (
@@ -518,6 +519,19 @@ def test_a_window_longer_than_the_floor_lengthens_the_warmup_rows(cute):
     cute._run = run
     warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
     assert max(lengths) > 2 * WARMUP_MIN_SEQ_LEN
+
+
+def test_kernel_warmup_scope_skips_unused_non_causal_short_row_and_varlen_variants(cute, monkeypatch):
+    """Scoped FA4 warmup skips non-causal vision calls, 128-row short backward, and varlen when disabled."""
+    model = _on_fa4(_mistral())
+    monkeypatch.setattr("halo.models.attention.backend_setup.non_causal_attention_calls", lambda _m, _impl: {(16, 64)})
+    scoped = KernelWarmupScope(warm_non_causal=False, warm_short_rows=False, warm_varlen=False)
+    with kernel_warmup_scope(scoped):
+        warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert cute.compiled, "expected dense causal FA4 variant to warm"
+    assert all(key.causal for key in cute.compiled), "non-causal vision variant should be skipped"
+    assert all(not key.varlen for key in cute.compiled), "varlen variant should be skipped"
+    assert all(not key.single_block for key in cute.compiled), "short-row single-block variant should be skipped"
 
 
 if __name__ == "__main__":
