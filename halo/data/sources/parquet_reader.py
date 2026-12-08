@@ -212,7 +212,7 @@ def _load_native_library() -> ctypes.CDLL | None:
                     _native_lib = False
                     return None
                 linker = (
-                    shutil.which("ld.gold") or shutil.which("ld")
+                    shutil.which("ld.lld") or shutil.which("ld.gold") or shutil.which("ld")
                     if platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
                     else None
                 )

@@ -298,6 +298,7 @@ typedef struct {
     int32_t     *buf;
     int64_t      cap;
     int64_t      used;
+    int64_t      chunk_ints;
 } BpeWorkerSlab;
 
 typedef struct {

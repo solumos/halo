@@ -108,6 +108,102 @@ void bpe_sp_cp_populate(SpCpSlot *slots, uint32_t mask, const VocabSliceTask *sl
     }
 }
 
+int bpe_build_added_tokens(
+    BpeModel *m,
+    const uint8_t *added_data,
+    const int32_t *added_offsets,
+    const int32_t *added_ids,
+    int32_t num_added,
+    int is_sp_mode
+) {
+    if (num_added <= 0) return 0;
+    int32_t total_bytes = added_offsets[num_added];
+    m->added_entries = (AddedEntry *)calloc((size_t)num_added, sizeof(AddedEntry));
+    m->added_arena = (uint8_t *)malloc((size_t)(total_bytes > 0 ? total_bytes : 1));
+    if (!m->added_entries || !m->added_arena) return -1;
+    if (total_bytes > 0) memcpy(m->added_arena, added_data, (size_t)total_bytes);
+    m->num_added = num_added;
+    int all_ge2 = 1;
+    int common_b1 = -1;
+    for (int32_t i = 0; i < num_added; i++) {
+        int32_t s0 = added_offsets[i], s1 = added_offsets[i + 1];
+        if (s1 <= s0) return -1;
+        uint32_t alen = (uint32_t)(s1 - s0);
+        uint8_t b0 = m->added_arena[s0];
+        m->added_entries[i].off = (uint32_t)s0;
+        m->added_entries[i].len = alen;
+        m->added_entries[i].next = -1;
+        m->added_entries[i].id = added_ids ? added_ids[i] : -1;
+        if (!(m->scan_flags[b0] & 1u)) {
+            m->scan_flags[b0] |= 1u;
+            if (b0 < 0x80u) {
+                m->added_ascii_lut[b0 & 0x0Fu] |= (uint8_t)(1u << (b0 >> 4));
+            } else {
+                m->added_has_non_ascii = 1;
+            }
+            if (is_sp_mode || b0 < 0x80u) {
+                if (m->num_added_starts < 8) m->added_starts[m->num_added_starts] = b0;
+                m->num_added_starts++;
+            }
+        }
+        if (alen == 1) {
+            all_ge2 = 0;
+            m->trig1[b0] |= 1u;
+            m->added_1b_id[b0] = m->added_entries[i].id;
+        } else if (alen == 2) {
+            uint8_t b1 = m->added_arena[s0 + 1];
+            if (common_b1 < 0) common_b1 = (int)b1;
+            else if (common_b1 != (int)b1) all_ge2 = 0;
+            uint32_t pair = ((uint32_t)b0 << 8) | (uint32_t)b1;
+            uint32_t bucket = (((uint32_t)b0 * 257u) ^ (uint32_t)b1) & 1023u;
+            m->trig1[b0] |= 2u;
+            m->trig2_bits[pair >> 3] |= (uint8_t)(1u << (pair & 7u));
+            m->added_entries[i].next = m->added_2b_head[bucket];
+            m->added_2b_head[bucket] = i;
+        } else if (alen < 8u) {
+            uint8_t b1 = m->added_arena[s0 + 1];
+            if (common_b1 < 0) common_b1 = (int)b1;
+            else if (common_b1 != (int)b1) all_ge2 = 0;
+            uint8_t b2 = m->added_arena[s0 + 2];
+            uint32_t pair = ((uint32_t)b0 << 8) | (uint32_t)b1;
+            uint32_t bucket = (((((uint32_t)b0 * 257u) ^ (uint32_t)b1) * 257u) ^ (uint32_t)b2) & 1023u;
+            m->trig1[b0] |= 2u;
+            m->trig2_bits[pair >> 3] |= (uint8_t)(1u << (pair & 7u));
+            m->added_entries[i].next = m->added_3b_head[bucket];
+            m->added_3b_head[bucket] = i;
+        } else {
+            uint8_t b1 = m->added_arena[s0 + 1];
+            if (common_b1 < 0) common_b1 = (int)b1;
+            else if (common_b1 != (int)b1) all_ge2 = 0;
+            uint32_t pair = ((uint32_t)b0 << 8) | (uint32_t)b1;
+            uint64_t w8;
+            memcpy(&w8, m->added_arena + s0, 8);
+            uint32_t bucket = (uint32_t)hash_u64(w8) & 4095u;
+            m->trig1[b0] |= 2u;
+            m->trig2_bits[pair >> 3] |= (uint8_t)(1u << (pair & 7u));
+            if (m->added_8p_head[bucket] < 0) {
+                m->added_8p_lcp_off[bucket] = (uint32_t)s0;
+                m->added_8p_lcp_len[bucket] = alen;
+            } else {
+                uint32_t max_l = m->added_8p_lcp_len[bucket];
+                if (alen < max_l) max_l = alen;
+                const uint8_t *ref = m->added_arena + m->added_8p_lcp_off[bucket];
+                const uint8_t *cur = m->added_arena + s0;
+                uint32_t lcp = 0u;
+                while (lcp < max_l && ref[lcp] == cur[lcp]) lcp++;
+                m->added_8p_lcp_len[bucket] = lcp;
+            }
+            m->added_entries[i].next = m->added_8p_head[bucket];
+            m->added_8p_head[bucket] = i;
+        }
+    }
+    if (all_ge2 && m->num_added_starts == 1 && (is_sp_mode || !m->added_has_non_ascii) && common_b1 >= 0) {
+        m->has_single_2b_prefix = 1;
+        m->added_common_b1 = (uint8_t)common_b1;
+    }
+    return 0;
+}
+
 void *bpe_vocab_parse_worker(void *arg) {
     VocabSliceTask *t = (VocabSliceTask *)arg;
     const uint8_t *s = t->json;

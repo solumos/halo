@@ -41,6 +41,7 @@ from halo.kernels.inkling2_glu import warm_inkling2_glu_kernels
 from halo.kernels.inkling2_norm import warm_inkling2_norm_kernels
 from halo.kernels.inkling2_residual import warm_inkling2_residual_kernels
 from halo.kernels.inkling2_sink import fused_sink_scale_transpose, supports_fused_sink_scale
+from halo.kernels.lowp.frozen_bank import is_persistent_bank_budget_pending
 from halo.models.gradient_checkpointing import active_recompute_scope
 
 logger = logging.getLogger(__name__)
@@ -55,9 +56,9 @@ _TRITON_SCHEDULE_ATTR = "_inkling2_triton_attn_schedule"
 POSITION_RESTARTS_ATTR = "_inkling2_restarts"
 POSITION_IS_ARANGE_ATTR = "_inkling2_is_arange"
 _MAX_STATIC_TRITON_SCHEDULES = 32
-# Keep at least 64 GiB free above allocated CUDA memory so Pass-1 attention replay activates on high-VRAM GPUs (e.g.
-# B300 268 GiB) without inflating warmup peak or evicting persistent bf16 frozen expert banks on H200 (141 GiB).
-_INKLING2_REPLAY_MIN_FREE_BYTES = 64 * 1024**3
+# Keep at least 8 GiB free above allocated CUDA memory; wait until persistent frozen-bank calibration settles so
+# Pass-1 attention replay never inflates warmup peak or shrinks the persistent bf16 expert cache on H200/B300.
+_INKLING2_REPLAY_MIN_FREE_BYTES = 8 * 1024**3
 _static_triton_schedules_lock = threading.Lock()
 _static_triton_schedules: OrderedDict[
     tuple[torch.device, int | None, int, int, int], tuple[torch.Tensor, torch.Tensor]
@@ -231,10 +232,11 @@ def _inkling2_device_total_memory(device_index: int) -> int:
 
 
 def _has_inkling2_replay_headroom(device: torch.device, extra_bytes: int) -> bool:
-    """True when stashing one layer's Pass-1 ``(out, lse)`` keeps at least 64 GiB above allocated CUDA memory."""
-    if extra_bytes <= 0 or device.type != "cuda":
+    """True when persistent frozen-bank calibration is settled (if any) and stashing one layer's Pass-1 ``(out, lse)``
+    keeps at least 8 GiB above allocated CUDA memory."""
+    if extra_bytes <= 0 or device.type != "cuda" or is_persistent_bank_budget_pending(device):
         return False
-    dev_idx = device.index or 0
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     try:
         total_mem = _inkling2_device_total_memory(dev_idx)
         allocated = torch.cuda.memory_allocated(dev_idx)

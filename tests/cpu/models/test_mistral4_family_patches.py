@@ -653,10 +653,11 @@ def test_reserve_recompute_replay_bytes_caps_step1_and_step2_and_releases(monkey
         state["peak"] = 120 * gib
         s3_leases = [backend_setup.reserve_recompute_replay_bytes(fake_dev, 2 * gib) for _ in range(6)]
         assert all(lease is not None for lease in s3_leases)
-        assert backend_setup.reserve_recompute_replay_bytes(fake_dev, 1 * gib) is not None
+        s3_extra = backend_setup.reserve_recompute_replay_bytes(fake_dev, 1 * gib)
+        assert s3_extra is not None
         assert backend_setup._replay_live_bytes[7] == 13 * gib
         assert backend_setup.reserve_recompute_replay_bytes(fake_dev, 1 * gib) is None
-        del s3_leases
+        del s3_extra, s3_leases
         assert backend_setup._replay_live_bytes[7] == 0
         assert backend_setup._replay_completed_peak_bytes[7] == 13 * gib
         assert backend_setup._replay_completed_steps[7] == 3

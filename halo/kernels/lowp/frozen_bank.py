@@ -1688,6 +1688,20 @@ def uses_frozen_bank_output_replay() -> bool:
     return _frozen_bank_replay_mode() != "off"
 
 
+def is_persistent_bank_budget_pending(device: torch.device) -> bool:
+    """True on CUDA while frozen banks are registered on ``device`` and persistent-cache peak calibration has not yet
+    settled, so transient Pass-1 stashes wait until after calibration instead of shrinking the persistent bank cap."""
+    if device.type != "cuda":
+        return False
+    dev = _device_key(device)
+    if dev in _persistent_device_budget:
+        return False
+    with _persistent_cache_lock:
+        if dev in _persistent_device_budget:
+            return False
+        return any(key[0] == dev for key in _bank_registered_bytes)
+
+
 def _reserve_post_budget_auto_replay(device: torch.device, extra_bytes: int) -> _AutoReplayLease | None:
     """Reserve ``extra_bytes`` strictly from leftover post-Step-5 persistent bank budget on CUDA (returns ``None`` when
     ``budget == 0``, any allowed persistent bank is unpinned, or live stashes would exceed ``budget - cached - 2 GiB``)."""

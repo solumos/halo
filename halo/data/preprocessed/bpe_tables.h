@@ -128,6 +128,14 @@ void bpe_direct_seg_insert(
     const uint8_t *arena, uint32_t off, uint32_t len, int32_t id, uint64_t h
 );
 void bpe_sp_cp_populate(SpCpSlot *slots, uint32_t mask, const VocabSliceTask *slices, int32_t num_slices);
+int bpe_build_added_tokens(
+    BpeModel *m,
+    const uint8_t *added_data,
+    const int32_t *added_offsets,
+    const int32_t *added_ids,
+    int32_t num_added,
+    int is_sp_mode
+);
 void bpe_build_ascii_pair_rows(BpeModel *m, int row_start, int row_end);
 void *bpe_vocab_parse_worker(void *arg);
 void *bpe_vocab_insert_worker(void *arg);
