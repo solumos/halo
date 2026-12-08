@@ -32,6 +32,35 @@ _KV_SHARED_MAX_D = 1024
 _GELU_SQRT_2_OVER_PI = tl.constexpr(0.7978845608028654)
 _GELU_TANH_COEFF = tl.constexpr(0.044715)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_scalar_tensor_cache: dict[tuple[float, torch.dtype, torch.device], torch.Tensor] = {}
+
+
+def _resolve_scalar_tensor(
+    val: torch.Tensor | float | int | None, dtype: torch.dtype, device: torch.device
+) -> torch.Tensor | None:
+    """Accept either a 1-element non-grad plain tensor or a Python scalar, caching a 1-element device tensor."""
+    if isinstance(val, torch.Tensor):
+        if (
+            val.device == device
+            and type(val.data) is torch.Tensor
+            and not val.requires_grad
+            and val.numel() == 1
+            and val.dtype == dtype
+        ):
+            return val
+        return None
+    if isinstance(val, (int, float)):
+        fval = float(val)
+        key = (fval, dtype, device)
+        cached = _scalar_tensor_cache.get(key)
+        if cached is None:
+            if len(_scalar_tensor_cache) >= 64:
+                _scalar_tensor_cache.clear()
+            with torch.inference_mode(False), torch.no_grad():
+                cached = torch.tensor([fval], dtype=dtype, device=device)
+            _scalar_tensor_cache[key] = cached
+        return cached
+    return None
 
 
 def supports_triple_rmsnorm_input(x: torch.Tensor) -> bool:
@@ -47,7 +76,7 @@ def supports_triple_rmsnorm(
     w1: torch.Tensor | None,
     w2: torch.Tensor | None,
     router_scale: torch.Tensor | None = None,
-    router_root_size: torch.Tensor | None = None,
+    router_root_size: torch.Tensor | float | int | None = None,
 ) -> bool:
     """Whether ``(x, w1, w2)`` qualifies for hybrid 0-ULP triple-RMSNorm on CUDA."""
     if not supports_triple_rmsnorm_input(x):
@@ -71,12 +100,7 @@ def supports_triple_rmsnorm(
         and type(router_scale.data) is torch.Tensor
         and router_scale.dtype == x.dtype
         and router_scale.shape == (hidden,)
-        and isinstance(router_root_size, torch.Tensor)
-        and router_root_size.is_cuda
-        and type(router_root_size.data) is torch.Tensor
-        and not router_root_size.requires_grad
-        and router_root_size.numel() == 1
-        and router_root_size.dtype == x.dtype
+        and _resolve_scalar_tensor(router_root_size, x.dtype, x.device) is not None
     )
 
 
@@ -787,29 +811,21 @@ def triple_rmsnorm(
     eps: float,
     *,
     router_scale: torch.Tensor | None = None,
-    router_root_size: torch.Tensor | None = None,
+    router_root_size: torch.Tensor | float | int | None = None,
     return_residual: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """Compute ``(rms_norm(x, w1), rms_norm(x, w2), rms_norm(x, None)[* router_scale * router_root_size])`` sharing
     ATen's exact ``rstd``. When ``return_residual=True``, also returns a pass-through view of ``x`` so the caller's
     residual-skip gradient fuses into the single backward pass."""
     has_router = router_scale is not None and router_root_size is not None
+    resolved_root = _resolve_scalar_tensor(router_root_size, x.dtype, x.device) if has_router else None
     if (
         x.is_cuda
         and x.dtype in _SUPPORTED_DTYPES
         and x.shape[-1] <= _MAX_NORM_BLOCK_H
-        and (
-            not has_router
-            or (
-                router_scale.is_cuda
-                and router_scale.dtype == x.dtype
-                and isinstance(router_root_size, torch.Tensor)
-                and router_root_size.is_cuda
-                and router_root_size.dtype == x.dtype
-            )
-        )
+        and (not has_router or (router_scale.is_cuda and router_scale.dtype == x.dtype and resolved_root is not None))
     ):
-        y1, y2, y3, res_skip = _TripleRMSNorm.apply(x, w1, w2, router_scale, router_root_size, eps)
+        y1, y2, y3, res_skip = _TripleRMSNorm.apply(x, w1, w2, router_scale, resolved_root, eps)
         return (y1, y2, y3, res_skip) if return_residual else (y1, y2, y3)
     shape = (x.shape[-1],)
     y1 = torch.nn.functional.rms_norm(x, shape, w1, eps)
@@ -1686,27 +1702,26 @@ class _FusedRouterNormScale(torch.autograd.Function):
         return (dx_2d.view(ctx.orig_shape) if needs_dx else None), ds_out, None, None
 
 
-def fused_router_norm_scale(x: torch.Tensor, scale: torch.Tensor, root_size: torch.Tensor, eps: float) -> torch.Tensor:
+def fused_router_norm_scale(
+    x: torch.Tensor, scale: torch.Tensor, root_size: torch.Tensor | float | int, eps: float
+) -> torch.Tensor:
     """0-ULP ``F.rms_norm(x, (H,), None, eps) * scale * root_size`` that avoids saving ``x_hat`` under ``GC=False``."""
     if (
         uses_gemma4_fused_layer()
         and type(x) is torch.Tensor
         and x.is_cuda
         and scale.is_cuda
-        and root_size.is_cuda
-        and x.device == scale.device == root_size.device
+        and x.device == scale.device
         and x.ndim >= 1
         and 0 < x.shape[-1] <= _MAX_NORM_BLOCK_H
         and x.dtype in _SUPPORTED_DTYPES
         and scale.dtype == x.dtype
-        and root_size.dtype == x.dtype
         and scale.shape == (x.shape[-1],)
-        and root_size.numel() == 1
-        and not root_size.requires_grad
         and type(scale.data) is torch.Tensor
-        and type(root_size.data) is torch.Tensor
     ):
-        return _FusedRouterNormScale.apply(x, scale, root_size, eps)
+        resolved_root = _resolve_scalar_tensor(root_size, x.dtype, x.device)
+        if resolved_root is not None:
+            return _FusedRouterNormScale.apply(x, scale, resolved_root, eps)
     return torch.nn.functional.rms_norm(x, (x.shape[-1],), None, eps) * scale * root_size
 
 

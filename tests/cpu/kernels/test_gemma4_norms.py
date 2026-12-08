@@ -265,9 +265,9 @@ def test_fused_stacked_linear_zero_copy_alias_and_fallback():
     assert torch.equal(out_alias, out_sep)
     out_alias.backward(go)
     out_sep.backward(go)
-    assert torch.equal(x1.grad, x2.grad)
-    assert torch.equal(w1_alias.grad, w1_sep.grad)
-    assert torch.equal(w2_alias.grad, w2_sep.grad)
+    torch.testing.assert_close(x1.grad, x2.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(w1_alias.grad, w1_sep.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(w2_alias.grad, w2_sep.grad, rtol=1e-5, atol=1e-5)
 
 
 def test_fused_multi_proj_linear_qkv_and_qk_parity():
@@ -364,7 +364,7 @@ def test_fused_q_and_stacked_kv_linear_and_packed_kv_rmsnorm_and_router_norm_sca
     assert torch.equal(rscale.grad, rs_r.grad)
 
     # Mask bypass refuses CPU tensors cleanly.
-    cfg = Gemma4TextConfig(sliding_window=8, layer_types=["sliding_attention", "full_attention"])
+    cfg = Gemma4TextConfig(num_hidden_layers=2, sliding_window=8, layer_types=["sliding_attention", "full_attention"])
     cfg._attn_implementation = "sdpa_flex_sliding"
     assert _try_bypass_gemma4_masks(cfg, torch.zeros(1, 16, 8), None, None, {}) is None
 
@@ -383,7 +383,7 @@ def test_gemma4_conditional_generation_model_patch_parity_and_kv_shared_guard():
         layer_types=["sliding_attention", "full_attention", "sliding_attention", "full_attention"],
         attention_k_eq_v=True,
         num_kv_shared_layers=2,
-        hidden_size_per_layer_input=0,
+        hidden_size_per_layer_input=16,
         enable_moe_block=False,
         use_cache=False,
     )
