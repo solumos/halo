@@ -1178,9 +1178,7 @@ class _ReplaySharedInputProjections(torch.autograd.Function):
         return _FusedSharedInputProjections.backward(ctx, *grad_outs)
 
 
-def _reserve_inkling2_proj_replay_bytes(
-    device: torch.device, extra_bytes: int, *, reserve_margin_bytes: int = 0
-):
+def _reserve_inkling2_proj_replay_bytes(device: torch.device, extra_bytes: int, *, reserve_margin_bytes: int = 0):
     """Reserve Pass-1 attention-projection replay bytes from the shared post-Step-5 persistent-bank pool (falling
     back to the general recompute replay pool on non-frozen-bank BF16 runs)."""
     if extra_bytes <= 0:
