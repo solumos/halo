@@ -924,15 +924,8 @@ BpeModel *bpe_model_create(
         bpe_team_run(&team, team_ascii_pair_fn, &ap_ctx);
     }
 
-    /* 4. Build direct raw-byte vocab table only when ignore_merges != 0 (required for correctness; when
-     *    ignore_merges == 0, worker caches + fast stack merge already match Rust bit-for-bit and skipping
-     *    saves ~35-55 ms of merge-verification work on 262k-vocab SP-BPE models like Gemma 4). */
-    if (!m->ignore_merges) {
-        for (int32_t t = 0; t < v_nslices; t++) {
-            free(vtasks[t].recs);
-            vtasks[t].recs = NULL;
-        }
-    } else {
+    /* 4. Build direct raw-byte vocab table (merge-verified for SP-BPE and ignore_merges == 0). */
+    {
         DirectDecodeTask dtasks[16];
         memset(dtasks, 0, sizeof(dtasks));
         for (int32_t t = 0; t < v_nslices; t++) {

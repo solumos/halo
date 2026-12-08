@@ -373,8 +373,7 @@ def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor, *, fused_layer: bool) -> to
                 and type(gate.weight.data) is torch.Tensor
                 and type(up.weight.data) is torch.Tensor
                 and (
-                    _can_alias_cat_dim0(gate.weight, up.weight)
-                    or (x.numel() // x.shape[-1]) >= _FUSED_GATE_UP_MIN_ROWS
+                    _can_alias_cat_dim0(gate.weight, up.weight) or (x.numel() // x.shape[-1]) >= _FUSED_GATE_UP_MIN_ROWS
                 )
             ):
                 return mlp.down_proj(fused_geglu_packed(_FusedStackedLinear.apply(x, gate.weight, up.weight)))
