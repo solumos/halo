@@ -376,7 +376,9 @@ def test_direct_c99_arrow_ipc_streaming_matches_pyarrow_path(
     train_texts[211] = "omega " + EOS + " sigma"
     test_texts = _make_texts(96, seed=29)
     test_texts[5] = "caf\u0065\u0301 alpha"
-    ds = DatasetDict({"train": Dataset.from_dict({"text": train_texts}), "test": Dataset.from_dict({"text": test_texts})})
+    ds = DatasetDict(
+        {"train": Dataset.from_dict({"text": train_texts}), "test": Dataset.from_dict({"text": test_texts})}
+    )
 
     monkeypatch.setattr(text_tokenization_module, "PACK_BATCH_ROWS", 64)
     monkeypatch.setattr(text_tokenization_module, "FAST_IPC_MIN_SHARD_BYTES", 0)

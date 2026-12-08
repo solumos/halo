@@ -548,9 +548,7 @@ def _build_forward(original):
         cos, sin = position_embeddings
         beta, orig_max_pe = scale_params
         interleave = bool(self.config.rope_interleave)
-        direct_flash = _resolve_direct_flash(
-            self, attention_mask, position_ids, batch_size, seq_length, q_in, kwargs
-        )
+        direct_flash = _resolve_direct_flash(self, attention_mask, position_ids, batch_size, seq_length, q_in, kwargs)
         is_varlen = direct_flash is not None and direct_flash[2]
 
         mla_qkv_replayed = False

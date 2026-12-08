@@ -15,6 +15,7 @@ from halo.kernels.mla_rotary import (
     _mla_qkv_rope_scale_expand_bwd_kernel,
     _mla_qkv_rope_scale_expand_fwd_kernel,
 )
+from halo.models.attention import backend_setup as backend_setup_mod
 from halo.models.families import mistral4 as mistral4_family
 from halo.models.families.mistral4 import patch_mistral4_attention
 from tests.common.repo import probe_findings
@@ -263,10 +264,11 @@ def test_patch_mistral4_attention_is_idempotent():
 
 def test_resolve_direct_flash_accepts_inert_and_single_doc_varlen_kwargs(monkeypatch):
     dummy_flash = object()
+    dummy_varlen = object()
     monkeypatch.setattr(
-        mistral4_family,
+        backend_setup_mod,
         "_direct_flash_backend",
-        lambda impl: (dummy_flash, True, True),
+        lambda impl: (dummy_flash, dummy_varlen, True, True, True, True),
     )
     monkeypatch.setattr(
         mistral4_family.mistral4_modeling.ALL_ATTENTION_FUNCTIONS,
@@ -275,7 +277,7 @@ def test_resolve_direct_flash_accepts_inert_and_single_doc_varlen_kwargs(monkeyp
     )
     packed_checks = []
     monkeypatch.setattr(
-        mistral4_family.flash_utils,
+        backend_setup_mod.flash_utils,
         "_is_packed_sequence",
         lambda pos, bs: packed_checks.append((pos, bs)) or False,
     )
@@ -293,6 +295,7 @@ def test_resolve_direct_flash_accepts_inert_and_single_doc_varlen_kwargs(monkeyp
             "config": type("Cfg", (), {"_attn_implementation": "flash_attention_4"})(),
         },
     )()
+    fake_q = type("FakeCudaQ", (), {"is_cuda": True, "dtype": torch.bfloat16})()
     pos = torch.arange(16).unsqueeze(0)
     cu = torch.tensor([0, 16], dtype=torch.int32)
 
@@ -303,7 +306,7 @@ def test_resolve_direct_flash_accepts_inert_and_single_doc_varlen_kwargs(monkeyp
         pos,
         1,
         16,
-        torch.bfloat16,
+        fake_q,
         {
             "use_cache": False,
             "cache_position": torch.arange(16),
@@ -314,29 +317,24 @@ def test_resolve_direct_flash_accepts_inert_and_single_doc_varlen_kwargs(monkeyp
             "max_length_k": 16,
         },
     )
-    assert res is not None and res[0] is dummy_flash and packed_checks == []
+    assert res is not None and res[0] is dummy_flash and res[2] is False and packed_checks == []
 
-    # Multi-doc packed cu_seq_lens or output_attentions=True or unknown kwargs fall back safely to None.
+    # Multi-doc packed cu_seq_lens resolves directly to the 3-D varlen FlashAttention backend.
     cu_packed = torch.tensor([0, 8, 16], dtype=torch.int32)
-    assert (
-        mistral4_family._resolve_direct_flash(
-            mod,
-            None,
-            pos,
-            1,
-            16,
-            torch.bfloat16,
-            {"cu_seq_lens_q": cu_packed, "cu_seq_lens_k": cu_packed, "max_length_q": 8, "max_length_k": 8},
-        )
-        is None
+    res_varlen = mistral4_family._resolve_direct_flash(
+        mod,
+        None,
+        pos,
+        1,
+        16,
+        fake_q,
+        {"cu_seq_lens_q": cu_packed, "cu_seq_lens_k": cu_packed, "max_length_q": 8, "max_length_k": 8},
     )
-    assert (
-        mistral4_family._resolve_direct_flash(mod, None, pos, 1, 16, torch.bfloat16, {"output_attentions": True})
-        is None
-    )
-    assert (
-        mistral4_family._resolve_direct_flash(mod, None, pos, 1, 16, torch.bfloat16, {"sliding_window": 128}) is None
-    )
+    assert res_varlen is not None and res_varlen[0] is dummy_varlen and res_varlen[2] is True
+
+    # output_attentions=True or unsupported kwargs fall back safely to None.
+    assert mistral4_family._resolve_direct_flash(mod, None, pos, 1, 16, fake_q, {"output_attentions": True}) is None
+    assert mistral4_family._resolve_direct_flash(mod, None, pos, 1, 16, fake_q, {"sliding_window": 128}) is None
 
 
 def test_mla_kv_proj_fused_backward_matches_eager_for_single_and_multi_batch():

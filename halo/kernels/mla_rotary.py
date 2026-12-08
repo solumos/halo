@@ -1738,9 +1738,7 @@ def _mla_kv_proj_bwd_core(
             w_3d = w_kv_b.view(num_heads, d_nope + d_v, kv_rank) if need_kv_in else None
             kv_2d = kv_normed.reshape(n_tokens, kv_rank) if need_w_kv else None
             d_kv_2d = (
-                torch.mm(dk_nope_2d, w_3d[:, :d_nope, :].reshape(num_heads * d_nope, kv_rank))
-                if need_kv_in
-                else None
+                torch.mm(dk_nope_2d, w_3d[:, :d_nope, :].reshape(num_heads * d_nope, kv_rank)) if need_kv_in else None
             )
             dw_k = torch.mm(dk_nope_2d.t(), kv_2d).view(num_heads, d_nope, kv_rank) if need_w_kv else None
             if dv_2d is not None:
