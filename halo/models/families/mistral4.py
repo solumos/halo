@@ -35,7 +35,7 @@ from halo.log import warn_once
 from halo.models.attention.backend_setup import is_memoized_all_ones_mask, mark_unpacked_position_ids
 from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.gradient_checkpointing import patch_layer_forward
-from halo.models.kernel_warmups import active_kernel_warmup_scope, register_kernel_warmup
+from halo.models.kernel_warmups import active_kernel_warmup_scope, register_kernel_warmup_units
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
@@ -533,11 +533,9 @@ def _mla_layouts(model: nn.Module) -> set[tuple]:
     return layouts
 
 
-def warm_mistral4_mla(model: nn.Module) -> None:
-    """Compile the MLA rotary kernels for every CUDA ``Mistral4Attention`` layout on ``model`` before step 1.
-    Rank-local, no collectives; no-op with ``HALO_MISTRAL4_MLA_KERNELS=0``."""
+def _mistral4_mla_warmup_units(model: nn.Module) -> list:
     if not uses_mistral4_mla_kernels() or not torch.cuda.is_available():
-        return
+        return []
     scope = active_kernel_warmup_scope()
     if scope.batch_size == 1:
         batch_sizes: tuple[int, ...] = (1,)
@@ -547,24 +545,37 @@ def warm_mistral4_mla(model: nn.Module) -> None:
         batch_sizes = (1, 2)
     scope_unfused = scope.min_tokens is None or scope.min_tokens < _MIN_FUSED_KV_B_TOKENS
     scope_fused = scope.max_tokens is None or scope.max_tokens >= _MIN_FUSED_KV_B_TOKENS
+    units = []
     for device, dtype, num_heads, d_nope, d_rope, d_v, interleave, always_zero_copy_v, can_fuse_kv_b in sorted(
         _mla_layouts(model), key=str
     ):
         if dtype in _SUPPORTED_DTYPES and d_rope > 0 and d_rope % 2 == 0 and d_nope > 0 and d_v > 0:
-            warm_mla_rotary_kernels(
-                device,
-                dtype,
-                num_heads,
-                d_nope,
-                d_rope,
-                d_v,
-                interleave,
-                batch_sizes=batch_sizes,
-                zero_copy_v_choices=(True,) if always_zero_copy_v else (False, True),
-                warm_unfused=scope_unfused or not can_fuse_kv_b,
-                warm_fused=scope_fused and can_fuse_kv_b,
-                seq_len_is_pow2=scope.seq_len_is_pow2,
-            )
+            for bsz in batch_sizes:
+                unit = functools.partial(
+                    warm_mla_rotary_kernels,
+                    device,
+                    dtype,
+                    num_heads,
+                    d_nope,
+                    d_rope,
+                    d_v,
+                    interleave,
+                    batch_sizes=(bsz,),
+                    zero_copy_v_choices=(True,) if always_zero_copy_v else (False, True),
+                    warm_unfused=scope_unfused or not can_fuse_kv_b,
+                    warm_fused=scope_fused and can_fuse_kv_b,
+                    seq_len_is_pow2=scope.seq_len_is_pow2,
+                )
+                unit._halo_warmup_weight = 4  # type: ignore[attr-defined]
+                units.append(unit)
+    return units
+
+
+def warm_mistral4_mla(model: nn.Module) -> None:
+    """Compile the MLA rotary kernels for every CUDA ``Mistral4Attention`` layout on ``model`` before step 1.
+    Rank-local, no collectives; no-op with ``HALO_MISTRAL4_MLA_KERNELS=0``."""
+    for unit in _mistral4_mla_warmup_units(model):
+        unit()
 
 
 @functools.cache
@@ -1104,19 +1115,34 @@ def _dual_qkv_a_norm_layouts(model: nn.Module, *, fsdp_bf16_params: bool = False
     return layouts
 
 
-def warm_mistral4_rms_norm(model: nn.Module) -> None:
-    """Compile Triton Llama-RMSNorm, residual-add RMSNorm, and dual Q/KV-norm split kernels."""
+def _mistral4_rms_norm_warmup_units(model: nn.Module) -> list:
     if not uses_triton_llama_rms_norm() or not torch.cuda.is_available():
-        return
+        return []
     scope = active_kernel_warmup_scope()
+    units = []
     for device, act_dtype, weight_dtype, hidden, fused in sorted(
         _rms_norm_layouts(model, fsdp_bf16_params=scope.fsdp_bf16_params), key=str
     ):
-        warm_llama_rms_norm_kernels(device, act_dtype, weight_dtype, hidden, fused_residual=fused)
+        unit = functools.partial(
+            warm_llama_rms_norm_kernels, device, act_dtype, weight_dtype, hidden, fused_residual=fused
+        )
+        unit._halo_warmup_weight = 3  # type: ignore[attr-defined]
+        units.append(unit)
     for device, act_dtype, wq_dtype, wkv_dtype, d_q, d_kv, d_rot in sorted(
         _dual_qkv_a_norm_layouts(model, fsdp_bf16_params=scope.fsdp_bf16_params), key=str
     ):
-        warm_dual_llama_rms_norm_split_kernels(device, act_dtype, wq_dtype, wkv_dtype, d_q, d_kv, d_rot)
+        unit = functools.partial(
+            warm_dual_llama_rms_norm_split_kernels, device, act_dtype, wq_dtype, wkv_dtype, d_q, d_kv, d_rot
+        )
+        unit._halo_warmup_weight = 2  # type: ignore[attr-defined]
+        units.append(unit)
+    return units
+
+
+def warm_mistral4_rms_norm(model: nn.Module) -> None:
+    """Compile Triton Llama-RMSNorm, residual-add RMSNorm, and dual Q/KV-norm split kernels."""
+    for unit in _mistral4_rms_norm_warmup_units(model):
+        unit()
 
 
 def apply_mistral4_patches() -> None:
@@ -1124,5 +1150,5 @@ def apply_mistral4_patches() -> None:
     patch_mistral4_attention()
     patch_mistral4_decoder_layer()
     patch_mistral4_model()
-    register_kernel_warmup(warm_mistral4_mla)
-    register_kernel_warmup(warm_mistral4_rms_norm)
+    register_kernel_warmup_units(_mistral4_mla_warmup_units)
+    register_kernel_warmup_units(_mistral4_rms_norm_warmup_units)

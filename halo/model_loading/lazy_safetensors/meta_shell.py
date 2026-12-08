@@ -331,6 +331,7 @@ def _supports_config_only_meta_shell(
         isinstance(concrete, type)
         and issubclass(concrete, PreTrainedModel)
         and getattr(concrete.from_pretrained, "__func__", None) is PreTrainedModel.from_pretrained.__func__
+        and not getattr(concrete, "_checkpoint_conversion_mapping", None)
     )
 
 
@@ -371,6 +372,14 @@ def instantiate_on_meta(
                 f"falling back to from_pretrained(device_map='meta')."
             )
         else:
+            # Persistent buffers come from the checkpoint; move them to meta only on this checkpoint-loading fast path
+            # (never on random-init build_config_meta_shell / config_only=True) so stranded_on_meta catches a missed
+            # buffer while non-persistent buffers stay real.
+            for module in model.modules():
+                non_persistent = module._non_persistent_buffers_set
+                for attr, buf in list(module._buffers.items()):
+                    if buf is not None and not buf.is_meta and attr not in non_persistent:
+                        module._buffers[attr] = buf.to("meta")
             model.eval()
             _apply_shell_path_metadata(model, model_name_or_path)
             _restore_checkpoint_generation_config(model, model_name_or_path, revision)
