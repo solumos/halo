@@ -2836,37 +2836,44 @@ class _ReplayInputScaledRMSNormResidualGate(torch.autograd.Function):
         return d_res, d_x, d_weight, d_gate, None, None, None
 
 
+def _rms_norm_sigmoid_gate_fwd_impl(
+    x: torch.Tensor, gate_logits: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    head_dim = x.shape[-1]
+    n_rows = x.numel() // head_dim
+    x_2d = x.reshape(n_rows, head_dim).contiguous()
+    g_2d = gate_logits.reshape(n_rows, head_dim).contiguous()
+    out = torch.empty_like(x_2d)
+    rstd = torch.empty(n_rows, device=x_2d.device, dtype=torch.float32)
+    if n_rows > 0:
+        rows_per_cta = _head_tile(head_dim, 32)
+        if head_dim <= 256:
+            block, single_pass, num_warps = triton.next_power_of_2(head_dim), True, 4
+            grid = (triton.cdiv(n_rows, rows_per_cta),)
+        else:
+            block, single_pass, num_warps = _norm_launch(head_dim)
+            grid = (n_rows,)
+        _rms_norm_sigmoid_gate_fwd_kernel[grid](
+            x_2d,
+            g_2d,
+            out,
+            rstd,
+            n_rows,
+            head_dim,
+            1.0 / head_dim,
+            eps,
+            ROWS_PER_CTA=rows_per_cta,
+            SINGLE_PASS=single_pass,
+            BLOCK=block,
+            num_warps=num_warps,
+        )
+    return x_2d, g_2d, out, rstd
+
+
 class _RMSNormSigmoidGate(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, gate_logits: torch.Tensor, eps: float) -> torch.Tensor:
-        head_dim = x.shape[-1]
-        n_rows = x.numel() // head_dim
-        x_2d = x.reshape(n_rows, head_dim).contiguous()
-        g_2d = gate_logits.reshape(n_rows, head_dim).contiguous()
-        out = torch.empty_like(x_2d)
-        rstd = torch.empty(n_rows, device=x_2d.device, dtype=torch.float32)
-        if n_rows > 0:
-            rows_per_cta = _head_tile(head_dim, 32)
-            if head_dim <= 256:
-                block, single_pass, num_warps = triton.next_power_of_2(head_dim), True, 4
-                grid = (triton.cdiv(n_rows, rows_per_cta),)
-            else:
-                block, single_pass, num_warps = _norm_launch(head_dim)
-                grid = (n_rows,)
-            _rms_norm_sigmoid_gate_fwd_kernel[grid](
-                x_2d,
-                g_2d,
-                out,
-                rstd,
-                n_rows,
-                head_dim,
-                1.0 / head_dim,
-                eps,
-                ROWS_PER_CTA=rows_per_cta,
-                SINGLE_PASS=single_pass,
-                BLOCK=block,
-                num_warps=num_warps,
-            )
+        x_2d, g_2d, out, rstd = _rms_norm_sigmoid_gate_fwd_impl(x, gate_logits, eps)
         ctx.save_for_backward(x_2d, g_2d, rstd)
         ctx.orig_shape = x.shape
         ctx.gate_shape = gate_logits.shape
@@ -3276,6 +3283,53 @@ def _qk_rms_norm_rope_bthd_fwd_impl(
                     },
                 )
     return q_4d, k_4d, q_out, k_out, rstd, cos_3d, sin_3d, apply_rope, use_nope_fast
+
+
+class _ReplayRMSNormSigmoidGate(torch.autograd.Function):
+    """Zero-launch Pass-2 replay for :class:`_RMSNormSigmoidGate` reusing Pass-1 ``(out, rstd)``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        gate_logits: torch.Tensor,
+        saved_out: torch.Tensor,
+        saved_rstd: torch.Tensor,
+    ) -> torch.Tensor:
+        head_dim = x.shape[-1]
+        n_rows = x.numel() // head_dim
+        if saved_out.shape != x.shape or saved_out.device != x.device:
+            raise ValueError(
+                f"saved_out shape/device {(saved_out.shape, saved_out.device)} != x {(x.shape, x.device)}"
+            )
+        if (
+            saved_rstd.ndim != 1
+            or saved_rstd.numel() != n_rows
+            or saved_rstd.dtype != torch.float32
+            or saved_rstd.device != x.device
+        ):
+            raise ValueError(
+                f"saved_rstd must be 1-D fp32 length {n_rows} on {x.device}, got "
+                f"{(saved_rstd.shape, saved_rstd.dtype, saved_rstd.device)}"
+            )
+        x_2d = x.reshape(n_rows, head_dim).contiguous()
+        g_2d = gate_logits.reshape(n_rows, head_dim).contiguous()
+        rstd = saved_rstd.detach().contiguous()
+        out = saved_out.detach()
+        if out.is_cuda:
+            stream = torch.cuda.current_stream(out.device)
+            out.record_stream(stream)
+            rstd.record_stream(stream)
+        ctx.save_for_backward(x_2d, g_2d, rstd)
+        ctx.orig_shape = x.shape
+        ctx.gate_shape = gate_logits.shape
+        return out.view_as(out)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        d_x, d_gate, _ = _RMSNormSigmoidGate.backward(ctx, grad_out)
+        return d_x, d_gate, None, None
 
 
 class _ReplayRMSNormSigmoidGateWithLoRAA(torch.autograd.Function):
@@ -4152,9 +4206,32 @@ def replay_input_scaled_rms_norm_residual_gate(
 
 
 @torch.compiler.disable
-def rms_norm_sigmoid_gate(x: torch.Tensor, gate_logits: torch.Tensor, eps: float) -> torch.Tensor:
-    """Fused weightless per-head RMSNorm on ``x`` multiplied by ``sigmoid(gate_logits)``."""
+def rms_norm_sigmoid_gate(
+    x: torch.Tensor,
+    gate_logits: torch.Tensor,
+    eps: float,
+    *,
+    rstd_slot: dict | None = None,
+) -> torch.Tensor:
+    """Fused weightless per-head RMSNorm on ``x`` multiplied by ``sigmoid(gate_logits)``; populates ``rstd_slot`` under
+    ``no_grad`` for Pass-2 replay."""
+    if not torch.is_grad_enabled():
+        _, _, out, rstd = _rms_norm_sigmoid_gate_fwd_impl(x, gate_logits, eps)
+        if rstd_slot is not None:
+            rstd_slot["rstd"] = rstd
+        return out.view(x.shape)
     return _RMSNormSigmoidGate.apply(x, gate_logits, eps)
+
+
+@torch.compiler.disable
+def replay_rms_norm_sigmoid_gate(
+    x: torch.Tensor,
+    gate_logits: torch.Tensor,
+    saved_out: torch.Tensor,
+    saved_rstd: torch.Tensor,
+) -> torch.Tensor:
+    """Zero-launch Pass-2 replay for ``rms_norm_sigmoid_gate``."""
+    return _ReplayRMSNormSigmoidGate.apply(x, gate_logits, saved_out, saved_rstd)
 
 
 @torch.compiler.disable
