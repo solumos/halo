@@ -2016,7 +2016,9 @@ def warm_gemma4_norm_kernels(
     y1, y2, y3 = triple_rmsnorm(x, w1, w2, 1e-6)
     (y1.sum() + y2.sum() + y3.sum()).backward()
     x2 = torch.zeros((4, hidden_size), dtype=dtype, device=device, requires_grad=True)
-    y1b, y2b, y3b, res_b = triple_rmsnorm(x2, w1, w2, 1e-6, router_scale=rs, router_root_size=1.0, return_residual=True)
+    y1b, y2b, y3b, res_b = triple_rmsnorm(
+        x2, w1, w2, 1e-6, router_scale=rs, router_root_size=1.0, return_residual=True
+    )
     (y1b.sum() + y2b.sum() + y3b.sum() + res_b.sum()).backward()
     x_r = torch.zeros((4, hidden_size), dtype=dtype, device=device, requires_grad=True)
     fused_router_norm_scale(x_r, rs, 1.0, 1e-6).sum().backward()
