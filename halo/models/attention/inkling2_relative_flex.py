@@ -265,7 +265,7 @@ def _reserve_inkling2_replay_bytes(device: torch.device, extra_bytes: int) -> _I
 
     When persistent frozen expert banks are active on ``device``, waits until Step-5 calibration and initial bank
     pinning finish and bounds cumulative live stashes strictly within the post-peak headroom cushion (never evicting
-    pinned banks and refusing ``budget == 0`` tight-VRAM runs); otherwise enforces an 8 GiB free floor."""
+    pinned banks and refusing ``raw_budget <= 0`` tight-VRAM runs); otherwise enforces an 8 GiB free floor."""
     if extra_bytes <= 0 or device.type != "cuda":
         return None
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
@@ -329,11 +329,7 @@ def run_triton_inkling2_attention(
         slot = scope.slot(replay_module, "inkling2_attn_replay")
         if not scope.is_recompute:
             extra_bytes = query.numel() * query.element_size() + batch * heads * length * 4
-            lease = (
-                _reserve_inkling2_replay_bytes(query.device, extra_bytes)
-                if (is_factorized and not torch.is_grad_enabled())
-                else None
-            )
+            lease = _reserve_inkling2_replay_bytes(query.device, extra_bytes) if not torch.is_grad_enabled() else None
             if lease is not None:
                 try:
                     if is_factorized:

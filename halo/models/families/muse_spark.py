@@ -27,7 +27,7 @@ from halo.kernels.lowp.frozen_bank import (
     clear_prefetched_frozen_bank,
     evict_persistent_for_headroom,
     frozen_bank_output_replay,
-    has_all_replayed_frozen_banks,
+    has_replayed_frozen_bank,
     register_backward_prefetch_cleanup,
     reserve_post_budget_replay_bytes,
     resolve_post_budget_replay_spare_bytes,
@@ -1460,12 +1460,13 @@ def _decoder_layer_forward(
         hidden_bytes = n_tokens * hidden_states.shape[-1] * dtype.itemsize
         dispatch_headroom = 12 * hidden_bytes
         early_attn_headroom = (512 << 20) + 11 * hidden_bytes
-        mlp_banks = (
-            _cached_mlp_frozen_banks(self.mlp)
-            if (replay_slot is not None and scope is not None and scope.is_recompute)
-            else ()
+        mlp_banks = _cached_mlp_frozen_banks(self.mlp) if replay_slot is not None else ()
+        bwd_replay_active = (
+            bool(mlp_banks)
+            and scope is not None
+            and scope.is_recompute
+            and has_replayed_frozen_bank(replay_slot, mlp_banks[0], dtype)
         )
-        bwd_replay_active = bool(mlp_banks) and has_all_replayed_frozen_banks(replay_slot, mlp_banks, dtype)
     layer_tokens = hidden_states.shape[0] * hidden_states.shape[1]
     tier2_margin, tier3_base_margin = (
         _resolve_spark_replay_margins(self, layer_tokens, hidden_states.shape[-1], dtype.itemsize)
@@ -1603,7 +1604,26 @@ def _decoder_layer_forward(
             _latent_replay_tls.state = latent_state
         try:
             if replay_slot is not None and scope is not None:
-                with frozen_bank_output_replay(replay_slot, is_recompute=scope.is_recompute):
+                bank_margin_fn = None
+                if not scope.is_recompute and tier3_base_margin > 0:
+                    first_bank = mlp_banks[0] if mlp_banks else None
+                    gate_up_extra = 2 << 30
+
+                    def _spark_bank_replay_margin(
+                        bank,
+                        _out_nbytes: int,
+                        _first=first_bank,
+                        _base: int = tier3_base_margin,
+                        _extra: int = gate_up_extra,
+                    ) -> int:
+                        if _first is not None and bank.data is _first.data:
+                            return _base
+                        return _base + _extra
+
+                    bank_margin_fn = _spark_bank_replay_margin
+                with frozen_bank_output_replay(
+                    replay_slot, is_recompute=scope.is_recompute, reserve_margin_fn=bank_margin_fn
+                ):
                     hidden_states = self.mlp(hidden_states)
             elif (
                 not has_frozen

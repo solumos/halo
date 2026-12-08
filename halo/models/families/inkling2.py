@@ -9,6 +9,7 @@ import functools
 import inspect
 import math
 import threading
+import weakref
 from types import MappingProxyType
 from typing import NamedTuple
 
@@ -60,7 +61,7 @@ from halo.kernels.lowp.frozen_bank import (
     clear_prefetched_frozen_bank,
     evict_persistent_for_headroom,
     frozen_bank_output_replay,
-    has_all_replayed_frozen_banks,
+    has_replayed_frozen_bank,
     register_backward_prefetch_cleanup,
     reserve_post_budget_replay_bytes,
     resolve_post_budget_replay_spare_bytes,
@@ -136,6 +137,16 @@ _EMPTY_MAP = MappingProxyType({})
 _DECODER_RESERVED_KWARGS = frozenset(
     ("attention_mask", "relative_distance", "conv_mask", "cache", "_detach_frozen_input", "_cross_dx_spec")
 )
+# Per-layer topology populated by _text_model_forward:
+# decoder_layer -> (layer_idx, num_layers, prev_mlp_ref, next_mlp_ref); self_attn -> remaining_layers.
+_layer_topology: weakref.WeakKeyDictionary[
+    nn.Module,
+    tuple[int, int, weakref.ReferenceType[nn.Module] | None, weakref.ReferenceType[nn.Module] | None],
+] = weakref.WeakKeyDictionary()
+_attn_remaining_layers: weakref.WeakKeyDictionary[nn.Module, int] = weakref.WeakKeyDictionary()
+# Per-MLP LIFO stack of whether Pass-1 stashed gate_up_proj (bools only — zero tensor refs, 1F1B-safe).
+_active_mlp_gu_replayed: weakref.WeakKeyDictionary[nn.Module, list[bool]] = weakref.WeakKeyDictionary()
+_MAX_ACTIVE_MLP_REPLAY_FLAGS = 16
 _FSDP_OWNED_IDS_CACHE_ATTR = "_halo_fsdp_owned_ids_cache"
 _NO_RNG_CKPT_ATTR = "_halo_no_rng_ckpt"
 
@@ -1167,15 +1178,17 @@ class _ReplaySharedInputProjections(torch.autograd.Function):
         return _FusedSharedInputProjections.backward(ctx, *grad_outs)
 
 
-def _reserve_inkling2_proj_replay_bytes(device: torch.device, extra_bytes: int):
+def _reserve_inkling2_proj_replay_bytes(
+    device: torch.device, extra_bytes: int, *, reserve_margin_bytes: int = 0
+):
     """Reserve Pass-1 attention-projection replay bytes from the shared post-Step-5 persistent-bank pool (falling
     back to the general recompute replay pool on non-frozen-bank BF16 runs)."""
     if extra_bytes <= 0:
         return None
     spare = resolve_post_budget_replay_spare_bytes(device)
     if spare is None:
-        return reserve_recompute_replay_bytes(device, extra_bytes)
-    return reserve_post_budget_replay_bytes(device, extra_bytes)
+        return reserve_recompute_replay_bytes(device, extra_bytes, reserve_margin_bytes=reserve_margin_bytes)
+    return reserve_post_budget_replay_bytes(device, extra_bytes, reserve_margin_bytes=reserve_margin_bytes)
 
 
 def _release_inkling2_proj_replay_slot(slot: dict | None) -> None:
@@ -1226,6 +1239,7 @@ def _apply_fused_frozen_base_lora_linear(
     replay_slot: dict | None = None,
     replay_key: str = "",
     is_recompute: bool = False,
+    reserve_margin_bytes: int = 0,
 ) -> torch.Tensor:
     if not torch.is_grad_enabled():
         out, _x_2d, h, _w, _a, _b = _run_fused_frozen_base_lora_fwd(
@@ -1235,7 +1249,9 @@ def _apply_fused_frozen_base_lora_linear(
             prev_entry = replay_slot.pop(replay_key, None)
             if prev_entry is not None and prev_entry[-1] is not None:
                 prev_entry[-1].release()
-            lease = _reserve_inkling2_proj_replay_bytes(x.device, out.nbytes + h.nbytes)
+            lease = _reserve_inkling2_proj_replay_bytes(
+                x.device, out.nbytes + h.nbytes, reserve_margin_bytes=reserve_margin_bytes
+            )
             if lease is not None:
                 replay_slot[replay_key] = (out.detach(), h.detach(), scaling, compute_dtype, lease)
         return out
@@ -1269,6 +1285,7 @@ def _apply_fused_shared_projections(
     replay_slot: dict | None = None,
     replay_key: str = "",
     is_recompute: bool = False,
+    reserve_margin_bytes: int = 0,
 ) -> tuple[torch.Tensor, ...]:
     compute_dtype = specs[0][4]
     if not torch.is_grad_enabled():
@@ -1315,7 +1332,9 @@ def _apply_fused_shared_projections(
             if prev_entry is not None and prev_entry[-1] is not None:
                 prev_entry[-1].release()
             stash_bytes = sum(o.nbytes for o in outs) + (0 if h_cat is None else h_cat.nbytes)
-            lease = _reserve_inkling2_proj_replay_bytes(x.device, stash_bytes)
+            lease = _reserve_inkling2_proj_replay_bytes(
+                x.device, stash_bytes, reserve_margin_bytes=reserve_margin_bytes
+            )
             if lease is not None:
                 stash_meta = tuple(
                     (base_w.shape[0], scaling, lora_a_w.dtype, lora_b_w.dtype, lora_a_w.shape[0])
@@ -1999,17 +2018,23 @@ def _decoder_layer_blocks_forward(
         and _can_replay_mlp_frozen_banks(self.mlp)
     ):
         replay_slot = scope.slot(self.mlp, "frozen_bank_output_replay")
-    mlp_banks = (
-        _cached_mlp_frozen_banks(self.mlp)
-        if (replay_slot is not None and scope is not None and scope.is_recompute)
-        else ()
+    mlp_banks = _cached_mlp_frozen_banks(self.mlp) if replay_slot is not None else ()
+    gate_up_replayed = (
+        bool(mlp_banks)
+        and scope is not None
+        and scope.is_recompute
+        and has_replayed_frozen_bank(replay_slot, mlp_banks[0], dtype)
     )
-    bwd_replay_active = bool(mlp_banks) and has_all_replayed_frozen_banks(replay_slot, mlp_banks, dtype)
+    topo = _layer_topology.get(self)
+    rem_layers = max(0, topo[1] - 1 - topo[0]) if topo is not None else 0
+    prev_mlp_ref = topo[2] if topo is not None else None
+    next_mlp_ref = topo[3] if topo is not None else None
     keep_prefetch_for_bwd = False
+    prefetched_next = False
     try:
         if cache is None:
             evict_persistent_for_headroom(prefetch_device, early_attn_headroom)
-            if bwd_replay_active:
+            if gate_up_replayed:
                 bwd_banks = tuple(reversed(mlp_banks))
                 prefetched, retry_banks, _ = _maybe_prefetch_mlp_frozen_banks(
                     self.mlp,
@@ -2134,7 +2159,7 @@ def _decoder_layer_blocks_forward(
                 dual_extra_headroom_bytes=dispatch_headroom,
                 banks=retry_banks,
                 clear_existing=not prefetched,
-                fallback_smaller=bwd_replay_active,
+                fallback_smaller=gate_up_replayed,
                 chain_from_bank=None,
             )
             prefetched = prefetched or retry_launched
@@ -2195,13 +2220,95 @@ def _decoder_layer_blocks_forward(
             prechecked_spec=mlp_spec,
         )
         mlp_in_needs_grad = mlp_in.requires_grad
+        if (
+            cache is None
+            and scope is not None
+            and scope.is_recompute
+            and scope.is_reentrant
+            and grad_enabled
+            and mlp_in_needs_grad
+            and prev_mlp_ref is not None
+        ):
+            # Register backward prefetch cleanup once in the outer backward graph task (T_outer) rather than inside
+            # the hook (which runs in T_inner_i and would clear prev_mlp's prefetch before prev_layer starts).
+            register_backward_prefetch_cleanup(prefetch_device)
+            _prev_ref = prev_mlp_ref
+            _prev_dtype = dtype
+            _prev_tokens = n_tokens
+            _prev_extra = dispatch_headroom + early_attn_headroom
+            _prev_dual = dispatch_headroom
+            _fired = [False]
+
+            def _prefetch_prev_mlp_bwd_hook(_grad: torch.Tensor) -> None:
+                if _fired[0]:
+                    return
+                _fired[0] = True
+                prev_mlp_mod = _prev_ref()
+                if prev_mlp_mod is None:
+                    return
+                prev_banks = _cached_mlp_frozen_banks(prev_mlp_mod)
+                if not prev_banks:
+                    return
+                flags = _active_mlp_gu_replayed.get(prev_mlp_mod)
+                prev_gu_replayed = bool(flags and flags[-1])
+                target_banks = tuple(reversed(prev_banks)) if prev_gu_replayed else prev_banks
+                _maybe_prefetch_mlp_frozen_banks(
+                    prev_mlp_mod,
+                    _prev_dtype,
+                    _prev_tokens,
+                    extra_headroom_bytes=_prev_extra,
+                    dual_extra_headroom_bytes=_prev_dual,
+                    banks=target_banks,
+                    clear_existing=True,
+                    fallback_smaller=False,
+                )
+
+            mlp_in.register_hook(_prefetch_prev_mlp_bwd_hook)
         mlp_in_ref = [mlp_in]
         del mlp_in
         if cache is None:
             evict_persistent_for_headroom(prefetch_device, dispatch_headroom)
         if replay_slot is not None and scope is not None:
-            with frozen_bank_output_replay(replay_slot, is_recompute=scope.is_recompute):
+            reserve_margin_fn = None
+            if not scope.is_recompute and rem_layers > 0:
+                n_heads = getattr(getattr(self.self_attn, "config", None), "num_attention_heads", 36)
+                attn_bytes_est = hidden_bytes + n_tokens * n_heads * 4
+                rem_attn_proj = rem_layers * (attn_bytes_est + 3 * hidden_bytes)
+                first_bank = mlp_banks[0] if mlp_banks else None
+                first_data = None if first_bank is None else first_bank.data
+                first_out_f = 0 if first_bank is None else first_bank.out_features
+
+                def _bank_replay_margin(
+                    bank,
+                    out_nbytes: int,
+                    _first_data=first_data,
+                    _first_out_f: int = first_out_f,
+                    _rem_ap: int = rem_attn_proj,
+                    _rem: int = rem_layers,
+                ) -> int:
+                    if _first_data is not None and bank.data is _first_data:
+                        return _rem_ap
+                    gu_est = (
+                        (out_nbytes * _first_out_f) // bank.out_features
+                        if (_first_out_f > 0 and bank.out_features > 0)
+                        else out_nbytes
+                    )
+                    return _rem_ap + _rem * gu_est
+
+                reserve_margin_fn = _bank_replay_margin
+            if scope.is_recompute:
+                flags = _active_mlp_gu_replayed.get(self.mlp)
+                if flags:
+                    flags.pop()
+            with frozen_bank_output_replay(
+                replay_slot, is_recompute=scope.is_recompute, reserve_margin_fn=reserve_margin_fn
+            ):
                 hidden_states = self.mlp(mlp_in_ref.pop())
+            if not scope.is_recompute and mlp_banks:
+                flags = _active_mlp_gu_replayed.setdefault(self.mlp, [])
+                flags.append(has_replayed_frozen_bank(replay_slot, mlp_banks[0], dtype))
+                if len(flags) > _MAX_ACTIVE_MLP_REPLAY_FLAGS:
+                    del flags[: len(flags) - _MAX_ACTIVE_MLP_REPLAY_FLAGS]
         else:
             hidden_states = self.mlp(mlp_in_ref.pop())
         if use_cross and not (fused_mlp_in and mlp_in_needs_grad and hidden_states.requires_grad):
@@ -2209,45 +2316,63 @@ def _decoder_layer_blocks_forward(
                 "Cross-layer dx_blocks accumulation expected fused mlp_input and active MLP output gradients; "
                 "falling back mid-forward would drop detached block gradients."
             )
+        if (
+            cache is None
+            and scope is not None
+            and not grad_enabled
+            and not keep_prefetch_for_bwd
+            and next_mlp_ref is not None
+        ):
+            next_mlp_live = next_mlp_ref()
+            if next_mlp_live is not None:
+                prefetched_next, _, _ = _maybe_prefetch_mlp_frozen_banks(
+                    next_mlp_live,
+                    dtype,
+                    n_tokens,
+                    extra_headroom_bytes=dispatch_headroom + early_attn_headroom,
+                    dual_extra_headroom_bytes=dispatch_headroom,
+                    clear_existing=True,
+                )
+        defer_res_grad = (
+            fused_mlp_in
+            and skip_box is not None
+            and mlp_in_needs_grad
+            and hidden_states.requires_grad
+            and hidden_states.shape == residual.shape
+        )
+        # In Pass-2 reentrant checkpoint recompute of a single decoder layer, torch.utils.checkpoint discards the layer
+        # output's data immediately (keeping only grad_fn/shape/dtype), and frozen post_mlp_convolution saves neither x
+        # nor out for backward: skip the dead forward Triton kernel.
+        if not grad_enabled:
+            scope = None
+        skip_terminal_conv_fwd = (
+            scope is not None
+            and scope.is_recompute
+            and scope.is_reentrant
+            and self.training
+            and bool(getattr(self, "gradient_checkpointing", False))
+            and not _has_non_fsdp_forward_hooks(self)
+            and not torch.nn.modules.module._global_forward_hooks
+        )
+        out = _apply_post_conv_residual(
+            self.post_mlp_convolution,
+            hidden_states,
+            residual,
+            dtype,
+            cache=cache,
+            conv_mask=conv_mask,
+            extra=extra,
+            skip_add_res_grad_box=skip_box if defer_res_grad else None,
+            skip_fwd_kernel=skip_terminal_conv_fwd,
+        )
     except BaseException:
-        if prefetched or retry_banks or keep_prefetch_for_bwd:
+        if prefetched or retry_banks or keep_prefetch_for_bwd or prefetched_next:
             clear_prefetched_frozen_bank(prefetch_device)
         raise
     else:
-        if (prefetched or retry_banks) and not keep_prefetch_for_bwd:
+        if (prefetched or retry_banks) and not keep_prefetch_for_bwd and not prefetched_next:
             clear_prefetched_frozen_bank(prefetch_device)
-    defer_res_grad = (
-        fused_mlp_in
-        and skip_box is not None
-        and mlp_in_needs_grad
-        and hidden_states.requires_grad
-        and hidden_states.shape == residual.shape
-    )
-    # In Pass-2 reentrant checkpoint recompute of a single decoder layer, torch.utils.checkpoint discards the layer
-    # output's data immediately (keeping only grad_fn/shape/dtype), and frozen post_mlp_convolution saves neither x
-    # nor out for backward: skip the dead forward Triton kernel.
-    if not grad_enabled:
-        scope = None
-    skip_terminal_conv_fwd = (
-        scope is not None
-        and scope.is_recompute
-        and scope.is_reentrant
-        and self.training
-        and bool(getattr(self, "gradient_checkpointing", False))
-        and not _has_non_fsdp_forward_hooks(self)
-        and not torch.nn.modules.module._global_forward_hooks
-    )
-    return _apply_post_conv_residual(
-        self.post_mlp_convolution,
-        hidden_states,
-        residual,
-        dtype,
-        cache=cache,
-        conv_mask=conv_mask,
-        extra=extra,
-        skip_add_res_grad_box=skip_box if defer_res_grad else None,
-        skip_fwd_kernel=skip_terminal_conv_fwd,
-    )
+    return out
 
 
 def _decoder_layer_forward(upstream):
@@ -2490,6 +2615,22 @@ def _text_model_forward(upstream):
         )
         cross_mask = 0
         grad_enabled = torch.is_grad_enabled()
+        num_layers = len(self.layers)
+        if num_layers > 0:
+            first_topo = _layer_topology.get(self.layers[0])
+            if first_topo is None or first_topo[1] != num_layers:
+                for idx, dec in enumerate(self.layers):
+                    prev_m = getattr(self.layers[idx - 1], "mlp", None) if idx > 0 else None
+                    next_m = getattr(self.layers[idx + 1], "mlp", None) if idx + 1 < num_layers else None
+                    _layer_topology[dec] = (
+                        idx,
+                        num_layers,
+                        None if prev_m is None else weakref.ref(prev_m),
+                        None if next_m is None else weakref.ref(next_m),
+                    )
+                    attn_m = getattr(dec, "self_attn", None)
+                    if attn_m is not None:
+                        _attn_remaining_layers[attn_m] = num_layers - 1 - idx
         for layer_idx, decoder_layer in enumerate(self.layers):
             if grad_enabled and getattr(decoder_layer, "gradient_checkpointing", False):
                 _maybe_disable_ckpt_rng_state(decoder_layer)
@@ -3072,6 +3213,7 @@ def _try_run_attn_fusion_plan(
     value_hidden_states: torch.Tensor | None = None,
     replay_slot: dict | None = None,
     is_recompute: bool = False,
+    reserve_margin_bytes: int = 0,
 ) -> (
     tuple[
         tuple[torch.Tensor, ...],
@@ -3168,6 +3310,7 @@ def _try_run_attn_fusion_plan(
             replay_slot=replay_slot,
             replay_key="shared",
             is_recompute=is_recompute,
+            reserve_margin_bytes=reserve_margin_bytes,
         ),
         o_spec,
         k_kv_specs,
@@ -3259,6 +3402,11 @@ def _run_fused_gated_attention_body(
     k_kv_specs = None
     v_kv_specs = None
     slot_pos = (-1, -1, -1, -1, -1, -1, -1, -1)
+    rem_layers = _attn_remaining_layers.get(attn_mod, 0)
+    n_heads_attn = getattr(getattr(attn_mod, "config", None), "num_attention_heads", 36)
+    attn_bytes_est = hidden_states.nbytes + (hidden_states.numel() // hidden_states.shape[-1]) * n_heads_attn * 4
+    shared_replay_margin = (rem_layers + 1) * attn_bytes_est
+    o_proj_replay_margin = rem_layers * attn_bytes_est
     cached_plan = getattr(attn_mod, "_inkling2_attn_fusion_plan", None)
     if cached_plan is not None:
         plan_res = _try_run_attn_fusion_plan(
@@ -3270,6 +3418,7 @@ def _run_fused_gated_attention_body(
             value_hidden_states=value_hidden_states,
             replay_slot=attn_replay_slot,
             is_recompute=is_recompute,
+            reserve_margin_bytes=shared_replay_margin,
         )
         if plan_res is not None:
             raw_outs, o_spec, k_kv_specs, v_kv_specs = plan_res
@@ -3334,6 +3483,7 @@ def _run_fused_gated_attention_body(
                 replay_slot=attn_replay_slot,
                 replay_key="shared",
                 is_recompute=is_recompute,
+                reserve_margin_bytes=shared_replay_margin,
             )
             compute_dtype = fused_specs[0][4]
             pos_list = [-1, -1, -1, -1, -1, -1, -1, -1]
@@ -3492,6 +3642,7 @@ def _run_fused_gated_attention_body(
             replay_slot=attn_replay_slot,
             replay_key="k_kv",
             is_recompute=is_recompute,
+            reserve_margin_bytes=shared_replay_margin,
         )
         key_states = _apply_dynamic_conv_and_norm(k_mod, k_states, k_dyn, conv_mask, k_sconv_pos, input_shape)
         del k_states, k_dyn
@@ -3534,6 +3685,7 @@ def _run_fused_gated_attention_body(
             replay_slot=attn_replay_slot,
             replay_key="v_kv",
             is_recompute=is_recompute,
+            reserve_margin_bytes=shared_replay_margin,
         )
         value_states = _apply_dynamic_conv_and_norm(v_mod, v_states, v_dyn, conv_mask, v_sconv_pos, input_shape)
         del v_states, v_dyn
@@ -3679,6 +3831,7 @@ def _run_fused_gated_attention_body(
                 replay_slot=attn_replay_slot,
                 replay_key="o_proj",
                 is_recompute=is_recompute,
+                reserve_margin_bytes=o_proj_replay_margin,
             ),
             attn_weights,
         )

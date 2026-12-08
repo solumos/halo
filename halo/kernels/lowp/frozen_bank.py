@@ -10,7 +10,7 @@ import contextlib
 import logging
 import threading
 import weakref
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -65,7 +65,10 @@ _PERSISTENT_CACHE_MIN_SLACK_BYTES = 1 << 30
 _PERSISTENT_CACHE_MAX_SLACK_BYTES = 4 << 30
 _PERSISTENT_CACHE_EVICT_RATIO = 0.75
 _PERSISTENT_MEM_POLL_FAST_RATIO = 0.90
-_PERSISTENT_MEM_POLL_INTERVAL = 16
+_PERSISTENT_MEM_POLL_INTERVAL = 64
+# Carve out steady-state Pass-1 replay headroom (attention + attn projections + gate_up/down outputs, ~5-35 ms/GiB)
+# ahead of persistent dequantized bank pinning (~0.65 ms/GiB) so high-ROI replay is not starved on partial budgets.
+_PERSISTENT_REPLAY_RESERVE_ACT_MULT = 2.75
 # Trust cached device usable total in recompute/prefetch headroom checks only with >=1 GiB cushion above required.
 _HEADROOM_CACHED_USABLE_MARGIN_BYTES = 1 << 30
 # Pre-allocated CUDA event ring per device to eliminate per-prefetch cudaEventCreate/Destroy churn (dual-bank uses 3).
@@ -145,6 +148,7 @@ _persistent_device_peak_reserved: dict[int, int] = {}
 _persistent_peak_stats_reset: set[int] = set()
 _persistent_peak_reset_inflight: set[int] = set()
 _persistent_device_max_act_bytes: dict[int, int] = {}
+_persistent_device_raw_budget: dict[int, int] = {}
 _persistent_device_budget: dict[int, int] = {}
 _persistent_device_usable_total: dict[int, int] = {}
 _persistent_device_headroom: dict[int, int] = {}
@@ -616,6 +620,7 @@ def _resolve_persistent_budget(device: torch.device) -> tuple[int, int]:
             max(_PERSISTENT_CACHE_MIN_HEADROOM_BYTES, int(usable_total * _PERSISTENT_CACHE_HEADROOM_FRACTION)),
         )
     steady_peak = _persistent_device_peak_allocated.get(dev, 0)
+    slack = 0
     if steady_peak > 0:
         max_slack = max(_PERSISTENT_CACHE_MAX_SLACK_BYTES, int(2.5 * max_act))
         slack = (
@@ -635,12 +640,21 @@ def _resolve_persistent_budget(device: torch.device) -> tuple[int, int]:
     else:
         peak = max(torch.cuda.max_memory_reserved(device), reserved)
     cached_bytes = _persistent_cache_bytes.get(dev, 0)
-    budget = max(0, usable_total - max(0, peak - cached_bytes) - headroom)
+    raw_budget = max(0, usable_total - max(0, peak - cached_bytes) - headroom)
+    n_layers = sum(1 for k in _bank_registered_bytes if k[0] == dev) // 2
+    if raw_budget > 0 and max_act > 0 and n_layers > 0 and _frozen_bank_replay_mode() == "auto":
+        target_replay = int(_PERSISTENT_REPLAY_RESERVE_ACT_MULT * n_layers * max_act)
+        cushion_extra = max(0, _OUTPUT_REPLAY_POST_PERSIST_CUSHION_BYTES - slack)
+        replay_reserve = min(raw_budget, target_replay + cushion_extra)
+    else:
+        replay_reserve = 0
+    budget = max(0, raw_budget - replay_reserve)
     min_bank_bytes = _device_min_registered_bank_bytes_locked(dev)
     if min_bank_bytes > 0 and budget < min_bank_bytes:
         budget = 0
     _persistent_device_usable_total[dev] = usable_total
     _persistent_device_headroom[dev] = headroom
+    _persistent_device_raw_budget[dev] = raw_budget
     _persistent_device_budget[dev] = budget
     _persistent_allowed_keys[dev] = _select_suffix_allowed_keys_locked(dev, budget)
     return budget, headroom
@@ -896,6 +910,7 @@ def _maybe_store_persistent_weight(
             _bank_registered_bytes[key] = nbytes
             _bank_step_finalizers[key] = weakref.finalize(bank.data, _finalize_bank_step_state, key, data_id)
             if dev in _persistent_device_budget:
+                _persistent_device_raw_budget.pop(dev, None)
                 _persistent_device_budget.pop(dev, None)
                 _persistent_allowed_keys.pop(dev, None)
         else:
@@ -948,6 +963,7 @@ def clear_persistent_bank_cache() -> None:
         _persistent_peak_stats_reset.clear()
         _persistent_peak_reset_inflight.clear()
         _persistent_device_max_act_bytes.clear()
+        _persistent_device_raw_budget.clear()
         _persistent_device_budget.clear()
         _persistent_device_usable_total.clear()
         _persistent_device_headroom.clear()
@@ -1069,9 +1085,15 @@ def _launch_prefetch_banks(
             for key, bank in banks:
                 _bank_was_prefetched[key] = id(bank.data)
         with _prefetch_lock:
+            slots = _prefetch_slots.setdefault(dev, {})
             if chained_next is not None:
                 _chained_prefetch_next[dev] = chained_next
-            slots = _prefetch_slots.setdefault(dev, {})
+            else:
+                existing_chain = _chained_prefetch_next.get(dev)
+                if existing_chain is not None:
+                    chained_key = _persistent_cache_key(existing_chain[2], out_dtype)
+                    if any(key == chained_key for key, _ in banks) or chained_key in slots:
+                        _chained_prefetch_next.pop(dev, None)
             for (key, bank), raw, done_event in zip(banks, raws, done_events, strict=True):
                 prev = slots.get(key)
                 if prev is not None:
@@ -1164,12 +1186,25 @@ def try_prefetch_frozen_banks(
     if device.type != "cuda":
         return 0, ()
     dev = _device_key(device)
+    desired_keys: set[_PersistentKey] = set()
+    for bank in banks:
+        if bank.data.device == device and _can_prefetch_bank(bank, out_dtype):
+            desired_keys.add(_persistent_cache_key(bank, out_dtype))
     if clear_existing:
-        clear_prefetched_frozen_bank(device)
+        has_matching_slot = False
+        if desired_keys and _prefetch_slots:
+            with _prefetch_lock:
+                cur_slots = _prefetch_slots.get(dev)
+                has_matching_slot = bool(cur_slots and desired_keys.intersection(cur_slots))
+        if has_matching_slot:
+            _clear_prefetched_frozen_bank_except(device, desired_keys)
+        else:
+            clear_prefetched_frozen_bank(device)
     seen_keys: set[_PersistentKey] = set()
-    if not clear_existing and _prefetch_slots:
+    if _prefetch_slots:
         with _prefetch_lock:
             seen_keys = set(_prefetch_slots.get(dev, ()))
+    preserved_count = len(seen_keys.intersection(desired_keys))
     has_existing_slot = bool(seen_keys)
     if len(banks) == 2 and banks[0].data.device == device and banks[1].data.device == device:
         with _persistent_cache_lock:
@@ -1189,26 +1224,26 @@ def try_prefetch_frozen_banks(
         nbytes = bank.num_experts * bank.out_features * bank.in_features * out_dtype.itemsize
         pending.append((key, bank, nbytes))
     if not pending:
-        return 0, ()
+        return preserved_count, ()
     if len(pending) >= 2:
         (k0, b0, sz0), (k1, b1, sz1) = pending[0], pending[1]
         if _has_prefetch_headroom(device, sz0 + sz1, extra_headroom_bytes + dual_extra_headroom_bytes):
             _launch_prefetch_banks(device, ((k0, b0), (k1, b1)), out_dtype)
-            return 2, ()
+            return preserved_count + 2, ()
         if _has_prefetch_headroom(device, sz0, extra_headroom_bytes):
             chained = (k0, id(b0.data), b1) if fallback_smaller else None
             _launch_prefetch_banks(device, ((k0, b0),), out_dtype, chained_next=chained)
-            return 1, (() if fallback_smaller else (b1,))
+            return preserved_count + 1, (() if fallback_smaller else (b1,))
         if fallback_smaller:
             with _prefetch_lock:
                 _chained_prefetch_next[dev] = (k0, id(b0.data), b1)
-            return 0, ()
-        return 0, (b0, b1)
+            return preserved_count, ()
+        return preserved_count, (b0, b1)
     k0, b0, sz0 = pending[0]
     single_extra = extra_headroom_bytes + (dual_extra_headroom_bytes if has_existing_slot else 0)
     if _has_prefetch_headroom(device, sz0, single_extra):
         _launch_prefetch_banks(device, ((k0, b0),), out_dtype)
-        return 1, ()
+        return preserved_count + 1, ()
     if chain_from_bank is not None:
         with _prefetch_lock:
             _chained_prefetch_next[dev] = (
@@ -1216,8 +1251,8 @@ def try_prefetch_frozen_banks(
                 id(chain_from_bank.data),
                 b0,
             )
-        return 0, ()
-    return 0, (b0,)
+        return preserved_count, ()
+    return preserved_count, (b0,)
 
 
 def prefetch_frozen_bank(
@@ -1280,6 +1315,26 @@ def _pop_prefetched_weight(
         alloc_stream.wait_event(done_event)
         raw.record_stream(cur)
     return raw.transpose(1, 2)
+
+
+def _clear_prefetched_frozen_bank_except(device: torch.device, keep_keys: set[_PersistentKey]) -> None:
+    """Drop unconsumed prefetched slots on ``device`` whose keys are not in ``keep_keys``."""
+    dev = _device_key(device)
+    evicted: list[_PrefetchEntry | None] = []
+    with _prefetch_lock:
+        slots = _prefetch_slots.get(dev)
+        if slots:
+            for key in list(slots):
+                if key not in keep_keys:
+                    evicted.append(slots.pop(key, None))
+            if not slots:
+                _prefetch_slots.pop(dev, None)
+        chained = _chained_prefetch_next.get(dev)
+        if chained is not None and chained[0] not in keep_keys:
+            _chained_prefetch_next.pop(dev, None)
+    for entry in evicted:
+        if entry is not None:
+            entry[6].wait_event(entry[5])
 
 
 def clear_prefetched_frozen_bank(device: torch.device | None = None) -> None:
@@ -1714,27 +1769,24 @@ def resolve_post_budget_replay_spare_bytes(device: torch.device) -> int | None:
     computed against settled usable VRAM, calibrated post-pinning peak, persistent headroom floor, and a 2 GiB cushion.
 
     Returns ``None`` when no frozen banks are registered (or persistent caching is disabled), ``0`` while calibration
-    or initial allowed-bank pinning is pending, once eviction has occurred, or when ``budget == 0``, and a non-negative
-    byte cap once settled."""
+    or initial allowed-bank pinning is pending, once eviction has occurred, or when ``raw_budget <= 0``, and a
+    non-negative byte cap once settled."""
     if device.type != "cuda" or not _uses_persistent_bank_cache():
         return None
     dev = _device_key(device)
     with _persistent_cache_lock:
         if dev not in _persistent_device_budget:
             return 0 if any(key[0] == dev for key in _bank_registered_bytes) else None
-        budget = _persistent_device_budget[dev]
+        raw_budget = _persistent_device_raw_budget.get(dev, _persistent_device_budget[dev])
         allowed = _persistent_allowed_keys.get(dev)
         if (
-            budget <= 0
+            raw_budget <= 0
             or dev in _persistent_evicted_devices
             or (allowed and not all(key in _persistent_cache for key in allowed))
         ):
             return 0
         usable_total = _persistent_device_usable_total.get(dev, 0)
-        headroom = max(
-            _persistent_device_headroom.get(dev, _PERSISTENT_CACHE_MIN_HEADROOM_BYTES),
-            _PERSISTENT_CACHE_MIN_HEADROOM_BYTES,
-        )
+        headroom = _persistent_device_headroom.get(dev, _PERSISTENT_CACHE_MIN_HEADROOM_BYTES)
         cached_bytes = _persistent_cache_bytes.get(dev, 0)
         steady_peak = _persistent_device_peak_allocated.get(dev, 0) + cached_bytes
     if usable_total <= 0:
@@ -1793,17 +1845,23 @@ def reserve_post_budget_replay_bytes(
 
 
 def _reserve_post_budget_auto_replay(
-    device: torch.device, extra_bytes: int, *, key: _PersistentKey | None = None
+    device: torch.device,
+    extra_bytes: int,
+    *,
+    key: _PersistentKey | None = None,
+    reserve_margin_bytes: int | None = None,
 ) -> _AutoReplayLease | None:
-    """Reserve ``extra_bytes`` from the shared post-Step-5 persistent-bank spare pool for uncached frozen-bank
-    outputs, keeping a cushion reserved for higher-ROI attention and projection replay."""
-    if key is not None:
-        with _persistent_cache_lock:
-            if key in _persistent_cache:
-                return None
-    return reserve_post_budget_replay_bytes(
-        device, extra_bytes, reserve_margin_bytes=_OUTPUT_REPLAY_POST_PERSIST_CUSHION_BYTES
-    )
+    """Reserve ``extra_bytes`` from the shared post-Step-5 persistent-bank spare pool for frozen-bank outputs (pinned
+    or uncached — replaying pinned banks still skips Pass-2 ``F.grouped_mm``), keeping ``reserve_margin_bytes``
+    reserved for higher-ROI attention and projection replay."""
+    del key
+    margin = _OUTPUT_REPLAY_POST_PERSIST_CUSHION_BYTES if reserve_margin_bytes is None else reserve_margin_bytes
+    return reserve_post_budget_replay_bytes(device, extra_bytes, reserve_margin_bytes=margin)
+
+
+def has_replayed_frozen_bank(slot: dict | None, bank: FrozenExpertBank, out_dtype: torch.dtype) -> bool:
+    """True when ``slot`` holds a Pass-1 stashed output for ``bank``."""
+    return bool(slot and slot.get(_persistent_cache_key(bank, out_dtype)))
 
 
 def has_all_replayed_frozen_banks(
@@ -1812,14 +1870,19 @@ def has_all_replayed_frozen_banks(
     """True when ``slot`` holds a Pass-1 stashed output for every bank in ``banks``."""
     if not slot or not banks:
         return False
-    return all(bool(slot.get(_persistent_cache_key(bank, out_dtype))) for bank in banks)
+    return all(has_replayed_frozen_bank(slot, bank, out_dtype) for bank in banks)
 
 
 @contextlib.contextmanager
-def frozen_bank_output_replay(slot: dict, *, is_recompute: bool):
+def frozen_bank_output_replay(
+    slot: dict,
+    *,
+    is_recompute: bool,
+    reserve_margin_fn: Callable[[FrozenExpertBank, int], int] | None = None,
+):
     """Activate Pass-1 stash or Pass-2 replay for :func:`frozen_bank_grouped_mm` inside a reentrant checkpoint."""
     prev = getattr(_output_replay_tls, "state", None)
-    _output_replay_tls.state = (slot, is_recompute)
+    _output_replay_tls.state = (slot, is_recompute, reserve_margin_fn)
     try:
         yield
     finally:
@@ -1840,10 +1903,7 @@ def _has_output_replay_headroom(device: torch.device, extra_bytes: int, *, post_
         return not post_persist
     dev = _device_key(device)
     if post_persist:
-        floor = max(
-            _persistent_device_headroom.get(dev, _PERSISTENT_CACHE_MAX_HEADROOM_BYTES),
-            _PERSISTENT_CACHE_MIN_HEADROOM_BYTES,
-        )
+        floor = _persistent_device_headroom.get(dev, _PERSISTENT_CACHE_MAX_HEADROOM_BYTES)
         return _has_cuda_headroom(device, extra_bytes + floor + _OUTPUT_REPLAY_POST_PERSIST_CUSHION_BYTES)
     if _persistent_cache_bytes.get(dev, 0) == 0:
         return _has_cuda_headroom(device, extra_bytes + _OUTPUT_REPLAY_MIN_FREE_BYTES)
@@ -1872,8 +1932,13 @@ def frozen_bank_grouped_mm(mat_a: torch.Tensor, bank: FrozenExpertBank, *, offs:
             if mode == "on":
                 can_stash = _has_output_replay_headroom(bank.data.device, out.nbytes)
             elif mode == "auto":
+                margin_fn = replay_state[2]
+                margin = None if margin_fn is None else margin_fn(bank, out.nbytes)
                 auto_lease = _reserve_post_budget_auto_replay(
-                    bank.data.device, out.nbytes, key=_persistent_cache_key(bank, mat_a.dtype)
+                    bank.data.device,
+                    out.nbytes,
+                    key=_persistent_cache_key(bank, mat_a.dtype),
+                    reserve_margin_bytes=margin,
                 )
                 can_stash = auto_lease is not None
             if can_stash:
