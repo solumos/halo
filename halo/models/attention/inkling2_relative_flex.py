@@ -316,10 +316,9 @@ def run_triton_inkling2_attention(
     kv_heads = key.shape[1]
     valid_is_none = valid is None
 
-    scope = active_recompute_scope() if (is_factorized and replay_module is not None) else None
+    scope = active_recompute_scope() if replay_module is not None else None
     if (
-        is_factorized
-        and scope is not None
+        scope is not None
         and scope.is_reentrant
         and scope.grad_enabled
         and uses_direct_flash_replay()
@@ -330,7 +329,11 @@ def run_triton_inkling2_attention(
         slot = scope.slot(replay_module, "inkling2_attn_replay")
         if not scope.is_recompute:
             extra_bytes = query.numel() * query.element_size() + batch * heads * length * 4
-            lease = _reserve_inkling2_replay_bytes(query.device, extra_bytes) if not torch.is_grad_enabled() else None
+            lease = (
+                _reserve_inkling2_replay_bytes(query.device, extra_bytes)
+                if (is_factorized and not torch.is_grad_enabled())
+                else None
+            )
             if lease is not None:
                 try:
                     if is_factorized:

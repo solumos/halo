@@ -310,8 +310,10 @@ def grouped_mm_output_replay(
     *,
     is_recompute: bool,
     reserve_fn: Callable[[torch.device, int], Any] | None = None,
+    call_reserve_fn: Callable[[int, torch.device, int], Any] | None = None,
 ):
-    """Stash Pass-1 ``grouped_mm`` outputs inside ``slot`` under ``reserve_fn`` and replay them in Pass-2 recompute."""
+    """Stash Pass-1 ``grouped_mm`` outputs inside ``slot`` under ``reserve_fn``/``call_reserve_fn`` and replay them
+    in Pass-2 recompute."""
     prev = getattr(_grouped_mm_replay_tls, "state", None)
     if is_recompute:
         entries = slot.get("gmm_outputs")
@@ -320,7 +322,12 @@ def grouped_mm_output_replay(
         _release_replay_entries(slot.pop("gmm_outputs", None))
         entries = []
         slot["gmm_outputs"] = entries
-        state = {"entries": entries, "reserve_fn": reserve_fn, "recompute": False}
+        state = {
+            "entries": entries,
+            "reserve_fn": reserve_fn,
+            "call_reserve_fn": call_reserve_fn,
+            "recompute": False,
+        }
     _grouped_mm_replay_tls.state = state
     try:
         yield
@@ -384,9 +391,13 @@ def grouped_mm(mat_a, mat_b, *, offs=None, recv_counts: tuple[int, ...] | None =
                         return _ReplayGroupedMMFunction.apply(mat_a, mat_b, offs, saved_out)
         elif not torch.is_grad_enabled():
             out = _run_grouped_mm_eager(mat_a, mat_b, offs=offs, recv_counts=recv_counts)
+            call_reserve_fn = replay_state.get("call_reserve_fn")
             reserve_fn = replay_state["reserve_fn"]
-            if reserve_fn is not None and out.is_cuda and out.nbytes > 0:
-                lease = reserve_fn(out.device, out.nbytes)
+            if (call_reserve_fn is not None or reserve_fn is not None) and out.is_cuda and out.nbytes > 0:
+                if call_reserve_fn is not None:
+                    lease = call_reserve_fn(len(replay_state["entries"]), out.device, out.nbytes)
+                else:
+                    lease = reserve_fn(out.device, out.nbytes)
                 if lease is not None:
                     replay_state["entries"].append(
                         (

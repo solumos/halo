@@ -44,6 +44,7 @@ from halo.models.attention.backend_setup import (
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import active_kernel_warmup_scope, register_kernel_warmup
 from halo.models.recompute_terminal import (
+    ReplayDualLinear,
     ReplayLinear,
     add_or_skip_recompute,
     has_only_chaining_safe_hooks,
@@ -62,7 +63,10 @@ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MIN_FUSED_QKV_A_TOKENS = 1024
 _MIN_FUSED_KV_B_TOKENS = 12288
 _MIN_MLA_REPLAY_TOKENS = 1024
+_MIN_SHARED_MLP_REPLAY_TOKENS = 2048
 _MLA_QKV_REPLAY_RESERVE_MARGIN_BYTES = 4 * 1024**3
+_GMM_GATE_UP_REPLAY_MARGIN_BYTES = 2 * 1024**3
+_GMM_DOWN_REPLAY_MARGIN_BYTES = 6 * 1024**3
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _UPSTREAM_MISTRAL4_MLP_CLS = mistral4_modeling.Mistral4MLP
 _FORWARD_ATTR = "_halo_mistral4_mla_kernels"
@@ -1139,7 +1143,9 @@ def _build_decoder_forward(original):
         try:
             if gmm_replay_slot is not None and scope is not None:
                 with grouped_mm_output_replay(
-                    gmm_replay_slot, is_recompute=scope.is_recompute, reserve_fn=reserve_recompute_replay_bytes
+                    gmm_replay_slot,
+                    is_recompute=scope.is_recompute,
+                    call_reserve_fn=_reserve_mistral4_gmm_replay_bytes,
                 ):
                     hidden_states = self.mlp(hidden_states)
             else:
@@ -1155,9 +1161,17 @@ def _build_decoder_forward(original):
     return forward
 
 
+def _reserve_mistral4_gmm_replay_bytes(call_idx: int, device: torch.device, nbytes: int):
+    # Prioritize higher FLOPs/byte gate_up_proj (idx=0, K=4096) over down_proj (idx>=1, K=2048) and keep headroom
+    # for mla_qkv (4 GiB margin) so lower-ROI down_proj stashes never evict attention replay.
+    margin = _GMM_GATE_UP_REPLAY_MARGIN_BYTES if call_idx == 0 else _GMM_DOWN_REPLAY_MARGIN_BYTES
+    return reserve_recompute_replay_bytes(device, nbytes, reserve_margin_bytes=margin)
+
+
 def patch_mistral4_mlp() -> None:
-    """Idempotent. Skip ``Mistral4MLP.down_proj``'s discarded forward GEMM when targeted by a reentrant recompute.
-    Patches the upstream class so a post-Liger re-application never wraps Liger's ``_FusedGluMLP`` subclass."""
+    """Idempotent. Replay ``Mistral4MLP.gate_proj``/``up_proj`` outputs and skip ``down_proj``'s discarded forward
+    GEMM when targeted by a reentrant recompute. Patches the upstream class so a post-Liger re-application never wraps
+    Liger's ``_FusedGluMLP`` subclass."""
     mlp_cls = _UPSTREAM_MISTRAL4_MLP_CLS
     if getattr(mlp_cls.forward, _MLP_FORWARD_ATTR, False):
         return
@@ -1165,6 +1179,46 @@ def patch_mistral4_mlp() -> None:
 
     @functools.wraps(original)
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        scope = active_recompute_scope()
+        n_tokens = x.numel() // x.shape[-1] if x.ndim >= 2 and x.shape[-1] > 0 else 0
+        can_replay_gu = (
+            scope is not None
+            and scope.is_reentrant
+            and scope.grad_enabled
+            and uses_direct_flash_replay()
+            and n_tokens >= _MIN_SHARED_MLP_REPLAY_TOKENS
+            and is_plain_replay_linear(self.gate_proj, x)
+            and is_plain_replay_linear(self.up_proj, x)
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+            and (not x.is_cuda or not torch.cuda.is_current_stream_capturing())
+        )
+        if can_replay_gu and scope is not None:
+            gu_slot = scope.slot(self, "mistral4_mlp_gate_up_replay")
+            if not torch.is_grad_enabled() and not scope.is_recompute:
+                g_out = self.gate_proj(x)
+                u_out = self.up_proj(x)
+                gu_lease = reserve_recompute_replay_bytes(g_out.device, g_out.nbytes + u_out.nbytes)
+                if gu_lease is not None:
+                    gu_slot["gu"] = (g_out.detach(), u_out.detach(), gu_lease)
+                return linear_or_skip_recompute(self.down_proj, self.act_fn(g_out) * u_out)
+            if scope.is_recompute and torch.is_grad_enabled():
+                entry = gu_slot.pop("gu", None)
+                if entry is not None:
+                    g_s, u_s, gu_lease = entry
+                    if gu_lease is not None:
+                        gu_lease.release()
+                    if (
+                        g_s.shape == (*x.shape[:-1], self.gate_proj.weight.shape[0])
+                        and u_s.shape == (*x.shape[:-1], self.up_proj.weight.shape[0])
+                        and g_s.dtype == x.dtype
+                        and u_s.dtype == x.dtype
+                        and g_s.device == x.device
+                    ):
+                        g_out, u_out = ReplayDualLinear.apply(
+                            x, self.gate_proj.weight, self.up_proj.weight, g_s, u_s
+                        )
+                        return linear_or_skip_recompute(self.down_proj, self.act_fn(g_out) * u_out)
         if is_recompute_skip_target(self.down_proj):
             return linear_or_skip_recompute(self.down_proj, self.act_fn(self.gate_proj(x)) * self.up_proj(x))
         return original(self, x)

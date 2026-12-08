@@ -16,7 +16,7 @@ from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _Q_HEAD_TILE = 8
 _KV_HEAD_TILE = 8
-_MIN_SKIP_DV_COPY_TOKENS = 8192
+_MIN_SKIP_DV_COPY_TOKENS = 12288
 _use_unified_fwd = True
 _use_unified_bwd = True
 

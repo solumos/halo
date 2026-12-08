@@ -91,6 +91,8 @@ _output_replay_tls = threading.local()
 _auto_replay_warned: set[str] = set()
 _auto_replay_live_bytes: dict[int, int] = {}
 _auto_replay_high_water_bytes: dict[int, int] = {}
+_auto_replay_last_max_alloc: dict[int, int] = {}
+_persistent_evicted_devices: set[int] = set()
 
 
 class _AutoReplayLease:
@@ -672,6 +674,8 @@ def _evict_persistent_locked(dev: int, live_free: int, target_free: int, cuda_fr
                 allowed.discard(key)
     remaining_bytes = _persistent_cache_bytes.get(dev, 0)
     _persistent_device_budget[dev] = remaining_bytes
+    if evicted_any:
+        _persistent_evicted_devices.add(dev)
     return evicted_any and cuda_free < target_free
 
 
@@ -939,6 +943,8 @@ def clear_persistent_bank_cache() -> None:
         _persistent_device_peak_allocated.clear()
         _persistent_device_peak_reserved.clear()
         _auto_replay_high_water_bytes.clear()
+        _auto_replay_last_max_alloc.clear()
+        _persistent_evicted_devices.clear()
         _persistent_peak_stats_reset.clear()
         _persistent_peak_reset_inflight.clear()
         _persistent_device_max_act_bytes.clear()
@@ -1705,10 +1711,11 @@ def is_persistent_bank_budget_pending(device: torch.device) -> bool:
 
 def resolve_post_budget_replay_spare_bytes(device: torch.device) -> int | None:
     """Post-Step-5 safe transient Pass-1 replay headroom in bytes when frozen banks are registered on ``device``,
-    computed against settled usable VRAM, calibrated Steps 1-5 peak, persistent headroom floor, and a 2 GiB cushion.
+    computed against settled usable VRAM, calibrated post-pinning peak, persistent headroom floor, and a 2 GiB cushion.
 
     Returns ``None`` when no frozen banks are registered (or persistent caching is disabled), ``0`` while calibration
-    or initial allowed-bank pinning is pending or when ``budget == 0``, and a non-negative byte cap once settled."""
+    or initial allowed-bank pinning is pending, once eviction has occurred, or when ``budget == 0``, and a non-negative
+    byte cap once settled."""
     if device.type != "cuda" or not _uses_persistent_bank_cache():
         return None
     dev = _device_key(device)
@@ -1717,32 +1724,51 @@ def resolve_post_budget_replay_spare_bytes(device: torch.device) -> int | None:
             return 0 if any(key[0] == dev for key in _bank_registered_bytes) else None
         budget = _persistent_device_budget[dev]
         allowed = _persistent_allowed_keys.get(dev)
-        if budget <= 0 or (allowed and not all(key in _persistent_cache for key in allowed)):
+        if (
+            budget <= 0
+            or dev in _persistent_evicted_devices
+            or (allowed and not all(key in _persistent_cache for key in allowed))
+        ):
             return 0
         usable_total = _persistent_device_usable_total.get(dev, 0)
         headroom = max(
             _persistent_device_headroom.get(dev, _PERSISTENT_CACHE_MIN_HEADROOM_BYTES),
             _PERSISTENT_CACHE_MIN_HEADROOM_BYTES,
         )
-        steady_peak = _persistent_device_peak_allocated.get(dev, 0)
+        cached_bytes = _persistent_cache_bytes.get(dev, 0)
+        steady_peak = _persistent_device_peak_allocated.get(dev, 0) + cached_bytes
         live = _auto_replay_live_bytes.get(dev, 0)
         high_water = _auto_replay_high_water_bytes.get(dev, 0)
+        last_max_alloc = _auto_replay_last_max_alloc.get(dev, 0)
     if usable_total <= 0:
         return 0
     try:
-        # Subtract high-water/live replay bytes already accounted for in PyTorch peak/allocated counters so active
-        # stashes never double-count or ratchet the budget down across steps, while still reacting to real spikes.
-        peak = max(
-            steady_peak,
-            max(0, torch.cuda.max_memory_allocated(dev) - high_water),
-            max(0, torch.cuda.memory_allocated(dev) - live),
-        )
+        cur_max_alloc = torch.cuda.max_memory_allocated(dev)
+        cur_alloc = torch.cuda.memory_allocated(dev)
     except RuntimeError:
         return 0
+    # Detect per-step reset_peak_memory_stats() (e.g. EfficiencyCallback) so stale high_water never blinds peak checks.
+    if cur_max_alloc < last_max_alloc:
+        high_water = live
+        with _persistent_cache_lock:
+            _auto_replay_high_water_bytes[dev] = live
+            _auto_replay_last_max_alloc[dev] = cur_max_alloc
+    elif cur_max_alloc > last_max_alloc:
+        with _persistent_cache_lock:
+            _auto_replay_last_max_alloc[dev] = cur_max_alloc
+    # Subtract high-water/live replay bytes already accounted for in PyTorch peak/allocated counters so active
+    # stashes never double-count or ratchet the budget down across steps, while still reacting to real spikes.
+    peak = max(
+        steady_peak,
+        max(0, cur_max_alloc - high_water),
+        max(0, cur_alloc - live),
+    )
     return max(0, usable_total - peak - headroom - _OUTPUT_REPLAY_POST_PERSIST_CUSHION_BYTES)
 
 
-def reserve_post_budget_replay_bytes(device: torch.device, extra_bytes: int) -> _AutoReplayLease | None:
+def reserve_post_budget_replay_bytes(
+    device: torch.device, extra_bytes: int, *, reserve_margin_bytes: int = 0
+) -> _AutoReplayLease | None:
     """Reserve ``extra_bytes`` from the shared post-Step-5 persistent-bank spare VRAM pool on ``device``.
 
     All post-pinning Pass-1 replay consumers (frozen-bank outputs, Inkling-2 factorized attention, Muse Spark NVFP4
@@ -1750,13 +1776,15 @@ def reserve_post_budget_replay_bytes(device: torch.device, extra_bytes: int) -> 
     if device.type != "cuda" or extra_bytes <= 0:
         return None
     spare = resolve_post_budget_replay_spare_bytes(device)
-    if spare is None or spare < extra_bytes:
+    if spare is None or spare < extra_bytes + reserve_margin_bytes:
+        return None
+    if not _has_output_replay_headroom(device, extra_bytes, post_persist=True):
         return None
     dev = _device_key(device)
     with _persistent_cache_lock:
         live = _auto_replay_live_bytes.get(dev, 0)
         new_live = live + extra_bytes
-        if new_live > spare:
+        if new_live + reserve_margin_bytes > spare:
             return None
         _auto_replay_live_bytes[dev] = new_live
         if new_live > _auto_replay_high_water_bytes.get(dev, 0):
@@ -1764,15 +1792,18 @@ def reserve_post_budget_replay_bytes(device: torch.device, extra_bytes: int) -> 
     return _AutoReplayLease(dev, extra_bytes)
 
 
-def _reserve_post_budget_auto_replay(device: torch.device, extra_bytes: int) -> _AutoReplayLease | None:
-    """Reserve ``extra_bytes`` from the shared post-Step-5 persistent-bank spare pool for frozen-bank outputs."""
-    lease = reserve_post_budget_replay_bytes(device, extra_bytes)
-    if lease is None:
-        return None
-    if not _has_output_replay_headroom(device, extra_bytes, post_persist=True):
-        lease.release()
-        return None
-    return lease
+def _reserve_post_budget_auto_replay(
+    device: torch.device, extra_bytes: int, *, key: _PersistentKey | None = None
+) -> _AutoReplayLease | None:
+    """Reserve ``extra_bytes`` from the shared post-Step-5 persistent-bank spare pool for uncached frozen-bank
+    outputs, keeping a cushion reserved for higher-ROI attention and projection replay."""
+    if key is not None:
+        with _persistent_cache_lock:
+            if key in _persistent_cache:
+                return None
+    return reserve_post_budget_replay_bytes(
+        device, extra_bytes, reserve_margin_bytes=_OUTPUT_REPLAY_POST_PERSIST_CUSHION_BYTES
+    )
 
 
 def has_all_replayed_frozen_banks(
@@ -1841,7 +1872,9 @@ def frozen_bank_grouped_mm(mat_a: torch.Tensor, bank: FrozenExpertBank, *, offs:
             if mode == "on":
                 can_stash = _has_output_replay_headroom(bank.data.device, out.nbytes)
             elif mode == "auto":
-                auto_lease = _reserve_post_budget_auto_replay(bank.data.device, out.nbytes)
+                auto_lease = _reserve_post_budget_auto_replay(
+                    bank.data.device, out.nbytes, key=_persistent_cache_key(bank, mat_a.dtype)
+                )
                 can_stash = auto_lease is not None
             if can_stash:
                 key = _persistent_cache_key(bank, mat_a.dtype)

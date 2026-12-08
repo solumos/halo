@@ -961,6 +961,19 @@ _replay_live_bytes: dict[int, int] = {}
 _replay_current_peak_bytes: dict[int, int] = {}
 _replay_completed_peak_bytes: dict[int, int] = {}
 _replay_completed_steps: dict[int, int] = {}
+_replay_optimizer_steps: dict[int, int] = {}
+
+
+def record_replay_optimizer_step(device: torch.device | int) -> None:
+    """Record that an optimizer step completed on ``device`` so Pass-1 replay knows lazy optimizer states are live."""
+    if isinstance(device, torch.device):
+        if device.type != "cuda":
+            return
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    else:
+        dev_idx = device
+    with _replay_budget_lock:
+        _replay_optimizer_steps[dev_idx] = _replay_optimizer_steps.get(dev_idx, 0) + 1
 
 
 class _ReplayByteLease:
@@ -1041,14 +1054,26 @@ def reserve_recompute_replay_bytes(
         live = _replay_live_bytes.get(dev_idx, 0)
         completed_steps = _replay_completed_steps.get(dev_idx, 0)
         completed_peak = _replay_completed_peak_bytes.get(dev_idx, 0)
-        if completed_steps < 2 or reserved < (total_mem * 3) // 5:
+        opt_steps = _replay_optimizer_steps.get(dev_idx, 0)
+        if completed_steps < 2:
             if extra_bytes > total_mem // 128:
                 return None
             cap = total_mem // 16
         else:
             effective_used = max(reserved, peak_alloc)
-            unreserved_budget = completed_peak + (total_mem - effective_used) - _REPLAY_STEP2_MARGIN_BYTES
-            cap = min(total_mem // 4, max(0, unreserved_budget))
+            if opt_steps >= 1 or reserved >= (total_mem * 3) // 5:
+                unreserved_budget = completed_peak + (total_mem - effective_used) - _REPLAY_STEP2_MARGIN_BYTES
+                cap = min(total_mem // 4, max(0, unreserved_budget))
+            else:
+                # Before the first optimizer step (or with plain PyTorch AdamW on low-VRAM runs), keep an extra
+                # ``effective_used`` buffer for lazy AdamW states while still unlocking replay when >60% VRAM is idle.
+                safe_unopt_budget = completed_peak + total_mem - 2 * effective_used - _REPLAY_STEP2_MARGIN_BYTES
+                if safe_unopt_budget > total_mem // 16:
+                    cap = min(total_mem // 4, safe_unopt_budget)
+                else:
+                    if extra_bytes > total_mem // 128:
+                        return None
+                    cap = total_mem // 16
         if live + extra_bytes + reserve_margin_bytes > cap:
             return None
         new_live = live + extra_bytes

@@ -18,6 +18,7 @@ from torch import Tensor
 from torch.distributed.tensor import DTensor
 
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
+from halo.models.attention.backend_setup import record_replay_optimizer_step
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -1413,6 +1414,14 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 fused_params,
                 recorded_launches,
             )
+        seen_cuda_devs: set[int] = set()
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.is_cuda:
+                    dev_idx = p.device.index if p.device.index is not None else torch.cuda.current_device()
+                    if dev_idx not in seen_cuda_devs:
+                        seen_cuda_devs.add(dev_idx)
+                        record_replay_optimizer_step(dev_idx)
         else:
             self._step_plan = None
         return loss
