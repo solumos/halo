@@ -584,18 +584,18 @@ def test_muse_spark_replay_lora_and_step2_replay_budget_parity(monkeypatch):
 
 def test_reserve_spark_attn_replay_bytes_protects_nvfp4_persistent_banks(monkeypatch):
     fake_dev = SimpleNamespace(type="cuda", index=98)
-    fallback_calls: list[tuple[object, int]] = []
+    fallback_calls: list[tuple[object, int, int]] = []
 
-    def _fake_fallback(dev, nbytes):
-        fallback_calls.append((dev, nbytes))
+    def _fake_fallback(dev, nbytes, *, reserve_margin_bytes=0):
+        fallback_calls.append((dev, nbytes, reserve_margin_bytes))
         return "bf16_lease"
 
     monkeypatch.setattr(family, "reserve_recompute_replay_bytes", _fake_fallback)
     try:
         # BF16 (no frozen banks calibrated): resolve_post_budget_replay_spare_bytes returns None -> normal budget.
         monkeypatch.setattr(family, "resolve_post_budget_replay_spare_bytes", lambda _d: None)
-        assert family._reserve_spark_attn_replay_bytes(fake_dev, 1 << 20) == "bf16_lease"
-        assert fallback_calls == [(fake_dev, 1 << 20)]
+        assert family._reserve_spark_attn_replay_bytes(fake_dev, 1 << 20, reserve_margin_bytes=2 << 20) == "bf16_lease"
+        assert fallback_calls == [(fake_dev, 1 << 20, 2 << 20)]
 
         # NVFP4 Steps 1-5 (uncalibrated): spare == 0 -> refuses replay to protect persistent-bank pinning.
         monkeypatch.setattr(family, "resolve_post_budget_replay_spare_bytes", lambda _d: 0)
