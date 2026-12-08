@@ -1376,5 +1376,172 @@ def test_non_reentrant_terminal_skip_and_flash_replay_parity(monkeypatch):
         torch.testing.assert_close(v_in.grad, 0.25 * cot_a)
 
 
+def test_muse_glimmer_non_reentrant_same_arity_proj_replay(monkeypatch):
+    """Non-reentrant (``use_reentrant=False, debug=True``) Pass-1->Pass-2 replay for ``NonReentrantReplayLinear``,
+    ``_FusedStackedLinear``, ``_FusedMultiProjLinear``, ``_FusedContigMultiProjLinear``, ``_FusedMultiProjLoRA``
+    (with 2-byte zero stubs), and ``_FusedSingleProjLoRA`` skips Pass-2 GEMMs with exact gradient parity, and
+    ``ReplayLinear`` handles stride-0 broadcast gradients."""
+    torch.manual_seed(17)
+    ckpt_nr = gc_mod.scoped_checkpoint_func(
+        functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant=False, debug=True)
+    )
+    x0 = torch.randn(2, 4, 16, dtype=torch.float32)
+    w1_0 = torch.randn(12, 16, dtype=torch.float32)
+    w2_0 = torch.randn(8, 16, dtype=torch.float32)
+
+    # 1. NonReentrantReplayLinear skips F.linear in Pass 2 and matches eager gradients.
+    proj_ref = nn.Linear(16, 12, bias=False)
+    proj_nr = nn.Linear(16, 12, bias=False)
+    with torch.no_grad():
+        proj_ref.weight.copy_(w1_0)
+        proj_nr.weight.copy_(w1_0)
+    xr = x0.clone().requires_grad_(True)
+    cot = torch.randn(2, 4, 12, dtype=torch.float32)
+    out_r = proj_ref(xr)
+    (out_r * cot).sum().backward()
+
+    linear_calls = 0
+    orig_linear = torch.nn.functional.linear
+
+    def _counting_linear(*args, **kwargs):
+        nonlocal linear_calls
+        linear_calls += 1
+        return orig_linear(*args, **kwargs)
+
+    saved_box: dict[str, torch.Tensor] = {}
+    x_nr = x0.clone().requires_grad_(True)
+
+    def _run_nr_replay(inp: torch.Tensor) -> torch.Tensor:
+        scope = gc_mod.active_recompute_scope()
+        assert scope is not None
+        if not scope.is_recompute:
+            out = rt.linear_or_replay_non_reentrant(proj_nr, inp, replay_out=None)
+            saved_box["out"] = out.detach()
+            return out
+        return rt.linear_or_replay_non_reentrant(proj_nr, inp, replay_out=saved_box["out"])
+
+    monkeypatch.setattr(torch.nn.functional, "linear", _counting_linear)
+    out_nr = ckpt_nr(_run_nr_replay, x_nr)
+    (out_nr * cot).sum().backward()
+    monkeypatch.setattr(torch.nn.functional, "linear", orig_linear)
+    assert linear_calls == 1
+    torch.testing.assert_close(out_nr, out_r, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(x_nr.grad, xr.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(proj_nr.weight.grad, proj_ref.weight.grad, rtol=1e-5, atol=1e-5)
+
+    # 2. ReplayLinear.backward handles stride-0 broadcast grad_out cleanly.
+    x_b = x0.clone().requires_grad_(True)
+    w_b = w1_0.clone().requires_grad_(True)
+    out_b = rt.ReplayLinear.apply(x_b, w_b, out_r.detach())
+    grad_bcast = torch.tensor([[[1.5]]], dtype=torch.float32).expand_as(out_b)
+    assert 0 in grad_bcast.stride()
+    out_b.backward(grad_bcast)
+    x_b_ref = x0.clone().requires_grad_(True)
+    w_b_ref = w1_0.clone().requires_grad_(True)
+    torch.nn.functional.linear(x_b_ref, w_b_ref).backward(grad_bcast.contiguous())
+    torch.testing.assert_close(x_b.grad, x_b_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(w_b.grad, w_b_ref.grad, rtol=1e-5, atol=1e-5)
+
+    # 3. _FusedStackedLinear & _FusedMultiProjLinear & _FusedContigMultiProjLinear (with None stub) under debug=True.
+    for cls, stub_mask in (
+        (family._FusedStackedLinear, None),
+        (family._FusedMultiProjLinear, (False, False)),
+        (family._FusedContigMultiProjLinear, (True, False)),
+    ):
+        xr = x0.clone().requires_grad_(True)
+        w1r, w2r = w1_0.clone().requires_grad_(True), w2_0.clone().requires_grad_(True)
+        outr = cls.apply(xr, w1r, w2r)
+        if isinstance(outr, tuple):
+            c1, c2 = torch.randn_like(outr[0]), torch.randn_like(outr[1])
+            ((outr[0] * c1).sum() + (outr[1] * c2).sum()).backward()
+        else:
+            c0 = torch.randn_like(outr)
+            (outr * c0).sum().backward()
+
+        stash: dict = {}
+        xp = x0.clone().requires_grad_(True)
+        w1p, w2p = w1_0.clone().requires_grad_(True), w2_0.clone().requires_grad_(True)
+
+        def _run_fused(inp, a, b, _cls=cls, _stash=stash, _mask=stub_mask):
+            scope = gc_mod.active_recompute_scope()
+            assert scope is not None
+            spec = ("replay", _stash) if scope.is_recompute else ("stash", _stash, _mask)
+            with family._scoped_proj_replay(spec):
+                outs = _cls.apply(inp, a, b)
+            return outs if isinstance(outs, tuple) else (outs,)
+
+        linear_calls = 0
+        monkeypatch.setattr(torch.nn.functional, "linear", _counting_linear)
+        outp = ckpt_nr(_run_fused, xp, w1p, w2p)
+        if stub_mask is not None:
+            ((outp[0] * c1).sum() + (outp[1] * c2).sum()).backward()
+        else:
+            (outp[0] * c0).sum().backward()
+        monkeypatch.setattr(torch.nn.functional, "linear", orig_linear)
+        assert stash.get("used") is True
+        assert linear_calls == (1 if stub_mask is None else 2)
+        torch.testing.assert_close(xp.grad, xr.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(w1p.grad, w1r.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(w2p.grad, w2r.grad, rtol=1e-5, atol=1e-5)
+
+    # 4. _FusedMultiProjLoRA (with frozen sibling + 2-byte zero stub) and _FusedSingleProjLoRA under debug=True.
+    wa1_0 = torch.randn(4, 16, dtype=torch.float32)
+    wb1_0 = torch.randn(12, 4, dtype=torch.float32)
+    wf_0 = torch.randn(8, 16, dtype=torch.float32)
+    xr = x0.clone().requires_grad_(True)
+    wa_r, wb_r = wa1_0.clone().requires_grad_(True), wb1_0.clone().requires_grad_(True)
+    o1r, o2r = family._FusedMultiProjLoRA.apply(xr, (0.5,), 1, w1_0, wa_r, wb_r, wf_0)
+    c1, c2 = torch.randn_like(o1r), torch.randn_like(o2r)
+    ((o1r * c1).sum() + (o2r * c2).sum()).backward()
+
+    stash_ml: dict = {}
+    xp = x0.clone().requires_grad_(True)
+    wa_p, wb_p = wa1_0.clone().requires_grad_(True), wb1_0.clone().requires_grad_(True)
+
+    def _run_ml(inp, wa, wb):
+        scope = gc_mod.active_recompute_scope()
+        assert scope is not None
+        spec = ("replay", stash_ml) if scope.is_recompute else ("stash", stash_ml, (True, False))
+        with family._scoped_proj_replay(spec):
+            return family._FusedMultiProjLoRA.apply(inp, (0.5,), 1, w1_0, wa, wb, wf_0)
+
+    linear_calls = 0
+    monkeypatch.setattr(torch.nn.functional, "linear", _counting_linear)
+    o1p, o2p = ckpt_nr(_run_ml, xp, wa_p, wb_p)
+    ((o1p * c1).sum() + (o2p * c2).sum()).backward()
+    monkeypatch.setattr(torch.nn.functional, "linear", orig_linear)
+    assert stash_ml.get("used") is True
+    assert linear_calls == 3  # Pass 1 only (h_all + base + frozen); 0 in Pass 2!
+    torch.testing.assert_close(xp.grad, xr.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wa_p.grad, wa_r.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wb_p.grad, wb_r.grad, rtol=1e-5, atol=1e-5)
+
+    xr = x0.clone().requires_grad_(True)
+    wa_r, wb_r = wa1_0.clone().requires_grad_(True), wb1_0.clone().requires_grad_(True)
+    osr = family._FusedSingleProjLoRA.apply(xr, w1_0, wa_r, wb_r, 0.5, False)
+    (osr * c1).sum().backward()
+    stash_sl: dict = {}
+    xp = x0.clone().requires_grad_(True)
+    wa_p, wb_p = wa1_0.clone().requires_grad_(True), wb1_0.clone().requires_grad_(True)
+
+    def _run_sl(inp, wa, wb):
+        scope = gc_mod.active_recompute_scope()
+        assert scope is not None
+        spec = ("replay", stash_sl) if scope.is_recompute else ("stash", stash_sl)
+        with family._scoped_proj_replay(spec):
+            return family._FusedSingleProjLoRA.apply(inp, w1_0, wa, wb, 0.5, False)
+
+    linear_calls = 0
+    monkeypatch.setattr(torch.nn.functional, "linear", _counting_linear)
+    osp = ckpt_nr(_run_sl, xp, wa_p, wb_p)
+    (osp * c1).sum().backward()
+    monkeypatch.setattr(torch.nn.functional, "linear", orig_linear)
+    assert stash_sl.get("used") is True
+    assert linear_calls == 2  # Pass 1 only (h + base); 0 in Pass 2!
+    torch.testing.assert_close(xp.grad, xr.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wa_p.grad, wa_r.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wb_p.grad, wb_r.grad, rtol=1e-5, atol=1e-5)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

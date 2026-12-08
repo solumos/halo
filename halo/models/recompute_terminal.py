@@ -73,6 +73,33 @@ class NonReentrantSkipFwdLinear(torch.autograd.Function):
         return dx, dw, None
 
 
+class NonReentrantReplayLinear(torch.autograd.Function):
+    """Same-arity bias-free linear for non-reentrant checkpoint recompute: Pass 1 runs ``F.linear`` while Pass 2
+    replays ``replay_out`` without a forward GEMM, saving the identical ``(x, weight)`` pair in both passes."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        replay_out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(x, weight)
+        if replay_out is not None:
+            out = replay_out.detach()
+            if out.is_cuda:
+                out.record_stream(torch.cuda.current_stream(out.device))
+            return out.view_as(out)
+        with torch.amp.autocast(weight.device.type, enabled=False):
+            return torch.nn.functional.linear(x, weight)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        dx, dw = SkipFwdLinear.backward(ctx, grad_output)
+        return dx, dw, None
+
+
 class ReplayLinear(torch.autograd.Function):
     """Pass-2 recompute replay for a bias-free linear projection (zero fwd GEMM, exact bwd on live FSDP2 weight)."""
 
@@ -87,17 +114,7 @@ class ReplayLinear(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        x, weight = ctx.saved_tensors
-        if x.numel() == 0:
-            dx = torch.empty_like(x) if ctx.needs_input_grad[0] else None
-            dw = torch.zeros_like(weight) if ctx.needs_input_grad[1] else None
-            return dx, dw, None
-        with torch.amp.autocast(weight.device.type, enabled=False):
-            g2d = grad_out.reshape(-1, weight.shape[0])
-            if g2d.dtype != weight.dtype:
-                g2d = g2d.to(weight.dtype)
-            dx = torch.mm(g2d, weight).view_as(x) if ctx.needs_input_grad[0] else None
-            dw = torch.mm(g2d.t(), x.reshape(-1, weight.shape[1])) if ctx.needs_input_grad[1] else None
+        dx, dw = SkipFwdLinear.backward(ctx, grad_out)
         return dx, dw, None
 
 
@@ -365,6 +382,16 @@ def linear_or_skip_non_reentrant(proj: nn.Module, x: torch.Tensor, *, skip_fwd: 
     Pass 2 when ``proj`` is a hook-free, bias-free plain ``nn.Linear``."""
     if torch.is_grad_enabled() and _is_plain_skip_linear(proj, x):
         return NonReentrantSkipFwdLinear.apply(x, proj.weight, skip_fwd)
+    return proj(x)
+
+
+def linear_or_replay_non_reentrant(
+    proj: nn.Module, x: torch.Tensor, *, replay_out: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Same-arity bias-free linear for non-reentrant checkpointing: computes ``F.linear`` in Pass 1 and replays
+    ``replay_out`` in Pass 2 when ``proj`` is a hook-free, bias-free plain ``nn.Linear``."""
+    if torch.is_grad_enabled() and _is_plain_skip_linear(proj, x):
+        return NonReentrantReplayLinear.apply(x, proj.weight, replay_out)
     return proj(x)
 
 

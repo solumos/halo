@@ -3363,11 +3363,39 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
         eps: float,
         q_scale: float,
         orthogonal_rope: bool = False,
+        rstd_slot: dict | None = None,
+        replay_data: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        apply_rope = cos is not None and sin is not None
+        use_out = (not apply_rope or orthogonal_rope) and q_scale != 0.0
+        if replay_data is not None and use_out:
+            saved_q_out, saved_k_out, saved_rstd = replay_data
+            q_out = saved_q_out.detach().contiguous()
+            k_out = saved_k_out.detach().contiguous()
+            rstd = saved_rstd.detach().contiguous()
+            if q_out.is_cuda:
+                stream = torch.cuda.current_stream(q_out.device)
+                q_out.record_stream(stream)
+                k_out.record_stream(stream)
+                rstd.record_stream(stream)
+            use_nope_fast = (not apply_rope) and q_out.shape[-1] <= 256
+            if apply_rope and not use_nope_fast:
+                assert cos is not None and sin is not None
+                cos_3d = (cos.unsqueeze(0) if cos.ndim == 2 else cos).contiguous()
+                sin_3d = (sin.unsqueeze(0) if sin.ndim == 2 else sin).contiguous()
+                ctx.save_for_backward(q_out, k_out, rstd, cos_3d, sin_3d)
+            else:
+                ctx.save_for_backward(q_out, k_out, rstd)
+            ctx.apply_rope = apply_rope
+            ctx.use_nope_fast = use_nope_fast
+            ctx.use_out = True
+            ctx.q_scale = q_scale
+            return q_out.view_as(q_out), k_out.view_as(k_out)
         q_4d, k_4d, q_out, k_out, rstd, cos_3d, sin_3d, apply_rope, use_nope_fast = _qk_rms_norm_rope_bthd_fwd_impl(
             q, k, cos, sin, eps, q_scale, write_rstd=True
         )
-        use_out = (not apply_rope or orthogonal_rope) and q_scale != 0.0
+        if rstd_slot is not None and use_out and rstd is not None:
+            rstd_slot["qk_out"] = (q_out.detach(), k_out.detach(), rstd.detach())
         q_saved, k_saved = (q_out, k_out) if use_out else (q_4d.contiguous(), k_4d.contiguous())
         if apply_rope and not use_nope_fast:
             ctx.save_for_backward(q_saved, k_saved, rstd, cos_3d, sin_3d)
@@ -3597,7 +3625,7 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
                             "num_warps": num_warps,
                         },
                     )
-        return (dq if write_q else None), (dk if write_k else None), None, None, None, None, None
+        return (dq if write_q else None), (dk if write_k else None), *((None,) * (len(ctx.needs_input_grad) - 2))
 
 
 def _input_scaled_norm_unpermute_bwd_impl(ctx, grad_out: torch.Tensor):
@@ -4173,6 +4201,7 @@ def qk_rms_norm_rope_bthd(
     *,
     orthogonal_rope: bool = False,
     rstd_slot: dict | None = None,
+    replay_data: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused Q+K weightless RMSNorm, ``q_scale`` multiply on Q, and optional concatenated-halves RoPE in contiguous
     ``[B, T, H, D]`` layout. When ``orthogonal_rope=True`` (standard duplicated-halves RoPE), saves ``(q_out, k_out)``
@@ -4183,7 +4212,11 @@ def qk_rms_norm_rope_bthd(
         )
         if rstd_slot is not None and rstd is not None:
             rstd_slot["rstd"] = rstd
+            if (cos is None or sin is None or orthogonal_rope) and q_scale != 0.0:
+                rstd_slot["qk_out"] = (q_out.detach(), k_out.detach(), rstd.detach())
         return q_out, k_out
+    if rstd_slot is not None or replay_data is not None:
+        return _QKRMSNormRopeBTHD.apply(q, k, cos, sin, eps, q_scale, orthogonal_rope, rstd_slot, replay_data)
     return _QKRMSNormRopeBTHD.apply(q, k, cos, sin, eps, q_scale, orthogonal_rope)
 
 

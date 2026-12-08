@@ -5,6 +5,7 @@ LoRA. Unsupported calls fall back cleanly to upstream's forwards."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import logging
@@ -22,7 +23,7 @@ from transformers.integrations import flash_attention
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
-from halo.env import env_flag
+from halo.env import env_flag, uses_direct_flash_replay
 from halo.hardware import supports_flash_attention
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.muse_glimmer import (
@@ -53,6 +54,7 @@ from halo.models.attention.backend_setup import (
     is_unpad_subtree_hooks_verified,
     mark_unpacked_position_ids,
     record_unpad_result,
+    reserve_recompute_replay_bytes,
     resolve_direct_flash_call,
     resolve_unpad_stats,
     run_replayed_direct_flash,
@@ -66,7 +68,10 @@ from halo.models.kernel_warmups import (
     rotate_units_for_local_rank,
 )
 from halo.models.recompute_terminal import (
+    ReplayLinear,
     has_only_chaining_safe_hooks,
+    is_plain_replay_linear,
+    linear_or_replay_non_reentrant,
     linear_or_skip_non_reentrant,
     linear_or_skip_recompute,
     set_recompute_skip_target_id,
@@ -105,6 +110,8 @@ _INTER_LAYER_CHAIN_MIN_FREE_BYTES = 16 * 1024**3
 _zero_1_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
 # Per-thread (down_proj_id, is_reentrant, skip_fwd) for chained terminal MLP down_proj Pass-2 skip.
 _terminal_mlp_tls = threading.local()
+# Per-thread Pass-1 stash / Pass-2 replay spec for same-arity checkpoint replay across fused linear autograd functions.
+_proj_replay_tls = threading.local()
 
 
 def uses_muse_glimmer_kernels() -> bool:
@@ -119,6 +126,86 @@ def _cached_zero_1(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         z = torch.zeros((1, 1), device=device, dtype=dtype)
         _zero_1_cache[key] = z
     return z
+
+
+@contextlib.contextmanager
+def _scoped_proj_replay(spec: tuple | None):
+    if spec is None:
+        yield
+        return
+    prev = getattr(_proj_replay_tls, "spec", None)
+    _proj_replay_tls.spec = spec
+    try:
+        yield
+    finally:
+        _proj_replay_tls.spec = prev
+
+
+def _pop_proj_replay_spec() -> tuple | None:
+    if torch.compiler.is_compiling():
+        return None
+    spec = getattr(_proj_replay_tls, "spec", None)
+    if spec is not None:
+        _proj_replay_tls.spec = None
+    return spec
+
+
+def _detach_replay_view(saved: torch.Tensor) -> torch.Tensor:
+    out = saved.detach()
+    if out.is_cuda:
+        out.record_stream(torch.cuda.current_stream(out.device))
+    return out.view_as(out)
+
+
+def _resolved_out_dtype(x: torch.Tensor) -> torch.dtype:
+    if x.is_cuda and torch.is_autocast_enabled(x.device.type):
+        return torch.get_autocast_dtype(x.device.type)
+    return x.dtype
+
+
+def _zero_stub(device: torch.device, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor:
+    return _cached_zero_1(device, dtype).view(1).expand(shape)
+
+
+def _try_replay_multi_proj(
+    spec: tuple | None,
+    kind: str,
+    x: torch.Tensor,
+    weights: tuple[torch.Tensor, ...],
+) -> tuple[torch.Tensor, ...] | None:
+    if spec is None or spec[0] != "replay":
+        return None
+    stash = spec[1]
+    saved_outs = stash.get("outs") if stash.get("kind") == kind else None
+    out_dtype = _resolved_out_dtype(x)
+    if (
+        saved_outs is None
+        or len(saved_outs) != len(weights)
+        or not all(
+            o is None or (o.shape == (*x.shape[:-1], w.shape[0]) and o.dtype == out_dtype and o.device == x.device)
+            for o, w in zip(saved_outs, weights, strict=True)
+        )
+    ):
+        return None
+    stash["used"] = True
+    return tuple(
+        _zero_stub(x.device, out_dtype, (*x.shape[:-1], w.shape[0])) if o is None else _detach_replay_view(o)
+        for o, w in zip(saved_outs, weights, strict=True)
+    )
+
+
+def _stash_nbytes(stash: dict) -> int:
+    total = 0
+    for key in ("out", "h", "h_all"):
+        t = stash.get(key)
+        if isinstance(t, torch.Tensor):
+            total += t.nbytes
+    outs = stash.get("outs")
+    if isinstance(outs, tuple):
+        for t in outs:
+            if isinstance(t, torch.Tensor):
+                total += t.nbytes
+    return total
 
 
 def _is_plain_tensor(tensor: torch.Tensor) -> bool:
@@ -290,13 +377,30 @@ class _FusedStackedLinear(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, *weights: torch.Tensor) -> torch.Tensor:
+        spec = _pop_proj_replay_spec()
+        ctx.save_for_backward(x, *weights)
+        ctx.out_sizes = tuple(w.shape[0] for w in weights)
+        if spec is not None and spec[0] == "replay":
+            stash = spec[1]
+            saved_out = stash.get("out") if stash.get("kind") == "stacked" else None
+            out_dtype = _resolved_out_dtype(x)
+            if (
+                saved_out is not None
+                and saved_out.shape == (*x.shape[:-1], sum(ctx.out_sizes))
+                and saved_out.dtype == out_dtype
+                and saved_out.device == x.device
+            ):
+                stash["used"] = True
+                return _detach_replay_view(saved_out)
         w_cat = _try_alias_cat_dim0_no_grad(*weights)
         if w_cat is None:
             w_cat = torch.cat(weights, dim=0)
-        ctx.save_for_backward(x, *weights)
-        ctx.out_sizes = tuple(w.shape[0] for w in weights)
         out = F.linear(x, w_cat)
         del w_cat
+        if spec is not None and spec[0] == "stash":
+            stash = spec[1]
+            stash["kind"] = "stacked"
+            stash["out"] = out.detach()
         return out
 
     @staticmethod
@@ -341,7 +445,11 @@ class _FusedMultiProjLinear(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, *weights: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        spec = _pop_proj_replay_spec()
         ctx.save_for_backward(x, *weights)
+        replayed = _try_replay_multi_proj(spec, "multi", x, weights)
+        if replayed is not None:
+            return replayed
         outs: list[torch.Tensor] = []
         idx = 0
         n = len(weights)
@@ -360,7 +468,12 @@ class _FusedMultiProjLinear(torch.autograd.Function):
                     continue
             outs.append(F.linear(x, weights[idx]))
             idx += 1
-        return tuple(outs)
+        result = tuple(outs)
+        if spec is not None and spec[0] == "stash":
+            stash, stub_mask = spec[1], spec[2]
+            stash["kind"] = "multi"
+            stash["outs"] = tuple(None if m else o.detach() for m, o in zip(stub_mask, result, strict=True))
+        return result
 
     @staticmethod
     @once_differentiable
@@ -402,8 +515,17 @@ class _FusedContigMultiProjLinear(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, *weights: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        spec = _pop_proj_replay_spec()
         ctx.save_for_backward(x, *weights)
-        return tuple(F.linear(x, w) for w in weights)
+        replayed = _try_replay_multi_proj(spec, "contig_multi", x, weights)
+        if replayed is not None:
+            return replayed
+        result = tuple(F.linear(x, w) for w in weights)
+        if spec is not None and spec[0] == "stash":
+            stash, stub_mask = spec[1], spec[2]
+            stash["kind"] = "contig_multi"
+            stash["outs"] = tuple(None if m else o.detach() for m, o in zip(stub_mask, result, strict=True))
+        return result
 
     @staticmethod
     @once_differentiable
@@ -448,6 +570,7 @@ class _FusedMultiProjLoRA(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, scales: tuple[float, ...], n_frozen: int, *tensors: torch.Tensor):
+        spec = _pop_proj_replay_spec()
         k = len(scales)
         base_w = tensors[:k]
         lora_a = tensors[k : 2 * k]
@@ -464,12 +587,53 @@ class _FusedMultiProjLoRA(torch.autograd.Function):
             torch.cat(lora_a, dim=0, out=a_cat)
         else:
             a_cat = torch.cat(lora_a, dim=0)
+        out_prefix = x_shape[:-1]
+        all_w = (*base_w, *frozen_w)
+        if spec is not None and spec[0] == "replay":
+            stash = spec[1]
+            saved_h_all = stash.get("h_all") if stash.get("kind") == "multi_lora" else None
+            saved_outs = stash.get("outs") if stash.get("kind") == "multi_lora" else None
+            out_dtype = _resolved_out_dtype(x)
+            if (
+                saved_h_all is not None
+                and saved_outs is not None
+                and stash.get("k") == k
+                and stash.get("n_frozen") == n_frozen
+                and saved_h_all.shape == (x_2d.shape[0], sum(ranks))
+                and saved_h_all.dtype == compute_dtype
+                and saved_h_all.device == x.device
+                and len(saved_outs) == len(all_w)
+                and all(
+                    o is None
+                    or (o.shape == (*out_prefix, w.shape[0]) and o.dtype == out_dtype and o.device == x.device)
+                    for o, w in zip(saved_outs, all_w, strict=True)
+                )
+            ):
+                b_cast = [b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype) for b_w in lora_b]
+                h_rep = saved_h_all.detach()
+                if h_rep.is_cuda:
+                    h_rep.record_stream(torch.cuda.current_stream(h_rep.device))
+                ctx.save_for_backward(x_lora, h_rep, a_cat, *base_w, *b_cast, *frozen_w)
+                ctx.k = k
+                ctx.n_frozen = n_frozen
+                ctx.x_shape = x_shape
+                ctx.x_dtype = x.dtype
+                ctx.a_param_dtype = a_param_dtype
+                ctx.compute_dtype = compute_dtype
+                ctx.ranks = ranks
+                ctx.scales = scales
+                stash["used"] = True
+                return tuple(
+                    _zero_stub(x.device, out_dtype, (*out_prefix, w.shape[0]))
+                    if o is None
+                    else _detach_replay_view(o)
+                    for o, w in zip(saved_outs, all_w, strict=True)
+                )
         h_all = F.linear(x_lora, a_cat)
         h_parts = h_all.split(ranks, dim=-1)
 
         outs = []
         b_cast = []
-        out_prefix = x_shape[:-1]
         use_lora_first = x_2d.shape[0] >= _LORA_FIRST_MIN_ROWS
         zero_1 = _cached_zero_1(x_2d.device, x_2d.dtype) if use_lora_first else None
         for w_base, h_i, b_w, scale_i in zip(base_w, h_parts, lora_b, scales, strict=True):
@@ -501,7 +665,15 @@ class _FusedMultiProjLoRA(torch.autograd.Function):
         ctx.compute_dtype = compute_dtype
         ctx.ranks = ranks
         ctx.scales = scales
-        return tuple(outs)
+        result = tuple(outs)
+        if spec is not None and spec[0] == "stash":
+            stash, stub_mask = spec[1], spec[2]
+            stash["kind"] = "multi_lora"
+            stash["k"] = k
+            stash["n_frozen"] = n_frozen
+            stash["h_all"] = h_all.detach()
+            stash["outs"] = tuple(None if m else o.detach() for m, o in zip(stub_mask, result, strict=True))
+        return result
 
     @staticmethod
     @once_differentiable
@@ -638,6 +810,7 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
         scale: float,
         skip_fwd: bool = False,
     ) -> torch.Tensor:
+        spec = _pop_proj_replay_spec()
         x_shape = x.shape
         x_2d = x.reshape(-1, x_shape[-1])
         a_param_dtype = w_a.dtype
@@ -645,6 +818,32 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
         x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
         a_c = w_a if w_a.dtype == compute_dtype else w_a.to(compute_dtype)
         b_c = w_b if w_b.dtype == compute_dtype else w_b.to(compute_dtype)
+        if not skip_fwd and spec is not None and spec[0] == "replay":
+            stash = spec[1]
+            saved_h = stash.get("h") if stash.get("kind") == "single_lora" else None
+            saved_out = stash.get("out") if stash.get("kind") == "single_lora" else None
+            out_dtype = _resolved_out_dtype(x)
+            if (
+                saved_h is not None
+                and saved_out is not None
+                and saved_h.shape == (x_2d.shape[0], w_a.shape[0])
+                and saved_h.dtype == compute_dtype
+                and saved_h.device == x.device
+                and saved_out.shape == (*x_shape[:-1], w_base.shape[0])
+                and saved_out.dtype == out_dtype
+                and saved_out.device == x.device
+            ):
+                h_rep = saved_h.detach()
+                if h_rep.is_cuda:
+                    h_rep.record_stream(torch.cuda.current_stream(h_rep.device))
+                ctx.save_for_backward(x_lora, h_rep, a_c, w_base, b_c)
+                ctx.x_shape = x_shape
+                ctx.x_dtype = x.dtype
+                ctx.a_param_dtype = a_param_dtype
+                ctx.compute_dtype = compute_dtype
+                ctx.scale = scale
+                stash["used"] = True
+                return _detach_replay_view(saved_out)
         h = F.linear(x_lora, a_c)
         ctx.save_for_backward(x_lora, h, a_c, w_base, b_c)
         ctx.x_shape = x_shape
@@ -669,7 +868,13 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
                 out.addmm_(h, b_c.t(), beta=1.0, alpha=scale)
             else:
                 out = out + (F.linear(h, b_c) * scale).to(out.dtype)
-        return out.view(*x_shape[:-1], w_base.shape[0])
+        out_view = out.view(*x_shape[:-1], w_base.shape[0])
+        if spec is not None and spec[0] == "stash":
+            stash = spec[1]
+            stash["kind"] = "single_lora"
+            stash["h"] = h.detach()
+            stash["out"] = out_view.detach()
+        return out_view
 
     @staticmethod
     @once_differentiable
@@ -855,7 +1060,37 @@ class _FusedSwiGLUDownProjLoRA(torch.autograd.Function):
         return dg, du, None, d_a, d_b, None
 
 
-def _project_single_lora(proj: nn.Module, x: torch.Tensor, *, skip_fwd: bool = False) -> torch.Tensor:
+def _can_use_glimmer_replay(scope, module: nn.Module) -> bool:
+    return (
+        uses_direct_flash_replay()
+        and scope is not None
+        and scope.grad_enabled
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and not torch.cuda.is_current_stream_capturing()
+        and has_only_chaining_safe_hooks(module)
+    )
+
+
+def _commit_stash_to_slot(slot: dict, key: str, stash: dict, device: torch.device) -> None:
+    """Reserve exact replay bytes AFTER computing candidate tensors so failed/ineligible paths never acquire+release."""
+    if "kind" not in stash:
+        return
+    nbytes = _stash_nbytes(stash)
+    if nbytes <= 0:
+        return
+    lease = reserve_recompute_replay_bytes(device, nbytes)
+    if lease is not None:
+        slot[key] = (stash, lease)
+
+
+def _project_single_lora(
+    proj: nn.Module,
+    x: torch.Tensor,
+    *,
+    skip_fwd: bool = False,
+    replay_spec: tuple | None = None,
+) -> torch.Tensor:
     if not x.is_cuda or x.numel() == 0:
         return proj(x)
     info = _extract_fusable_lora_proj(proj)
@@ -875,8 +1110,81 @@ def _project_single_lora(proj: nn.Module, x: torch.Tensor, *, skip_fwd: bool = F
             out.addmm_(h, b_c.t(), beta=1.0, alpha=scale)
         else:
             out = out + (F.linear(h, b_c) * scale).to(out.dtype)
-        return out.view(*x_shape[:-1], w_base.shape[0])
-    return _FusedSingleProjLoRA.apply(x, w_base, w_a, w_b, scale, skip_fwd)
+        out_view = out.view(*x_shape[:-1], w_base.shape[0])
+        if not skip_fwd and replay_spec is not None and replay_spec[0] == "stash":
+            stash = replay_spec[1]
+            stash["kind"] = "single_lora"
+            stash["h"] = h.detach()
+            stash["out"] = out_view.detach()
+        return out_view
+    with _scoped_proj_replay(replay_spec):
+        return _FusedSingleProjLoRA.apply(x, w_base, w_a, w_b, scale, skip_fwd)
+
+
+def _project_single_with_replay(
+    proj: nn.Module,
+    x: torch.Tensor,
+    *,
+    scope,
+    slot: dict | None,
+    slot_key: str,
+) -> torch.Tensor:
+    """Dispatch a single projection (``o_proj`` or unchained ``down_proj``) with budgeted Pass-1->Pass-2 replay for
+    both PEFT LoRA and plain ``nn.Linear`` (non-reentrant and reentrant GC)."""
+    info = _extract_fusable_lora_proj(proj) if (x.is_cuda and x.numel() > 0) else None
+    is_lora = info is not None and info[1] is None
+    if slot is None or scope is None:
+        if is_lora:
+            return _project_single_lora(proj, x)
+        return proj(x)
+    if not scope.is_recompute:
+        if is_lora and info is not None:
+            can_stash = scope.is_reentrant or x.requires_grad or info[2].requires_grad or info[3].requires_grad
+            stash: dict = {}
+            out = _project_single_lora(proj, x, replay_spec=("stash", stash) if can_stash else None)
+            if can_stash:
+                _commit_stash_to_slot(slot, slot_key, stash, x.device)
+            return out
+        if not scope.is_reentrant:
+            out = linear_or_replay_non_reentrant(proj, x, replay_out=None)
+        else:
+            out = proj(x)
+        can_stash_plain = (
+            is_plain_replay_linear(proj, x)
+            and out.shape == (*x.shape[:-1], proj.weight.shape[0])
+            and (scope.is_reentrant or x.requires_grad or proj.weight.requires_grad)
+        )
+        if can_stash_plain:
+            _commit_stash_to_slot(slot, slot_key, {"kind": "plain", "out": out.detach()}, x.device)
+        return out
+    entry = slot.pop(slot_key, None)
+    stash = None
+    if entry is not None:
+        stash, lease = entry
+        lease.release()
+    if is_lora:
+        spec = ("replay", stash) if (stash is not None and torch.is_grad_enabled()) else None
+        return _project_single_lora(proj, x, replay_spec=spec)
+    saved_out = None
+    if (
+        stash is not None
+        and stash.get("kind") == "plain"
+        and torch.is_grad_enabled()
+        and is_plain_replay_linear(proj, x)
+    ):
+        cand = stash.get("out")
+        if (
+            cand is not None
+            and cand.shape == (*x.shape[:-1], proj.weight.shape[0])
+            and cand.dtype == _resolved_out_dtype(x)
+            and cand.device == x.device
+        ):
+            saved_out = cand
+    if not scope.is_reentrant:
+        return linear_or_replay_non_reentrant(proj, x, replay_out=saved_out)
+    if saved_out is not None and (x.requires_grad or proj.weight.requires_grad):
+        return ReplayLinear.apply(x, proj.weight, saved_out)
+    return proj(x)
 
 
 def _apply_terminal_down_proj(proj: nn.Module, act: torch.Tensor) -> torch.Tensor:
@@ -912,6 +1220,7 @@ def _project_multi_lora(
     x: torch.Tensor,
     *,
     frozen_projs: tuple[nn.Module, ...] = (),
+    replay_spec: tuple | None = None,
 ) -> tuple[torch.Tensor, ...] | None:
     """Fused multi-projection LoRA when every projection in ``projs`` is a bias-free single-adapter PEFT linear (plus
     optional hook-free frozen sibling linears sharing ``x``)."""
@@ -946,7 +1255,8 @@ def _project_multi_lora(
             torch.cat(lora_a, dim=0, out=a_cat)
         else:
             a_cat = torch.cat(lora_a, dim=0)
-        h_parts = F.linear(x_lora, a_cat).split(ranks, dim=-1)
+        h_all = F.linear(x_lora, a_cat)
+        h_parts = h_all.split(ranks, dim=-1)
         outs = []
         for w_base, h_i, b_w, scale_i in zip(base_w, h_parts, lora_b, scales, strict=True):
             b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
@@ -959,8 +1269,17 @@ def _project_multi_lora(
         for w_f in frozen_w:
             x_f = x_2d if x_2d.dtype == w_f.dtype else x_2d.to(w_f.dtype)
             outs.append(F.linear(x_f, w_f).view(*x_shape[:-1], w_f.shape[0]))
-        return tuple(outs)
-    return _FusedMultiProjLoRA.apply(x, scales, len(frozen_w), *base_w, *lora_a, *lora_b, *frozen_w)
+        result = tuple(outs)
+        if replay_spec is not None and replay_spec[0] == "stash":
+            stash, stub_mask = replay_spec[1], replay_spec[2]
+            stash["kind"] = "multi_lora"
+            stash["k"] = len(base_w)
+            stash["n_frozen"] = len(frozen_w)
+            stash["h_all"] = h_all.detach()
+            stash["outs"] = tuple(None if m else o.detach() for m, o in zip(stub_mask, result, strict=True))
+        return result
+    with _scoped_proj_replay(replay_spec):
+        return _FusedMultiProjLoRA.apply(x, scales, len(frozen_w), *base_w, *lora_a, *lora_b, *frozen_w)
 
 
 def _extract_tp_colwise_group(
@@ -1083,36 +1402,83 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
     if getattr(self.config, "hidden_activation", "silu") not in ("silu", "swiglu"):
         return UPSTREAM_MLP_FORWARD(self, x)
 
-    lora_outs = _project_multi_lora((self.gate_proj, self.up_proj), x)
+    scope = active_recompute_scope()
+    mlp_slot = scope.slot(self, "mlp_proj_replay") if _can_use_glimmer_replay(scope, self) else None
+    term = getattr(_terminal_mlp_tls, "state", None)
+    is_chained_down = term is not None and term[0] == id(self.down_proj)
+    skip_lora_fwd = is_chained_down and term[2]
+
+    gu_spec: tuple | None = None
+    gu_stash: dict | None = None
+    if mlp_slot is not None and scope is not None:
+        if not scope.is_recompute:
+            gu_stash = {}
+            gu_spec = ("stash", gu_stash, (False, False))
+        elif torch.is_grad_enabled():
+            gu_entry = mlp_slot.pop("gate_up", None)
+            if gu_entry is not None:
+                gu_stash, lease = gu_entry
+                lease.release()
+                gu_spec = ("replay", gu_stash)
+
+    lora_outs = _project_multi_lora((self.gate_proj, self.up_proj), x, replay_spec=gu_spec)
     if lora_outs is not None:
-        term = getattr(_terminal_mlp_tls, "state", None)
-        skip_lora_fwd = term is not None and term[0] == id(self.down_proj) and term[2]
-        return _project_single_lora(self.down_proj, _SILU_MUL(lora_outs[0], lora_outs[1]), skip_fwd=skip_lora_fwd)
+        if mlp_slot is not None and gu_stash is not None and gu_spec is not None and gu_spec[0] == "stash":
+            if scope.is_reentrant or lora_outs[0].requires_grad or lora_outs[1].requires_grad:
+                _commit_stash_to_slot(mlp_slot, "gate_up", gu_stash, x.device)
+        act = _SILU_MUL(lora_outs[0], lora_outs[1])
+        if is_chained_down:
+            return _project_single_lora(self.down_proj, act, skip_fwd=skip_lora_fwd)
+        return _project_single_with_replay(self.down_proj, act, scope=scope, slot=mlp_slot, slot_key="down")
     if _can_stack_linears(x, (self.gate_proj, self.up_proj), min_rows=1):
         w_gate, w_up = self.gate_proj.weight, self.up_proj.weight
         n_rows = x.numel() // x.shape[-1]
-        if w_gate.shape == w_up.shape and (_can_alias_cat_dim0(w_gate, w_up) or n_rows >= _FUSED_MLP_STACK_MIN_ROWS):
-            packed = _FusedStackedLinear.apply(x, w_gate, w_up)
-            return _apply_terminal_down_proj(self.down_proj, _SILU_MUL.packed(packed))
-        gate, up = _FusedMultiProjLinear.apply(x, w_gate, w_up)
-        return _apply_terminal_down_proj(self.down_proj, _SILU_MUL(gate, up))
+        with _scoped_proj_replay(gu_spec):
+            if w_gate.shape == w_up.shape and (
+                _can_alias_cat_dim0(w_gate, w_up) or n_rows >= _FUSED_MLP_STACK_MIN_ROWS
+            ):
+                packed = _FusedStackedLinear.apply(x, w_gate, w_up)
+                act = _SILU_MUL.packed(packed)
+                out_req = packed.requires_grad
+            else:
+                gate, up = _FusedMultiProjLinear.apply(x, w_gate, w_up)
+                act = _SILU_MUL(gate, up)
+                out_req = gate.requires_grad or up.requires_grad
+        if mlp_slot is not None and gu_stash is not None and gu_spec is not None and gu_spec[0] == "stash":
+            if scope.is_reentrant or out_req:
+                _commit_stash_to_slot(mlp_slot, "gate_up", gu_stash, x.device)
+        if is_chained_down:
+            return _apply_terminal_down_proj(self.down_proj, act)
+        return _project_single_with_replay(self.down_proj, act, scope=scope, slot=mlp_slot, slot_key="down")
     tp_mlp = _extract_tp_colwise_group(x, (self.gate_proj, self.up_proj))
     if tp_mlp is not None:
         sum_grad_cls, tp_group, (lw_gate, lw_up) = tp_mlp
         x_tp = sum_grad_cls.apply(x, tp_group)
         n_rows = x_tp.numel() // x_tp.shape[-1]
-        if lw_gate.shape == lw_up.shape and (
-            _can_alias_cat_dim0(lw_gate, lw_up) or n_rows >= _FUSED_MLP_STACK_MIN_ROWS
-        ):
-            packed = _FusedStackedLinear.apply(x_tp, lw_gate, lw_up)
-            return self.down_proj(_SILU_MUL.packed(packed))
-        gate, up = _FusedMultiProjLinear.apply(x_tp, lw_gate, lw_up)
-        return self.down_proj(_SILU_MUL(gate, up))
+        with _scoped_proj_replay(gu_spec):
+            if lw_gate.shape == lw_up.shape and (
+                _can_alias_cat_dim0(lw_gate, lw_up) or n_rows >= _FUSED_MLP_STACK_MIN_ROWS
+            ):
+                packed = _FusedStackedLinear.apply(x_tp, lw_gate, lw_up)
+                act = _SILU_MUL.packed(packed)
+                out_req = packed.requires_grad
+            else:
+                gate, up = _FusedMultiProjLinear.apply(x_tp, lw_gate, lw_up)
+                act = _SILU_MUL(gate, up)
+                out_req = gate.requires_grad or up.requires_grad
+        if mlp_slot is not None and gu_stash is not None and gu_spec is not None and gu_spec[0] == "stash":
+            if scope.is_reentrant or out_req:
+                _commit_stash_to_slot(mlp_slot, "gate_up", gu_stash, x.device)
+        return self.down_proj(act)
     gate = self.gate_proj(x)
     up = self.up_proj(x)
     if gate.dtype in _SUPPORTED_DTYPES and up.dtype == gate.dtype:
-        return _apply_terminal_down_proj(self.down_proj, _SILU_MUL(gate, up))
-    return _apply_terminal_down_proj(self.down_proj, self.act_fn(gate) * up)
+        act = _SILU_MUL(gate, up)
+    else:
+        act = self.act_fn(gate) * up
+    if is_chained_down:
+        return _apply_terminal_down_proj(self.down_proj, act)
+    return _project_single_with_replay(self.down_proj, act, scope=scope, slot=mlp_slot, slot_key="down")
 
 
 def _can_fuse_attention(
@@ -1151,15 +1517,23 @@ def _can_fuse_attention(
 
 
 def _project_attn_qkv_gate(
-    module: nn.Module, hidden_states: torch.Tensor
+    module: nn.Module,
+    hidden_states: torch.Tensor,
+    *,
+    replay_spec: tuple | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     # Support 4-way LoRA (if gate_proj is adapted), 3-way LoRA + folded frozen gate_proj (release LoRA recipe),
     # 3-way LoRA + hooked gate_proj fallback, and stacked plain linears.
-    four = _project_multi_lora((module.q_proj, module.k_proj, module.v_proj, module.gate_proj), hidden_states)
+    four = _project_multi_lora(
+        (module.q_proj, module.k_proj, module.v_proj, module.gate_proj), hidden_states, replay_spec=replay_spec
+    )
     if four is not None:
         return four
     three_plus_gate = _project_multi_lora(
-        (module.q_proj, module.k_proj, module.v_proj), hidden_states, frozen_projs=(module.gate_proj,)
+        (module.q_proj, module.k_proj, module.v_proj),
+        hidden_states,
+        frozen_projs=(module.gate_proj,),
+        replay_spec=replay_spec,
     )
     if three_plus_gate is not None:
         return three_plus_gate
@@ -1173,15 +1547,28 @@ def _project_attn_qkv_gate(
     if tp_attn is not None:
         sum_grad_cls, tp_group, local_weights = tp_attn
         x_tp = sum_grad_cls.apply(hidden_states, tp_group)
-        if torch.is_grad_enabled() and not torch.compiler.is_compiling():
-            return _FusedContigMultiProjLinear.apply(x_tp, *local_weights)
+        if not torch.compiler.is_compiling():
+            if torch.is_grad_enabled():
+                with _scoped_proj_replay(replay_spec):
+                    return _FusedContigMultiProjLinear.apply(x_tp, *local_weights)
+            result = tuple(F.linear(x_tp, lw) for lw in local_weights)
+            if replay_spec is not None and replay_spec[0] == "stash":
+                stash, stub_mask = replay_spec[1], replay_spec[2]
+                stash["kind"] = "contig_multi"
+                stash["outs"] = tuple(None if m else o.detach() for m, o in zip(stub_mask, result, strict=True))
+            return result
         return tuple(F.linear(x_tp, lw) for lw in local_weights)
-    if (
-        torch.is_grad_enabled()
-        and not torch.compiler.is_compiling()
-        and _can_stack_linears(hidden_states, attn_projs, min_rows=1)
-    ):
-        return _FusedContigMultiProjLinear.apply(hidden_states, *(p.weight for p in attn_projs))
+    if not torch.compiler.is_compiling() and _can_stack_linears(hidden_states, attn_projs, min_rows=1):
+        weights = tuple(p.weight for p in attn_projs)
+        if torch.is_grad_enabled():
+            with _scoped_proj_replay(replay_spec):
+                return _FusedContigMultiProjLinear.apply(hidden_states, *weights)
+        result = tuple(F.linear(hidden_states, w) for w in weights)
+        if replay_spec is not None and replay_spec[0] == "stash":
+            stash, stub_mask = replay_spec[1], replay_spec[2]
+            stash["kind"] = "contig_multi"
+            stash["outs"] = tuple(None if m else o.detach() for m, o in zip(stub_mask, result, strict=True))
+        return result
     return (
         module.q_proj(hidden_states),
         module.k_proj(hidden_states),
@@ -1210,19 +1597,102 @@ def _attention_forward(
         )
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
-
-    q_raw, k_raw, v_raw, gate_logits = _project_attn_qkv_gate(self, hidden_states)
     cos, sin = position_embeddings if position_embeddings is not None else (None, None)
-    query_states, key_states = qk_rms_norm_rope_bthd(
-        q_raw.view(hidden_shape),
-        k_raw.view(hidden_shape),
-        cos,
-        sin,
-        self.qk_norm.eps,
-        float(self.qk_scale_factor),
-        orthogonal_rope=True,
+    q_scale = float(self.qk_scale_factor)
+
+    scope = active_recompute_scope()
+    attn_slot = (
+        scope.slot(self, "attn_proj_replay")
+        if (
+            _can_use_glimmer_replay(scope, self)
+            and cache is None
+            and q_scale != 0.0
+            and not (self.training and getattr(self, "attention_dropout", 0.0) != 0.0)
+        )
+        else None
     )
-    del q_raw, k_raw
+
+    if attn_slot is not None and scope is not None and not scope.is_recompute:
+        proj_stash: dict = {}
+        qk_box: dict = {}
+        q_raw, k_raw, v_raw, gate_logits = _project_attn_qkv_gate(
+            self,
+            hidden_states,
+            replay_spec=("stash", proj_stash, (True, True, False, False)),
+        )
+        query_states, key_states = qk_rms_norm_rope_bthd(
+            q_raw.view(hidden_shape),
+            k_raw.view(hidden_shape),
+            cos,
+            sin,
+            self.qk_norm.eps,
+            q_scale,
+            orthogonal_rope=True,
+            rstd_slot=qk_box,
+        )
+        del q_raw, k_raw
+        can_commit_qkv = (
+            "kind" in proj_stash
+            and "qk_out" in qk_box
+            and (scope.is_reentrant or query_states.requires_grad or v_raw.requires_grad or gate_logits.requires_grad)
+        )
+        if can_commit_qkv:
+            sq, sk, sr = qk_box["qk_out"]
+            qkv_bytes = _stash_nbytes(proj_stash) + sq.nbytes + sk.nbytes + sr.nbytes
+            qkv_lease = reserve_recompute_replay_bytes(hidden_states.device, qkv_bytes) if qkv_bytes > 0 else None
+            if qkv_lease is not None:
+                attn_slot["qkv"] = (proj_stash, qk_box["qk_out"], qkv_lease)
+    elif attn_slot is not None and scope is not None and scope.is_recompute and torch.is_grad_enabled():
+        qkv_entry = attn_slot.pop("qkv", None)
+        proj_stash = None
+        qk_replay = None
+        if qkv_entry is not None:
+            cand_proj, cand_qk, qkv_lease = qkv_entry
+            qkv_lease.release()
+            sq, sk, sr = cand_qk
+            out_dtype = _resolved_out_dtype(hidden_states)
+            if (
+                sq.shape[:2] == input_shape
+                and sq.shape[-1] == self.head_dim
+                and sq.dtype == out_dtype
+                and sq.device == hidden_states.device
+                and sk.shape[:2] == input_shape
+                and sk.shape[-1] == self.head_dim
+                and sk.dtype == out_dtype
+                and sk.device == hidden_states.device
+                and sr.device == hidden_states.device
+            ):
+                proj_stash = cand_proj
+                qk_replay = cand_qk
+        q_raw, k_raw, v_raw, gate_logits = _project_attn_qkv_gate(
+            self,
+            hidden_states,
+            replay_spec=("replay", proj_stash) if proj_stash is not None else None,
+        )
+        use_qk_replay = qk_replay if (proj_stash is not None and proj_stash.get("used", False)) else None
+        query_states, key_states = qk_rms_norm_rope_bthd(
+            q_raw.view(hidden_shape),
+            k_raw.view(hidden_shape),
+            cos,
+            sin,
+            self.qk_norm.eps,
+            q_scale,
+            orthogonal_rope=True,
+            replay_data=use_qk_replay,
+        )
+        del q_raw, k_raw
+    else:
+        q_raw, k_raw, v_raw, gate_logits = _project_attn_qkv_gate(self, hidden_states)
+        query_states, key_states = qk_rms_norm_rope_bthd(
+            q_raw.view(hidden_shape),
+            k_raw.view(hidden_shape),
+            cos,
+            sin,
+            self.qk_norm.eps,
+            q_scale,
+            orthogonal_rope=True,
+        )
+        del q_raw, k_raw
     value_states = v_raw.view(hidden_shape)
 
     attention_interface = modeling_muse_glimmer.ALL_ATTENTION_FUNCTIONS.get_interface(
@@ -1314,7 +1784,9 @@ def _attention_forward(
     # Measured on H200 at [4096, 4096]: eager PyTorch sigmoid*mul (0.208 ms) beats Triton fused_sigmoid_gate_mul
     # (0.258 ms, -24%) because the elementwise op is small enough that eager CUDA vectorization wins.
     attn_output = attn_output * torch.sigmoid(gate_logits)
-    attn_output = _project_single_lora(self.o_proj, attn_output)
+    attn_output = _project_single_with_replay(
+        self.o_proj, attn_output, scope=scope, slot=attn_slot, slot_key="o_proj"
+    )
     return attn_output, attn_weights
 
 
