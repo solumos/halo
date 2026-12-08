@@ -516,8 +516,24 @@ static inline size_t decode_utf8_cp(const uint8_t *s, size_t p, size_t end, uint
     return 0;
 }
 
-/* Cross-unit prototypes. */
-int idvec_grow(IdVec *v, int64_t extra);
+/* Inline so both the full BPE library and the standalone chat-pack library share it. */
+static inline int idvec_grow(IdVec *v, int64_t extra) {
+    int64_t ncap = v->cap ? v->cap * 2 : 4096;
+    while (ncap < v->len + extra) ncap *= 2;
+    int32_t *nd;
+    if (v->is_slab) {
+        nd = (int32_t *)malloc((size_t)ncap * sizeof(int32_t));
+        if (!nd) return -1;
+        if (v->len > 0) memcpy(nd, v->data, (size_t)v->len * sizeof(int32_t));
+        v->is_slab = 0;
+    } else {
+        nd = (int32_t *)realloc(v->data, (size_t)ncap * sizeof(int32_t));
+        if (!nd) return -1;
+    }
+    v->data = nd;
+    v->cap = ncap;
+    return 0;
+}
 
 static inline int idvec_reserve(IdVec *v, int64_t extra) {
     if (__builtin_expect(v->len + extra <= v->cap, 1)) return 0;

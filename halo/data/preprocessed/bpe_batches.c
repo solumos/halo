@@ -35,24 +35,6 @@ static int bpe_init_worker_attr(pthread_attr_t *attr) {
 
 /* ---------------------- IdVec, FbVec & WordCache lifecycle --------------- */
 
-int idvec_grow(IdVec *v, int64_t extra) {
-    int64_t ncap = v->cap ? v->cap * 2 : 4096;
-    while (ncap < v->len + extra) ncap *= 2;
-    int32_t *nd;
-    if (v->is_slab) {
-        nd = (int32_t *)malloc((size_t)ncap * sizeof(int32_t));
-        if (!nd) return -1;
-        if (v->len > 0) memcpy(nd, v->data, (size_t)v->len * sizeof(int32_t));
-        v->is_slab = 0;
-    } else {
-        nd = (int32_t *)realloc(v->data, (size_t)ncap * sizeof(int32_t));
-        if (!nd) return -1;
-    }
-    v->data = nd;
-    v->cap = ncap;
-    return 0;
-}
-
 void fbvec_free(FbVec *f) {
     free(f->doc_idx);
     free(f->insert_pos);

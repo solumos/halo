@@ -132,6 +132,8 @@ def test_tokenizer_content_sig_caches_repeated_parses_and_invalidates_on_mutatio
     big_vocab = {f"tok_{i:05d}": i for i in range(4500)}
     big_vocab["<|bos|>"] = 4500
     big_vocab["<|eos|>"] = 4501
+    big_vocab["tok_00000tok_00001"] = 4502
+    big_vocab["tok_00002tok_00003"] = 4503
     big_merges = [("tok_00000", "tok_00001"), ("tok_00002", "tok_00003")]
     big_backend = Tokenizer(models.BPE(vocab=big_vocab, merges=big_merges))
     big_backend.post_processor = processors.TemplateProcessing(

@@ -941,8 +941,10 @@ def test_fused_c99_muse_chat_render_and_encode_matches_unfused_bit_for_bit(monke
     """Wave 25A fused 1-pass C99 Arrow Meta Muse chat render + BPE encode matches the two-pass path bit-for-bit across
     Spark & Glimmer templates, max_length early-stop drops, multi-threading, and Rust fallback rows."""
     repo_root = Path(__file__).resolve().parents[3]
-    spark_tpl = (repo_root / "chat-templates/muse-spark-fixed-date.jinja").read_text(encoding="utf-8")
-    glimmer_tpl = (repo_root / "chat-templates/muse-glimmer-reasoning-effort.jinja").read_text(encoding="utf-8")
+    spark_tpl = (repo_root / "jinja-templates/muse-spark/muse-spark-fixed-date.jinja").read_text(encoding="utf-8")
+    glimmer_tpl = (repo_root / "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja").read_text(
+        encoding="utf-8"
+    )
 
     rows: list[list[dict[str, str]]] = []
     for i in range(300):
@@ -1023,8 +1025,10 @@ def test_wave26_preencoded_muse_chat_tiles_and_direct_bfd_pack_bit_exact(monkeyp
     """Wave 26D pre-encoded Muse boilerplate + zero-copy turn-by-turn dynamic tiling + direct C99 multi-chunk BFD pack
     matches the two-pass render/encode + finalize + pack_arrow_table_batches path bit-for-bit across >1024 rows."""
     repo_root = Path(__file__).resolve().parents[3]
-    spark_tpl = (repo_root / "chat-templates/muse-spark-fixed-date.jinja").read_text(encoding="utf-8")
-    glimmer_tpl = (repo_root / "chat-templates/muse-glimmer-reasoning-effort.jinja").read_text(encoding="utf-8")
+    spark_tpl = (repo_root / "jinja-templates/muse-spark/muse-spark-fixed-date.jinja").read_text(encoding="utf-8")
+    glimmer_tpl = (repo_root / "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja").read_text(
+        encoding="utf-8"
+    )
 
     rows: list[list[dict[str, str]]] = []
     for i in range(1150):
