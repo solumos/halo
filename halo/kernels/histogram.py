@@ -202,9 +202,7 @@ def _triton_histogram_into(
         gx = triton.cdiv(n_elements, _PRIVATIZED_BLOCK_N)
         cache_key = (_privatized_histogram_kernel, dev_idx, flat.dtype, out.dtype, size)
         runtime_args = (flat, out, n_elements, size)
-        if not try_direct_launch(
-            _privatized_histogram_kernel, gx, 1, 1, cache_key, dev_idx, align_or, runtime_args
-        ):
+        if not try_direct_launch(_privatized_histogram_kernel, gx, 1, 1, cache_key, dev_idx, align_or, runtime_args):
             num_bins = max(_MIN_PRIVATIZED_BINS, triton.next_power_of_2(size))
             launch_triton_kernel(
                 _privatized_histogram_kernel,
