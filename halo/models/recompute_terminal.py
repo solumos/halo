@@ -87,6 +87,7 @@ class ReplayDualLinear(torch.autograd.Function):
         saved_o1: torch.Tensor,
         saved_o2: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
         ctx.save_for_backward(x, w1, w2)
         o1 = saved_o1.detach()
         o2 = saved_o2.detach()
@@ -148,6 +149,7 @@ class ReplayTripleLinear(torch.autograd.Function):
         saved_o2: torch.Tensor,
         saved_o3: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
         ctx.save_for_backward(x, w1, w2, w3)
         o1, o2, o3 = saved_o1.detach(), saved_o2.detach(), saved_o3.detach()
         if o1.is_cuda:
