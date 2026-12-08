@@ -34,10 +34,10 @@ logger = logging.getLogger(__name__)
 _C_DIR = Path(__file__).parent
 _C_COMMON_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_word.c", "-O2"),
-    ("bpe_scan.c", "-O2"),
-    ("bpe_merges.c", "-O2"),
-    ("bpe_tables.c", "-O2"),
-    ("bpe_pack.c", "-O2"),
+    ("bpe_scan.c", "-O1"),
+    ("bpe_merges.c", "-O1"),
+    ("bpe_tables.c", "-O1"),
+    ("bpe_pack.c", "-O1"),
     ("bpe_json.c", "-O1"),
     ("bpe_doc.c", "-O1"),
     ("bpe_direct.c", "-O1"),
@@ -60,7 +60,7 @@ _H_FILES: tuple[str, ...] = (
     "bpe_unicode_table.h",
     "bpe_nfc_table.h",
 )
-_CHAT_PACK_UNITS: tuple[tuple[str, str], ...] = (("bpe_pack_chat.c", "-O2"), ("bpe_chat_render.c", "-O2"))
+_CHAT_PACK_UNITS: tuple[tuple[str, str], ...] = (("bpe_pack_chat.c", "-O1"), ("bpe_chat_render.c", "-O1"))
 _CHAT_PACK_H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_bfd.h")
 _ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()
 _LINUX_LINK_FLAGS: tuple[str, ...] = ("-Wl,-Bsymbolic",) if platform.system() == "Linux" else ()

@@ -1,5 +1,6 @@
 """Parallel Arrow IPC dataset writer compatible with HF ``datasets.load_from_disk``."""
 
+import contextlib
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +15,7 @@ from halo.hardware import available_cpu_count
 
 # Minimum Arrow table size before splitting a single split's IPC output across parallel writer threads.
 FAST_IPC_MIN_SHARD_BYTES = 8 * 1024 * 1024
-FAST_IPC_MAX_SHARDS = 16
+FAST_IPC_MAX_SHARDS = 12
 
 
 def _is_simple_scalar_arrow_type(dt: pa.DataType) -> bool:
@@ -174,11 +175,32 @@ def write_arrow_ipc_split(
                     writer.write_batch(batch)
             return int(sink.tell())
 
+    state = {
+        "_data_files": [{"filename": name} for name in filenames],
+        "_fingerprint": fingerprint or dataset._fingerprint or generate_fingerprint(dataset),
+        "_format_columns": dataset._format_columns,
+        "_format_kwargs": dataset._format_kwargs,
+        "_format_type": dataset._format_type,
+        "_output_all_columns": dataset._output_all_columns,
+        "_split": str(dataset.split) if dataset.split is not None else None,
+    }
+    state_path = os.path.join(split_dir, "state.json")
+
     if num_files == 1:
         total_arrow_bytes = _write_file((0, groups[0]))
+        with open(state_path, "w", encoding="utf-8") as handle:
+            json.dump(state, handle, indent=2, sort_keys=True)
     else:
         with ThreadPoolExecutor(max_workers=num_files) as pool:
-            total_arrow_bytes = sum(pool.map(_write_file, enumerate(groups)))
+            futs = [pool.submit(_write_file, item) for item in enumerate(groups)]
+            with open(state_path, "w", encoding="utf-8") as handle:
+                json.dump(state, handle, indent=2, sort_keys=True)
+            try:
+                total_arrow_bytes = sum(fut.result() for fut in futs)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(state_path)
+                raise
 
     info = dataset.info.copy()
     info.dataset_size = total_arrow_bytes
@@ -194,19 +216,6 @@ def write_arrow_ipc_split(
     else:
         info.splits = None
     info.write_to_directory(split_dir)
-
-    state = {
-        "_data_files": [{"filename": name} for name in filenames],
-        "_fingerprint": fingerprint or dataset._fingerprint or generate_fingerprint(dataset),
-        "_format_columns": dataset._format_columns,
-        "_format_kwargs": dataset._format_kwargs,
-        "_format_type": dataset._format_type,
-        "_output_all_columns": dataset._output_all_columns,
-        "_split": str(dataset.split) if dataset.split is not None else None,
-    }
-    state_path = os.path.join(split_dir, "state.json")
-    with open(state_path, "w", encoding="utf-8") as handle:
-        json.dump(state, handle, indent=2, sort_keys=True)
 
     info_path = os.path.join(split_dir, "dataset_info.json")
     return total_arrow_bytes + os.path.getsize(info_path) + os.path.getsize(state_path)
