@@ -22,7 +22,7 @@ TILE_SCORE_ELEMENTS = _DEFAULT_TILE_SCORE_ELEMENTS
 _LARGE_VRAM_TILE_SCORE_ELEMENTS = 1 << 28
 _LARGE_VRAM_THRESHOLD_BYTES = 200 * 1024**3
 _LARGE_VRAM_MIN_FREE_BYTES = 16 * 1024**3
-_SAVE_PROBS_MIN_ELEMS = 64_000_000
+_SAVE_PROBS_MIN_ELEMS = 32_000_000
 _SAVE_PROBS_MAX_BYTES = 4608 * 1024 * 1024
 _SAVE_PROBS_MIN_HEADROOM_BYTES = 16 * 1024**3
 _MIN_TILE_Q = 128
@@ -1420,6 +1420,11 @@ class _TiledGQACausalAttention(torch.autograd.Function):
                         d_scores_out=d_scores_view,
                     )
 
+                if d_v is not None:
+                    assert probs is not None
+                    _accumulate_kv_grad(
+                        d_v, probs.transpose(1, 2), g_flat, tile, use_tc_out_dtype=use_tc_out_dtype, wide=wide
+                    )
                 if d_q_gh is not None:
                     assert d_scores is not None
                     dq_flat = _q_tile_flat(d_q_gh, tile)
@@ -1431,11 +1436,6 @@ class _TiledGQACausalAttention(torch.autograd.Function):
                     assert d_scores is not None
                     _accumulate_kv_grad(
                         d_k, d_scores.transpose(1, 2), q_flat, tile, use_tc_out_dtype=use_tc_out_dtype, wide=wide
-                    )
-                if d_v is not None:
-                    assert probs is not None
-                    _accumulate_kv_grad(
-                        d_v, probs.transpose(1, 2), g_flat, tile, use_tc_out_dtype=use_tc_out_dtype, wide=wide
                     )
 
         del scores_buf, upstream_buf, probs_buf, d_scores_buf, grad_gh

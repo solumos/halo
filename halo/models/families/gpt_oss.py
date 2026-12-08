@@ -544,12 +544,17 @@ def _resolve_inter_layer_chain_count(model: nn.Module, layers: nn.ModuleList, hi
     return n_chain
 
 
+_GPT_OSS_MIN_RES_NORM_BYTES = 20 * 1024 * 1024
+
+
 def _can_fuse_gpt_oss_norm(norm: nn.Module, residual: torch.Tensor, delta: torch.Tensor) -> bool:
     if not isinstance(norm, (_UPSTREAM_GPT_OSS_RMS_NORM_CLS, gpt_oss_modeling.GptOssRMSNorm)):
         return False
     if not _has_no_hooks(norm) or residual.dtype != delta.dtype or residual.shape != delta.shape:
         return False
-    return supports_residual_add_rms_norm(residual, getattr(norm, "weight", None), casting_mode="gemma")
+    return supports_residual_add_rms_norm(
+        residual, getattr(norm, "weight", None), casting_mode="gemma", min_bytes=_GPT_OSS_MIN_RES_NORM_BYTES
+    )
 
 
 def patch_gpt_oss_decoder_layer() -> None:
@@ -821,7 +826,9 @@ def patch_gpt_oss_model() -> None:
             and not torch.compiler.is_compiling()
             and num_layers > 0
             and norm_probe is not None
-            and supports_residual_add_rms_norm(hidden_states, norm_probe, casting_mode="gemma")
+            and supports_residual_add_rms_norm(
+                hidden_states, norm_probe, casting_mode="gemma", min_bytes=_GPT_OSS_MIN_RES_NORM_BYTES
+            )
             and all(
                 isinstance(layer, gpt_oss_modeling.GptOssDecoderLayer)
                 and getattr(layer.forward, "_halo_residual_norm", False)

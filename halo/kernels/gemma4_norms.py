@@ -15,16 +15,17 @@ from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _MAX_NORM_BLOCK_H = 8192
 _NORM_WARPS = 8
-# Below 4k tokens, ATen's F.rms_norm launches faster; from >=4k tokens (4096x1: 1.25x, 8192: 1.52x, 10240: 1.52x on
-# H200), sharing one ATen rstd + exact-order router scaling + one 3-branch backward wins with 0-ULP forward parity.
-_TRIPLE_NORM_MIN_ROWS = 4096
+# From >=1k tokens, sharing one ATen rstd + exact-order router scaling + one 3-branch backward eliminates 9 extra
+# ATen/AddBackward launches per layer (270/step on Gemma 4) with 0-ULP forward parity and lower activation memory.
+_TRIPLE_NORM_MIN_ROWS = 1024
 _REDUCE_BLOCK_H = 128
 # Vectorized residual-add-scale beats ATen from >=8k tokens (8192: 1.04x, 10240: 1.26x on H200) with 0-ULP parity.
 _RES_SCALE_MIN_ROWS = 8192
 _RES_SCALE_BLOCK = 4096
 _RES_SCALE_MAX_CTAS = 4096
-_GEGLU_BLOCK_M = 512
-_GEGLU_ROWS = 1
+# 64-col x 16-row tiles divide Gemma 4's width=2112 (33x64) with 0% tail waste (EVEN_W=True) and 2x fewer CTAs.
+_GEGLU_BLOCK_M = 64
+_GEGLU_ROWS = 16
 _GEGLU_WARPS = 4
 _ROUTER_ROWS = 64
 _ROUTER_MAX_K = 64
@@ -652,7 +653,7 @@ class _TripleRMSNorm(torch.autograd.Function):
         else:
             bwd_dev_idx = -1
             sm_count = 1
-        n_ctas = min(sm_count, n_rows)
+        n_ctas = min(sm_count, max(1, triton.cdiv(n_rows, 16)))
         rows_per_cta = triton.cdiv(n_rows, n_ctas)
         dw1_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=x_2d.device) if needs_dw1 else x_2d
         dw2_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=x_2d.device) if needs_dw2 else x_2d
@@ -1422,7 +1423,7 @@ class _FusedKVSharedRMSNormBHSD(torch.autograd.Function):
         else:
             bwd_dev_idx = -1
             sm_count = 1
-        n_ctas = min(sm_count, n_rows)
+        n_ctas = min(sm_count, max(1, triton.cdiv(n_rows, 16)))
         rows_per_cta = triton.cdiv(n_rows, n_ctas)
         dwk_part = torch.empty((n_ctas, dim), dtype=torch.float32, device=k_2d.device) if needs_dwk_active else k_2d
         cache_key = (
@@ -1650,7 +1651,7 @@ class _FusedRouterNormScale(torch.autograd.Function):
         else:
             bwd_dev_idx = -1
             sm_count = 1
-        n_ctas = min(sm_count, n_rows)
+        n_ctas = min(sm_count, max(1, triton.cdiv(n_rows, 16)))
         rows_per_cta = triton.cdiv(n_rows, n_ctas)
         ds_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=x_2d.device) if needs_ds else x_2d
         block_h = max(128, triton.next_power_of_2(hidden))
