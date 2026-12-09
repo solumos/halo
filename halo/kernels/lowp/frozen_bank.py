@@ -20,6 +20,7 @@ import torch.nn.functional as F
 from torch.autograd import Function
 
 from halo.env import env_flag, env_str, parse_flag
+from halo.hardware import is_cuda_memory_stats_monkeypatched, read_cuda_memory_watermarks
 from halo.kernels.grouped_mm import grouped_mm_grads
 from halo.kernels.lowp.dequant_triton import (
     FUSED_DEQUANT_BLOCK,
@@ -431,8 +432,7 @@ def _pop_recompute_weight(bank: FrozenExpertBank) -> torch.Tensor | None:
 
 
 def _has_cuda_headroom(device: torch.device, required: int) -> bool:
-    allocated = torch.cuda.memory_allocated(device)
-    reserved = torch.cuda.memory_reserved(device)
+    allocated, reserved, _, _ = read_cuda_memory_watermarks(device, need_peak_alloc=False)
     cached_free = max(0, reserved - allocated)
     if cached_free >= required:
         return True
@@ -718,8 +718,7 @@ def evict_persistent_for_headroom(device: torch.device, required_bytes: int) -> 
     with _persistent_cache_lock:
         if _persistent_cache_bytes.get(dev, 0) == 0:
             return False
-        allocated = torch.cuda.memory_allocated(device)
-        reserved = torch.cuda.memory_reserved(device)
+        allocated, reserved, _, _ = read_cuda_memory_watermarks(device, need_peak_alloc=False)
         cached_free = max(0, reserved - allocated)
         if cached_free >= required_bytes:
             return False
@@ -795,13 +794,12 @@ def _observe_and_evict_persistent(
     with _persistent_cache_lock:
         if _persistent_cache_bytes.get(dev, 0) == 0:
             if observe_peak and dev in _persistent_peak_stats_reset:
-                peak = max(
-                    torch.cuda.memory_allocated(device) + extra_alloc_bytes,
-                    torch.cuda.max_memory_allocated(device),
+                alloc_now, _, peak_alloc_now, peak_res = read_cuda_memory_watermarks(
+                    device, need_reserved=False, need_peak_reserved=True
                 )
+                peak = max(alloc_now + extra_alloc_bytes, peak_alloc_now)
                 if peak > _persistent_device_peak_allocated.get(dev, 0):
                     _persistent_device_peak_allocated[dev] = peak
-                peak_res = torch.cuda.max_memory_reserved(device)
                 if peak_res > _persistent_device_peak_reserved.get(dev, 0):
                     _persistent_device_peak_reserved[dev] = peak_res
                 if act_bytes > _persistent_device_max_act_bytes.get(dev, 0):
@@ -810,7 +808,10 @@ def _observe_and_evict_persistent(
         usable = _persistent_device_usable_total.get(dev, 0)
         headroom = _persistent_device_headroom.get(dev, _PERSISTENT_CACHE_MIN_HEADROOM_BYTES)
         eff_headroom = max(headroom, 3 * act_bytes, 3 * out_bytes)
-        allocated = torch.cuda.memory_allocated(device)
+        monkeypatched = is_cuda_memory_stats_monkeypatched()
+        allocated, reserved_snap, _, _ = read_cuda_memory_watermarks(
+            device, monkeypatched=monkeypatched, need_reserved=not monkeypatched, need_peak_alloc=False
+        )
         poll_count = _persistent_device_poll_count.get(dev, 0) + 1
         _persistent_device_poll_count[dev] = poll_count
         if (
@@ -819,7 +820,7 @@ def _observe_and_evict_persistent(
         ):
             return
         cuda_free, _ = torch.cuda.mem_get_info(device)
-        reserved = torch.cuda.memory_reserved(device)
+        reserved = torch.cuda.memory_reserved(device) if monkeypatched else reserved_snap
         _persistent_device_usable_total[dev] = cuda_free + reserved
         live_free = cuda_free + max(0, reserved - allocated)
         if live_free >= int(eff_headroom * _PERSISTENT_CACHE_EVICT_RATIO):
@@ -1799,8 +1800,7 @@ def resolve_post_budget_replay_spare_bytes(device: torch.device) -> int | None:
     if usable_total <= 0:
         return 0
     try:
-        cur_max_alloc = torch.cuda.max_memory_allocated(dev)
-        cur_alloc = torch.cuda.memory_allocated(dev)
+        cur_alloc, _, cur_max_alloc, _ = read_cuda_memory_watermarks(dev, need_reserved=False)
     except RuntimeError:
         return 0
     # Detect per-step reset_peak_memory_stats() (e.g. EfficiencyCallback) so stale high_water never blinds peak checks.

@@ -12,6 +12,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.hardware import read_cuda_memory_watermarks
 from halo.kernels.fp32_matmul import bmm_fp32, gemm_dtype, to_autocast_dtype, wide_dtype
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
@@ -51,7 +52,7 @@ def _has_cuda_headroom(device: torch.device, needed_bytes: int) -> bool:
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     try:
         total_mem = _device_total_memory(dev_idx)
-        allocated = torch.cuda.memory_allocated(dev_idx)
+        allocated, _, _, _ = read_cuda_memory_watermarks(dev_idx, need_reserved=False, need_peak_alloc=False)
     except RuntimeError:
         return False
     return (total_mem - allocated) >= needed_bytes

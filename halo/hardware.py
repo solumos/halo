@@ -171,6 +171,10 @@ GPU_PEAK_FLOPS = {
     ),
 }
 PEAK_KEY_BY_DTYPE = {torch.bfloat16: "bf16", torch.float16: "fp16"}
+_ORIG_CUDA_MEMORY_ALLOCATED = torch.cuda.memory_allocated
+_ORIG_CUDA_MEMORY_RESERVED = torch.cuda.memory_reserved
+_ORIG_CUDA_MAX_MEMORY_ALLOCATED = torch.cuda.max_memory_allocated
+_ORIG_CUDA_MAX_MEMORY_RESERVED = torch.cuda.max_memory_reserved
 
 
 def _name_tokens(name_upper: str) -> tuple[str, ...]:
@@ -376,3 +380,55 @@ def apply_numa_affinity(device_index: int) -> bool:
     except OSError:
         return False
     return True
+
+
+def is_cuda_memory_stats_monkeypatched() -> bool:
+    """True when a test replaced any of PyTorch's CUDA memory-watermark query functions."""
+    return (
+        torch.cuda.memory_allocated is not _ORIG_CUDA_MEMORY_ALLOCATED
+        or torch.cuda.memory_reserved is not _ORIG_CUDA_MEMORY_RESERVED
+        or torch.cuda.max_memory_allocated is not _ORIG_CUDA_MAX_MEMORY_ALLOCATED
+        or torch.cuda.max_memory_reserved is not _ORIG_CUDA_MAX_MEMORY_RESERVED
+    )
+
+
+def read_cuda_memory_watermarks(
+    device: torch.device | int,
+    *,
+    monkeypatched: bool | None = None,
+    need_reserved: bool = True,
+    need_peak_alloc: bool = True,
+    need_peak_reserved: bool = False,
+) -> tuple[int, int, int, int]:
+    """Read ``(allocated, reserved, peak_allocated, peak_reserved)`` in one C++ allocator query when unpatched."""
+    patched = is_cuda_memory_stats_monkeypatched() if monkeypatched is None else monkeypatched
+    if (
+        not patched
+        and torch.cuda.is_initialized()
+        and (isinstance(device, int) or getattr(device, "type", None) == "cuda")
+    ):
+        raw_stats_fn = getattr(torch._C, "_cuda_memoryStats", None)
+        if raw_stats_fn is not None:
+            dev_idx = (
+                device
+                if isinstance(device, int)
+                else (device.index if device.index is not None else torch.cuda.current_device())
+            )
+            try:
+                stats = raw_stats_fn(dev_idx)
+                alloc_all = stats["allocated_bytes"]["all"]
+                res_all = stats["reserved_bytes"]["all"]
+                return (
+                    int(alloc_all["current"]),
+                    int(res_all["current"]),
+                    int(alloc_all["peak"]),
+                    int(res_all["peak"]),
+                )
+            except (KeyError, TypeError):
+                pass
+    return (
+        torch.cuda.memory_allocated(device),
+        torch.cuda.memory_reserved(device) if need_reserved else 0,
+        torch.cuda.max_memory_allocated(device) if need_peak_alloc else 0,
+        torch.cuda.max_memory_reserved(device) if need_peak_reserved else 0,
+    )

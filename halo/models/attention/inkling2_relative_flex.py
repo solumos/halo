@@ -21,6 +21,7 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask,
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import uses_direct_flash_replay
+from halo.hardware import read_cuda_memory_watermarks
 from halo.kernels.inkling2_attention import (
     FactorizedRelativeBias,
     fused_inkling2_attention,
@@ -277,7 +278,7 @@ def _reserve_inkling2_replay_bytes(device: torch.device, extra_bytes: int) -> _I
         )
     try:
         total_mem = _inkling2_device_total_memory(dev_idx)
-        allocated = torch.cuda.memory_allocated(dev_idx)
+        allocated, _, _, _ = read_cuda_memory_watermarks(dev_idx, need_reserved=False, need_peak_alloc=False)
     except RuntimeError:
         return None
     if (total_mem - allocated - _INKLING2_REPLAY_MIN_FREE_BYTES) < extra_bytes:

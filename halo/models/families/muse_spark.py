@@ -1482,7 +1482,11 @@ def _reserve_spark_attn_replay_bytes(device: torch.device, extra_bytes: int, *, 
         return reserve_recompute_replay_bytes(
             device, extra_bytes, reserve_margin_bytes=reserve_margin_bytes, min_free_bytes=min_free
         )
-    return reserve_post_budget_replay_bytes(device, extra_bytes, reserve_margin_bytes=reserve_margin_bytes)
+    if spare < extra_bytes + reserve_margin_bytes:
+        return None
+    return reserve_post_budget_replay_bytes(
+        device, extra_bytes, reserve_margin_bytes=reserve_margin_bytes, spare_bytes=spare
+    )
 
 
 def _project_o_norm_gate_lora(

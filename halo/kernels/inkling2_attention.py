@@ -14,6 +14,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
+from halo.hardware import read_cuda_memory_watermarks
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _RCP_LN2 = tl.constexpr(1.4426950408889634)
@@ -140,8 +141,7 @@ def _resolve_tma_flags(
 
 
 def _estimate_free_vram_bytes(device: torch.device, required: int) -> int:
-    allocated = torch.cuda.memory_allocated(device)
-    reserved = torch.cuda.memory_reserved(device)
+    allocated, reserved, _, _ = read_cuda_memory_watermarks(device, need_peak_alloc=False)
     cached_free = max(0, reserved - allocated)
     if cached_free >= required:
         return cached_free
