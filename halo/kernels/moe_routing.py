@@ -15,7 +15,7 @@ from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 MAX_FUSED_ROUTING_EXPERTS = 512
 MAX_FUSED_ROUTING_TOP_K = 32
-_LOG2_E = 1.4426950408889634
+_LOG2_E = tl.constexpr(1.4426950408889634)
 # Saturate Hopper/Blackwell SMs (~32 warps/SM at num_warps=1) while keeping fp32 partials <= 1 MiB.
 _AUX_LOSS_FWD_TARGET_CTAS = 4096
 _AUX_LOSS_FWD_MIN_ROWS = 16
