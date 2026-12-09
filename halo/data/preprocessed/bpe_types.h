@@ -817,6 +817,11 @@ int bpe_encode_word_slow(
 );
 
 /* bpe_dfa_slow.c */
+size_t bpe_next_pretoken_qwen3_llama3(
+    const uint8_t *s, size_t p, size_t end, int max_digits, int has_nfc
+);
+size_t bpe_next_pretoken_o200k(const uint8_t *s, size_t p, size_t end, int has_nfc);
+size_t bpe_next_pretoken_tekken(const uint8_t *s, size_t p, size_t end, int has_nfc);
 size_t bpe_next_pretoken_qwen3_llama3_slow(
     const uint8_t *s, size_t p, size_t end, int max_digits, int has_nfc
 );
@@ -830,7 +835,6 @@ void bpe_cache_free(BpeWorkerCache *c);
 int32_t *bpe_slab_alloc_ids(BpeWorkerSlab *slab, int64_t count, int *out_from_slab);
 void fbvec_free(FbVec *f);
 int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32_t chunk_id);
-int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdVec *out);
 
 /* bpe_encode_sp.c */
 int bpe_encode_segment_sp(
@@ -854,12 +858,6 @@ int bpe_encode_segment_o200k(
 int bpe_encode_segment_tekken(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t start, size_t end,
     IdVec *out, int64_t stop_at_len, int has_nfc
-);
-
-/* bpe_dfa_slow.c */
-int bpe_nfc_normalize_utf8(
-    const uint8_t *src, size_t len, uint8_t *stack_buf, size_t stack_cap,
-    uint8_t **out_buf, size_t *out_len
 );
 
 /* bpe_scan.c */
@@ -915,6 +913,27 @@ int32_t bpe_finish_ipc_batches_mt(
 );
 
 /* bpe_pack.c */
+void bpe_chunk_result_free(BpeChunkResult *res);
+BpeChunkResult *bpe_encode_chunk_flags(
+    const BpeModel *m, BpeWorkerCache *cache,
+    const uint8_t *data, const void *offsets_ptr, int32_t is_large_offsets,
+    int64_t arr_offset, int32_t num_docs, int32_t eos_id, int32_t cap, int32_t flags
+);
+BpeChunkResult *bpe_encode_chunk(
+    const BpeModel *m, BpeWorkerCache *cache,
+    const uint8_t *data, const void *offsets_ptr, int32_t is_large_offsets,
+    int64_t arr_offset, int32_t num_docs, int32_t eos_id, int32_t cap
+);
+void bpe_copy_result(const BpeChunkResult *res, int32_t *out_ids, int32_t *out_offsets);
+int32_t bpe_splice_fallbacks(
+    const BpeChunkResult *res, const int32_t *fb_ids, const int32_t *fb_id_offsets,
+    int32_t eos_id, int32_t cap, int32_t *out_ids, int32_t *out_offsets, int64_t *out_num_ids
+);
+int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdVec *out);
+int bpe_nfc_normalize_utf8(
+    const uint8_t *src, size_t len, uint8_t *stack_buf, size_t stack_cap,
+    uint8_t **out_buf, size_t *out_len
+);
 void bfd_scratch_free(BfdScratch *sc);
 BpePackedResult *bpe_pack_bfd_with_slab(
     const int32_t *in_ids, const int32_t *in_offsets, int64_t arr_offset,

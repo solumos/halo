@@ -3,63 +3,6 @@
  */
 #include "bpe_utf8.h"
 
-static __attribute__((noinline)) size_t next_pretoken_tekken(const uint8_t *s, size_t p, size_t end, int has_nfc) {
-    uint8_t c0 = s[p];
-    if ((c0 == ' ' || (c0 < 0x80u && ASCII_CLASS[c0] == CC_PUNCT)) && p + 1 < end) {
-        uint8_t c1 = s[p + 1];
-        if (is_ascii_letter(c1)) {
-            size_t q = p + 2;
-            if (__builtin_expect(c1 <= 'Z' && q < end && (unsigned)(s[q] - 'A') <= 25u, 0)) {
-                q = scan_ascii_upper(s, q + 1, end);
-            }
-            q = scan_ascii_lower(s, q, end);
-            if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) return q;
-        } else if (c0 != ' ' && c1 == ' ') {
-            return p + 1;
-        } else if (c0 == ' ') {
-            if ((unsigned)(c1 - '0') <= 9u) return p + 1;
-            if (c1 < 0x80u && ASCII_CLASS[c1] == CC_PUNCT) {
-                size_t q = p + 2;
-                while (q < end && s[q] < 0x80u && ASCII_CLASS[s[q]] == CC_PUNCT) q++;
-                if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
-                    while (q < end && (s[q] == '\r' || s[q] == '\n' || s[q] == '/')) q++;
-                    return q;
-                }
-            }
-        } else if (c1 < 0x80u) {
-            uint8_t cl1 = ASCII_CLASS[c1];
-            if (cl1 == CC_PUNCT) {
-                size_t q = p + 2;
-                while (q < end && s[q] < 0x80u && ASCII_CLASS[s[q]] == CC_PUNCT) q++;
-                if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
-                    while (q < end && (s[q] == '\r' || s[q] == '\n' || s[q] == '/')) q++;
-                    return q;
-                }
-            } else if (c1 == '\n' || c1 == '\r') {
-                size_t q = p + 2;
-                while (q < end && (s[q] == '\r' || s[q] == '\n' || s[q] == '/')) q++;
-                return q;
-            } else {
-                return p + 1;
-            }
-        }
-    } else if (is_ascii_letter(c0)) {
-        size_t q = p + 1;
-        if (__builtin_expect(c0 <= 'Z' && q < end && (unsigned)(s[q] - 'A') <= 25u, 0)) {
-            q = scan_ascii_upper(s, q + 1, end);
-        }
-        q = scan_ascii_lower(s, q, end);
-        if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) return q;
-    } else if ((unsigned)(c0 - '0') <= 9u) {
-        return p + 1;
-    } else if (c0 == '\n') {
-        size_t q = p + 1;
-        while (q < end && s[q] == '\n') q++;
-        if (__builtin_expect(q >= end || (s[q] < 0x80u && !(ASCII_CLASS[s[q]] & CC_SPACE)), 1)) return q;
-    }
-    return bpe_next_pretoken_o200k_tekken_slow(s, p, end, 0, 1, has_nfc);
-}
-
 static inline int encode_tekken_fast_loop(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t end,
     IdVec *out, int32_t **wp_ptr, int64_t stop_at_len, int has_nfc
@@ -99,7 +42,7 @@ static inline int encode_tekken_fast_loop(
                 } else if (off + 1u < safe_end && (unsigned)(s[p + 1u] - '0') <= 9u) {
                     q = p + 1u;
                 } else {
-                    q = next_pretoken_tekken(s, p, end, has_nfc);
+                    q = bpe_next_pretoken_tekken(s, p, end, has_nfc);
                 }
             } else if ((lower_m >> off) & 1ULL) {
                 uint64_t shifted = lower_m >> off;
@@ -138,24 +81,24 @@ static inline int encode_tekken_fast_loop(
                     if (qn < blk_safe && !(ASCII_CLASS[s[qn]] & CC_SPACE)) {
                         q = qn;
                     } else {
-                        q = next_pretoken_tekken(s, p, end, has_nfc);
+                        q = bpe_next_pretoken_tekken(s, p, end, has_nfc);
                     }
                 } else {
-                    q = next_pretoken_tekken(s, p, end, has_nfc);
+                    q = bpe_next_pretoken_tekken(s, p, end, has_nfc);
                 }
             }
             if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
             p = q;
         }
         if (p < blk + 64u && (int64_t)(wp - out->data) < stop_at_len) {
-            size_t q = next_pretoken_tekken(s, p, end, has_nfc);
+            size_t q = bpe_next_pretoken_tekken(s, p, end, has_nfc);
             if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
             p = q;
         }
     }
 #endif
     while (p < end && (int64_t)(wp - out->data) < stop_at_len) {
-        size_t q = next_pretoken_tekken(s, p, end, has_nfc);
+        size_t q = bpe_next_pretoken_tekken(s, p, end, has_nfc);
         if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
         p = q;
     }
@@ -189,7 +132,7 @@ int bpe_encode_segment_tekken(
     }
     while (p < end) {
         if (stop_at_len >= 0 && out->len >= stop_at_len) break;
-        size_t q = next_pretoken_tekken(s, p, end, has_nfc);
+        size_t q = bpe_next_pretoken_tekken(s, p, end, has_nfc);
         if (bpe_encode_word_slow(m, cache, s + p, q - p, end - p, out) != 0) return -1;
         p = q;
     }

@@ -946,6 +946,52 @@ def test_native_fallback_defers_complex_added_tokens_and_unhandled_codepoints_to
         enc.close()
 
 
+def test_fallback_plan_skips_compiling_added_token_regex_without_start_char() -> None:
+    """Cn fallback spans without any added-token start char must not compile the added-token union regexes."""
+    rust_tok = _build_real_bpe_backend(_REGEX_BY_NAME["o200k"], nfc=False)
+    rust_tok.add_tokens(
+        [
+            AddedToken("<|special_a|>", special=True),
+            AddedToken("<ls>", lstrip=True, special=True),
+        ]
+    )
+    raw_json = rust_tok.to_str().encode("utf-8")
+    built = build_native_bpe_encoder_from_json(raw_json, num_threads=2)
+    assert built is not None
+    enc, _ = built
+    lazy = _LazyRustBackend(raw_json)
+    try:
+        cn_only = ["unassigned \u0378 without start chars"]
+        with enc.worker_cache() as cache:
+            got_cn = enc.encode_arrow_array(
+                pa.array(cn_only, type=pa.string()),
+                lazy,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=128,
+            ).to_pylist()
+        assert got_cn == [rust_tok.encode(cn_only[0], add_special_tokens=False).ids]
+        plan = enc._get_fallback_plan()
+        assert plan._non_norm_re is bpe_encoder_mod._UNSET
+        assert plan._complex_re is bpe_encoder_mod._UNSET
+
+        # Once a fallback span contains a start char, the regex compiles lazily and still resolves without Rust.
+        with_added = ["prefix <|special_a|> suffix"]
+        lazy2 = _LazyRustBackend(raw_json)
+        with enc.worker_cache() as cache:
+            fb_ids, fb_offs = enc._resolve_fallbacks(lazy2, with_added, cache_ptr=cache)
+        assert (
+            fb_ids[int(fb_offs[0]) : int(fb_offs[1])].tolist()
+            == rust_tok.encode(with_added[0], add_special_tokens=False).ids
+        )
+        assert plan._non_norm_re is not bpe_encoder_mod._UNSET
+        assert lazy2._backend is None
+    finally:
+        enc.close()
+
+
 @pytest.mark.parametrize("family", ["qwen3", "llama3", "o200k", "tekken"])
 def test_sse2_ascii_word_scan_boundaries_and_utf8_fallback(family: str) -> None:
     """SSE2 16-byte ASCII letter scans match Rust across exact chunk lengths, EOF tails, punct prefixes, and UTF-8."""

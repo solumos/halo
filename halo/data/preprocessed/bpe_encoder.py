@@ -49,7 +49,7 @@ _C_RUNTIME_COMMON_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_scan.c", "-O1"),
     ("bpe_doc.c", "-O1"),
     ("bpe_word.c", "-O1"),
-    ("bpe_pack.c", "-O1"),
+    ("bpe_pack.c", "-O0"),
 )
 _BUILDER_H_FILES: tuple[str, ...] = (
     "bpe_types.h",
@@ -1625,6 +1625,8 @@ class _FallbackPlan:
         self.has_unparseable_added = has_unparseable_added
         self.non_norm_map = non_norm_map
         self._complex_tokens = complex_tokens
+        self.non_norm_starts: tuple[str, ...] = tuple(sorted({tok[0] for tok in non_norm_map if tok}))
+        self.complex_starts: tuple[str, ...] = tuple(sorted({tok[0] for tok in complex_tokens if tok}))
         self._lock = threading.Lock()
         self._non_norm_re: Any = _UNSET
         self._complex_re: Any = _UNSET
@@ -2378,47 +2380,73 @@ class NativeBpeEncoder:
         gap_owner: list[int] = []
         rust_indices: list[int] = []
 
-        non_norm_re = plan.non_norm_re
         non_norm_map = plan.non_norm_map
-        complex_re = plan.complex_re
+        non_norm_starts = plan.non_norm_starts
+        complex_starts = plan.complex_starts
         has_nfc = plan.has_nfc
         is_sp = plan.is_sp
+        # Avoid compiling 1,000-1,818-branch added-token regexes when no fallback span contains any start char.
+        non_norm_re: re.Pattern[str] | None = None
+        non_norm_re_loaded = not non_norm_starts
+        complex_re: re.Pattern[str] | None = None
+        complex_re_loaded = not complex_starts
 
         for idx, text in enumerate(fb_texts):
             if not text:
                 items[idx] = []
                 continue
-            if complex_re is not None and complex_re.search(text) is not None:
-                rust_indices.append(idx)
-                continue
+            if complex_starts and any(ch in text for ch in complex_starts):
+                if not complex_re_loaded:
+                    complex_re = plan.complex_re
+                    complex_re_loaded = True
+                if complex_re is not None and complex_re.search(text) is not None:
+                    rust_indices.append(idx)
+                    continue
 
             steps: list[tuple[int, int]] = []
             raw_gaps: list[tuple[int, str]] = []
-            if non_norm_re is not None:
-                pos = 0
-                for match in non_norm_re.finditer(text):
-                    m_start, m_end = match.span()
-                    if m_start > pos:
-                        raw_gaps.append((len(steps), text[pos:m_start]))
+            matched_non_norm = False
+            if non_norm_starts and any(ch in text for ch in non_norm_starts):
+                if not non_norm_re_loaded:
+                    non_norm_re = plan.non_norm_re
+                    non_norm_re_loaded = True
+                if non_norm_re is not None:
+                    pos = 0
+                    for match in non_norm_re.finditer(text):
+                        matched_non_norm = True
+                        m_start, m_end = match.span()
+                        if m_start > pos:
+                            raw_gaps.append((len(steps), text[pos:m_start]))
+                            steps.append((0, -1))
+                        steps.append((1, non_norm_map[match.group(0)]))
+                        pos = m_end
+                    if pos < len(text):
+                        raw_gaps.append((len(steps), text[pos:]))
                         steps.append((0, -1))
-                    steps.append((1, non_norm_map[match.group(0)]))
-                    pos = m_end
-                if pos < len(text):
-                    raw_gaps.append((len(steps), text[pos:]))
+                else:
+                    raw_gaps.append((0, text))
                     steps.append((0, -1))
             else:
                 raw_gaps.append((0, text))
                 steps.append((0, -1))
 
+            if not has_nfc and not is_sp and not matched_non_norm:
+                rust_indices.append(idx)
+                continue
+
             needs_rust = False
             staged_gaps: list[tuple[int, str]] = []
             for step_pos, raw_gap in raw_gaps:
                 norm_gap = unicodedata.normalize("NFC", raw_gap) if has_nfc else raw_gap
-                if complex_re is not None:
+                if complex_starts:
                     check_str = norm_gap.replace(" ", "\u2581") if is_sp else norm_gap
-                    if complex_re.search(check_str) is not None:
-                        needs_rust = True
-                        break
+                    if any(ch in check_str for ch in complex_starts):
+                        if not complex_re_loaded:
+                            complex_re = plan.complex_re
+                            complex_re_loaded = True
+                        if complex_re is not None and complex_re.search(check_str) is not None:
+                            needs_rust = True
+                            break
                 if norm_gap:
                     staged_gaps.append((step_pos, norm_gap))
                 else:
