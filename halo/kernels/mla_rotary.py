@@ -1789,8 +1789,8 @@ def _launch_mla_qkv_bwd_fused(
         sin_s_s,
         pos_b_s,
         pos_s_s,
-        beta,
-        orig_max_pe,
+        float(beta),
+        float(orig_max_pe),
     )
     if not try_direct_launch(
         _mla_qkv_rope_scale_expand_bwd_kernel, gx, 1, 1, cache_key, dev_idx, align_or, runtime_args
@@ -3012,7 +3012,7 @@ def warm_mla_rotary_kernels(
                                 d_rope,
                                 d_v,
                                 0.1,
-                                16384,
+                                16384.0,
                                 interleave,
                                 k_rot.shape,
                                 skip_dv_copy=True,
