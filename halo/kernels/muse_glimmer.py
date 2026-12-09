@@ -1061,6 +1061,76 @@ def _sigmoid_gate_mul_bwd_lora_kernel(
                 tl.store(da_out_ptr + da_ptrs, da_acc, mask=r_mask[:, None])
 
 
+@triton.jit(do_not_specialize=["cols"])
+def _silu_mul_packed_bwd_with_act_kernel(
+    packed_ptr,
+    dact_ptr,
+    dpacked_ptr,
+    act_ptr,
+    cols,
+    WRITE_DPACKED: tl.constexpr,
+    WRITE_ACT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Single-pass packed SwiGLU backward + forward ``act = silu(g) * u`` emission for Full-SFT ``dW_down``."""
+    row = tl.program_id(0).to(tl.int64)
+    pid_col = tl.program_id(1).to(tl.int64)
+    cols_i64 = cols.to(tl.int64)
+    c_offs = pid_col * BLOCK + tl.arange(0, BLOCK)
+    mask = c_offs < cols_i64
+    two_cols = cols_i64 * 2
+    g_ptrs = row * two_cols + c_offs
+    u_ptrs = g_ptrs + cols_i64
+    a_ptrs = row * cols_i64 + c_offs
+    g = tl.load(packed_ptr + g_ptrs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    u = tl.load(packed_ptr + u_ptrs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    sig = tl.sigmoid(g)
+    silu_g = g * sig
+    if WRITE_ACT:
+        act = (silu_g * u).to(act_ptr.dtype.element_ty)
+        tl.store(act_ptr + a_ptrs, act, mask=mask)
+    if WRITE_DPACKED:
+        dout = tl.load(dact_ptr + a_ptrs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        dg = (dout * u * (sig * (1.0 + g * (1.0 - sig)))).to(dpacked_ptr.dtype.element_ty)
+        du = (dout * silu_g).to(dpacked_ptr.dtype.element_ty)
+        tl.store(dpacked_ptr + g_ptrs, dg, mask=mask, eviction_policy="evict_first")
+        tl.store(dpacked_ptr + u_ptrs, du, mask=mask, eviction_policy="evict_first")
+
+
+@triton.jit(do_not_specialize=["n_elems"])
+def _sigmoid_gate_mul_bwd_with_gated_kernel(
+    x_ptr,
+    g_ptr,
+    dgated_ptr,
+    dx_ptr,
+    dg_ptr,
+    gated_ptr,
+    n_elems,
+    WRITE_X: tl.constexpr,
+    WRITE_GATE: tl.constexpr,
+    WRITE_GATED: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Single-pass sigmoid-gate backward + forward ``gated = x * sigmoid(g)`` emission for Full-SFT ``dW_o``."""
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elems
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    g = tl.load(g_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    sig = tl.sigmoid(g)
+    if WRITE_GATED:
+        gated = (x * sig).to(gated_ptr.dtype.element_ty)
+        tl.store(gated_ptr + offs, gated, mask=mask)
+    if WRITE_X or WRITE_GATE:
+        dout = tl.load(dgated_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        if WRITE_X:
+            dx = (dout * sig).to(dx_ptr.dtype.element_ty)
+            tl.store(dx_ptr + offs, dx, mask=mask, eviction_policy="evict_first")
+        if WRITE_GATE:
+            dgate = (dout * x * sig * (1.0 - sig)).to(dg_ptr.dtype.element_ty)
+            tl.store(dg_ptr + offs, dgate, mask=mask, eviction_policy="evict_first")
+
+
 def _centered_norm_res_add_fwd_impl(
     residual: torch.Tensor,
     x: torch.Tensor,
@@ -2428,6 +2498,142 @@ def sigmoid_gate_mul_bwd_lora(
     if write_a:
         da = da_buf if split_t == 1 else da_buf.sum(dim=0).to(a_param_dtype)
     return dx, dg, da
+
+
+def silu_mul_packed_bwd_with_act(
+    packed_2d: torch.Tensor,
+    dact_2d: torch.Tensor | None,
+    *,
+    write_dpacked: bool,
+    write_act: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Single-pass packed SwiGLU backward (from ``packed_2d [T, 2*M]`` and ``dact_2d [T, M]``) optionally emitting
+    forward ``act [T, M]`` in the same read pass for Full-SFT ``dW_down``."""
+    packed_2d = packed_2d.contiguous()
+    if dact_2d is not None:
+        dact_2d = dact_2d.contiguous()
+    n_rows, two_cols = packed_2d.shape
+    if two_cols <= 0 or two_cols % 2 != 0:
+        raise ValueError(f"silu_mul_packed_bwd_with_act requires even positive last dim, got {two_cols}")
+    cols = two_cols // 2
+    if write_dpacked and dact_2d is None:
+        raise ValueError("silu_mul_packed_bwd_with_act requires dact_2d when write_dpacked is True")
+    dpacked = torch.empty_like(packed_2d) if write_dpacked else None
+    act_out = torch.empty((n_rows, cols), device=packed_2d.device, dtype=packed_2d.dtype) if write_act else None
+    if n_rows == 0 or not (write_dpacked or write_act):
+        return dpacked, act_out
+    block = 1024
+    num_warps = 8
+    col_blocks = triton.cdiv(cols, block)
+    dact_arg = dact_2d if dact_2d is not None else packed_2d
+    dpacked_arg = dpacked if dpacked is not None else packed_2d
+    act_arg = act_out if act_out is not None else packed_2d
+    dev_idx = (packed_2d.device.index or 0) if packed_2d.is_cuda else -1
+    align_or = ((packed_2d.data_ptr() | dact_arg.data_ptr() | dpacked_arg.data_ptr() | act_arg.data_ptr()) & 15) | (
+        cols >> 31
+    )
+    key = (
+        _silu_mul_packed_bwd_with_act_kernel,
+        dev_idx,
+        packed_2d.dtype,
+        dact_arg.dtype,
+        dpacked_arg.dtype,
+        act_arg.dtype,
+        write_dpacked,
+        write_act,
+        block,
+        num_warps,
+    )
+    args = (packed_2d, dact_arg, dpacked_arg, act_arg, cols)
+    if not try_direct_launch(
+        _silu_mul_packed_bwd_with_act_kernel, n_rows, col_blocks, 1, key, dev_idx, align_or, args
+    ):
+        launch_triton_kernel(
+            _silu_mul_packed_bwd_with_act_kernel,
+            (n_rows, col_blocks),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {"WRITE_DPACKED": write_dpacked, "WRITE_ACT": write_act, "BLOCK": block, "num_warps": num_warps},
+        )
+    return dpacked, act_out
+
+
+def sigmoid_gate_mul_bwd_with_gated(
+    x_2d: torch.Tensor,
+    gate_2d: torch.Tensor,
+    dgated_2d: torch.Tensor | None,
+    *,
+    write_x: bool,
+    write_gate: bool,
+    write_gated: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Single-pass sigmoid-gate backward optionally emitting forward ``gated = x * sigmoid(gate)`` in the same pass."""
+    x_2d = x_2d.contiguous()
+    gate_2d = gate_2d.contiguous()
+    if dgated_2d is not None:
+        dgated_2d = dgated_2d.contiguous()
+    n_elems = x_2d.numel()
+    if (write_x or write_gate) and dgated_2d is None:
+        raise ValueError("sigmoid_gate_mul_bwd_with_gated requires dgated_2d when write_x or write_gate is True")
+    dx = torch.empty_like(x_2d) if write_x else None
+    dgate = torch.empty_like(gate_2d) if write_gate else None
+    gated_out = torch.empty_like(x_2d) if write_gated else None
+    if n_elems == 0 or not (write_x or write_gate or write_gated):
+        return dx, dgate, gated_out
+    block = 1024
+    num_warps = 8
+    grid_x = triton.cdiv(n_elems, block)
+    dgated_arg = dgated_2d if dgated_2d is not None else x_2d
+    dx_arg = dx if dx is not None else x_2d
+    dgate_arg = dgate if dgate is not None else gate_2d
+    gated_arg = gated_out if gated_out is not None else x_2d
+    dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
+    align_or = (
+        (
+            x_2d.data_ptr()
+            | gate_2d.data_ptr()
+            | dgated_arg.data_ptr()
+            | dx_arg.data_ptr()
+            | dgate_arg.data_ptr()
+            | gated_arg.data_ptr()
+        )
+        & 15
+    ) | (n_elems >> 31)
+    key = (
+        _sigmoid_gate_mul_bwd_with_gated_kernel,
+        dev_idx,
+        x_2d.dtype,
+        gate_2d.dtype,
+        dgated_arg.dtype,
+        dx_arg.dtype,
+        dgate_arg.dtype,
+        gated_arg.dtype,
+        write_x,
+        write_gate,
+        write_gated,
+        block,
+        num_warps,
+    )
+    args = (x_2d, gate_2d, dgated_arg, dx_arg, dgate_arg, gated_arg, n_elems)
+    if not try_direct_launch(_sigmoid_gate_mul_bwd_with_gated_kernel, grid_x, 1, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _sigmoid_gate_mul_bwd_with_gated_kernel,
+            (grid_x,),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "WRITE_X": write_x,
+                "WRITE_GATE": write_gate,
+                "WRITE_GATED": write_gated,
+                "BLOCK": block,
+                "num_warps": num_warps,
+            },
+        )
+    return dx, dgate, gated_out
 
 
 def build_muse_glimmer_warmup_units(

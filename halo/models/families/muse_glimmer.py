@@ -41,9 +41,11 @@ from halo.kernels.muse_glimmer import (
     replay_centered_rms_norm_residual_add,
     replay_centered_rms_norm_residual_add_centered_rms_norm,
     sigmoid_gate_mul_bwd_lora,
+    sigmoid_gate_mul_bwd_with_gated,
     sigmoid_gate_mul_lora_a_fwd,
     silu_mul_bwd_lora,
     silu_mul_lora_a_fwd,
+    silu_mul_packed_bwd_with_act,
 )
 from halo.kernels.muse_spark import (
     build_centered_norm_warmup_units,
@@ -1920,6 +1922,303 @@ def _project_sigmoid_gate_lora(
         return _FusedSigmoidGateProjLoRA.apply(x, gate, w_base, w_a, w_b, scale)
 
 
+_SWIGLU_FULL_BWD_CHUNK_ROWS = 16384
+
+
+class _FusedSwiGLUDownProjFull(torch.autograd.Function):
+    """Unified ``down_proj(silu(gate) * up)`` for Full-SFT and TP rowwise ``down_proj``: drops saving ``act [T, M]``
+    (-156 MiB/layer at 4k), skips BOTH ``silu_mul`` and ``down_proj`` GEMM when ``skip_fwd=True``, keeps identical
+    2-tensor ``(packed_2d, w_local)`` arity across non-reentrant Pass 1 and Pass 2, and chunks backward at >=32k rows."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        packed_gu: torch.Tensor,
+        w_local: torch.Tensor,
+        dist_mod,
+        tp_group,
+        replay_out: torch.Tensor | None,
+        skip_fwd: bool,
+    ) -> torch.Tensor:
+        packed_shape = packed_gu.shape
+        packed_2d = packed_gu.reshape(-1, packed_shape[-1]).contiguous()
+        ctx.save_for_backward(packed_2d, w_local)
+        ctx.packed_shape = packed_shape
+        ctx.w_dtype = w_local.dtype
+        out_shape = (*packed_shape[:-1], w_local.shape[0])
+        if skip_fwd:
+            return torch.empty(out_shape, dtype=packed_gu.dtype, device=packed_gu.device)
+        if replay_out is not None:
+            return _detach_replay_view(replay_out)
+        with torch.no_grad():
+            act = _SILU_MUL.packed(packed_2d)
+            with torch.amp.autocast(packed_2d.device.type, enabled=False):
+                w_c = w_local if w_local.dtype == act.dtype else w_local.to(act.dtype)
+                out = torch.mm(act, w_c.t()).view(out_shape)
+            del act
+            if dist_mod is not None and tp_group is not None:
+                dist_mod.all_reduce(out, group=tp_group)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        packed_2d, w_local = ctx.saved_tensors
+        need_p, need_w = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        if not (need_p or need_w):
+            return None, None, None, None, None, None
+        n_rows = packed_2d.shape[0]
+        go_2d = grad_out.reshape(-1, w_local.shape[0])
+        if 0 in go_2d.stride():
+            go_2d = go_2d.contiguous()
+        w_c = w_local if w_local.dtype == packed_2d.dtype else w_local.to(packed_2d.dtype)
+        go_c = go_2d if go_2d.dtype == packed_2d.dtype else go_2d.to(packed_2d.dtype)
+        fp32_out = _supports_fp32_out_mm(packed_2d.device, packed_2d.dtype, ctx.w_dtype)
+
+        if n_rows >= 2 * _SWIGLU_FULL_BWD_CHUNK_ROWS:
+            dpacked_2d = torch.empty_like(packed_2d) if need_p else None
+            dw = torch.zeros(w_local.shape, device=packed_2d.device, dtype=ctx.w_dtype) if need_w else None
+            with torch.amp.autocast(packed_2d.device.type, enabled=False):
+                for r0 in range(0, n_rows, _SWIGLU_FULL_BWD_CHUNK_ROWS):
+                    r1 = min(r0 + _SWIGLU_FULL_BWD_CHUNK_ROWS, n_rows)
+                    go_sl = go_c[r0:r1]
+                    dact_sl = torch.mm(go_sl, w_c) if need_p else None
+                    dp_sl, act_sl = silu_mul_packed_bwd_with_act(
+                        packed_2d[r0:r1], dact_sl, write_dpacked=need_p, write_act=need_w
+                    )
+                    del dact_sl
+                    if need_p and dp_sl is not None and dpacked_2d is not None:
+                        dpacked_2d[r0:r1].copy_(dp_sl)
+                    del dp_sl
+                    if need_w and act_sl is not None and dw is not None:
+                        if fp32_out:
+                            torch.addmm(dw, go_sl.t(), act_sl, out_dtype=torch.float32, out=dw)
+                        elif dw.dtype == act_sl.dtype:
+                            dw.addmm_(go_sl.t(), act_sl)
+                        else:
+                            dw.add_(torch.mm(go_sl.t(), act_sl).to(dw.dtype))
+                    del act_sl
+            dp = dpacked_2d.view(ctx.packed_shape) if dpacked_2d is not None else None
+            return dp, dw, None, None, None, None
+
+        with torch.amp.autocast(packed_2d.device.type, enabled=False):
+            dact = torch.mm(go_c, w_c) if need_p else None
+            dpacked_2d, act_tmp = silu_mul_packed_bwd_with_act(packed_2d, dact, write_dpacked=need_p, write_act=need_w)
+            del dact
+            dw = None
+            if need_w and act_tmp is not None:
+                if fp32_out:
+                    dw = torch.mm(go_c.t(), act_tmp, out_dtype=torch.float32)
+                else:
+                    dw = torch.mm(go_c.t(), act_tmp)
+                    if dw.dtype != ctx.w_dtype:
+                        dw = dw.to(ctx.w_dtype)
+            del act_tmp
+        dp = dpacked_2d.view(ctx.packed_shape) if dpacked_2d is not None else None
+        return dp, dw, None, None, None, None
+
+
+class _FusedSigmoidGateProjFull(torch.autograd.Function):
+    """Unified ``o_proj(attn_out * sigmoid(gate_logits))`` for Full-SFT and TP rowwise ``o_proj``: drops saving both
+    ``sig`` and ``gated`` (-64 MiB/layer at 4k), supports Pass-1->2 replay with identical 3-tensor arity."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        gate: torch.Tensor,
+        w_local: torch.Tensor,
+        dist_mod,
+        tp_group,
+        replay_out: torch.Tensor | None,
+    ) -> torch.Tensor:
+        x_shape = x.shape
+        cols = x_shape[-1]
+        x_2d = x.reshape(-1, cols).contiguous()
+        g_2d = gate.reshape(-1, cols).contiguous()
+        ctx.save_for_backward(x_2d, g_2d, w_local)
+        ctx.x_shape = x_shape
+        ctx.w_dtype = w_local.dtype
+        out_shape = (*x_shape[:-1], w_local.shape[0])
+        if replay_out is not None:
+            return _detach_replay_view(replay_out)
+        with torch.no_grad(), torch.amp.autocast(x_2d.device.type, enabled=False):
+            gated = x_2d * torch.sigmoid(g_2d)
+            w_c = w_local if w_local.dtype == gated.dtype else w_local.to(gated.dtype)
+            out = torch.mm(gated, w_c.t()).view(out_shape)
+            del gated
+            if dist_mod is not None and tp_group is not None:
+                dist_mod.all_reduce(out, group=tp_group)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        x_2d, g_2d, w_local = ctx.saved_tensors
+        need_x, need_g, need_w = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
+        if not (need_x or need_g or need_w):
+            return None, None, None, None, None, None
+        go_2d = grad_out.reshape(-1, w_local.shape[0])
+        if 0 in go_2d.stride():
+            go_2d = go_2d.contiguous()
+        w_c = w_local if w_local.dtype == x_2d.dtype else w_local.to(x_2d.dtype)
+        go_c = go_2d if go_2d.dtype == x_2d.dtype else go_2d.to(x_2d.dtype)
+        fp32_out = _supports_fp32_out_mm(x_2d.device, x_2d.dtype, ctx.w_dtype)
+        with torch.amp.autocast(x_2d.device.type, enabled=False):
+            dgated = torch.mm(go_c, w_c) if (need_x or need_g) else None
+            dx_2d, dg_2d, gated_tmp = sigmoid_gate_mul_bwd_with_gated(
+                x_2d, g_2d, dgated, write_x=need_x, write_gate=need_g, write_gated=need_w
+            )
+            del dgated
+            dw = None
+            if need_w and gated_tmp is not None:
+                if fp32_out:
+                    dw = torch.mm(go_c.t(), gated_tmp, out_dtype=torch.float32)
+                else:
+                    dw = torch.mm(go_c.t(), gated_tmp)
+                    if dw.dtype != ctx.w_dtype:
+                        dw = dw.to(ctx.w_dtype)
+            del gated_tmp
+        dx = dx_2d.view(ctx.x_shape) if dx_2d is not None else None
+        dg = dg_2d.view(ctx.x_shape) if dg_2d is not None else None
+        return dx, dg, dw, None, None, None
+
+
+def _extract_fusable_full_rowwise(proj: nn.Module, x_probe: torch.Tensor):
+    """Return ``(w_local, dist_mod, tp_group)`` for a hook-free bias-free plain or TP-rowwise ``nn.Linear``."""
+    if not x_probe.is_cuda or x_probe.numel() == 0 or x_probe.dtype not in _SUPPORTED_DTYPES:
+        return None
+    if is_plain_replay_linear(proj, x_probe) and proj.weight.shape[1] == x_probe.shape[-1]:
+        return proj.weight, None, None
+    tp_row = _extract_tp_rowwise(x_probe, proj)
+    if tp_row is not None:
+        dist_mod, tp_group, w_local = tp_row
+        return w_local, dist_mod, tp_group
+    return None
+
+
+def _project_swiglu_down_full(
+    proj: nn.Module,
+    packed: torch.Tensor,
+    *,
+    scope,
+    is_chained_down: bool,
+) -> torch.Tensor | None:
+    """Run :class:`_FusedSwiGLUDownProjFull` when ``packed`` is on CUDA under grad-enabled uncheckpointed or chained
+    terminal recompute (identical 2-tensor arity across non-reentrant Pass 1 and Pass 2)."""
+    if (
+        not torch.is_grad_enabled()
+        or not (scope is None or is_chained_down)
+        or not packed.is_cuda
+        or packed.numel() == 0
+        or packed.shape[-1] % 2 != 0
+        or packed.dtype not in _SUPPORTED_DTYPES
+        or torch.is_anomaly_enabled()
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    cols = packed.shape[-1] // 2
+    x_probe = packed[..., :cols]
+    info = _extract_fusable_full_rowwise(proj, x_probe)
+    if info is None:
+        return None
+    w_local, dist_mod, tp_group = info
+    skip_fwd = False
+    if is_chained_down:
+        term = getattr(_terminal_mlp_tls, "state", None)
+        if term is not None and term[0] == id(proj):
+            skip_fwd = bool(term[2]) and (packed.requires_grad or w_local.requires_grad)
+    return _FusedSwiGLUDownProjFull.apply(packed, w_local, dist_mod, tp_group, None, skip_fwd)
+
+
+def _stash_sigmoid_gate_full_out(
+    slot: dict,
+    slot_key: str,
+    out: torch.Tensor,
+    expected_shape: tuple[int, ...],
+    dist_mod,
+    tp_group,
+    device: torch.device,
+    reserve_margin_bytes: int,
+) -> None:
+    if dist_mod is not None and tp_group is not None:
+        # Rank-uniform TP replay uses pre-agreed tp_leases from model.forward so every TP rank takes the identical
+        # replay-vs-all_reduce branch in Pass 2 (prevents NCCL deadlock under local allocator drift).
+        step_state = getattr(_glimmer_replay_tls, "state", None)
+        tp_leases = step_state["tp_leases"] if step_state is not None else None
+        if tp_leases is not None and len(tp_leases) > 0 and out.shape == expected_shape:
+            tp_lease = tp_leases.pop()
+            slot[slot_key] = ({"kind": "sigmoid_gate_full", "out": out.detach()}, tp_lease)
+        return
+    _commit_stash_to_slot(
+        slot,
+        slot_key,
+        {"kind": "sigmoid_gate_full", "out": out.detach()},
+        device,
+        reserve_margin_bytes=reserve_margin_bytes,
+    )
+
+
+def _project_sigmoid_gate_full(
+    proj: nn.Module,
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    *,
+    scope,
+    slot: dict | None,
+    slot_key: str,
+    reserve_margin_bytes: int = 0,
+) -> torch.Tensor | None:
+    """Run :class:`_FusedSigmoidGateProjFull` with optional Pass-1->2 replay for Full-SFT and TP rowwise ``o_proj``."""
+    if (
+        not x.is_cuda
+        or x.numel() == 0
+        or x.shape != gate.shape
+        or x.dtype != gate.dtype
+        or x.dtype not in _SUPPORTED_DTYPES
+        or torch.is_anomaly_enabled()
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    info = _extract_fusable_full_rowwise(proj, x)
+    if info is None:
+        return None
+    w_local, dist_mod, tp_group = info
+    expected_shape = (*x.shape[:-1], w_local.shape[0])
+    if not torch.is_grad_enabled():
+        with torch.no_grad(), torch.amp.autocast(x.device.type, enabled=False):
+            gated = x * torch.sigmoid(gate)
+            w_c = w_local if w_local.dtype == gated.dtype else w_local.to(gated.dtype)
+            out = F.linear(gated, w_c)
+            del gated
+            if dist_mod is not None and tp_group is not None:
+                dist_mod.all_reduce(out, group=tp_group)
+        if slot is not None and scope is not None and not scope.is_recompute and scope.is_reentrant:
+            _stash_sigmoid_gate_full_out(
+                slot, slot_key, out, expected_shape, dist_mod, tp_group, x.device, reserve_margin_bytes
+            )
+        return out
+    if slot is None or scope is None:
+        return _FusedSigmoidGateProjFull.apply(x, gate, w_local, dist_mod, tp_group, None)
+    if not scope.is_recompute:
+        out = _FusedSigmoidGateProjFull.apply(x, gate, w_local, dist_mod, tp_group, None)
+        if scope.is_reentrant or x.requires_grad or gate.requires_grad or w_local.requires_grad:
+            _stash_sigmoid_gate_full_out(
+                slot, slot_key, out, expected_shape, dist_mod, tp_group, x.device, reserve_margin_bytes
+            )
+        return out
+    entry = slot.pop(slot_key, None)
+    replay_out: torch.Tensor | None = None
+    if entry is not None:
+        stash, lease = entry
+        lease.release()
+        if stash.get("kind") == "sigmoid_gate_full":
+            cand = stash.get("out")
+            if cand is not None and cand.shape == expected_shape and cand.dtype == x.dtype and cand.device == x.device:
+                replay_out = cand
+    return _FusedSigmoidGateProjFull.apply(x, gate, w_local, dist_mod, tp_group, replay_out)
+
+
 def _apply_terminal_down_proj(proj: nn.Module, act: torch.Tensor) -> torch.Tensor:
     """Dispatch ``mlp.down_proj`` honoring any active chained terminal checkpoint-recompute skip (plain and TP)."""
     term = getattr(_terminal_mlp_tls, "state", None)
@@ -2220,9 +2519,9 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
                 _can_alias_cat_dim0(w_gate, w_up) or n_rows >= _FUSED_MLP_STACK_MIN_ROWS
             ):
                 packed = _FusedStackedLinear.apply(x, w_gate, w_up)
-                act = _SILU_MUL.packed(packed)
                 out_req = packed.requires_grad
             else:
+                packed = None
                 gate, up = _FusedMultiProjLinear.apply(x, w_gate, w_up)
                 act = _SILU_MUL(gate, up)
                 out_req = gate.requires_grad or up.requires_grad
@@ -2235,6 +2534,13 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
             and (scope.is_reentrant or out_req)
         ):
             _commit_stash_to_slot(mlp_slot, "gate_up", gu_stash, x.device, reserve_margin_bytes=gate_up_margin)
+        if packed is not None:
+            fused_full = _project_swiglu_down_full(
+                self.down_proj, packed, scope=scope, is_chained_down=is_chained_down
+            )
+            if fused_full is not None:
+                return fused_full
+            act = _SILU_MUL.packed(packed)
         if is_chained_down:
             return _apply_terminal_down_proj(self.down_proj, act)
         return _project_single_with_replay(self.down_proj, act, scope=scope, slot=mlp_slot, slot_key="down")
@@ -2248,9 +2554,9 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
                 _can_alias_cat_dim0(lw_gate, lw_up) or n_rows >= _FUSED_MLP_STACK_MIN_ROWS
             ):
                 packed = _FusedStackedLinear.apply(x_tp, lw_gate, lw_up)
-                act = _SILU_MUL.packed(packed)
                 out_req = packed.requires_grad
             else:
+                packed = None
                 gate, up = _FusedMultiProjLinear.apply(x_tp, lw_gate, lw_up)
                 act = _SILU_MUL(gate, up)
                 out_req = gate.requires_grad or up.requires_grad
@@ -2263,6 +2569,13 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
             and (scope.is_reentrant or out_req)
         ):
             _commit_stash_to_slot(mlp_slot, "gate_up", gu_stash, x.device, reserve_margin_bytes=gate_up_margin)
+        if packed is not None:
+            fused_full = _project_swiglu_down_full(
+                self.down_proj, packed, scope=scope, is_chained_down=is_chained_down
+            )
+            if fused_full is not None:
+                return fused_full
+            act = _SILU_MUL.packed(packed)
         if is_chained_down:
             return _apply_terminal_down_proj(self.down_proj, act)
         return _project_single_with_replay(self.down_proj, act, scope=scope, slot=mlp_slot, slot_key="down")
@@ -2628,6 +2941,17 @@ def _attention_forward(
     )
     if fused_o is not None:
         return fused_o, attn_weights
+    fused_o_full = _project_sigmoid_gate_full(
+        self.o_proj,
+        attn_output,
+        gate_logits,
+        scope=scope,
+        slot=attn_slot,
+        slot_key="o_proj",
+        reserve_margin_bytes=o_proj_margin,
+    )
+    if fused_o_full is not None:
+        return fused_o_full, attn_weights
     # Measured on H200 at [4096, 4096]: eager PyTorch sigmoid*mul (0.208 ms) beats Triton fused_sigmoid_gate_mul
     # (0.258 ms, -24%) because the elementwise op is small enough that eager CUDA vectorization wins.
     attn_output = attn_output * torch.sigmoid(gate_logits)
