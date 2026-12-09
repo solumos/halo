@@ -1111,31 +1111,6 @@ class _FusedSwiGLUDownProjLoRA(torch.autograd.Function):
         return dg, du, None, d_a, d_b, None, None
 
 
-def _extract_fusable_swiglu_down_lora(
-    gate: torch.Tensor, up: torch.Tensor, down_proj: nn.Module
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float] | None:
-    if (
-        not gate.is_cuda
-        or gate.numel() == 0
-        or gate.dtype not in (torch.bfloat16, torch.float16)
-        or gate.dtype != up.dtype
-    ):
-        return None
-    cols = gate.shape[-1]
-    if cols <= 0 or cols % SWIGLU_LORA_K_ALIGN != 0:
-        return None
-    info = _extract_fusable_lora_proj(down_proj)
-    if info is None or info[1] is not None:
-        return None
-    w_base, _, w_a, w_b, scale = info
-    rank = w_a.shape[0]
-    if rank < 1 or rank > MAX_SWIGLU_LORA_RANK:
-        return None
-    if _resolve_lora_dtype(gate, w_a.dtype) != gate.dtype:
-        return None
-    return w_base, w_a, w_b, scale
-
-
 def _can_use_glimmer_replay(
     scope, module: nn.Module, n_tokens: int, *, min_tokens: int = _MIN_PROJ_REPLAY_TOKENS
 ) -> bool:
@@ -1721,38 +1696,6 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
             and (scope.is_reentrant or lora_outs[0].requires_grad or lora_outs[1].requires_grad)
         ):
             _commit_stash_to_slot(mlp_slot, "gate_up", gu_stash, x.device, reserve_margin_bytes=gate_up_margin)
-        swiglu_down = _extract_fusable_swiglu_down_lora(lora_outs[0], lora_outs[1], self.down_proj)
-        if swiglu_down is not None:
-            w_base, w_a, w_b, scale = swiglu_down
-            if is_chained_down:
-                return _FusedSwiGLUDownProjLoRA.apply(
-                    lora_outs[0], lora_outs[1], w_base, w_a, w_b, scale, skip_lora_fwd
-                )
-            down_spec: tuple | None = None
-            down_stash: dict | None = None
-            if can_gu_replay and mlp_slot is not None and scope is not None:
-                if not scope.is_recompute:
-                    down_stash = {}
-                    down_spec = ("stash", down_stash, (False,))
-                elif torch.is_grad_enabled():
-                    down_entry = mlp_slot.pop("down", None)
-                    if down_entry is not None:
-                        down_stash, down_lease = down_entry
-                        down_lease.release()
-                        down_spec = ("replay", down_stash)
-            with _scoped_proj_replay(down_spec):
-                out = _FusedSwiGLUDownProjLoRA.apply(lora_outs[0], lora_outs[1], w_base, w_a, w_b, scale, False)
-            if (
-                can_gu_replay
-                and mlp_slot is not None
-                and scope is not None
-                and down_stash is not None
-                and down_spec is not None
-                and down_spec[0] == "stash"
-                and (scope.is_reentrant or out.requires_grad)
-            ):
-                _commit_stash_to_slot(mlp_slot, "down", down_stash, x.device)
-            return out
         act = _SILU_MUL(lora_outs[0], lora_outs[1])
         if is_chained_down:
             return _project_single_lora(self.down_proj, act, skip_fwd=skip_lora_fwd)
@@ -2081,29 +2024,43 @@ def _attention_forward(
         )
         if direct is not None:
             flash_fn, call_kwargs, is_varlen = direct
+            total_tokens = batch_size * seq_length
+            use_fa_replay = not query_states.is_cuda or total_tokens >= _MIN_PROJ_REPLAY_TOKENS
             if is_varlen:
-                total_tokens = batch_size * seq_length
-                attn_output = run_replayed_direct_flash(
-                    self,
-                    self.config._attn_implementation,
-                    flash_fn,
-                    query_states.view(total_tokens, -1, self.head_dim),
-                    key_states.view(total_tokens, -1, self.head_dim),
-                    value_states.view(total_tokens, -1, self.head_dim),
-                    call_kwargs,
-                    reserve_margin_bytes=fa_margin,
-                )
+                q_v = query_states.view(total_tokens, -1, self.head_dim)
+                k_v = key_states.view(total_tokens, -1, self.head_dim)
+                v_v = value_states.view(total_tokens, -1, self.head_dim)
+                if use_fa_replay:
+                    attn_output = run_replayed_direct_flash(
+                        self,
+                        self.config._attn_implementation,
+                        flash_fn,
+                        q_v,
+                        k_v,
+                        v_v,
+                        call_kwargs,
+                        reserve_margin_bytes=fa_margin,
+                    )
+                else:
+                    attn_output = flash_fn(q_v, k_v, v_v, **call_kwargs)
+                    if isinstance(attn_output, tuple):
+                        attn_output = attn_output[0]
             else:
-                attn_output = run_replayed_direct_flash(
-                    self,
-                    self.config._attn_implementation,
-                    flash_fn,
-                    query_states,
-                    key_states,
-                    value_states,
-                    call_kwargs,
-                    reserve_margin_bytes=fa_margin,
-                )
+                if use_fa_replay:
+                    attn_output = run_replayed_direct_flash(
+                        self,
+                        self.config._attn_implementation,
+                        flash_fn,
+                        query_states,
+                        key_states,
+                        value_states,
+                        call_kwargs,
+                        reserve_margin_bytes=fa_margin,
+                    )
+                else:
+                    attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
+                    if isinstance(attn_output, tuple):
+                        attn_output = attn_output[0]
         else:
             is_causal = kwargs.get("is_causal")
             is_causal = is_causal if is_causal is not None else self.is_causal
@@ -2471,6 +2428,7 @@ def _can_use_glimmer_norm_replay(layer: nn.Module, layer_scope, x: torch.Tensor,
         and bool(getattr(layer, "gradient_checkpointing", False))
         and bool(getattr(getattr(layer, "_gradient_checkpointing_func", None), "_ep_scoped", False))
         and uses_direct_flash_replay()
+        and (not x.is_cuda or x.shape[0] >= _MIN_PROJ_REPLAY_TOKENS)
         and cache is None
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()

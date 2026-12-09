@@ -30,6 +30,7 @@ from halo.kernels.fused_rotary import (
     warm_fused_rotary_kernels,
 )
 from halo.kernels.gemma4_norms import (
+    POST_FFN_REPLAY_MIN_ROWS,
     QKV_ROTARY_DTYPES,
     QKV_ROTARY_MAX_HEAD_DIM,
     QKV_ROTARY_MIN_HEAD_DIM,
@@ -44,6 +45,8 @@ from halo.kernels.gemma4_norms import (
     fused_qk_shared_rmsnorm_rotary_sep,
     fused_qkv_rmsnorm_rotary,
     fused_qkv_rmsnorm_rotary_sep,
+    fused_qkv_rmsnorm_rotary_sep_with_rstd,
+    fused_qkv_rmsnorm_rotary_with_rstd,
     fused_residual_add_scale,
     fused_router_norm_scale,
     fused_router_post_proj,
@@ -51,6 +54,8 @@ from halo.kernels.gemma4_norms import (
     fused_router_renorm_scale,
     post_attn_norm_res_add_with_rstd,
     replay_fused_post_ffn_norm_res_scale,
+    replay_fused_qkv_rmsnorm_rotary,
+    replay_fused_qkv_rmsnorm_rotary_sep,
     replay_fused_router_post_proj,
     replay_post_attn_norm_res_add,
     replay_triple_rmsnorm,
@@ -1508,6 +1513,248 @@ def _resolve_qkv_target_layout(
     return "bhsd"
 
 
+def _qkv_norm_rotary_packed_with_replay(
+    attn,
+    slot_key: str,
+    qkv_packed: torch.Tensor,
+    w_q: torch.Tensor,
+    w_k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    *,
+    layout: str,
+    shared_kv: bool,
+    scope,
+    margin_bytes: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    can_replay = (
+        scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and uses_direct_flash_replay()
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and not torch.is_anomaly_enabled()
+        and not (qkv_packed.is_cuda and torch.cuda.is_current_stream_capturing())
+    )
+    if can_replay:
+        slot = scope.slot(attn, slot_key)
+        sig = (
+            qkv_packed.shape,
+            qkv_packed.dtype,
+            qkv_packed.device,
+            w_q.shape,
+            w_q.dtype,
+            w_q._version,
+            w_k.shape,
+            w_k.dtype,
+            w_k._version,
+            cos.shape,
+            cos.dtype,
+            cos.stride(),
+            cos._version,
+            sin.shape,
+            sin.dtype,
+            sin.stride(),
+            sin._version,
+            layout,
+            shared_kv,
+            q_heads,
+            kv_heads,
+            head_dim,
+            eps,
+        )
+        if not scope.is_recompute and not torch.is_grad_enabled():
+            prev = slot.pop("qkv_nr", None)
+            if prev is not None and prev[-1] is not None:
+                prev[-1].release()
+            q_o, k_o, v_o, rstd_1d = fused_qkv_rmsnorm_rotary_with_rstd(
+                qkv_packed,
+                w_q,
+                w_k,
+                cos,
+                sin,
+                eps,
+                q_heads,
+                kv_heads,
+                head_dim,
+                layout=layout,
+                shared_kv=shared_kv,
+            )
+            if rstd_1d is not None:
+                nbytes = q_o.nbytes + k_o.nbytes + v_o.nbytes + rstd_1d.nbytes
+                lease = reserve_recompute_replay_bytes(q_o.device, nbytes, reserve_margin_bytes=margin_bytes)
+                if lease is not None:
+                    slot["qkv_nr"] = (q_o.detach(), k_o.detach(), v_o.detach(), rstd_1d.detach(), sig, lease)
+            return q_o, k_o, v_o
+        if scope.is_recompute and torch.is_grad_enabled():
+            entry = slot.pop("qkv_nr", None)
+            if entry is not None:
+                sq, sk, sv, sr, saved_sig, lease = entry
+                if lease is not None:
+                    lease.release()
+                if (
+                    saved_sig == sig
+                    and sr.device == qkv_packed.device
+                    and sr.dtype == torch.float32
+                    and (qkv_packed.requires_grad or w_q.requires_grad or w_k.requires_grad)
+                ):
+                    return replay_fused_qkv_rmsnorm_rotary(
+                        qkv_packed,
+                        w_q,
+                        w_k,
+                        cos,
+                        sin,
+                        sq,
+                        sk,
+                        sv,
+                        sr,
+                        q_heads,
+                        kv_heads,
+                        head_dim,
+                        layout=layout,
+                        shared_kv=shared_kv,
+                    )
+    fn = fused_qk_shared_rmsnorm_rotary if shared_kv else fused_qkv_rmsnorm_rotary
+    return fn(qkv_packed, w_q, w_k, cos, sin, eps, q_heads, kv_heads, head_dim, layout=layout)
+
+
+def _qkv_norm_rotary_sep_with_replay(
+    attn,
+    slot_key: str,
+    q_raw: torch.Tensor,
+    k_raw: torch.Tensor,
+    v_raw: torch.Tensor | None,
+    w_q: torch.Tensor,
+    w_k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    *,
+    layout: str,
+    shared_kv: bool,
+    scope,
+    margin_bytes: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    can_replay = (
+        scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and uses_direct_flash_replay()
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and not torch.is_anomaly_enabled()
+        and not (q_raw.is_cuda and torch.cuda.is_current_stream_capturing())
+    )
+    if can_replay:
+        slot = scope.slot(attn, slot_key)
+        sig = (
+            q_raw.shape,
+            k_raw.shape,
+            v_raw.shape if v_raw is not None else None,
+            q_raw.dtype,
+            k_raw.dtype,
+            v_raw.dtype if v_raw is not None else None,
+            q_raw.device,
+            w_q.shape,
+            w_q.dtype,
+            w_q._version,
+            w_k.shape,
+            w_k.dtype,
+            w_k._version,
+            cos.shape,
+            cos.dtype,
+            cos.stride(),
+            cos._version,
+            sin.shape,
+            sin.dtype,
+            sin.stride(),
+            sin._version,
+            layout,
+            shared_kv,
+            q_heads,
+            kv_heads,
+            head_dim,
+            eps,
+        )
+        if not scope.is_recompute and not torch.is_grad_enabled():
+            prev = slot.pop("qkv_nr", None)
+            if prev is not None and prev[-1] is not None:
+                prev[-1].release()
+            q_o, k_o, v_o, rstd_1d = fused_qkv_rmsnorm_rotary_sep_with_rstd(
+                q_raw,
+                k_raw,
+                v_raw,
+                w_q,
+                w_k,
+                cos,
+                sin,
+                eps,
+                q_heads,
+                kv_heads,
+                head_dim,
+                layout=layout,
+                shared_kv=shared_kv,
+            )
+            if rstd_1d is not None:
+                nbytes = q_o.nbytes + k_o.nbytes + v_o.nbytes + rstd_1d.nbytes
+                lease = reserve_recompute_replay_bytes(q_o.device, nbytes, reserve_margin_bytes=margin_bytes)
+                if lease is not None:
+                    slot["qkv_nr"] = (q_o.detach(), k_o.detach(), v_o.detach(), rstd_1d.detach(), sig, lease)
+            return q_o, k_o, v_o
+        if scope.is_recompute and torch.is_grad_enabled():
+            entry = slot.pop("qkv_nr", None)
+            if entry is not None:
+                sq, sk, sv, sr, saved_sig, lease = entry
+                if lease is not None:
+                    lease.release()
+                if (
+                    saved_sig == sig
+                    and sr.device == q_raw.device
+                    and sr.dtype == torch.float32
+                    and (
+                        q_raw.requires_grad
+                        or k_raw.requires_grad
+                        or (v_raw is not None and v_raw.requires_grad)
+                        or w_q.requires_grad
+                        or w_k.requires_grad
+                    )
+                ):
+                    return replay_fused_qkv_rmsnorm_rotary_sep(
+                        q_raw,
+                        k_raw,
+                        v_raw,
+                        w_q,
+                        w_k,
+                        cos,
+                        sin,
+                        sq,
+                        sk,
+                        sv,
+                        sr,
+                        q_heads,
+                        kv_heads,
+                        head_dim,
+                        layout=layout,
+                        shared_kv=shared_kv,
+                    )
+    if shared_kv:
+        return fused_qk_shared_rmsnorm_rotary_sep(
+            q_raw, k_raw, w_q, w_k, cos, sin, eps, q_heads, kv_heads, head_dim, layout=layout
+        )
+    assert v_raw is not None
+    return fused_qkv_rmsnorm_rotary_sep(
+        q_raw, k_raw, v_raw, w_q, w_k, cos, sin, eps, q_heads, kv_heads, head_dim, layout=layout
+    )
+
+
 @takes_legacy_cache_names
 def _gemma4_attention_forward(
     self,
@@ -1597,16 +1844,19 @@ def _gemma4_attention_forward(
                     dropout,
                     kwargs,
                 )
+                attn_scope = active_recompute_scope()
                 if can_alias_qkv:
                     qkv_packed = _stacked_linear_with_replay(
                         self,
                         "gemma4_qkv_replay",
                         hidden_states,
                         (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight),
-                        scope=active_recompute_scope(),
+                        scope=attn_scope,
                         margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
                     )
-                    query_states, key_states, value_states = fused_qkv_rmsnorm_rotary(
+                    query_states, key_states, value_states = _qkv_norm_rotary_packed_with_replay(
+                        self,
+                        "gemma4_qkv_nr_replay",
                         qkv_packed,
                         q_weight,
                         k_weight,
@@ -1617,6 +1867,9 @@ def _gemma4_attention_forward(
                         kv_heads,
                         self.head_dim,
                         layout=target_layout,
+                        shared_kv=False,
+                        scope=attn_scope,
+                        margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
                     )
                 else:
                     q_raw, k_raw, v_raw = _multi_proj_with_replay(
@@ -1624,10 +1877,12 @@ def _gemma4_attention_forward(
                         "gemma4_qkv_replay",
                         hidden_states,
                         (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight),
-                        scope=active_recompute_scope(),
+                        scope=attn_scope,
                         margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
                     )
-                    query_states, key_states, value_states = fused_qkv_rmsnorm_rotary_sep(
+                    query_states, key_states, value_states = _qkv_norm_rotary_sep_with_replay(
+                        self,
+                        "gemma4_qkv_nr_replay",
                         q_raw,
                         k_raw,
                         v_raw,
@@ -1640,6 +1895,9 @@ def _gemma4_attention_forward(
                         kv_heads,
                         self.head_dim,
                         layout=target_layout,
+                        shared_kv=False,
+                        scope=attn_scope,
+                        margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
                     )
                 rotary_done = True
             else:
@@ -1721,7 +1979,9 @@ def _gemma4_attention_forward(
                     dropout,
                     kwargs,
                 )
-                query_states, key_states, value_states = fused_qkv_rmsnorm_rotary_sep(
+                query_states, key_states, value_states = _qkv_norm_rotary_sep_with_replay(
+                    self,
+                    "gemma4_qkv_nr_replay",
                     q_raw,
                     k_raw,
                     v_raw,
@@ -1734,6 +1994,9 @@ def _gemma4_attention_forward(
                     kv_heads,
                     self.head_dim,
                     layout=target_layout,
+                    shared_kv=False,
+                    scope=active_recompute_scope(),
+                    margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
                 )
                 rotary_done = True
             else:
@@ -1775,9 +2038,12 @@ def _gemma4_attention_forward(
                     dropout,
                     kwargs,
                 )
-                query_states, key_states, value_states = fused_qk_shared_rmsnorm_rotary_sep(
+                query_states, key_states, value_states = _qkv_norm_rotary_sep_with_replay(
+                    self,
+                    "gemma4_qk_nr_replay",
                     q_raw,
                     k_raw,
+                    None,
                     q_weight,
                     k_weight,
                     cos,
@@ -1787,6 +2053,9 @@ def _gemma4_attention_forward(
                     kv_heads,
                     self.head_dim,
                     layout=target_layout,
+                    shared_kv=True,
+                    scope=active_recompute_scope(),
+                    margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
                 )
                 rotary_done = True
             else:
@@ -1844,16 +2113,19 @@ def _gemma4_attention_forward(
                     dropout,
                     kwargs,
                 )
+                attn_scope = active_recompute_scope()
                 if can_alias_qk:
                     qk_packed = _stacked_linear_with_replay(
                         self,
                         "gemma4_qk_replay",
                         hidden_states,
                         (self.q_proj.weight, self.k_proj.weight),
-                        scope=active_recompute_scope(),
+                        scope=attn_scope,
                         margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
                     )
-                    query_states, key_states, value_states = fused_qk_shared_rmsnorm_rotary(
+                    query_states, key_states, value_states = _qkv_norm_rotary_packed_with_replay(
+                        self,
+                        "gemma4_qk_nr_replay",
                         qk_packed,
                         q_weight,
                         k_weight,
@@ -1864,6 +2136,9 @@ def _gemma4_attention_forward(
                         kv_heads,
                         self.head_dim,
                         layout=target_layout,
+                        shared_kv=True,
+                        scope=attn_scope,
+                        margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
                     )
                 else:
                     q_raw, k_raw = _multi_proj_with_replay(
@@ -1871,12 +2146,15 @@ def _gemma4_attention_forward(
                         "gemma4_qk_replay",
                         hidden_states,
                         (self.q_proj.weight, self.k_proj.weight),
-                        scope=active_recompute_scope(),
+                        scope=attn_scope,
                         margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
                     )
-                    query_states, key_states, value_states = fused_qk_shared_rmsnorm_rotary_sep(
+                    query_states, key_states, value_states = _qkv_norm_rotary_sep_with_replay(
+                        self,
+                        "gemma4_qk_nr_replay",
                         q_raw,
                         k_raw,
+                        None,
                         q_weight,
                         k_weight,
                         cos,
@@ -1886,6 +2164,9 @@ def _gemma4_attention_forward(
                         kv_heads,
                         self.head_dim,
                         layout=target_layout,
+                        shared_kv=True,
+                        scope=attn_scope,
+                        margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
                     )
                 rotary_done = True
             else:
@@ -2332,7 +2613,7 @@ def _rmsnorm_eps(mod: nn.Module) -> float | None:
 
 
 def _resolve_post_ffn_fusion_eps(
-    layer: nn.Module, residual: torch.Tensor, *, fused_layer: bool
+    layer: nn.Module, residual: torch.Tensor, *, fused_layer: bool, min_rows: int | None = None
 ) -> tuple[float, float, float] | None:
     if not fused_layer or not layer.enable_moe_block or layer.hidden_size_per_layer_input:
         return None
@@ -2349,6 +2630,7 @@ def _resolve_post_ffn_fusion_eps(
         getattr(layer.post_feedforward_layernorm_2, "weight", None),
         getattr(layer.post_feedforward_layernorm, "weight", None),
         getattr(layer, "layer_scalar", None),
+        min_rows=min_rows,
     ):
         return None
     return eps1, eps2, eps3
@@ -2585,7 +2867,6 @@ def _gemma4_decoder_layer_forward(
             and not torch.is_anomaly_enabled()
             and has_only_chaining_safe_hooks(self)
         )
-    post_ffn_eps = _resolve_post_ffn_fusion_eps(self, residual, fused_layer=fused_layer)
     can_triple_replay = (
         scope is not None
         and scope.is_reentrant
@@ -2596,6 +2877,8 @@ def _gemma4_decoder_layer_forward(
         and not torch.is_anomaly_enabled()
         and not (residual.is_cuda and torch.cuda.is_current_stream_capturing())
     )
+    post_ffn_min_rows = POST_FFN_REPLAY_MIN_ROWS if can_triple_replay else None
+    post_ffn_eps = _resolve_post_ffn_fusion_eps(self, residual, fused_layer=fused_layer, min_rows=post_ffn_min_rows)
     triple_min_rows = TRIPLE_NORM_REPLAY_MIN_ROWS if can_triple_replay else None
     if _can_fuse_triple_rmsnorm(self, residual, fused_layer=fused_layer, min_rows=triple_min_rows):
         w_pre1 = self.pre_feedforward_layernorm.weight
@@ -2803,6 +3086,7 @@ def _gemma4_decoder_layer_forward(
             self.post_feedforward_layernorm_2.weight,
             self.post_feedforward_layernorm.weight,
             self.layer_scalar,
+            min_rows=post_ffn_min_rows,
         ):
             return _run_post_ffn_norm_res_scale_with_replay(
                 self, mlp_out, moe_out, residual, post_ffn_eps, scope=scope, skip_terminal=skip_terminal
@@ -2840,6 +3124,7 @@ def _gemma4_decoder_layer_forward(
                 self.post_feedforward_layernorm_2.weight,
                 self.post_feedforward_layernorm.weight,
                 self.layer_scalar,
+                min_rows=post_ffn_min_rows,
             ):
                 return _run_post_ffn_norm_res_scale_with_replay(
                     self, mlp_out, moe_out, residual, post_ffn_eps, scope=scope, skip_terminal=skip_terminal

@@ -33,9 +33,14 @@ from halo.kernels.moe_routing import (
     supports_fused_topk_softmax,
 )
 from halo.kernels.rms_norm import (
+    fused_rms_norm_with_residual,
+    fused_rms_norm_with_rstd,
+    replay_fused_rms_norm_with_residual,
     replay_residual_add_rms_norm,
+    replay_residual_add_rms_norm_from_rstd,
     residual_add_rms_norm,
     residual_add_rms_norm_with_rstd,
+    supports_fused_rms_norm,
     supports_residual_add_rms_norm,
 )
 from halo.kernels.rotary import (
@@ -63,6 +68,7 @@ from halo.models.recompute_terminal import (
     has_only_chaining_safe_hooks,
     install_rng_free_ckpt,
     is_plain_replay_biased_linear,
+    try_alias_cat_dim0_no_grad,
 )
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
@@ -507,7 +513,9 @@ def _qkv_half_rope_packed_kv_backward(
             if dq_2d is not None:
                 dx = torch.mm(dq_2d, wq)
             if has_dk and has_dv:
-                w_kv = torch.cat((wk, wv), dim=0)
+                w_kv = try_alias_cat_dim0_no_grad(wk, wv)
+                if w_kv is None:
+                    w_kv = torch.cat((wk, wv), dim=0)
                 if dx is None:
                     dx = torch.mm(dkv_2d, w_kv)
                 else:
@@ -684,6 +692,7 @@ class _FusedQKVLinearAndHalfRoPE(torch.autograd.Function):
         sin: torch.Tensor,
         head_dim: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
         batch, seq_len = x.shape[0], x.shape[1]
         q_heads = wq.shape[0] // head_dim
         kv_heads = wk.shape[0] // head_dim
@@ -694,60 +703,31 @@ class _FusedQKVLinearAndHalfRoPE(torch.autograd.Function):
         del q_raw, k_raw
         ctx.save_for_backward(x, wq, wk, wv, cos, sin)
         ctx.head_dim = head_dim
-        ctx.bias_dtype = bq.dtype if bq is not None else None
+        ctx.bias_dtypes = (
+            bq.dtype if bq is not None else x.dtype,
+            bk.dtype if bk is not None else x.dtype,
+            bv.dtype if bv is not None else x.dtype,
+        )
         return q_rot, k_rot, v_bshd
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
-        needs_x, needs_wq, needs_wk, needs_wv, needs_bq, needs_bk, needs_bv = ctx.needs_input_grad[:7]
-        needs_dqkv = needs_x or needs_wq or needs_wk or needs_wv
-        needs_db = (needs_bq or needs_bk or needs_bv) and ctx.bias_dtype is not None
-        if not (needs_dqkv or needs_db) or (grad_q is None and grad_k is None and grad_v is None):
-            return (None,) * 10
         x, wq, wk, wv, cos, sin = ctx.saved_tensors
-        head_dim = ctx.head_dim
-        dq, dk = wq.shape[0], wk.shape[0]
-        q_heads, kv_heads = dq // head_dim, dk // head_dim
-        dqkv, db_cat = packed_qkv_half_rope_bwd(
+        dx, dwq, dwk, dwv, db_q, db_k, db_v = _qkv_half_rope_packed_kv_backward(
+            x,
+            wq,
+            wk,
+            wv,
+            cos,
+            sin,
+            ctx.head_dim,
             grad_q,
             grad_k,
             grad_v,
-            cos,
-            sin,
-            q_heads,
-            kv_heads,
-            head_dim,
-            out_dtype=x.dtype,
-            need_dqkv=needs_dqkv,
-            need_db=needs_db,
-            bias_dtype=ctx.bias_dtype,
+            ctx.needs_input_grad[:7],
+            *ctx.bias_dtypes,
         )
-        db_q = db_k = db_v = None
-        if db_cat is not None:
-            if needs_bq:
-                db_q = db_cat[:dq]
-            if needs_bk:
-                db_k = db_cat[dq : dq + dk]
-            if needs_bv:
-                db_v = db_cat[dq + dk :]
-        dx = dwq = dwk = dwv = None
-        if dqkv is not None:
-            n_tokens = dqkv.shape[0]
-            dq_2d, dk_2d, dv_2d = dqkv[:, :dq], dqkv[:, dq : dq + dk], dqkv[:, dq + dk :]
-            if needs_x:
-                dx = torch.mm(dq_2d, wq)
-                torch.addmm(dx, dk_2d, wk, out=dx)
-                torch.addmm(dx, dv_2d, wv, out=dx)
-                dx = dx.view_as(x)
-            if needs_wq or needs_wk or needs_wv:
-                x2d = x.reshape(n_tokens, -1)
-                if needs_wq:
-                    dwq = torch.mm(dq_2d.t(), x2d)
-                if needs_wk:
-                    dwk = torch.mm(dk_2d.t(), x2d)
-                if needs_wv:
-                    dwv = torch.mm(dv_2d.t(), x2d)
         return dx, dwq, dwk, dwv, db_q, db_k, db_v, None, None, None
 
 
@@ -771,10 +751,14 @@ class _ReplayQKVLinearAndHalfRoPE(_FusedQKVLinearAndHalfRoPE):
         saved_k: torch.Tensor,
         saved_v: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        del bk, bv
+        ctx.set_materialize_grads(False)
         ctx.save_for_backward(x, wq, wk, wv, cos, sin)
         ctx.head_dim = head_dim
-        ctx.bias_dtype = bq.dtype if bq is not None else None
+        ctx.bias_dtypes = (
+            bq.dtype if bq is not None else x.dtype,
+            bk.dtype if bk is not None else x.dtype,
+            bv.dtype if bv is not None else x.dtype,
+        )
         q_d, k_d, v_d = saved_q.detach(), saved_k.detach(), saved_v.detach()
         if q_d.is_cuda:
             stream = torch.cuda.current_stream(q_d.device)
@@ -789,6 +773,7 @@ class _ReplayQKVLinearAndHalfRoPE(_FusedQKVLinearAndHalfRoPE):
         return (*_FusedQKVLinearAndHalfRoPE.backward(ctx, grad_q, grad_k, grad_v), None, None, None)
 
 
+_GPT_OSS_REPLAY_CAP_RATIO = (3, 8)
 _GPT_OSS_QKV_REPLAY_MARGIN_BYTES = 1 << 30
 _GPT_OSS_GMM_DOWN_REPLAY_MARGIN_BYTES = 3 << 30
 _GPT_OSS_GMM_GATE_UP_REPLAY_MARGIN_BYTES = 4 << 30
@@ -1486,7 +1471,9 @@ class _SkipFwdBiasedSingleProjLoRA(torch.autograd.Function):
 def _reserve_gpt_oss_gmm_replay(call_idx: int, device: torch.device, nbytes: int):
     """ROI-ordered Pass-1 MoE ``grouped_mm`` replay reservation protecting Tier-1 ``o_proj`` and Tier-2 QKV."""
     margin = _GPT_OSS_GMM_DOWN_REPLAY_MARGIN_BYTES if call_idx == 1 else _GPT_OSS_GMM_GATE_UP_REPLAY_MARGIN_BYTES
-    return reserve_recompute_replay_bytes(device, nbytes, reserve_margin_bytes=margin)
+    return reserve_recompute_replay_bytes(
+        device, nbytes, reserve_margin_bytes=margin, max_cap_ratio=_GPT_OSS_REPLAY_CAP_RATIO
+    )
 
 
 def _o_proj_with_replay(module: nn.Module, attn_output: torch.Tensor, scope) -> torch.Tensor:
@@ -1529,7 +1516,12 @@ def _o_proj_with_replay(module: nn.Module, attn_output: torch.Tensor, scope) -> 
                         prev_o[-1].release()
                     out = o_proj(attn_output)
                     if not torch.is_grad_enabled() and out.shape == (*attn_output.shape[:-1], o_proj.weight.shape[0]):
-                        lease = reserve_recompute_replay_bytes(attn_output.device, out.nbytes, reserve_margin_bytes=0)
+                        lease = reserve_recompute_replay_bytes(
+                            attn_output.device,
+                            out.nbytes,
+                            reserve_margin_bytes=0,
+                            max_cap_ratio=_GPT_OSS_REPLAY_CAP_RATIO,
+                        )
                         if lease is not None:
                             slot["o_proj"] = (out.detach(), lease)
                     return out
@@ -1630,7 +1622,12 @@ def _o_proj_with_replay(module: nn.Module, attn_output: torch.Tensor, scope) -> 
                 prev_h = slot.pop("o_proj_lora_h", None)
                 if prev_h is not None and prev_h[-1] is not None:
                     prev_h[-1].release()
-                lease = reserve_recompute_replay_bytes(attn_output.device, h.nbytes, reserve_margin_bytes=0)
+                lease = reserve_recompute_replay_bytes(
+                    attn_output.device,
+                    h.nbytes,
+                    reserve_margin_bytes=0,
+                    max_cap_ratio=_GPT_OSS_REPLAY_CAP_RATIO,
+                )
                 if lease is not None:
                     slot["o_proj_lora_h"] = (h.detach(), lease)
             else:
@@ -1638,7 +1635,10 @@ def _o_proj_with_replay(module: nn.Module, attn_output: torch.Tensor, scope) -> 
                 if prev_lora is not None and prev_lora[-1] is not None:
                     prev_lora[-1].release()
                 lease = reserve_recompute_replay_bytes(
-                    attn_output.device, out.nbytes + h.nbytes, reserve_margin_bytes=0
+                    attn_output.device,
+                    out.nbytes + h.nbytes,
+                    reserve_margin_bytes=0,
+                    max_cap_ratio=_GPT_OSS_REPLAY_CAP_RATIO,
                 )
                 if lease is not None:
                     slot["o_proj_lora"] = (out.detach(), h.detach(), lease)
@@ -1784,13 +1784,16 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                         q_bshd = F.linear(hidden_states, wq, bq).view(hidden_shape)
                         k_bshd = F.linear(hidden_states, wk, bk).view(hidden_shape)
                         value_states = F.linear(hidden_states, wv, bv).view(hidden_shape)
-                        query_states, key_states = fused_rotary_pos_emb_half(q_bshd, k_bshd, cos, sin, unsqueeze_dim=2)
+                        query_states, key_states = fused_rotary_pos_emb_half(
+                            q_bshd, k_bshd, cos, sin, unsqueeze_dim=2, inplace=True
+                        )
                         if qkv_slot is not None and not scope.is_recompute:
                             stash_bytes = query_states.nbytes + key_states.nbytes + value_states.nbytes
                             lease = reserve_recompute_replay_bytes(
                                 hidden_states.device,
                                 stash_bytes,
                                 reserve_margin_bytes=_GPT_OSS_QKV_REPLAY_MARGIN_BYTES,
+                                max_cap_ratio=_GPT_OSS_REPLAY_CAP_RATIO,
                             )
                             if lease is not None:
                                 qkv_slot["qkv"] = (
@@ -1882,6 +1885,7 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                             hidden_states.device,
                             stash_bytes,
                             reserve_margin_bytes=_GPT_OSS_QKV_REPLAY_MARGIN_BYTES,
+                            max_cap_ratio=_GPT_OSS_REPLAY_CAP_RATIO,
                         )
                         if lease is not None:
                             stacked_slot["qkv_post"] = (
@@ -1940,6 +1944,7 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                         hidden_states.device,
                         qkv.nbytes,
                         reserve_margin_bytes=_GPT_OSS_QKV_REPLAY_MARGIN_BYTES,
+                        max_cap_ratio=_GPT_OSS_REPLAY_CAP_RATIO,
                     )
                     if lease is not None:
                         stacked_slot["qkv"] = (qkv.detach(), lease)
@@ -2023,6 +2028,7 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                             hidden_states.device,
                             stash_bytes,
                             reserve_margin_bytes=_GPT_OSS_QKV_REPLAY_MARGIN_BYTES,
+                            max_cap_ratio=_GPT_OSS_REPLAY_CAP_RATIO,
                         )
                         if lease is not None:
                             lora_slot["qkv_lora"] = (
@@ -2227,21 +2233,120 @@ def patch_gpt_oss_decoder_layer() -> None:
             prev_residual, prev_delta = hidden_states
         else:
             prev_residual = prev_delta = None
+        scope = active_recompute_scope()
+        can_in_rstd_replay = (
+            cache is None
+            and not use_cache
+            and scope is not None
+            and scope.is_reentrant
+            and scope.grad_enabled
+            and uses_direct_flash_replay()
+            and has_only_chaining_safe_hooks(self)
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+            and not torch.is_anomaly_enabled()
+        )
+        in_norm = self.input_layernorm
+        in_eps = getattr(in_norm, "variance_epsilon", getattr(in_norm, "eps", 1e-6))
         if prev_delta is not None:
-            in_norm = self.input_layernorm
             if _can_fuse_gpt_oss_norm(in_norm, prev_residual, prev_delta):
-                in_eps = getattr(in_norm, "variance_epsilon", getattr(in_norm, "eps", 1e-6))
-                residual, hidden_states = residual_add_rms_norm(
-                    prev_residual, prev_delta, in_norm.weight, in_eps, casting_mode="gemma"
-                )
+                in_slot = scope.slot(self, "gpt_oss_in_norm_rstd") if can_in_rstd_replay else None
+                in_n_tokens = prev_residual.numel() // prev_residual.shape[-1] if prev_residual.shape[-1] > 0 else 0
+                if (
+                    in_slot is not None
+                    and not scope.is_recompute
+                    and not torch.is_grad_enabled()
+                    and not (prev_residual.is_cuda and torch.cuda.is_current_stream_capturing())
+                ):
+                    residual, hidden_states, in_rstd = residual_add_rms_norm_with_rstd(
+                        prev_residual, prev_delta, in_norm.weight, in_eps, casting_mode="gemma"
+                    )
+                    in_slot["rstd"] = (
+                        in_rstd.detach(),
+                        prev_residual.shape,
+                        prev_residual.dtype,
+                        prev_residual.device,
+                    )
+                elif in_slot is not None and scope.is_recompute and torch.is_grad_enabled():
+                    saved_in = in_slot.pop("rstd", None)
+                    if (
+                        saved_in is not None
+                        and saved_in[1] == prev_residual.shape
+                        and saved_in[2] == prev_residual.dtype
+                        and saved_in[3] == prev_residual.device
+                        and saved_in[0].shape == (in_n_tokens,)
+                        and saved_in[0].dtype == torch.float32
+                        and (prev_residual.requires_grad or prev_delta.requires_grad or in_norm.weight.requires_grad)
+                    ):
+                        residual, hidden_states = replay_residual_add_rms_norm_from_rstd(
+                            prev_residual, prev_delta, in_norm.weight, saved_in[0], casting_mode="gemma"
+                        )
+                    else:
+                        residual, hidden_states = residual_add_rms_norm(
+                            prev_residual, prev_delta, in_norm.weight, in_eps, casting_mode="gemma"
+                        )
+                else:
+                    residual, hidden_states = residual_add_rms_norm(
+                        prev_residual, prev_delta, in_norm.weight, in_eps, casting_mode="gemma"
+                    )
             else:
                 residual = prev_residual + prev_delta
                 hidden_states = in_norm(residual)
         else:
-            residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
+            in_w = getattr(in_norm, "weight", None)
+            can_in_plain_fuse = (
+                isinstance(in_norm, (_UPSTREAM_GPT_OSS_RMS_NORM_CLS, gpt_oss_modeling.GptOssRMSNorm))
+                and _has_no_hooks(in_norm)
+                and "forward" not in vars(in_norm)
+                and in_w is not None
+                and hidden_states.ndim >= 1
+                and in_w.ndim == 1
+                and in_w.shape[0] == hidden_states.shape[-1]
+                and supports_fused_rms_norm(hidden_states, in_w)
+                and not torch.compiler.is_compiling()
+                and not torch.is_inference_mode_enabled()
+                and not torch.is_anomaly_enabled()
+            )
+            if can_in_plain_fuse:
+                in_slot = scope.slot(self, "gpt_oss_in_norm_rstd") if can_in_rstd_replay else None
+                in_n_tokens = hidden_states.numel() // hidden_states.shape[-1] if hidden_states.shape[-1] > 0 else 0
+                if (
+                    in_slot is not None
+                    and not scope.is_recompute
+                    and not torch.is_grad_enabled()
+                    and not (hidden_states.is_cuda and torch.cuda.is_current_stream_capturing())
+                ):
+                    residual = hidden_states
+                    hidden_states, in_rstd = fused_rms_norm_with_rstd(
+                        hidden_states, in_w, in_eps, casting_mode="gemma"
+                    )
+                    in_slot["rstd"] = (in_rstd.detach(), residual.shape, residual.dtype, residual.device)
+                elif in_slot is not None and scope.is_recompute and torch.is_grad_enabled():
+                    saved_in = in_slot.pop("rstd", None)
+                    if (
+                        saved_in is not None
+                        and saved_in[1] == hidden_states.shape
+                        and saved_in[2] == hidden_states.dtype
+                        and saved_in[3] == hidden_states.device
+                        and saved_in[0].shape == (in_n_tokens,)
+                        and saved_in[0].dtype == torch.float32
+                        and (hidden_states.requires_grad or in_w.requires_grad)
+                    ):
+                        hidden_states, residual = replay_fused_rms_norm_with_residual(
+                            hidden_states, in_w, saved_in[0], casting_mode="gemma"
+                        )
+                    else:
+                        hidden_states, residual = fused_rms_norm_with_residual(
+                            hidden_states, in_w, in_eps, casting_mode="gemma"
+                        )
+                else:
+                    hidden_states, residual = fused_rms_norm_with_residual(
+                        hidden_states, in_w, in_eps, casting_mode="gemma"
+                    )
+            else:
+                residual = hidden_states
+                hidden_states = in_norm(hidden_states)
         post_norm = self.post_attention_layernorm
-        scope = active_recompute_scope()
         n_tokens_layer = residual.numel() // residual.shape[-1] if residual.ndim >= 2 and residual.shape[-1] > 0 else 0
         o_proj_mod = getattr(self.self_attn, "o_proj", None)
         can_post_norm_fuse = (
@@ -2355,7 +2460,10 @@ def patch_gpt_oss_decoder_layer() -> None:
                 residual, hidden_states, post_norm.weight, eps, casting_mode="gemma"
             )
             post_lease = reserve_recompute_replay_bytes(
-                residual.device, residual.nbytes + post_rstd.nbytes, reserve_margin_bytes=0
+                residual.device,
+                residual.nbytes + post_rstd.nbytes,
+                reserve_margin_bytes=0,
+                max_cap_ratio=_GPT_OSS_REPLAY_CAP_RATIO,
             )
             if post_lease is not None:
                 post_slot["post_attn_res_norm"] = (residual.detach(), post_rstd.detach(), post_lease)

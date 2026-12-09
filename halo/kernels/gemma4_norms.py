@@ -31,8 +31,10 @@ def _uses_split_tile(hidden: int) -> bool:
     return _SPLIT_BLOCK_0 < hidden <= _SPLIT_MAX_HIDDEN
 
 
-# Fused 5-op post-FFN tail beats ATen from >=4k tokens (1.23x @4k, -1.35..1.69 GiB saved s12 VRAM across 30L).
-_POST_FFN_MIN_ROWS = 4096
+# Fused 5-op post-FFN tail beats ATen from >=2k tokens with split-tile 2048+1024; with reentrant Pass-2 replay
+# (0 kernels in Pass 2 + fused split-tile backward), wins from >=1k tokens.
+_POST_FFN_MIN_ROWS = 2048
+POST_FFN_REPLAY_MIN_ROWS = 1024
 _REDUCE_BLOCK_H = 128
 # Vectorized residual-add-scale beats ATen from >=8k tokens (8192: 1.04x, 10240: 1.26x on H200) with 0-ULP parity.
 _RES_SCALE_MIN_ROWS = 8192
@@ -136,6 +138,8 @@ def supports_fused_post_ffn_norm_res_scale(
     w2: torch.Tensor | None,
     w3: torch.Tensor | None,
     scale: torch.Tensor | None,
+    *,
+    min_rows: int | None = None,
 ) -> bool:
     """Whether ``(residual + RMSNorm(RMSNorm(m1, w1) + RMSNorm(m2, w2), w3)) * scale`` qualifies for the fused kernel."""
     if (
@@ -176,9 +180,10 @@ def supports_fused_post_ffn_norm_res_scale(
     ):
         return False
     hidden = residual.shape[-1]
+    threshold = _POST_FFN_MIN_ROWS if min_rows is None else min_rows
     return (
         0 < hidden <= _MAX_NORM_BLOCK_H
-        and residual.numel() // hidden >= _POST_FFN_MIN_ROWS
+        and residual.numel() // hidden >= threshold
         and w1.shape == (hidden,)
         and w2.shape == (hidden,)
         and w3.shape == (hidden,)
@@ -2474,13 +2479,66 @@ def _router_renorm_scale_bwd_kernel(
 
 
 @triton.jit(do_not_specialize=["n_rows", "rows_per_cta", "n_experts"])
+def _router_post_proj_fwd_kernel(
+    scores_ptr,
+    scale_ptr,
+    raw_w_ptr,
+    idx_ptr,
+    out_w_ptr,
+    n_rows,
+    rows_per_cta,
+    n_experts,
+    SAVE_RAW: tl.constexpr,
+    E_PAD: tl.constexpr,
+    K: tl.constexpr,
+):
+    """Single-launch 1-warp ``softmax -> topk -> renorm * scale[idx]`` without materializing ``[T, E]`` fp32 probs."""
+    pid = tl.program_id(0).to(tl.int64)
+    start = pid * rows_per_cta
+    end = tl.minimum(start + rows_per_cta, n_rows)
+    cols = tl.arange(0, E_PAD)
+    col_mask = cols < n_experts
+    ks = tl.arange(0, K)
+    sc_all = tl.load(scale_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+    for row in range(start, end):
+        x = tl.load(
+            scores_ptr + row * n_experts + cols, mask=col_mask, other=-float("inf"), eviction_policy="evict_first"
+        ).to(tl.float32)
+        max_x = tl.max(x, axis=0)
+        ex = tl.where(col_mask, tl.exp(x - max_x), 0.0)
+        sum_ex = tl.sum(ex, axis=0)
+        probs = tl.math.div_rn(ex, sum_ex)
+        # Map NaN probabilities on valid lanes to -1.0 (> -inf padding) so top-k never picks OOB or duplicate lanes.
+        work = tl.where(col_mask, tl.where(probs == probs, probs, -1.0), -float("inf"))
+        raw_vec = tl.zeros((K,), dtype=tl.float32)
+        sc_vec = tl.zeros((K,), dtype=tl.float32)
+        idx_vec = tl.zeros((K,), dtype=tl.int64)
+        for k in tl.static_range(K):
+            idx_k = tl.argmax(work, axis=0, tie_break_left=True)
+            max_k = tl.max(work, axis=0)
+            val_k = tl.where(max_k >= 0.0, max_k, float("nan"))
+            sc_k = tl.sum(tl.where(cols == idx_k, sc_all, 0.0), axis=0)
+            raw_vec = tl.where(ks == k, val_k, raw_vec)
+            sc_vec = tl.where(ks == k, sc_k, sc_vec)
+            idx_vec = tl.where(ks == k, idx_k.to(tl.int64), idx_vec)
+            work = tl.where(cols == idx_k, -float("inf"), work)
+        sum_w = tl.sum(raw_vec, axis=0)
+        out_vec = tl.math.div_rn(raw_vec, sum_w) * sc_vec
+        offs_k = row * K + ks
+        if SAVE_RAW:
+            tl.store(raw_w_ptr + offs_k, raw_vec)
+        tl.store(idx_ptr + offs_k, idx_vec)
+        tl.store(out_w_ptr + offs_k, out_vec)
+
+
+@triton.jit(do_not_specialize=["n_rows", "rows_per_cta", "n_experts"])
 def _router_post_proj_bwd_kernel(
     w_ptr,
     idx_ptr,
     scale_ptr,
     dout_ptr,
     dscores_ptr,
-    dscale_fp32_ptr,
+    dscale_part_ptr,
     n_rows,
     rows_per_cta,
     n_experts,
@@ -2489,8 +2547,7 @@ def _router_post_proj_bwd_kernel(
     E_PAD: tl.constexpr,
     K: tl.constexpr,
 ):
-    """Fused backward for ``softmax -> topk -> renorm * scale[idx]`` exploiting the exact identity
-    ``sum_k w_k * dw_k == 0`` so ``d_scores[idx_k] = w_k * dw_k`` and ``0`` elsewhere without saving ``probs``."""
+    """Atomic-free, matrix-free 1-warp backward for ``softmax -> topk -> renorm * scale[idx]``."""
     pid = tl.program_id(0).to(tl.int64)
     start = pid * rows_per_cta
     end = tl.minimum(start + rows_per_cta, n_rows)
@@ -2498,6 +2555,7 @@ def _router_post_proj_bwd_kernel(
     cols = tl.arange(0, E_PAD)
     col_mask = cols < n_experts
     out_ty = dscores_ptr.dtype.element_ty
+    dscale_acc = tl.zeros((E_PAD,), dtype=tl.float32)
     for row in range(start, end):
         offs_k = row * K + ks
         w = tl.load(w_ptr + offs_k).to(tl.float32)
@@ -2506,20 +2564,74 @@ def _router_post_proj_bwd_kernel(
         sum_w = tl.sum(w, axis=0)
         normed = tl.math.div_rn(w, sum_w)
         if NEEDS_DSCALE:
-            tl.atomic_add(dscale_fp32_ptr + idx, dy * normed)
+            ds_k_vec = dy * normed
+            for k in tl.static_range(K):
+                idx_k = tl.sum(tl.where(ks == k, idx, 0), axis=0)
+                ds_k = tl.sum(tl.where(ks == k, ds_k_vec, 0.0), axis=0)
+                dscale_acc = tl.where(cols == idx_k, dscale_acc + ds_k, dscale_acc)
         if NEEDS_DSCORES:
             sc = tl.load(scale_ptr + idx).to(tl.float32)
             d_normed = dy * sc
             dot = tl.sum(d_normed * normed, axis=0)
             w_dw = w * tl.math.div_rn(d_normed - dot, sum_w)
-            match = idx[:, None] == cols[None, :]
-            d_row = tl.sum(tl.where(match, w_dw[:, None], 0.0), axis=0)
+            d_row = tl.zeros((E_PAD,), dtype=tl.float32)
+            for k in tl.static_range(K):
+                idx_k = tl.sum(tl.where(ks == k, idx, 0), axis=0)
+                wdw_k = tl.sum(tl.where(ks == k, w_dw, 0.0), axis=0)
+                d_row = tl.where(cols == idx_k, d_row + wdw_k, d_row)
             tl.store(
                 dscores_ptr + row * n_experts + cols,
                 d_row.to(out_ty),
                 mask=col_mask,
                 eviction_policy="evict_first",
             )
+    if NEEDS_DSCALE:
+        tl.store(dscale_part_ptr + pid * n_experts + cols, dscale_acc, mask=col_mask)
+
+
+def _launch_router_post_proj_fwd(
+    expert_scores: torch.Tensor, per_expert_scale: torch.Tensor, top_k: int, *, save_raw: bool
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    scores_c = expert_scores.contiguous()
+    scale_c = per_expert_scale.contiguous()
+    n_rows, n_experts = scores_c.shape
+    raw_w = torch.empty((n_rows, top_k), dtype=torch.float32, device=scores_c.device) if save_raw else None
+    idx = torch.empty((n_rows, top_k), dtype=torch.int64, device=scores_c.device)
+    out_w = torch.empty((n_rows, top_k), dtype=torch.float32, device=scores_c.device)
+    if n_rows > 0:
+        e_pad = triton.next_power_of_2(n_experts)
+        num_warps = 1 if e_pad <= 128 else 4
+        rows_per_cta = 4 if n_rows >= 256 else 1
+        n_ctas = triton.cdiv(n_rows, rows_per_cta)
+        dev_idx = scores_c.device.index if scores_c.is_cuda and scores_c.device.index is not None else -1
+        raw_arg = raw_w if raw_w is not None else out_w
+        cache_key = (
+            "g4_router_post_proj_fwd",
+            dev_idx,
+            scores_c.dtype,
+            scale_c.dtype,
+            save_raw,
+            e_pad,
+            top_k,
+            num_warps,
+        )
+        ptr_align = (
+            (scores_c.data_ptr() | scale_c.data_ptr() | raw_arg.data_ptr() | idx.data_ptr() | out_w.data_ptr()) & 15
+        ) | ((n_rows | rows_per_cta | n_experts) >> 31)
+        runtime_args = (scores_c, scale_c, raw_arg, idx, out_w, n_rows, rows_per_cta, n_experts)
+        if not try_direct_launch(
+            _router_post_proj_fwd_kernel, n_ctas, 1, 1, cache_key, dev_idx, ptr_align, runtime_args
+        ):
+            launch_triton_kernel(
+                _router_post_proj_fwd_kernel,
+                (n_ctas,),
+                cache_key,
+                dev_idx,
+                ptr_align,
+                runtime_args,
+                {"SAVE_RAW": save_raw, "E_PAD": e_pad, "K": top_k, "num_warps": num_warps},
+            )
+    return raw_w, idx, out_w
 
 
 def _launch_router_renorm_scale_fwd(w_c: torch.Tensor, idx_c: torch.Tensor, scale_c: torch.Tensor) -> torch.Tensor:
@@ -2561,7 +2673,6 @@ def _router_post_proj_bwd_core(ctx, dout: torch.Tensor) -> tuple[torch.Tensor | 
         )
     dout_c = dout.to(torch.float32).contiguous()
     dscores = torch.empty((n_rows, n_experts), dtype=ctx.scores_dtype, device=w_c.device) if needs_dscores else w_c
-    dscale_fp32 = torch.zeros(scale_c.shape, dtype=torch.float32, device=scale_c.device) if needs_dscale else w_c
     if w_c.is_cuda:
         bwd_dev_idx = w_c.device.index if w_c.device.index is not None else torch.cuda.current_device()
         sm_count = device_sm_count(bwd_dev_idx)
@@ -2569,8 +2680,11 @@ def _router_post_proj_bwd_core(ctx, dout: torch.Tensor) -> tuple[torch.Tensor | 
         bwd_dev_idx = -1
         sm_count = 1
     e_pad = triton.next_power_of_2(n_experts)
+    num_warps = 1 if e_pad <= 128 else 4
     n_ctas = min(sm_count, max(1, triton.cdiv(n_rows, 8)))
     rows_per_cta = triton.cdiv(n_rows, n_ctas)
+    n_ctas = triton.cdiv(n_rows, rows_per_cta)
+    dscale_part = torch.empty((n_ctas, n_experts), dtype=torch.float32, device=scale_c.device) if needs_dscale else w_c
     cache_key = (
         "g4_router_post_proj_bwd",
         bwd_dev_idx,
@@ -2578,21 +2692,25 @@ def _router_post_proj_bwd_core(ctx, dout: torch.Tensor) -> tuple[torch.Tensor | 
         idx_c.dtype,
         scale_c.dtype,
         dscores.dtype,
-        dscale_fp32.dtype,
+        dscale_part.dtype,
         needs_dscores,
         needs_dscale,
         e_pad,
         k,
+        num_warps,
     )
     ptr_align = (
-        w_c.data_ptr()
-        | idx_c.data_ptr()
-        | scale_c.data_ptr()
-        | dout_c.data_ptr()
-        | dscores.data_ptr()
-        | dscale_fp32.data_ptr()
-    ) & 15
-    runtime_args = (w_c, idx_c, scale_c, dout_c, dscores, dscale_fp32, n_rows, rows_per_cta, n_experts)
+        (
+            w_c.data_ptr()
+            | idx_c.data_ptr()
+            | scale_c.data_ptr()
+            | dout_c.data_ptr()
+            | dscores.data_ptr()
+            | dscale_part.data_ptr()
+        )
+        & 15
+    ) | ((n_rows | rows_per_cta | n_experts) >> 31)
+    runtime_args = (w_c, idx_c, scale_c, dout_c, dscores, dscale_part, n_rows, rows_per_cta, n_experts)
     if not try_direct_launch(
         _router_post_proj_bwd_kernel, n_ctas, 1, 1, cache_key, bwd_dev_idx, ptr_align, runtime_args
     ):
@@ -2608,12 +2726,12 @@ def _router_post_proj_bwd_core(ctx, dout: torch.Tensor) -> tuple[torch.Tensor | 
                 "NEEDS_DSCALE": needs_dscale,
                 "E_PAD": e_pad,
                 "K": k,
-                "num_warps": 4,
+                "num_warps": num_warps,
             },
         )
     return (
         dscores.view(ctx.scores_shape) if needs_dscores else None,
-        dscale_fp32.to(scale_c.dtype) if needs_dscale else None,
+        dscale_part.sum(dim=0).to(scale_c.dtype) if needs_dscale else None,
     )
 
 
@@ -2622,18 +2740,15 @@ class _FusedGemma4RouterPostProj(torch.autograd.Function):
     def forward(
         ctx, expert_scores: torch.Tensor, per_expert_scale: torch.Tensor, top_k: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        need_bwd = bool(ctx.needs_input_grad[0] or ctx.needs_input_grad[1])
         with torch.no_grad():
-            probs = torch.nn.functional.softmax(expert_scores, dim=-1, dtype=torch.float32)
-            raw_w, idx = torch.topk(probs, k=top_k, dim=-1)
-            del probs
-            w_c = raw_w.contiguous()
-            idx_c = idx.contiguous()
             scale_c = per_expert_scale.contiguous()
-            out_w = _launch_router_renorm_scale_fwd(w_c, idx_c, scale_c)
+            w_c, idx_c, out_w = _launch_router_post_proj_fwd(expert_scores, scale_c, top_k, save_raw=need_bwd)
         ctx.mark_non_differentiable(idx_c)
         ctx.scores_shape = expert_scores.shape
         ctx.scores_dtype = expert_scores.dtype
-        if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
+        if need_bwd:
+            assert w_c is not None
             ctx.save_for_backward(w_c, idx_c, scale_c)
         return out_w, idx_c
 
@@ -2688,10 +2803,10 @@ def supports_fused_router_post_proj(expert_scores: torch.Tensor, per_expert_scal
         or expert_scores.device != per_expert_scale.device
         or expert_scores.ndim != 2
         or per_expert_scale.ndim != 1
+        or type(expert_scores) is not torch.Tensor
         or type(per_expert_scale.data) is not torch.Tensor
         or expert_scores.dtype not in _SUPPORTED_DTYPES
         or per_expert_scale.dtype not in _SUPPORTED_DTYPES
-        or torch.are_deterministic_algorithms_enabled()
     ):
         return False
     n_experts = expert_scores.shape[-1]
@@ -2705,9 +2820,9 @@ def supports_fused_router_post_proj(expert_scores: torch.Tensor, per_expert_scal
 def fused_router_post_proj(
     expert_scores: torch.Tensor, per_expert_scale: torch.Tensor, top_k: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact 0-ULP forward ``softmax -> topk -> renorm * scale[idx]`` with 1-kernel backward saving zero ``probs``."""
+    """Fused 1-warp ``softmax -> topk -> renorm * scale[idx]`` with atomic-free 1-kernel backward saving zero ``probs``."""
     if not torch.is_grad_enabled() or not (expert_scores.requires_grad or per_expert_scale.requires_grad):
-        _, idx_c, out_w = fused_router_post_proj_with_raw(expert_scores, per_expert_scale, top_k)
+        _, idx_c, out_w = _launch_router_post_proj_fwd(expert_scores, per_expert_scale, top_k, save_raw=False)
         return out_w, idx_c
     return _FusedGemma4RouterPostProj.apply(expert_scores, per_expert_scale, top_k)
 
@@ -2717,13 +2832,8 @@ def fused_router_post_proj_with_raw(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pass-1 no-grad helper returning ``(raw_top_k_weights, top_k_index, scaled_top_k_weights)``."""
     with torch.no_grad():
-        probs = torch.nn.functional.softmax(expert_scores, dim=-1, dtype=torch.float32)
-        raw_w, idx = torch.topk(probs, k=top_k, dim=-1)
-        del probs
-        w_c = raw_w.contiguous()
-        idx_c = idx.contiguous()
-        scale_c = per_expert_scale.contiguous()
-        out_w = _launch_router_renorm_scale_fwd(w_c, idx_c, scale_c)
+        w_c, idx_c, out_w = _launch_router_post_proj_fwd(expert_scores, per_expert_scale, top_k, save_raw=True)
+    assert w_c is not None
     return w_c, idx_c, out_w
 
 
@@ -5037,6 +5147,96 @@ class _FusedQKVNormRotarySep(torch.autograd.Function):
         )
 
 
+class _ReplayFusedQKVNormRotary(torch.autograd.Function):
+    """Zero-kernel Pass-2 replay for :class:`_FusedQKVNormRotary` reusing Pass-1 ``(q, k, v, rstd)``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        qkv_packed: torch.Tensor,
+        w_q: torch.Tensor,
+        w_k: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        saved_q: torch.Tensor,
+        saved_k: torch.Tensor,
+        saved_v: torch.Tensor,
+        saved_rstd: torch.Tensor,
+        q_heads: int,
+        kv_heads: int,
+        head_dim: int,
+        layout: str,
+        shared_kv: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
+        q_d, k_d, v_d, r_d = saved_q.detach(), saved_k.detach(), saved_v.detach(), saved_rstd.detach()
+        if q_d.is_cuda:
+            stream = torch.cuda.current_stream(q_d.device)
+            q_d.record_stream(stream)
+            k_d.record_stream(stream)
+            v_d.record_stream(stream)
+            r_d.record_stream(stream)
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[1] or ctx.needs_input_grad[2]:
+            qkv_c = qkv_packed.contiguous()
+            r_c = r_d if (r_d.is_contiguous() and r_d.dtype == torch.float32) else r_d.to(torch.float32).contiguous()
+            ctx.save_for_backward(qkv_c, r_c, w_q.contiguous(), w_k.contiguous(), cos, sin)
+            ctx.meta = (qkv_c.shape[0], qkv_c.shape[1], q_heads, kv_heads, head_dim, layout == "gh_bhsd", shared_kv)
+        return q_d.view_as(q_d), k_d.view_as(k_d), v_d.view_as(v_d)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dq_in: torch.Tensor | None, dk_in: torch.Tensor | None, dv_in: torch.Tensor | None):
+        dqkv, dwq, dwk, *_ = _FusedQKVNormRotary.backward(ctx, dq_in, dk_in, dv_in)
+        return dqkv, dwq, dwk, None, None, None, None, None, None, None, None, None, None, None
+
+
+class _ReplayFusedQKVNormRotarySep(torch.autograd.Function):
+    """Zero-kernel Pass-2 replay for :class:`_FusedQKVNormRotarySep` reusing Pass-1 ``(q, k, v, rstd)``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        q_raw: torch.Tensor,
+        k_raw: torch.Tensor,
+        v_raw: torch.Tensor | None,
+        w_q: torch.Tensor,
+        w_k: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        saved_q: torch.Tensor,
+        saved_k: torch.Tensor,
+        saved_v: torch.Tensor,
+        saved_rstd: torch.Tensor,
+        q_heads: int,
+        kv_heads: int,
+        head_dim: int,
+        layout: str,
+        shared_kv: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
+        q_d, k_d, v_d, r_d = saved_q.detach(), saved_k.detach(), saved_v.detach(), saved_rstd.detach()
+        if q_d.is_cuda:
+            stream = torch.cuda.current_stream(q_d.device)
+            q_d.record_stream(stream)
+            k_d.record_stream(stream)
+            v_d.record_stream(stream)
+            r_d.record_stream(stream)
+        if any(ctx.needs_input_grad[:5]):
+            q_c = q_raw.contiguous()
+            k_c = k_raw.contiguous()
+            v_c = k_c if shared_kv else v_raw.contiguous()
+            r_c = r_d if (r_d.is_contiguous() and r_d.dtype == torch.float32) else r_d.to(torch.float32).contiguous()
+            ctx.save_for_backward(q_c, k_c, v_c, r_c, w_q.contiguous(), w_k.contiguous(), cos, sin)
+            ctx.meta = (q_c.shape[0], q_c.shape[1], q_heads, kv_heads, head_dim, layout == "gh_bhsd", shared_kv)
+        return q_d.view_as(q_d), k_d.view_as(k_d), v_d.view_as(v_d)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dq_in: torch.Tensor | None, dk_in: torch.Tensor | None, dv_in: torch.Tensor | None):
+        dq, dk, dv, dwq, dwk, *_ = _FusedQKVNormRotarySep.backward(ctx, dq_in, dk_in, dv_in)
+        return dq, dk, dv, dwq, dwk, None, None, None, None, None, None, None, None, None, None, None
+
+
 def _supports_qkv_norm_rotary(
     packed: torch.Tensor,
     w_q: torch.Tensor,
@@ -5334,6 +5534,197 @@ def fused_qk_shared_rmsnorm_rotary_sep(
     v_bshd = torch.nn.functional.rms_norm(k_view, (head_dim,), None, eps)
     return _format_qkv_layout(
         _rotary_eager_bshd(q_bshd, cos, sin), _rotary_eager_bshd(k_bshd, cos, sin), v_bshd, layout
+    )
+
+
+def fused_qkv_rmsnorm_rotary_with_rstd(
+    qkv_packed: torch.Tensor,
+    w_q: torch.Tensor,
+    w_k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    *,
+    layout: str = "bshd",
+    shared_kv: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Pass-1 no-grad helper returning ``(q_out, k_out, v_out, rstd_1d)`` for Pass-2 replay."""
+    if not _supports_qkv_norm_rotary(
+        qkv_packed, w_q, w_k, cos, sin, q_heads, kv_heads, head_dim, layout, shared_kv=shared_kv
+    ):
+        fn = fused_qk_shared_rmsnorm_rotary if shared_kv else fused_qkv_rmsnorm_rotary
+        q_o, k_o, v_o = fn(qkv_packed, w_q, w_k, cos, sin, eps, q_heads, kv_heads, head_dim, layout=layout)
+        return q_o, k_o, v_o, None
+    qkv_c = qkv_packed.contiguous()
+    wq_c = w_q.contiguous()
+    wk_c = w_k.contiguous()
+    batch, seq_len = qkv_c.shape[0], qkv_c.shape[1]
+    total_heads = (q_heads + kv_heads) if shared_kv else (q_heads + 2 * kv_heads)
+    row_st = total_heads * head_dim
+    q_out, k_out, v_out, rstd_1d, _ = _launch_qkv_norm_rotary_fwd(
+        qkv_c,
+        qkv_c,
+        qkv_c,
+        wq_c,
+        wk_c,
+        cos,
+        sin,
+        eps,
+        batch,
+        seq_len,
+        q_heads,
+        kv_heads,
+        head_dim,
+        layout,
+        shared_kv=shared_kv,
+        save_rstd=True,
+        q_in_st=row_st,
+        k_in_st=row_st,
+        v_in_st=row_st,
+        k_in_off=q_heads * head_dim,
+        v_in_off=(q_heads + kv_heads) * head_dim,
+    )
+    return q_out, k_out, v_out, rstd_1d
+
+
+def replay_fused_qkv_rmsnorm_rotary(
+    qkv_packed: torch.Tensor,
+    w_q: torch.Tensor,
+    w_k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    saved_q: torch.Tensor,
+    saved_k: torch.Tensor,
+    saved_v: torch.Tensor,
+    saved_rstd: torch.Tensor,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    *,
+    layout: str = "bshd",
+    shared_kv: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Zero-kernel Pass-2 replay for ``fused_qkv_rmsnorm_rotary`` / ``fused_qk_shared_rmsnorm_rotary``."""
+    return _ReplayFusedQKVNormRotary.apply(
+        qkv_packed,
+        w_q,
+        w_k,
+        cos,
+        sin,
+        saved_q,
+        saved_k,
+        saved_v,
+        saved_rstd,
+        q_heads,
+        kv_heads,
+        head_dim,
+        layout,
+        shared_kv,
+    )
+
+
+def fused_qkv_rmsnorm_rotary_sep_with_rstd(
+    q_raw: torch.Tensor,
+    k_raw: torch.Tensor,
+    v_raw: torch.Tensor | None,
+    w_q: torch.Tensor,
+    w_k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    *,
+    layout: str = "bshd",
+    shared_kv: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Pass-1 no-grad helper returning ``(q_out, k_out, v_out, rstd_1d)`` for separate Q/K(/V) Pass-2 replay."""
+    if not _supports_qkv_norm_rotary_sep(
+        q_raw, k_raw, v_raw, w_q, w_k, cos, sin, q_heads, kv_heads, head_dim, layout, shared_kv=shared_kv
+    ):
+        if shared_kv:
+            q_o, k_o, v_o = fused_qk_shared_rmsnorm_rotary_sep(
+                q_raw, k_raw, w_q, w_k, cos, sin, eps, q_heads, kv_heads, head_dim, layout=layout
+            )
+        else:
+            assert v_raw is not None
+            q_o, k_o, v_o = fused_qkv_rmsnorm_rotary_sep(
+                q_raw, k_raw, v_raw, w_q, w_k, cos, sin, eps, q_heads, kv_heads, head_dim, layout=layout
+            )
+        return q_o, k_o, v_o, None
+    q_c = q_raw.contiguous()
+    k_c = k_raw.contiguous()
+    v_c = k_c if shared_kv else v_raw.contiguous()
+    wq_c = w_q.contiguous()
+    wk_c = w_k.contiguous()
+    batch, seq_len = q_c.shape[0], q_c.shape[1]
+    q_out, k_out, v_out, rstd_1d, _ = _launch_qkv_norm_rotary_fwd(
+        q_c,
+        k_c,
+        v_c,
+        wq_c,
+        wk_c,
+        cos,
+        sin,
+        eps,
+        batch,
+        seq_len,
+        q_heads,
+        kv_heads,
+        head_dim,
+        layout,
+        shared_kv=shared_kv,
+        save_rstd=True,
+        q_in_st=q_heads * head_dim,
+        k_in_st=kv_heads * head_dim,
+        v_in_st=kv_heads * head_dim,
+        k_in_off=0,
+        v_in_off=0,
+    )
+    return q_out, k_out, v_out, rstd_1d
+
+
+def replay_fused_qkv_rmsnorm_rotary_sep(
+    q_raw: torch.Tensor,
+    k_raw: torch.Tensor,
+    v_raw: torch.Tensor,
+    w_q: torch.Tensor,
+    w_k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    saved_q: torch.Tensor,
+    saved_k: torch.Tensor,
+    saved_v: torch.Tensor,
+    saved_rstd: torch.Tensor,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    *,
+    layout: str = "bshd",
+    shared_kv: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Zero-kernel Pass-2 replay for ``fused_qkv_rmsnorm_rotary_sep`` / ``fused_qk_shared_rmsnorm_rotary_sep``."""
+    return _ReplayFusedQKVNormRotarySep.apply(
+        q_raw,
+        k_raw,
+        v_raw,
+        w_q,
+        w_k,
+        cos,
+        sin,
+        saved_q,
+        saved_k,
+        saved_v,
+        saved_rstd,
+        q_heads,
+        kv_heads,
+        head_dim,
+        layout,
+        shared_kv,
     )
 
 

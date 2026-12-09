@@ -18,6 +18,7 @@ from transformers.integrations.flash_attention import flash_attention_forward
 from transformers.modeling_outputs import MoeModelOutputWithPast
 
 from halo.env import env_flag, uses_direct_flash_replay
+from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.kernels.grouped_mm import grouped_mm_output_replay
 from halo.kernels.mla_rotary import (
     mla_kv_proj_qkv_rope_scale_expand,
@@ -29,11 +30,14 @@ from halo.kernels.mla_rotary import (
 from halo.kernels.rms_norm import (
     fused_dual_llama_rms_norm_split,
     fused_dual_llama_rms_norm_split_with_rstd,
+    fused_rms_norm_with_residual,
     llama_rms_norm_with_rstd,
     replay_dual_llama_rms_norm_split,
-    replay_llama_rms_norm,
+    replay_dual_llama_rms_norm_split_full,
+    replay_fused_rms_norm_with_residual,
     replay_residual_add_llama_rms_norm,
     replay_residual_add_llama_rms_norm_from_rstd,
+    replay_residual_add_rms_norm_full,
     residual_add_llama_rms_norm,
     residual_add_llama_rms_norm_with_rstd,
     supports_fused_rms_norm,
@@ -53,10 +57,13 @@ from halo.models.attention.backend_setup import (
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import active_kernel_warmup_scope, register_kernel_warmup
 from halo.models.recompute_terminal import (
+    FusedPackedDualLinear,
     ReplayDualLinear,
     ReplayLinear,
+    ReplayPackedDualLinear,
     SkipFwdLinearZeroAlloc,
     add_or_skip_recompute,
+    can_alias_cat_dim0,
     has_only_chaining_safe_hooks,
     is_non_chaining_hook,
     is_plain_replay_linear,
@@ -88,6 +95,7 @@ _UPSTREAM_MISTRAL4_MLP_CLS = mistral4_modeling.Mistral4MLP
 _FORWARD_ATTR = "_halo_mistral4_mla_kernels"
 _DECODER_FORWARD_ATTR = "_halo_mistral4_residual_rms_norm"
 _MLP_FORWARD_ATTR = "_halo_mistral4_mlp_recompute_skip"
+_MLP_GLU_ATTR = "_halo_mistral4_mlp_glu"
 _MODEL_FORWARD_ATTR = "_halo_mistral4_model_forward"
 _NO_RNG_CKPT_ATTR = "_halo_mistral4_no_rng_ckpt"
 _CHAIN_PEAK_BYTES_ATTR = "_halo_mistral4_chain_peak_bytes"
@@ -527,9 +535,11 @@ def _build_forward(original):
                 if slot is not None and scope.is_recompute and torch.is_grad_enabled():
                     rstd_entry = slot.pop("qkv_a_rstd", None)
                     if rstd_entry is not None:
-                        saved_rstd_pair, rstd_lease = rstd_entry
+                        saved_rstd_pair, saved_dual_outs, rstd_lease, full_lease = rstd_entry
                         if rstd_lease is not None:
                             rstd_lease.release()
+                        if full_lease is not None:
+                            full_lease.release()
                         n_rows_qkv = batch_size * seq_length
                         if (
                             saved_rstd_pair.ndim == 2
@@ -543,21 +553,59 @@ def _build_forward(original):
                                 or self.kv_a_layernorm.weight.requires_grad
                             )
                         ):
-                            q_in, kv_normed, k_rot = replay_dual_llama_rms_norm_split(
-                                qkv_a,
-                                self.q_a_layernorm.weight,
-                                self.kv_a_layernorm.weight,
-                                saved_rstd_pair,
-                                self.q_lora_rank,
-                                self.kv_lora_rank,
-                                self.qk_rope_head_dim,
+                            out_q_dt = (
+                                qkv_a.dtype
+                                if qkv_a.dtype == self.q_a_layernorm.weight.dtype
+                                else torch.promote_types(qkv_a.dtype, self.q_a_layernorm.weight.dtype)
                             )
+                            out_kv_dt = (
+                                qkv_a.dtype
+                                if qkv_a.dtype == self.kv_a_layernorm.weight.dtype
+                                else torch.promote_types(qkv_a.dtype, self.kv_a_layernorm.weight.dtype)
+                            )
+                            if (
+                                saved_dual_outs is not None
+                                and saved_dual_outs[0].shape == (batch_size, seq_length, self.q_lora_rank)
+                                and saved_dual_outs[1].shape == (batch_size, seq_length, self.kv_lora_rank)
+                                and saved_dual_outs[2].shape == (batch_size, seq_length, self.qk_rope_head_dim)
+                                and saved_dual_outs[0].dtype == out_q_dt
+                                and saved_dual_outs[1].dtype == out_kv_dt
+                                and saved_dual_outs[2].dtype == qkv_a.dtype
+                                and saved_dual_outs[0].device == qkv_a.device
+                                and saved_dual_outs[1].device == qkv_a.device
+                                and saved_dual_outs[2].device == qkv_a.device
+                            ):
+                                q_in, kv_normed, k_rot = replay_dual_llama_rms_norm_split_full(
+                                    qkv_a,
+                                    self.q_a_layernorm.weight,
+                                    self.kv_a_layernorm.weight,
+                                    saved_dual_outs[0],
+                                    saved_dual_outs[1],
+                                    saved_dual_outs[2],
+                                    saved_rstd_pair,
+                                    self.q_lora_rank,
+                                    self.kv_lora_rank,
+                                    self.qk_rope_head_dim,
+                                )
+                            else:
+                                q_in, kv_normed, k_rot = replay_dual_llama_rms_norm_split(
+                                    qkv_a,
+                                    self.q_a_layernorm.weight,
+                                    self.kv_a_layernorm.weight,
+                                    saved_rstd_pair,
+                                    self.q_lora_rank,
+                                    self.kv_lora_rank,
+                                    self.qk_rope_head_dim,
+                                )
                             replayed_dual_norm = True
                 if not replayed_dual_norm:
                     if slot is not None and not scope.is_recompute and not torch.is_grad_enabled():
                         prev_rstd = slot.pop("qkv_a_rstd", None)
-                        if prev_rstd is not None and prev_rstd[-1] is not None:
-                            prev_rstd[-1].release()
+                        if prev_rstd is not None:
+                            if prev_rstd[2] is not None:
+                                prev_rstd[2].release()
+                            if prev_rstd[3] is not None:
+                                prev_rstd[3].release()
                         q_in, kv_normed, k_rot, rstd_pair = fused_dual_llama_rms_norm_split_with_rstd(
                             qkv_a,
                             self.q_a_layernorm.weight,
@@ -570,7 +618,27 @@ def _build_forward(original):
                         )
                         rstd_lease = _reserve_mistral4_tier1_replay_bytes(qkv_a.device, rstd_pair.nbytes)
                         if rstd_lease is not None:
-                            slot["qkv_a_rstd"] = (rstd_pair.detach(), rstd_lease)
+                            full_lease = None
+                            try:
+                                margins_dn = getattr(_mistral4_replay_tls, "margins", None)
+                                t2_margin = _MLA_Q_FALLBACK_MARGIN_BYTES if margins_dn is None else margins_dn[1]
+                                full_lease = reserve_recompute_replay_bytes(
+                                    qkv_a.device,
+                                    q_in.nbytes + kv_normed.nbytes + k_rot.nbytes,
+                                    reserve_margin_bytes=t2_margin,
+                                    max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO,
+                                )
+                                saved_outs = (
+                                    (q_in.detach(), kv_normed.detach(), k_rot.detach())
+                                    if full_lease is not None
+                                    else None
+                                )
+                                slot["qkv_a_rstd"] = (rstd_pair.detach(), saved_outs, rstd_lease, full_lease)
+                            except BaseException:
+                                rstd_lease.release()
+                                if full_lease is not None:
+                                    full_lease.release()
+                                raise
                     else:
                         q_in, kv_normed, k_rot = fused_dual_llama_rms_norm_split(
                             qkv_a,
@@ -1330,10 +1398,12 @@ def _build_decoder_forward(original):
                 residual = hidden_states + prev_mlp_out
                 hidden_states = input_norm(residual)
         else:
-            residual = hidden_states
             if saved_in_rstd is not None:
-                hidden_states = replay_llama_rms_norm(hidden_states, input_norm.weight, saved_in_rstd)
+                hidden_states, residual = replay_fused_rms_norm_with_residual(
+                    hidden_states, input_norm.weight, saved_in_rstd, casting_mode="llama"
+                )
             elif in_pass1 and in_slot is not None:
+                residual = hidden_states
                 in_lease = _reserve_mistral4_tier1_replay_bytes(hidden_states.device, n_tokens_layer * 4)
                 if in_lease is not None:
                     try:
@@ -1346,7 +1416,16 @@ def _build_decoder_forward(original):
                         raise
                 else:
                     hidden_states = input_norm(hidden_states)
+            elif (
+                torch.is_grad_enabled()
+                and (hidden_states.requires_grad or input_norm.weight.requires_grad)
+                and _can_fuse_residual_norm(input_norm, hidden_states, hidden_states)
+            ):
+                hidden_states, residual = fused_rms_norm_with_residual(
+                    hidden_states, input_norm.weight, _norm_eps(input_norm), casting_mode="llama"
+                )
             else:
+                residual = hidden_states
                 hidden_states = input_norm(hidden_states)
         post_norm = self.post_attention_layernorm
         o_proj_mod = getattr(self.self_attn, "o_proj", None)
@@ -1375,12 +1454,15 @@ def _build_decoder_forward(original):
         post_pass1 = post_slot is not None and not scope.is_recompute and not torch.is_grad_enabled()
         saved_post_res: torch.Tensor | None = None
         saved_post_rstd: torch.Tensor | None = None
+        saved_post_norm: torch.Tensor | None = None
         if post_slot is not None and scope.is_recompute and torch.is_grad_enabled():
             saved_post_entry = post_slot.pop("post_attn_res_norm", None)
             if saved_post_entry is not None:
-                cand_res, cand_rstd, post_lease = saved_post_entry
+                cand_res, cand_rstd, cand_norm, post_lease, norm_lease = saved_post_entry
                 if post_lease is not None:
                     post_lease.release()
+                if norm_lease is not None:
+                    norm_lease.release()
                 if (
                     cand_res.shape == residual.shape
                     and cand_res.dtype == residual.dtype
@@ -1397,6 +1479,18 @@ def _build_decoder_forward(original):
                 ):
                     saved_post_res = cand_res
                     saved_post_rstd = cand_rstd
+                    out_post_dt = (
+                        residual.dtype
+                        if residual.dtype == post_norm.weight.dtype
+                        else torch.promote_types(residual.dtype, post_norm.weight.dtype)
+                    )
+                    if (
+                        cand_norm is not None
+                        and cand_norm.shape == residual.shape
+                        and cand_norm.dtype == out_post_dt
+                        and cand_norm.device == residual.device
+                    ):
+                        saved_post_norm = cand_norm
         prev_skip_o_stash = getattr(_mistral4_replay_tls, "skip_o_proj_stash_attn_id", 0)
         prev_zero_o = getattr(_mistral4_replay_tls, "zero_alloc_o_proj_attn_id", 0)
         if post_pass1:
@@ -1419,23 +1513,59 @@ def _build_decoder_forward(original):
             if saved_post_res is not None:
                 _mistral4_replay_tls.zero_alloc_o_proj_attn_id = prev_zero_o
         if saved_post_res is not None and saved_post_rstd is not None:
-            residual, hidden_states = replay_residual_add_llama_rms_norm(
-                residual, hidden_states, post_norm.weight, saved_post_res, saved_post_rstd
-            )
+            if saved_post_norm is not None:
+                residual, hidden_states = replay_residual_add_rms_norm_full(
+                    residual,
+                    hidden_states,
+                    post_norm.weight,
+                    saved_post_res,
+                    saved_post_norm,
+                    saved_post_rstd,
+                    casting_mode="llama",
+                )
+            else:
+                residual, hidden_states = replay_residual_add_llama_rms_norm(
+                    residual, hidden_states, post_norm.weight, saved_post_res, saved_post_rstd
+                )
         elif _can_fuse_residual_norm(post_norm, residual, hidden_states):
+            if post_pass1 and post_slot is not None:
+                prev_post = post_slot.pop("post_attn_res_norm", None)
+                if prev_post is not None:
+                    if prev_post[3] is not None:
+                        prev_post[3].release()
+                    if prev_post[4] is not None:
+                        prev_post[4].release()
             post_lease = (
                 _reserve_mistral4_tier1_replay_bytes(residual.device, residual.nbytes + n_tokens_layer * 4)
                 if post_pass1
                 else None
             )
             if post_lease is not None and post_slot is not None:
+                norm_lease = None
                 try:
                     residual, hidden_states, post_rstd = residual_add_llama_rms_norm_with_rstd(
                         residual, hidden_states, post_norm.weight, _norm_eps(post_norm)
                     )
-                    post_slot["post_attn_res_norm"] = (residual.detach(), post_rstd.detach(), post_lease)
+                    margins_p = getattr(_mistral4_replay_tls, "margins", None)
+                    t2_post_margin = _MLA_Q_FALLBACK_MARGIN_BYTES if margins_p is None else margins_p[1]
+                    norm_lease = reserve_recompute_replay_bytes(
+                        residual.device,
+                        hidden_states.nbytes,
+                        reserve_margin_bytes=t2_post_margin,
+                        max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO,
+                    )
+                    stashed_norm = hidden_states.detach() if norm_lease is not None else None
+                    post_slot["post_attn_res_norm"] = (
+                        residual.detach(),
+                        post_rstd.detach(),
+                        stashed_norm,
+                        post_lease,
+                        norm_lease,
+                    )
                 except BaseException:
                     post_lease.release()
+                    if norm_lease is not None:
+                        norm_lease.release()
                     raise
             else:
                 residual, hidden_states = residual_add_llama_rms_norm(
@@ -1519,21 +1649,49 @@ def patch_mistral4_mlp() -> None:
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         scope = active_recompute_scope()
         n_tokens = x.numel() // x.shape[-1] if x.ndim >= 2 and x.shape[-1] > 0 else 0
+        plain_gu = (
+            x.is_cuda
+            and is_plain_replay_linear(self.gate_proj, x)
+            and is_plain_replay_linear(self.up_proj, x)
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        glu = None
+        if plain_gu and self.gate_proj.weight.shape == self.up_proj.weight.shape:
+            glu = self.__dict__.get(_MLP_GLU_ATTR)
+            if glu is None and _MLP_GLU_ATTR not in self.__dict__:
+                glu = resolve_fused_glu_mul(self.act_fn)
+                self.__dict__[_MLP_GLU_ATTR] = glu
+        can_packed = (
+            glu is not None
+            and plain_gu
+            and not (torch.is_autocast_enabled("cuda") and x.dtype != torch.get_autocast_dtype("cuda"))
+            and (
+                n_tokens >= _MIN_SHARED_MLP_REPLAY_TOKENS
+                or can_alias_cat_dim0(self.gate_proj.weight, self.up_proj.weight)
+            )
+        )
         can_replay_gu = (
             scope is not None
             and scope.is_reentrant
             and scope.grad_enabled
             and uses_direct_flash_replay()
             and n_tokens >= _MIN_SHARED_MLP_REPLAY_TOKENS
-            and is_plain_replay_linear(self.gate_proj, x)
-            and is_plain_replay_linear(self.up_proj, x)
-            and not torch.compiler.is_compiling()
-            and not torch.is_inference_mode_enabled()
-            and (not x.is_cuda or not torch.cuda.is_current_stream_capturing())
+            and plain_gu
         )
         if can_replay_gu and scope is not None:
             gu_slot = scope.slot(self, "mistral4_mlp_gate_up_replay")
             if not torch.is_grad_enabled() and not scope.is_recompute:
+                prev_gu = gu_slot.pop("gu", None)
+                if prev_gu is not None and prev_gu[-1] is not None:
+                    prev_gu[-1].release()
+                if can_packed and glu is not None:
+                    gu = FusedPackedDualLinear.apply(x, self.gate_proj.weight, self.up_proj.weight)
+                    gu_lease = _reserve_mistral4_tier1_replay_bytes(gu.device, gu.nbytes)
+                    if gu_lease is not None:
+                        gu_slot["gu"] = (gu.detach(), None, gu_lease)
+                    return linear_or_skip_recompute(self.down_proj, glu.packed(gu))
                 g_out = self.gate_proj(x)
                 u_out = self.up_proj(x)
                 gu_lease = _reserve_mistral4_tier1_replay_bytes(g_out.device, g_out.nbytes + u_out.nbytes)
@@ -1546,8 +1704,17 @@ def patch_mistral4_mlp() -> None:
                     g_s, u_s, gu_lease = entry
                     if gu_lease is not None:
                         gu_lease.release()
-                    if (
-                        g_s.shape == (*x.shape[:-1], self.gate_proj.weight.shape[0])
+                    if u_s is None and can_packed and glu is not None:
+                        if (
+                            g_s.shape == (*x.shape[:-1], self.gate_proj.weight.shape[0] + self.up_proj.weight.shape[0])
+                            and g_s.dtype == x.dtype
+                            and g_s.device == x.device
+                        ):
+                            gu = ReplayPackedDualLinear.apply(x, self.gate_proj.weight, self.up_proj.weight, g_s)
+                            return linear_or_skip_recompute(self.down_proj, glu.packed(gu))
+                    elif (
+                        u_s is not None
+                        and g_s.shape == (*x.shape[:-1], self.gate_proj.weight.shape[0])
                         and u_s.shape == (*x.shape[:-1], self.up_proj.weight.shape[0])
                         and g_s.dtype == x.dtype
                         and u_s.dtype == x.dtype
@@ -1555,6 +1722,9 @@ def patch_mistral4_mlp() -> None:
                     ):
                         g_out, u_out = ReplayDualLinear.apply(x, self.gate_proj.weight, self.up_proj.weight, g_s, u_s)
                         return linear_or_skip_recompute(self.down_proj, self.act_fn(g_out) * u_out)
+        if can_packed and glu is not None:
+            gu = FusedPackedDualLinear.apply(x, self.gate_proj.weight, self.up_proj.weight)
+            return linear_or_skip_recompute(self.down_proj, glu.packed(gu))
         if is_recompute_skip_target(self.down_proj):
             return linear_or_skip_recompute(self.down_proj, self.act_fn(self.gate_proj(x)) * self.up_proj(x))
         return original(self, x)

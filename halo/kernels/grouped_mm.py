@@ -29,6 +29,8 @@ _SLICE_MM_MIN_ROWS_PER_EXPERT = 3072
 _SLICE_MM_FEW_EXPERTS_MAX = 4
 _SLICE_MM_FEW_EXPERTS_MIN_ROWS = 4096
 _SLICE_MM_FEW_EXPERTS_MIN_WIDTH = 1024
+_SLICE_MM_WIDE_FEW_EXPERTS_MAX = 8
+_SLICE_MM_WIDE_FEW_EXPERTS_MIN_ROWS = 12288
 _HYBRID_SLICE_MM_MIN_EXPERTS = 9
 _HYBRID_SLICE_MM_MAX_ROWS = 131072
 _SLICE_MM_WIDE_EXPERT_MIN_DIM = 1536
@@ -220,6 +222,11 @@ def _can_use_slice_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, recv_counts: tup
         return False
     if n_experts <= _SLICE_MM_FEW_EXPERTS_MAX and mat_b.shape[-1] >= _SLICE_MM_FEW_EXPERTS_MIN_WIDTH:
         min_rows = _SLICE_MM_FEW_EXPERTS_MIN_ROWS
+    elif (
+        n_experts <= _SLICE_MM_WIDE_FEW_EXPERTS_MAX
+        and min(mat_b.shape[1], mat_b.shape[2]) >= _SLICE_MM_WIDE_EXPERT_MIN_DIM
+    ):
+        min_rows = _SLICE_MM_WIDE_FEW_EXPERTS_MIN_ROWS
     else:
         min_rows = max(_SLICE_MM_MIN_ROWS, _SLICE_MM_MIN_ROWS_PER_EXPERT * n_experts)
     return (
@@ -254,6 +261,8 @@ class _ReplaySliceGroupedMMFunction(Function):
         ctx.mat_b_dtype = mat_b.dtype
         ctx.mat_b_device = mat_b.device
         out = saved_out.detach()
+        if out.is_cuda:
+            out.record_stream(torch.cuda.current_stream(out.device))
         return out.view_as(out)
 
     @staticmethod
@@ -286,6 +295,8 @@ class _ReplayGroupedMMFunction(Function):
             offs,
         )
         out = saved_out.detach()
+        if out.is_cuda:
+            out.record_stream(torch.cuda.current_stream(out.device))
         return out.view_as(out)
 
     @staticmethod

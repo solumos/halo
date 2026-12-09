@@ -407,9 +407,7 @@ def _state_passing_fwd_kernel(
         st_off = ((pid_b * nchunks + c64) * nheads + pid_h) * dim + offs_d
         tl.store(prev_states_ptr + st_off, state.to(prev_states_ptr.dtype.element_ty), mask=mask_d)
 
-        chunk_s = tl.load(chunk_states_ptr + st_off, mask=mask_d, other=0.0, eviction_policy="evict_first").to(
-            tl.float32
-        )
+        chunk_s = tl.load(chunk_states_ptr + st_off, mask=mask_d, other=0.0, eviction_policy="evict_first")
         dA_cs_last = tl.load(dA_cs_ptr + dA_base + c64 * CHUNK_SIZE + last_q).to(tl.float32)
         if HAS_SEQ_IDX:
             seq_last = tl.load(seq_idx_ptr + seq_base + chunk_last)
@@ -1051,16 +1049,12 @@ def _chunk_scan_bwd_dc_kernel(
         mask_k = offs_k < chunk_len
         valid_mk = mask_m[:, None] & mask_k[None, :] & (offs_m[:, None] >= offs_k[None, :])
         dcb_tile = tl.load(
-            dCB_ptr + dcb_base + offs_m[:, None] * CHUNK_SIZE + offs_k[None, :],
-            mask=valid_mk,
-            other=0.0,
-            eviction_policy="evict_last",
+            dCB_ptr + dcb_base + offs_m[:, None] * CHUNK_SIZE + offs_k[None, :], mask=valid_mk, other=0.0
         )
         B_tile = tl.load(
             B_ptr + tok_k[:, None] * stride_B_l + pid_g * dstate + offs_n[None, :],
             mask=mask_k[:, None] & mask_n[None, :],
             other=0.0,
-            eviction_policy="evict_last",
         )
         dC_acc = _dot_pair(
             dcb_tile if IS_FP32 else dcb_tile.to(x_dtype), B_tile if IS_FP32 else B_tile.to(x_dtype), dC_acc, IS_FP32
@@ -1102,7 +1096,6 @@ def _chunk_scan_bwd_dc_kernel(
                 prev_states_ptr + st_base + offs_p_single[:, None] * dstate + offs_n[None, :],
                 mask=mask_p_single[:, None] & mask_n[None, :],
                 other=0.0,
-                eviction_policy="evict_first",
             )
             dC_off_h = _dot_pair(
                 dout_tile if IS_FP32 else dout_tile.to(x_dtype),
@@ -1139,14 +1132,12 @@ def _chunk_scan_bwd_dc_kernel(
             ddA_cs_parts_ptr + da_base + (K_OFF_OFF + pid_n) * CHUNK_SIZE + offs_m,
             ddA_off.to(ddA_cs_parts_ptr.dtype.element_ty),
             mask=offs_m < CHUNK_SIZE,
-            eviction_policy="evict_first",
         )
 
     tl.store(
         dC_ptr + tok_m[:, None] * stride_dC_l + pid_g * dstate + offs_n[None, :],
         dC_acc.to(dC_ptr.dtype.element_ty),
         mask=mask_m[:, None] & mask_n[None, :],
-        eviction_policy="evict_first",
     )
 
 
@@ -1245,7 +1236,6 @@ def _chunk_state_bwd_db_kernel(
             C_ptr + tok_k[:, None] * stride_C_l + pid_g * dstate + offs_n[None, :],
             mask=mask_k[:, None] & mask_n[None, :],
             other=0.0,
-            eviction_policy="evict_last",
         )
         dB_acc = _dot_pair(
             dcb_t if IS_FP32 else dcb_t.to(x_dtype), C_tile if IS_FP32 else C_tile.to(x_dtype), dB_acc, IS_FP32
@@ -1291,7 +1281,6 @@ def _chunk_state_bwd_db_kernel(
                 dchunk_states_ptr + dc_base + offs_p_single[:, None] * dstate + offs_n[None, :],
                 mask=mask_p_single[:, None] & mask_n[None, :],
                 other=0.0,
-                eviction_policy="evict_first",
             )
             xdc = _dot_pair(
                 x_tile if IS_FP32 else x_tile.to(x_dtype),
@@ -1329,17 +1318,11 @@ def _chunk_state_bwd_db_kernel(
         da_base = ((pid_b * nheads + h) * nchunks + pid_c) * K_DA * CHUNK_SIZE
         dt_pbase = ((pid_b * nheads + h) * nchunks + pid_c) * K_DT * CHUNK_SIZE
         last_base = ((pid_b * nheads + h) * nchunks + pid_c) * K_LAST
-        tl.store(
-            ddt_parts_ptr + dt_pbase + (K_OFF_DT_ST + pid_n) * CHUNK_SIZE + offs_m,
-            w_m,
-            mask=offs_m < CHUNK_SIZE,
-            eviction_policy="evict_first",
-        )
+        tl.store(ddt_parts_ptr + dt_pbase + (K_OFF_DT_ST + pid_n) * CHUNK_SIZE + offs_m, w_m, mask=offs_m < CHUNK_SIZE)
         tl.store(
             ddA_cs_parts_ptr + da_base + (K_OFF_ST + pid_n) * CHUNK_SIZE + offs_m,
             (-ddA_m).to(ddA_cs_parts_ptr.dtype.element_ty),
             mask=offs_m < CHUNK_SIZE,
-            eviction_policy="evict_first",
         )
         ddA_last_val = tl.sum(ddA_m.to(tl.float64), axis=0) if IS_FP32 else tl.sum(ddA_m, axis=0)
         tl.store(
@@ -1351,7 +1334,6 @@ def _chunk_state_bwd_db_kernel(
         dB_ptr + tok_m[:, None] * stride_dB_l + pid_g * dstate + offs_n[None, :],
         dB_acc.to(dB_ptr.dtype.element_ty),
         mask=mask_m[:, None] & mask_n[None, :],
-        eviction_policy="evict_first",
     )
 
 
@@ -2021,7 +2003,7 @@ def mamba2_ssd_forward(
     )
     init_arg = init_c if init_c is not None else prev_states
     final_arg = final_states if final_states is not None else chunk_states
-    block_d = min(1024, triton.next_power_of_2(dim))
+    block_d = min(512, triton.next_power_of_2(dim))
     has_init = init_c is not None
     g3 = (batch, nheads, triton.cdiv(dim, block_d))
     k3 = (
@@ -2227,7 +2209,7 @@ def mamba2_ssd_backward(
     # Pre-size combined partial buffers shared across B2, B3, B4a, B4b and reduced inside B6 (no torch.zeros).
     ht = _resolve_head_tile(nheads, heads_per_group, batch, nchunks)
     dim = headdim * dstate
-    block_d = min(1024, triton.next_power_of_2(dim))
+    block_d = min(512, triton.next_power_of_2(dim))
     n_blocks_d = triton.cdiv(dim, block_d)
     bm3, bn3, bk3 = _tile_dim(chunk_size), _tile_dim(chunk_size), _tile_dim(headdim)
     n_bm3 = triton.cdiv(chunk_size, bm3)

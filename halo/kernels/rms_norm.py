@@ -334,6 +334,59 @@ def _rms_norm_scale_with_rstd_fwd_kernel(
 
 
 @triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
+def _rms_norm_scale_with_rstd_split_fwd_kernel(
+    x_ptr,
+    w_ptr,
+    rstd_ptr,
+    y_ptr,
+    n_rows,
+    x_row_stride,
+    hidden,
+    rows_per_cta,
+    BLOCK_0: tl.constexpr,
+    BLOCK_1: tl.constexpr,
+    EVEN_1: tl.constexpr,
+    LLAMA_CAST: tl.constexpr,
+    OFFSET_ONE: tl.constexpr,
+):
+    """Split-tile (2048+1024) reduction-free RMSNorm scaling from Pass-1 ``(x, rstd)``: zero barriers."""
+    pid = tl.program_id(0).to(tl.int64)
+    c0 = tl.arange(0, BLOCK_0)
+    c1 = BLOCK_0 + tl.arange(0, BLOCK_1)
+    m1 = c1 < hidden
+    x_dtype = x_ptr.dtype.element_ty
+    y_dtype = y_ptr.dtype.element_ty
+    w0 = tl.load(w_ptr + c0).to(tl.float32)
+    w1 = (tl.load(w_ptr + c1) if EVEN_1 else tl.load(w_ptr + c1, mask=m1, other=0.0)).to(tl.float32)
+    if OFFSET_ONE:
+        w0 = w0 + 1.0
+        w1 = w1 + 1.0
+    start_row = pid * rows_per_cta
+    end_row = tl.minimum(start_row + rows_per_cta, n_rows)
+    for row in range(start_row, end_row):
+        x_base = row * x_row_stride
+        y_base = row * hidden
+        rstd = tl.load(rstd_ptr + row).to(tl.float32)
+        x0 = tl.load(x_ptr + x_base + c0, eviction_policy="evict_first").to(tl.float32)
+        x1 = (
+            tl.load(x_ptr + x_base + c1, eviction_policy="evict_first")
+            if EVEN_1
+            else tl.load(x_ptr + x_base + c1, mask=m1, other=0.0, eviction_policy="evict_first")
+        ).to(tl.float32)
+        if LLAMA_CAST:
+            y0 = ((x0 * rstd).to(x_dtype).to(tl.float32) * w0).to(y_dtype)
+            y1 = ((x1 * rstd).to(x_dtype).to(tl.float32) * w1).to(y_dtype)
+        else:
+            y0 = (x0 * rstd * w0).to(y_dtype)
+            y1 = (x1 * rstd * w1).to(y_dtype)
+        tl.store(y_ptr + y_base + c0, y0)
+        if EVEN_1:
+            tl.store(y_ptr + y_base + c1, y1)
+        else:
+            tl.store(y_ptr + y_base + c1, y1, mask=m1)
+
+
+@triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
 def _residual_add_rms_norm_scale_with_rstd_fwd_kernel(
     res_ptr,
     delta_ptr,
@@ -383,6 +436,70 @@ def _residual_add_rms_norm_scale_with_rstd_fwd_kernel(
             tl.store(norm_out_ptr + off, y)
         else:
             tl.store(norm_out_ptr + off, y, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
+def _residual_add_rms_norm_scale_with_rstd_split_fwd_kernel(
+    res_ptr,
+    delta_ptr,
+    w_ptr,
+    rstd_ptr,
+    res_out_ptr,
+    norm_out_ptr,
+    n_rows,
+    hidden,
+    rows_per_cta,
+    BLOCK_0: tl.constexpr,
+    BLOCK_1: tl.constexpr,
+    EVEN_1: tl.constexpr,
+    LLAMA_CAST: tl.constexpr,
+    OFFSET_ONE: tl.constexpr,
+):
+    """Split-tile (2048+1024) reduction-free chained Pass-2 replay from Pass-1 ``rstd``: zero barriers."""
+    pid = tl.program_id(0).to(tl.int64)
+    c0 = tl.arange(0, BLOCK_0)
+    c1 = BLOCK_0 + tl.arange(0, BLOCK_1)
+    m1 = c1 < hidden
+    x_dtype = res_out_ptr.dtype.element_ty
+    y_dtype = norm_out_ptr.dtype.element_ty
+    w0 = tl.load(w_ptr + c0).to(tl.float32)
+    w1 = (tl.load(w_ptr + c1) if EVEN_1 else tl.load(w_ptr + c1, mask=m1, other=0.0)).to(tl.float32)
+    if OFFSET_ONE:
+        w0 = w0 + 1.0
+        w1 = w1 + 1.0
+    start_row = pid * rows_per_cta
+    end_row = tl.minimum(start_row + rows_per_cta, n_rows)
+    for row in range(start_row, end_row):
+        base = row * hidden
+        rstd = tl.load(rstd_ptr + row).to(tl.float32)
+        r0 = tl.load(res_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
+        d0 = tl.load(delta_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
+        if EVEN_1:
+            r1 = tl.load(res_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
+            d1 = tl.load(delta_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
+        else:
+            r1 = tl.load(res_ptr + base + c1, mask=m1, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            d1 = tl.load(delta_ptr + base + c1, mask=m1, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        rv0 = (r0 + d0).to(x_dtype)
+        rv1 = (r1 + d1).to(x_dtype)
+        tl.store(res_out_ptr + base + c0, rv0, eviction_policy="evict_first")
+        if EVEN_1:
+            tl.store(res_out_ptr + base + c1, rv1, eviction_policy="evict_first")
+        else:
+            tl.store(res_out_ptr + base + c1, rv1, mask=m1, eviction_policy="evict_first")
+        x0 = rv0.to(tl.float32)
+        x1 = rv1.to(tl.float32)
+        if LLAMA_CAST:
+            y0 = ((x0 * rstd).to(x_dtype).to(tl.float32) * w0).to(y_dtype)
+            y1 = ((x1 * rstd).to(x_dtype).to(tl.float32) * w1).to(y_dtype)
+        else:
+            y0 = (x0 * rstd * w0).to(y_dtype)
+            y1 = (x1 * rstd * w1).to(y_dtype)
+        tl.store(norm_out_ptr + base + c0, y0)
+        if EVEN_1:
+            tl.store(norm_out_ptr + base + c1, y1)
+        else:
+            tl.store(norm_out_ptr + base + c1, y1, mask=m1)
 
 
 @triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
@@ -1512,6 +1629,37 @@ class _ReplayFusedRMSNorm(torch.autograd.Function):
         return _FusedRMSNorm.backward(ctx, grad_out)
 
 
+class _FusedRMSNormWithRes(torch.autograd.Function):
+    """RMSNorm returning ``(norm_out, residual_passthrough)`` so backward fuses ``dx + grad_res`` in one pass."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        llama_cast: bool,
+        offset_one: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        y, x2d, w, rstd, _ = _rms_norm_fwd(
+            x, weight, eps, llama_cast=llama_cast, offset_one=offset_one, save_rstd=True
+        )
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(x2d, w, rstd)
+        ctx.llama_cast = llama_cast
+        ctx.offset_one = offset_one
+        ctx.in_shape = x.shape
+        res = x.view_as(x)
+        if not ctx.needs_input_grad[0]:
+            ctx.mark_non_differentiable(res)
+        return y, res
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_norm: torch.Tensor | None, grad_res: torch.Tensor | None):
+        return _ReplayFusedRMSNormWithRes.backward(ctx, grad_norm, grad_res)
+
+
 class _ReplayFusedRMSNormWithRes(torch.autograd.Function):
     """Pass-2 reduction-free replay for standalone RMSNorm returning ``(norm_out, residual_passthrough)`` so
     backward folds ``d_residual`` directly into ``_rms_norm_bwd_1d_kernel`` (eliminating standalone ``aten::add``)."""
@@ -1844,38 +1992,73 @@ def _rms_norm_scale_with_rstd_fwd(
     align_or = ((x2d.data_ptr() | w.data_ptr() | rstd_c.data_ptr() | norm_out.data_ptr()) & 15) | (
         (n_rows | x_row_stride | hidden | rows_per_cta) >> 31
     )
-    cache_key = (
-        _rms_norm_scale_with_rstd_fwd_kernel,
-        dev_idx,
-        x2d.dtype,
-        w.dtype,
-        rstd_c.dtype,
-        out_dtype,
-        x_row_stride,
-        hidden,
-        llama_cast,
-        offset_one,
-        num_warps,
-    )
     runtime_args = (x2d, w, rstd_c, norm_out, n_rows, x_row_stride, hidden, rows_per_cta)
-    if not try_direct_launch(
-        _rms_norm_scale_with_rstd_fwd_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args
-    ):
-        launch_triton_kernel(
-            _rms_norm_scale_with_rstd_fwd_kernel,
-            (n_ctas,),
-            cache_key,
+    if _uses_split_tile(hidden):
+        even_1 = (hidden - _SPLIT_TILE_BLOCK_0) == _SPLIT_TILE_BLOCK_1
+        cache_key = (
+            _rms_norm_scale_with_rstd_split_fwd_kernel,
             dev_idx,
-            align_or,
-            runtime_args,
-            {
-                "BLOCK_H": block_h,
-                "EVEN_H": hidden == block_h,
-                "LLAMA_CAST": llama_cast,
-                "OFFSET_ONE": offset_one,
-                "num_warps": num_warps,
-            },
+            x2d.dtype,
+            w.dtype,
+            rstd_c.dtype,
+            out_dtype,
+            x_row_stride,
+            hidden,
+            llama_cast,
+            offset_one,
+            num_warps,
         )
+        if not try_direct_launch(
+            _rms_norm_scale_with_rstd_split_fwd_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args
+        ):
+            launch_triton_kernel(
+                _rms_norm_scale_with_rstd_split_fwd_kernel,
+                (n_ctas,),
+                cache_key,
+                dev_idx,
+                align_or,
+                runtime_args,
+                {
+                    "BLOCK_0": _SPLIT_TILE_BLOCK_0,
+                    "BLOCK_1": _SPLIT_TILE_BLOCK_1,
+                    "EVEN_1": even_1,
+                    "LLAMA_CAST": llama_cast,
+                    "OFFSET_ONE": offset_one,
+                    "num_warps": num_warps,
+                },
+            )
+    else:
+        cache_key = (
+            _rms_norm_scale_with_rstd_fwd_kernel,
+            dev_idx,
+            x2d.dtype,
+            w.dtype,
+            rstd_c.dtype,
+            out_dtype,
+            x_row_stride,
+            hidden,
+            llama_cast,
+            offset_one,
+            num_warps,
+        )
+        if not try_direct_launch(
+            _rms_norm_scale_with_rstd_fwd_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args
+        ):
+            launch_triton_kernel(
+                _rms_norm_scale_with_rstd_fwd_kernel,
+                (n_ctas,),
+                cache_key,
+                dev_idx,
+                align_or,
+                runtime_args,
+                {
+                    "BLOCK_H": block_h,
+                    "EVEN_H": hidden == block_h,
+                    "LLAMA_CAST": llama_cast,
+                    "OFFSET_ONE": offset_one,
+                    "num_warps": num_warps,
+                },
+            )
     return norm_out, x2d, w
 
 
@@ -1915,38 +2098,80 @@ def _residual_add_rms_norm_scale_with_rstd_fwd(
         )
         & 15
     ) | ((n_rows | hidden | rows_per_cta) >> 31)
-    cache_key = (
-        _residual_add_rms_norm_scale_with_rstd_fwd_kernel,
-        dev_idx,
-        res_c.dtype,
-        delta_c.dtype,
-        w.dtype,
-        rstd_c.dtype,
-        out_dtype,
-        hidden,
-        llama_cast,
-        offset_one,
-        num_warps,
-    )
     runtime_args = (res_c, delta_c, w, rstd_c, res_out, norm_out, n_rows, hidden, rows_per_cta)
-    if not try_direct_launch(
-        _residual_add_rms_norm_scale_with_rstd_fwd_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args
-    ):
-        launch_triton_kernel(
-            _residual_add_rms_norm_scale_with_rstd_fwd_kernel,
-            (n_ctas,),
+    if _uses_split_tile(hidden):
+        even_1 = (hidden - _SPLIT_TILE_BLOCK_0) == _SPLIT_TILE_BLOCK_1
+        cache_key = (
+            _residual_add_rms_norm_scale_with_rstd_split_fwd_kernel,
+            dev_idx,
+            res_c.dtype,
+            delta_c.dtype,
+            w.dtype,
+            rstd_c.dtype,
+            out_dtype,
+            hidden,
+            llama_cast,
+            offset_one,
+            num_warps,
+        )
+        if not try_direct_launch(
+            _residual_add_rms_norm_scale_with_rstd_split_fwd_kernel,
+            n_ctas,
+            1,
+            1,
             cache_key,
             dev_idx,
             align_or,
             runtime_args,
-            {
-                "BLOCK_H": block_h,
-                "EVEN_H": hidden == block_h,
-                "LLAMA_CAST": llama_cast,
-                "OFFSET_ONE": offset_one,
-                "num_warps": num_warps,
-            },
+        ):
+            launch_triton_kernel(
+                _residual_add_rms_norm_scale_with_rstd_split_fwd_kernel,
+                (n_ctas,),
+                cache_key,
+                dev_idx,
+                align_or,
+                runtime_args,
+                {
+                    "BLOCK_0": _SPLIT_TILE_BLOCK_0,
+                    "BLOCK_1": _SPLIT_TILE_BLOCK_1,
+                    "EVEN_1": even_1,
+                    "LLAMA_CAST": llama_cast,
+                    "OFFSET_ONE": offset_one,
+                    "num_warps": num_warps,
+                },
+            )
+    else:
+        cache_key = (
+            _residual_add_rms_norm_scale_with_rstd_fwd_kernel,
+            dev_idx,
+            res_c.dtype,
+            delta_c.dtype,
+            w.dtype,
+            rstd_c.dtype,
+            out_dtype,
+            hidden,
+            llama_cast,
+            offset_one,
+            num_warps,
         )
+        if not try_direct_launch(
+            _residual_add_rms_norm_scale_with_rstd_fwd_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args
+        ):
+            launch_triton_kernel(
+                _residual_add_rms_norm_scale_with_rstd_fwd_kernel,
+                (n_ctas,),
+                cache_key,
+                dev_idx,
+                align_or,
+                runtime_args,
+                {
+                    "BLOCK_H": block_h,
+                    "EVEN_H": hidden == block_h,
+                    "LLAMA_CAST": llama_cast,
+                    "OFFSET_ONE": offset_one,
+                    "num_warps": num_warps,
+                },
+            )
     return res_out, norm_out, w
 
 
@@ -2240,7 +2465,11 @@ class _ReplayResidualAddRmsNormFromRstd(torch.autograd.Function):
         rstd_d = saved_rstd.detach()
         if rstd_d.is_cuda:
             rstd_d.record_stream(torch.cuda.current_stream(rstd_d.device))
-        rstd_c = rstd_d if rstd_d.is_contiguous() else rstd_d.contiguous()
+        rstd_c = (
+            rstd_d
+            if (rstd_d.is_contiguous() and rstd_d.dtype == torch.float32)
+            else rstd_d.to(torch.float32).contiguous()
+        )
         res_out, norm_out, w = _residual_add_rms_norm_scale_with_rstd_fwd(
             residual, delta, weight, rstd_c, llama_cast, offset_one
         )
@@ -2295,6 +2524,50 @@ class _ReplayResidualAddRmsNorm(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_res: torch.Tensor | None, grad_norm: torch.Tensor | None):
         return (*_residual_add_rms_norm_bwd_core(ctx, grad_res, grad_norm), None, None, None, None)
+
+
+class _ReplayResidualAddRmsNormFull(torch.autograd.Function):
+    """Zero-kernel Pass-2 replay for residual-add + RMSNorm reusing Pass-1 ``(saved_res_out, saved_norm_out, saved_rstd)``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        residual: torch.Tensor,
+        delta: torch.Tensor,
+        weight: torch.Tensor,
+        saved_res_out: torch.Tensor,
+        saved_norm_out: torch.Tensor,
+        saved_rstd: torch.Tensor,
+        llama_cast: bool,
+        offset_one: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        res_d = saved_res_out.detach()
+        norm_d = saved_norm_out.detach()
+        rstd_d = saved_rstd.detach()
+        if res_d.is_cuda:
+            stream = torch.cuda.current_stream(res_d.device)
+            res_d.record_stream(stream)
+            norm_d.record_stream(stream)
+            rstd_d.record_stream(stream)
+        res_c = res_d if res_d.is_contiguous() else res_d.contiguous()
+        rstd_c = (
+            rstd_d
+            if (rstd_d.is_contiguous() and rstd_d.dtype == torch.float32)
+            else rstd_d.to(torch.float32).contiguous()
+        )
+        w = weight if weight.is_contiguous() else weight.contiguous()
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(res_c, w, rstd_c)
+        ctx.llama_cast = llama_cast
+        ctx.offset_one = offset_one
+        ctx.res_dtype = residual.dtype
+        ctx.delta_dtype = delta.dtype
+        return res_c.view_as(res_c), norm_d.view_as(norm_d)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_res: torch.Tensor | None, grad_norm: torch.Tensor | None):
+        return (*_residual_add_rms_norm_bwd_core(ctx, grad_res, grad_norm), None, None, None, None, None)
 
 
 class _ReplayResidualAddRmsNormWithBiasGrad(torch.autograd.Function):
@@ -2585,6 +2858,54 @@ class _ReplayDualLlamaRmsNormSplit(torch.autograd.Function):
     def backward(ctx, grad_q: torch.Tensor | None, grad_kv: torch.Tensor | None, grad_rot: torch.Tensor | None):
         dx, dw_q, dw_kv, *_ = _DualLlamaRmsNormSplit.backward(ctx, grad_q, grad_kv, grad_rot)
         return dx, dw_q, dw_kv, None, None, None, None
+
+
+class _ReplayDualLlamaRmsNormSplitFull(torch.autograd.Function):
+    """Zero-kernel Pass-2 replay for :class:`_DualLlamaRmsNormSplit` reusing Pass-1 ``(y_q, y_kv, y_rot, rstd_pair)``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        qkv_a: torch.Tensor,
+        w_q: torch.Tensor,
+        w_kv: torch.Tensor,
+        saved_y_q: torch.Tensor,
+        saved_y_kv: torch.Tensor,
+        saved_y_rot: torch.Tensor,
+        saved_rstd_pair: torch.Tensor,
+        d_q: int,
+        d_kv: int,
+        d_rot: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        x2d, _ = _as_strided_2d(qkv_a)
+        wq = w_q if w_q.is_contiguous() else w_q.contiguous()
+        wkv = w_kv if w_kv.is_contiguous() else w_kv.contiguous()
+        yq_d = saved_y_q.detach()
+        ykv_d = saved_y_kv.detach()
+        yrot_d = saved_y_rot.detach()
+        rstd_d = saved_rstd_pair.detach()
+        if rstd_d.is_cuda:
+            stream = torch.cuda.current_stream(rstd_d.device)
+            yq_d.record_stream(stream)
+            ykv_d.record_stream(stream)
+            yrot_d.record_stream(stream)
+            rstd_d.record_stream(stream)
+        rstd_c = (
+            rstd_d
+            if (rstd_d.is_contiguous() and rstd_d.dtype == torch.float32)
+            else rstd_d.to(torch.float32).contiguous()
+        )
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(x2d, wq, wkv, rstd_c)
+        ctx.in_shape = qkv_a.shape
+        ctx.dims = (d_q, d_kv, d_rot)
+        return yq_d.view_as(yq_d), ykv_d.view_as(ykv_d), yrot_d.view_as(yrot_d)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_q: torch.Tensor | None, grad_kv: torch.Tensor | None, grad_rot: torch.Tensor | None):
+        dx, dw_q, dw_kv, *_ = _DualLlamaRmsNormSplit.backward(ctx, grad_q, grad_kv, grad_rot)
+        return dx, dw_q, dw_kv, None, None, None, None, None, None, None
 
 
 class _DualLlamaRmsNormSplit(torch.autograd.Function):
@@ -2897,6 +3218,23 @@ def fused_rms_norm_with_rstd(
     return y, rstd
 
 
+def fused_rms_norm_with_residual(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    casting_mode: str = "gemma",
+    offset: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """RMSNorm returning ``(norm_out, residual_passthrough)`` so backward fuses ``dx + grad_res`` in one pass."""
+    llama_cast = casting_mode == "llama"
+    offset_one = offset == 1.0
+    if not torch.is_grad_enabled() or not (x.requires_grad or weight.requires_grad):
+        y, *_ = _rms_norm_fwd(x, weight, eps, llama_cast=llama_cast, offset_one=offset_one, save_rstd=False)
+        return y, x
+    return _FusedRMSNormWithRes.apply(x, weight, eps, llama_cast, offset_one)
+
+
 def replay_fused_rms_norm_with_residual(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -3009,6 +3347,38 @@ def replay_residual_add_llama_rms_norm(
     return replay_residual_add_rms_norm(residual, delta, weight, saved_res_out, saved_rstd, casting_mode="llama")
 
 
+def replay_residual_add_rms_norm_from_rstd(
+    residual: torch.Tensor,
+    delta: torch.Tensor,
+    weight: torch.Tensor,
+    saved_rstd: torch.Tensor,
+    *,
+    casting_mode: str = "gemma",
+    offset: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pass-2 reduction-free replay for chained residual-add RMSNorm reusing only Pass-1 ``saved_rstd``."""
+    return _ReplayResidualAddRmsNormFromRstd.apply(
+        residual, delta, weight, saved_rstd, casting_mode == "llama", offset == 1.0
+    )
+
+
+def replay_residual_add_rms_norm_full(
+    residual: torch.Tensor,
+    delta: torch.Tensor,
+    weight: torch.Tensor,
+    saved_res_out: torch.Tensor,
+    saved_norm_out: torch.Tensor,
+    saved_rstd: torch.Tensor,
+    *,
+    casting_mode: str = "gemma",
+    offset: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero-kernel Pass-2 replay for residual-add RMSNorm reusing Pass-1 ``(saved_res_out, saved_norm_out, saved_rstd)``."""
+    return _ReplayResidualAddRmsNormFull.apply(
+        residual, delta, weight, saved_res_out, saved_norm_out, saved_rstd, casting_mode == "llama", offset == 1.0
+    )
+
+
 def replay_residual_add_llama_rms_norm_from_rstd(
     residual: torch.Tensor,
     delta: torch.Tensor,
@@ -3080,6 +3450,24 @@ def replay_dual_llama_rms_norm_split(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pass-2 reduction-free replay for ``fused_dual_llama_rms_norm_split`` reusing Pass-1 ``rstd_pair``."""
     return _ReplayDualLlamaRmsNormSplit.apply(qkv_a, w_q, w_kv, saved_rstd_pair, d_q, d_kv, d_rot)
+
+
+def replay_dual_llama_rms_norm_split_full(
+    qkv_a: torch.Tensor,
+    w_q: torch.Tensor,
+    w_kv: torch.Tensor,
+    saved_y_q: torch.Tensor,
+    saved_y_kv: torch.Tensor,
+    saved_y_rot: torch.Tensor,
+    saved_rstd_pair: torch.Tensor,
+    d_q: int,
+    d_kv: int,
+    d_rot: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Zero-kernel Pass-2 replay for ``fused_dual_llama_rms_norm_split`` reusing Pass-1 outputs and ``rstd_pair``."""
+    return _ReplayDualLlamaRmsNormSplitFull.apply(
+        qkv_a, w_q, w_kv, saved_y_q, saved_y_kv, saved_y_rot, saved_rstd_pair, d_q, d_kv, d_rot
+    )
 
 
 def warm_dual_llama_rms_norm_split_kernels(
