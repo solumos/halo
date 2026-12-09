@@ -26,16 +26,16 @@ def _collect_saved_tensors(fn) -> tuple[list[torch.Tensor], torch.Tensor]:
     return saved, out
 
 
-@pytest.mark.parametrize("n_rows", (32, 320), ids=("single_chunk", "multi_chunk"))
+@pytest.mark.parametrize("n_rows", (32, 1152), ids=("single_chunk", "multi_chunk"))
 @pytest.mark.parametrize("in_dtype", (torch.bfloat16, torch.float16), ids=("bf16", "fp16"))
 @pytest.mark.parametrize("with_bias", (False, True), ids=("no_bias", "with_bias"))
 @pytest.mark.parametrize("force_fp32", (False, True), ids=("fp32_w", "bf16_w_force_fp32"))
 def test_fp32_router_linear_drops_saved_fp32_input_and_matches_eager(n_rows, in_dtype, with_bias, force_fp32):
     """Both single-chunk and multi-chunk paths drop the FP32 ``[T, H]`` saved tensor and match eager FP32 linear."""
     torch.manual_seed(0)
-    # Pick H large enough that 320 > _router_chunk_rows(H) (at H=16384, chunk=256), and small for 32.
-    hidden = 16384 if n_rows > 256 else 64
-    if n_rows > 256:
+    # Pick H large enough that 1152 > _router_chunk_rows(H) (at H=16384, chunk=1024), and small for 32.
+    hidden = 16384 if n_rows > 1024 else 64
+    if n_rows > 1024:
         assert n_rows > _router_chunk_rows(hidden)
     n_experts = 8
     w_dtype = in_dtype if force_fp32 else torch.float32

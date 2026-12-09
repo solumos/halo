@@ -17,8 +17,8 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# L2-resident FP32 chunk budget (16 MiB): keeps cast chunks hot in L2 and caps transient FP32 peak on long sequences.
-_FP32_ROUTER_CHUNK_BYTES = 16 << 20
+# Transient FP32 chunk budget (64 MiB): caps transient cast memory while keeping chunk counts low on 32k-49k batches.
+_FP32_ROUTER_CHUNK_BYTES = 64 << 20
 _FP32_ROUTER_MIN_CHUNK_ROWS = 256
 _LOWP_DTYPES = (torch.bfloat16, torch.float16)
 _NN_MODULE = nn.modules.module

@@ -137,6 +137,10 @@ _GEMMA4_TIER2_REPLAY_MARGIN_BYTES = (3 << 30) // 2
 _GEMMA4_TIER3_REPLAY_MARGIN_BYTES = 4 << 30
 _GEMMA4_MOE_DOWN_REPLAY_MARGIN_BYTES = 8 << 30
 # QKV norm+rotary Pass-2 replay wins at >=8k tokens (2.028x @8k in job-1970) while adding launch/stash overhead <=4k.
+# Minimum token count for recompute-on-backward activation drops (G5/G6A/G6B/G7); below 8k Gemma 4 is launch-bound
+# with ample free HBM, so single-GEMM QKV and saved norms run faster without extra backward launches.
+_GEMMA4_RECOMPUTE_DROP_MIN_TOKENS = 8192
+
 _GEMMA4_QKV_NR_REPLAY_MIN_TOKENS = 8192
 
 
@@ -3395,6 +3399,10 @@ def _try_fuse_gemma4_input_norm_qkv(
         or use_cache
         or position_embeddings is None
         or hidden_states.ndim != 3
+        or (
+            hidden_states.shape[0] * hidden_states.shape[1] < _GEMMA4_RECOMPUTE_DROP_MIN_TOKENS
+            and not is_adaptive_probe_active()
+        )
         or torch.compiler.is_compiling()
         or torch.is_inference_mode_enabled()
         or torch.is_anomaly_enabled()
@@ -4047,6 +4055,10 @@ def _gemma4_decoder_layer_forward_impl(
             and triple_rstd_live is not None
             and residual.is_cuda
             and residual.is_contiguous()
+            and (
+                (residual.numel() // residual.shape[-1]) >= _GEMMA4_RECOMPUTE_DROP_MIN_TOKENS
+                or is_adaptive_probe_active()
+            )
             and not torch.compiler.is_compiling()
             and not torch.is_anomaly_enabled()
             and not is_cuda_stream_capturing()
