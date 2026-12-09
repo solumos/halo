@@ -19,7 +19,7 @@ GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
 # weight gradient, the weight's input width) or the output width is at most this, else a large one: two per layout.
 GROUPED_MM_SMALL_TILE_DIM = 128
 # Contiguous per-expert ``torch.mm`` beats CUTLASS grouped GEMM when local experts each receive large slices
-# (e.g. wide EP8 E=4 at >=4k sorted rows, EP4 E=8 at >=24k, wide EP8 E=16 at >=20k hybrid, wide EP4 E=32 at >=41k
+# (e.g. wide EP8 E=4 at >=4k sorted rows, EP4 E=8 at >=24k, wide EP8 E=16 at >=32k hybrid, wide EP4 E=32 at >=65k
 # hybrid / >=131k full), where cuBLASLt picks faster tiles. For 8 < E <= 32 below 131072 rows, F.grouped_mm wins
 # forward while slice torch.mm wins backward, provided expert GEMMs are wide enough (min(K, N) >= 1536, e.g.
 # Nemotron-H M=1856); narrow experts (e.g. Gemma 4 M=704) regress under sequential launches vs F.grouped_mm.
@@ -30,7 +30,7 @@ _SLICE_MM_FEW_EXPERTS_MAX = 4
 _SLICE_MM_FEW_EXPERTS_MIN_ROWS = 4096
 _SLICE_MM_FEW_EXPERTS_MIN_WIDTH = 1024
 _HYBRID_SLICE_MM_MIN_EXPERTS = 9
-_HYBRID_SLICE_MM_MIN_ROWS_PER_EXPERT = 1280
+_HYBRID_SLICE_MM_MIN_ROWS_PER_EXPERT = 2048
 _HYBRID_SLICE_MM_MAX_ROWS = 131072
 _SLICE_MM_WIDE_EXPERT_MIN_DIM = 1536
 _grouped_mm_replay_tls = threading.local()

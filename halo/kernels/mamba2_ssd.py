@@ -2230,14 +2230,10 @@ def mamba2_ssd_backward(
     bm3, bn3, bk3 = _tile_dim(chunk_size), _tile_dim(chunk_size), _tile_dim(headdim)
     n_bm3 = triton.cdiv(chunk_size, bm3)
     n_tri3 = n_bm3 * (n_bm3 + 1) // 2
-    # Wide BLOCK_N=128 (8 warps) halves B4a/B4b streaming reads and shrinks ddA_cs_parts/ddt_parts 33-50% once CTA
-    # grid >= 256 saturates SMs; keep BLOCK_N=64 (4 warps) on short sequences and fp32.
-    bm4 = _tile_dim(chunk_size)
-    n_bm4 = triton.cdiv(chunk_size, bm4)
-    use_wide_b4 = (not is_fp32) and dstate > 64 and (batch * nchunks * ngroups * n_bm4) >= 256
-    bn4 = _tile_dim(dstate, 128 if use_wide_b4 else 64)
+    # Cap BLOCK_N=64 (4 warps, 1 stage) to keep B4a/B4b register-resident on Hopper without occupancy drops.
+    bm4, bn4 = _tile_dim(chunk_size), _tile_dim(dstate, 64)
     bk4, bp4 = _tile_dim(chunk_size), _tile_dim(headdim)
-    n_bn4 = triton.cdiv(dstate, bn4)
+    n_bm4, n_bn4 = triton.cdiv(chunk_size, bm4), triton.cdiv(dstate, bn4)
 
     k_off_off = n_bm3
     k_off_st = k_off_off + n_bn4
@@ -2478,9 +2474,9 @@ def mamba2_ssd_backward(
         dx_sl, dB_sl, dC_sl = hp, gn, gn
 
     # B4a: dC + off-diagonal ddA_off partial (SINGLE_P unlocks async pipelining across the 8/16-head h_off loop)
-    b4_warps = 8 if bn4 > 64 else 4
+    b4_warps = 4
     single_p4 = headdim <= bp4
-    b4_h_stages = (2 if (is_fp32 or bn4 > 64) else 3) if single_p4 else 1
+    b4_h_stages = (2 if is_fp32 else 3) if single_p4 else 1
     b4_stages = 1 if single_p4 else (2 if is_fp32 else 1)
     gb4 = (n_bm4 * n_bn4, nchunks, batch * ngroups)
     kb4a = (
@@ -3301,15 +3297,7 @@ def warm_mamba2_ssd_kernels(
     length = 2 * chunk_size
     options = {"device": device, "requires_grad": True}
     # Warm both short-seq (H_TILE=4, block_h=4) and long-seq (H_TILE=1, block_h=8) variants.
-    warm_b8 = (
-        max(
-            17,
-            triton.cdiv(128, triton.cdiv(nheads, 8)),
-            triton.cdiv(256, max(1, ngroups * triton.cdiv(chunk_size, _tile_dim(chunk_size)))) if dstate > 64 else 1,
-        )
-        if nheads >= 8
-        else 1
-    )
+    warm_b8 = max(17, triton.cdiv(128, triton.cdiv(nheads, 8))) if nheads >= 8 else 1
     warm_len1 = chunk_size if nheads >= 512 else length
     warm_shapes = ((1, warm_len1), (warm_b8, chunk_size)) if nheads >= 8 else ((1, length),)
     for param_dtype in dict.fromkeys((torch.float32, dtype)):

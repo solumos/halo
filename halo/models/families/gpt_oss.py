@@ -106,8 +106,8 @@ _MODEL_PARAMS = (
     "kwargs",
 )
 _ROUTER_PARAMS = ("self", "hidden_states")
-# Multi-row _topk_softmax eliminates per-k warp sums and wins above 4096 tokens on H200/B300.
-_MIN_FUSED_ROUTER_TOKENS = 4096
+# Multi-row 1-warp _topk_softmax eliminates per-k warp sums and wins from >=1024 tokens on H200/B300.
+_MIN_FUSED_ROUTER_TOKENS = 1024
 # Below 8,192 tokens, copying 28 MiB of unsharded (q, k, v) weights under FSDP2 exceeds the saved x read.
 _FUSED_QKV_MIN_ROWS = 8192
 _CHAIN_PEAK_BYTES_ATTR = "_halo_gpt_oss_chain_peak_bytes"
@@ -514,13 +514,22 @@ def _qkv_half_rope_packed_kv_backward(
                 dx = torch.mm(dq_2d, wq)
             if has_dk and has_dv:
                 w_kv = try_alias_cat_dim0_no_grad(wk, wv)
-                if w_kv is None:
+                if w_kv is None and x.nbytes > 2 * (wk.nbytes + wv.nbytes):
                     w_kv = torch.cat((wk, wv), dim=0)
-                if dx is None:
-                    dx = torch.mm(dkv_2d, w_kv)
+                if w_kv is not None:
+                    if dx is None:
+                        dx = torch.mm(dkv_2d, w_kv)
+                    else:
+                        torch.addmm(dx, dkv_2d, w_kv, out=dx)
+                    del w_kv
                 else:
-                    torch.addmm(dx, dkv_2d, w_kv, out=dx)
-                del w_kv
+                    dk_2d = dkv_2d[:, :dk_dim]
+                    dv_2d = dkv_2d[:, dk_dim:]
+                    if dx is None:
+                        dx = torch.mm(dk_2d, wk)
+                    else:
+                        torch.addmm(dx, dk_2d, wk, out=dx)
+                    torch.addmm(dx, dv_2d, wv, out=dx)
             elif has_dk:
                 dk_2d = dkv_2d[:, :dk_dim]
                 if dx is None:
@@ -2176,7 +2185,7 @@ def _resolve_inter_layer_chain_count(model: nn.Module, layers: nn.ModuleList, hi
     return n_chain
 
 
-_GPT_OSS_MIN_RES_NORM_BYTES = 20 * 1024 * 1024
+_GPT_OSS_MIN_RES_NORM_BYTES = 4 * 1024 * 1024
 
 
 def _can_fuse_gpt_oss_norm(norm: nn.Module, residual: torch.Tensor, delta: torch.Tensor) -> bool:

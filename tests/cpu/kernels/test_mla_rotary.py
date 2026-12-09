@@ -459,8 +459,10 @@ print("MLA_UNIFIED_BWD_PASS")
 @pytest.mark.parametrize("capability", [90, 100, 103])
 @pytest.mark.parametrize("skip_dv_copy", [True, False], ids=["skip_dv", "copy_dv"])
 @pytest.mark.parametrize("in_place_dq", [False, True], ids=["oop_dq", "ip_dq"])
-def test_mla_unified_bwd_sm90_sm100_sm103_zero_spills(capability, skip_dv_copy, in_place_dq):
-    """Mistral 4 unified 1-CTA/token backward (``H=32, 8w``) compiles with 0 ``.local`` spills on SM90/100/103."""
+@pytest.mark.parametrize("unit_scale", [False, True], ids=["dyn_scale", "unit_scale"])
+def test_mla_unified_bwd_sm90_sm100_sm103_zero_spills(capability, skip_dv_copy, in_place_dq, unit_scale):
+    """Mistral 4 unified 1-CTA/token backward compiles with 0 ``.local`` spills on SM90/100/103 across dynamic and
+    ``UNIT_SCALE=True`` (4-warp in-place) specializations."""
     src = ASTSource(
         fn=_mla_qkv_rope_scale_expand_bwd_kernel,
         signature={
@@ -503,20 +505,25 @@ def test_mla_unified_bwd_sm90_sm100_sm103_zero_spills(capability, skip_dv_copy, 
             "UNIFIED": True,
             "POW2_SEQ": False,
             "IN_PLACE_DQ": in_place_dq,
+            "UNIT_SCALE": unit_scale,
         },
     )
-    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 8})
+    num_warps = 4 if (unit_scale and in_place_dq) else 8
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": num_warps})
     assert ".local" not in compiled.asm["ptx"], (
-        f"SM{capability} unified MLA bwd (in_place_dq={in_place_dq}) spilled to .local"
+        f"SM{capability} unified MLA bwd (in_place_dq={in_place_dq}, unit_scale={unit_scale}) spilled to .local"
     )
 
 
 @pytest.mark.parametrize("capability", [90, 100, 103])
 @pytest.mark.parametrize("zero_copy_v", [True, False], ids=["zero_v", "copy_v"])
 @pytest.mark.parametrize("skip_q", [False, True], ids=["full_qkv", "skip_q"])
-def test_mla_unified_fwd_sm90_sm100_sm103_zero_spills(capability, zero_copy_v, skip_q):
-    """Mistral 4 unified 1-CTA/token forward (``H=32, 8w``) with coalesced 128-bit rotary stores compiles with 0
-    ``.local`` spills on SM90/100/103 for both full QKV and lean ``SKIP_Q=True`` modes."""
+@pytest.mark.parametrize("unit_scale", [False, True], ids=["dyn_scale", "unit_scale"])
+def test_mla_unified_fwd_sm90_sm100_sm103_zero_spills(capability, zero_copy_v, skip_q, unit_scale):
+    """Mistral 4 unified 1-CTA/token forward compiles with 0 ``.local`` spills on SM90/100/103 for both dynamic and
+    ``UNIT_SCALE=True`` (4-warp in-place) specializations."""
+    eff_unit_scale = unit_scale and not skip_q
+    in_place_q = not skip_q
     src = ASTSource(
         fn=_mla_qkv_rope_scale_expand_fwd_kernel,
         signature={
@@ -548,7 +555,7 @@ def test_mla_unified_fwd_sm90_sm100_sm103_zero_spills(capability, zero_copy_v, s
             "D_ROPE": 64,
             "D_V": 128,
             "INTERLEAVE": True,
-            "IN_PLACE_Q": not skip_q,
+            "IN_PLACE_Q": in_place_q,
             "ZERO_COPY_V": zero_copy_v,
             "SINGLE_BATCH": True,
             "EVEN_DIMS": True,
@@ -559,10 +566,14 @@ def test_mla_unified_fwd_sm90_sm100_sm103_zero_spills(capability, zero_copy_v, s
             "BLOCK_V": 128,
             "POW2_SEQ": False,
             "SKIP_Q": skip_q,
+            "UNIT_SCALE": eff_unit_scale,
         },
     )
-    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 8})
-    assert ".local" not in compiled.asm["ptx"], f"SM{capability} unified MLA fwd spilled to .local"
+    num_warps = 4 if (eff_unit_scale and in_place_q) else 8
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": num_warps})
+    assert ".local" not in compiled.asm["ptx"], (
+        f"SM{capability} unified MLA fwd (skip_q={skip_q}, unit_scale={eff_unit_scale}) spilled to .local"
+    )
 
 
 if __name__ == "__main__":

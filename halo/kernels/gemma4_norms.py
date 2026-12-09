@@ -20,9 +20,8 @@ _SPLIT_BLOCK_1 = 1024
 _SPLIT_MAX_HIDDEN = _SPLIT_BLOCK_0 + _SPLIT_BLOCK_1
 _FWD_MULTI_ROW_MIN_ROWS = 2048
 _FWD_ROWS_PER_CTA = 4
-# Below 4k tokens without Pass-2 replay, ATen's F.rms_norm launches faster; with reentrant Pass-2 replay
-# (0 kernels in Pass 2 + 1 fused 3-branch bwd), triple_rmsnorm wins from >=1k tokens.
-_TRIPLE_NORM_MIN_ROWS = 4096
+# Split-tile 2048+1024 triple_rmsnorm avoids 31% dead lanes on H=2816 and beats 3 separate ATen norms from >=1k rows.
+_TRIPLE_NORM_MIN_ROWS = 1024
 TRIPLE_NORM_REPLAY_MIN_ROWS = 1024
 
 
@@ -48,7 +47,6 @@ _KV_SHARED_MAX_D = 1024
 QKV_ROTARY_MIN_HEAD_DIM = 16
 QKV_ROTARY_MAX_HEAD_DIM = 512
 _QKV_ROTARY_HEADS_PER_CTA = 4
-_QKV_ROTARY_MULTI_SM_REDUCE_MIN_CTAS = 1024
 QKV_ROTARY_DTYPES = (torch.bfloat16, torch.float16)
 _GELU_SQRT_2_OVER_PI = tl.constexpr(0.7978845608028654)
 _GELU_TANH_COEFF = tl.constexpr(0.044715)
@@ -1013,49 +1011,81 @@ def _reduce_partials_kernel(
         tl.store(dr_out_ptr + cols, ar.to(dr_out_ptr.dtype.element_ty), mask=mask)
 
 
-def _reduce_dual_partials(
-    part1: torch.Tensor,
-    dst1: torch.Tensor,
-    part2: torch.Tensor,
-    dst2: torch.Tensor,
+@triton.jit(do_not_specialize=["n_ctas", "hidden"])
+def _reduce_qkv_dw_kernel(
+    dwq_part_ptr,
+    dwk_part_ptr,
+    dwq_out_ptr,
+    dwk_out_ptr,
+    n_ctas,
+    hidden,
+    Q_SPLITS: tl.constexpr,
+    NEEDS_DWQ: tl.constexpr,
+    NEEDS_DWK: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Reduce per-CTA fp32 ``dwq`` (``n_ctas * Q_SPLITS`` rows) and ``dwk`` (``n_ctas`` rows) in a single launch."""
+    pid = tl.program_id(0).to(tl.int64)
+    cols = pid * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = cols < hidden
+    aq = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    ak = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    for r in range(0, n_ctas):
+        if NEEDS_DWQ:
+            q_base = r * Q_SPLITS
+            for s in tl.static_range(Q_SPLITS):
+                aq += tl.load(
+                    dwq_part_ptr + (q_base + s) * hidden + cols, mask=mask, other=0.0, eviction_policy="evict_first"
+                )
+        if NEEDS_DWK:
+            ak += tl.load(dwk_part_ptr + r * hidden + cols, mask=mask, other=0.0, eviction_policy="evict_first")
+    if NEEDS_DWQ:
+        tl.store(dwq_out_ptr + cols, aq.to(dwq_out_ptr.dtype.element_ty), mask=mask)
+    if NEEDS_DWK:
+        tl.store(dwk_out_ptr + cols, ak.to(dwk_out_ptr.dtype.element_ty), mask=mask)
+
+
+def _reduce_qkv_dw(
+    dwq_part: torch.Tensor,
+    dwq_out: torch.Tensor,
+    dwk_part: torch.Tensor,
+    dwk_out: torch.Tensor,
     n_ctas: int,
+    q_splits: int,
     hidden: int,
     dev_idx: int,
     *,
-    needs_1: bool,
-    needs_2: bool,
+    needs_dwq: bool,
+    needs_dwk: bool,
 ) -> None:
-    """Reduce one or two per-CTA fp32 weight-grad partial buffers via ``_reduce_partials_kernel`` in a single launch."""
-    if not (needs_1 or needs_2):
+    if not (needs_dwq or needs_dwk):
         return
     red_gx = triton.cdiv(hidden, _REDUCE_BLOCK_H)
     red_key = (
-        "g4_reduce_part",
+        "g4_reduce_qkv_dw",
         dev_idx,
-        part1.dtype,
-        part2.dtype,
-        part1.dtype,
-        dst1.dtype,
-        dst2.dtype,
-        dst1.dtype,
-        needs_1,
-        needs_2,
-        False,
+        dwq_part.dtype,
+        dwk_part.dtype,
+        dwq_out.dtype,
+        dwk_out.dtype,
+        q_splits,
+        needs_dwq,
+        needs_dwk,
     )
-    red_align = (part1.data_ptr() | part2.data_ptr() | dst1.data_ptr() | dst2.data_ptr()) & 15
-    red_args = (part1, part2, part1, dst1, dst2, dst1, n_ctas, hidden)
-    if not try_direct_launch(_reduce_partials_kernel, red_gx, 1, 1, red_key, dev_idx, red_align, red_args):
+    red_align = (dwq_part.data_ptr() | dwk_part.data_ptr() | dwq_out.data_ptr() | dwk_out.data_ptr()) & 15
+    red_args = (dwq_part, dwk_part, dwq_out, dwk_out, n_ctas, hidden)
+    if not try_direct_launch(_reduce_qkv_dw_kernel, red_gx, 1, 1, red_key, dev_idx, red_align, red_args):
         launch_triton_kernel(
-            _reduce_partials_kernel,
+            _reduce_qkv_dw_kernel,
             (red_gx,),
             red_key,
             dev_idx,
             red_align,
             red_args,
             {
-                "NEEDS_DW1": needs_1,
-                "NEEDS_DW2": needs_2,
-                "NEEDS_DR": False,
+                "Q_SPLITS": q_splits,
+                "NEEDS_DWQ": needs_dwq,
+                "NEEDS_DWK": needs_dwk,
                 "BLOCK_C": _REDUCE_BLOCK_H,
                 "num_warps": 4,
             },
@@ -3901,6 +3931,7 @@ def _add_rn(a, b):
 @triton.jit(
     do_not_specialize=[
         "seq_len",
+        "seq_shift",
         "q_heads",
         "kv_heads",
         "group",
@@ -3938,6 +3969,7 @@ def _qkv_norm_rotary_fwd_kernel(
     ok_ptr,
     ov_ptr,
     seq_len,
+    seq_shift,
     q_heads,
     kv_heads,
     group,
@@ -3968,12 +4000,21 @@ def _qkv_norm_rotary_fwd_kernel(
     COS_B_IS_ONE: tl.constexpr,
     ALIGNED: tl.constexpr,
     SAVE_RSTD: tl.constexpr,
+    SINGLE_BATCH: tl.constexpr = False,
+    POW2_SEQ: tl.constexpr = False,
 ):
     """Fused single-pass Q/K/V RMSNorm (in-register ``rstd``) + exact non-contracting RoPE + attention-layout store."""
     tok = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
-    s = tok % seq_len
-    b = tok // seq_len
+    if SINGLE_BATCH:
+        s = tok
+        b = tl.full((), 0, dtype=tl.int64)
+    elif POW2_SEQ:
+        s = tok & (seq_len - 1)
+        b = tok >> seq_shift
+    else:
+        s = tok % seq_len
+        b = tok // seq_len
     cols = tl.arange(0, HALF_DIM)
     dim = 2 * HALF_DIM
     inv_d = 1.0 / dim
@@ -4094,10 +4135,12 @@ def _qkv_norm_rotary_fwd_kernel(
     do_not_specialize=[
         "n_tokens",
         "seq_len",
+        "seq_shift",
         "q_heads",
         "kv_heads",
         "group",
         "toks_per_cta",
+        "q_heads_per_split",
         "dq_sb",
         "dq_ss",
         "dq_skv",
@@ -4136,10 +4179,12 @@ def _qkv_norm_rotary_bwd_kernel(
     dwk_part_ptr,
     n_tokens,
     seq_len,
+    seq_shift,
     q_heads,
     kv_heads,
     group,
     toks_per_cta,
+    q_heads_per_split,
     dq_sb,
     dq_ss,
     dq_skv,
@@ -4170,12 +4215,16 @@ def _qkv_norm_rotary_bwd_kernel(
     NEEDS_DWQ: tl.constexpr,
     NEEDS_DWK: tl.constexpr,
     ALIGNED: tl.constexpr,
+    Q_SPLITS: tl.constexpr = 1,
+    SINGLE_BATCH: tl.constexpr = False,
+    POW2_SEQ: tl.constexpr = False,
 ):
     """Fused inverse-RoPE + Q/K/V RMSNorm backward writing directly into packed or separate ``dq/dk/dv`` + per-CTA
-    ``dwq/dwk``. 2-D grid ``(n_ctas, 2)`` separates Q (``pid_y == 0``) from K/V (``pid_y == 1``) so live fp32
-    weight/grad register ranges stay disjoint and never spill across ``D=256/512``."""
+    ``dwq/dwk``. 2-D grid ``(n_ctas, Q_SPLITS + 1)`` splits Q heads across ``Q_SPLITS`` tiles and isolates K/V on
+    ``pid_y == Q_SPLITS`` so live fp32 register ranges stay disjoint and Q/KV work stays balanced across ``D=256/512``."""
     pid = tl.program_id(0).to(tl.int64)
-    is_kv = tl.program_id(1) == 1
+    pid_y = tl.program_id(1)
+    is_kv = pid_y == Q_SPLITS
     cols = tl.arange(0, HALF_DIM)
     dim = 2 * HALF_DIM
     inv_d = 1.0 / dim
@@ -4190,9 +4239,18 @@ def _qkv_norm_rotary_bwd_kernel(
         wq2 = tl.load(wq_ptr + HALF_DIM + cols).to(tl.float32) if (HAS_DQ and NEEDS_DQ) else 0.0
         dwq1 = tl.zeros((HALF_DIM,), dtype=tl.float32)
         dwq2 = tl.zeros((HALF_DIM,), dtype=tl.float32)
+        h_start = pid_y * q_heads_per_split
+        h_end = tl.minimum(h_start + q_heads_per_split, q_heads)
         for tok in range(t0, t1):
-            s = tok % seq_len
-            b = tok // seq_len
+            if SINGLE_BATCH:
+                s = tok
+                b = tl.full((), 0, dtype=tl.int64)
+            elif POW2_SEQ:
+                s = tok & (seq_len - 1)
+                b = tok >> seq_shift
+            else:
+                s = tok % seq_len
+                b = tok // seq_len
             if HAS_DQ:
                 cs_off = (s * cs_ss) if COS_B_IS_ONE else (b * cs_sb + s * cs_ss)
                 if ALIGNED:
@@ -4209,7 +4267,7 @@ def _qkv_norm_rotary_bwd_kernel(
 
             dq_tok = b * dq_sb + s * dq_ss
             q_tok_off = tok * q_in_st
-            for h in range(0, q_heads):
+            for h in range(h_start, h_end):
                 row_id = tok * total_heads + h
                 raw_off = q_tok_off + h.to(tl.int64) * dim
                 if ALIGNED:
@@ -4257,16 +4315,24 @@ def _qkv_norm_rotary_bwd_kernel(
                     tl.store(dq_out_ptr + raw_off + cols, zero_half, eviction_policy="evict_first")
                     tl.store(dq_out_ptr + raw_off + HALF_DIM + cols, zero_half, eviction_policy="evict_first")
         if NEEDS_DWQ:
-            tl.store(dwq_part_ptr + pid * dim + cols, dwq1)
-            tl.store(dwq_part_ptr + pid * dim + HALF_DIM + cols, dwq2)
+            dwq_row = (pid * Q_SPLITS + pid_y.to(tl.int64)) * dim
+            tl.store(dwq_part_ptr + dwq_row + cols, dwq1)
+            tl.store(dwq_part_ptr + dwq_row + HALF_DIM + cols, dwq2)
     else:
         wk1 = tl.load(wk_ptr + cols).to(tl.float32) if (HAS_DK and NEEDS_DK) else 0.0
         wk2 = tl.load(wk_ptr + HALF_DIM + cols).to(tl.float32) if (HAS_DK and NEEDS_DK) else 0.0
         dwk1 = tl.zeros((HALF_DIM,), dtype=tl.float32)
         dwk2 = tl.zeros((HALF_DIM,), dtype=tl.float32)
         for tok in range(t0, t1):
-            s = tok % seq_len
-            b = tok // seq_len
+            if SINGLE_BATCH:
+                s = tok
+                b = tl.full((), 0, dtype=tl.int64)
+            elif POW2_SEQ:
+                s = tok & (seq_len - 1)
+                b = tok >> seq_shift
+            else:
+                s = tok % seq_len
+                b = tok // seq_len
             if HAS_DK:
                 cs_off = (s * cs_ss) if COS_B_IS_ONE else (b * cs_sb + s * cs_ss)
                 if ALIGNED:
@@ -4510,6 +4576,9 @@ def _launch_qkv_norm_rotary_fwd(
         q_tiles = triton.cdiv(q_heads, _QKV_ROTARY_HEADS_PER_CTA)
         k_tiles = triton.cdiv(kv_heads, _QKV_ROTARY_HEADS_PER_CTA)
         total_tiles = (q_tiles + k_tiles) if shared_kv else (q_tiles + 2 * k_tiles)
+        single_batch = batch == 1
+        pow2_seq = (not single_batch) and seq_len > 0 and (seq_len & (seq_len - 1)) == 0
+        seq_shift = (seq_len.bit_length() - 1) if pow2_seq else 0
         dev_idx = q_in.device.index if q_in.is_cuda and q_in.device.index is not None else -1
         cache_key = (
             "g4_qkv_norm_rotary_fwd",
@@ -4526,6 +4595,8 @@ def _launch_qkv_norm_rotary_fwd(
             cos_b_is_one,
             aligned,
             save_rstd,
+            single_batch,
+            pow2_seq,
             num_warps,
         )
         max_in_elem = n_tokens * max(q_in_st, k_in_st, v_in_st)
@@ -4558,6 +4629,7 @@ def _launch_qkv_norm_rotary_fwd(
             ok_buf,
             ov_buf,
             seq_len,
+            seq_shift,
             q_heads,
             kv_heads,
             group,
@@ -4600,6 +4672,8 @@ def _launch_qkv_norm_rotary_fwd(
                     "COS_B_IS_ONE": cos_b_is_one,
                     "ALIGNED": aligned,
                     "SAVE_RSTD": save_rstd,
+                    "SINGLE_BATCH": single_batch,
+                    "POW2_SEQ": pow2_seq,
                     "num_warps": num_warps,
                 },
             )
@@ -4688,20 +4762,20 @@ def _launch_qkv_norm_rotary_bwd(
     else:
         bwd_dev_idx = -1
         sm_count = 1
-    n_ctas = min(sm_count * 16, n_tokens)
-    toks_per_cta = triton.cdiv(n_tokens, n_ctas)
-    both_dw_same_dtype = needs_dwq_active and needs_dwk_active and wq_c.dtype == wk_c.dtype
-    if both_dw_same_dtype:
-        dw_both = torch.empty((2, n_ctas, head_dim), dtype=torch.float32, device=q_in.device)
-        dwq_part, dwk_part = dw_both[0], dw_both[1]
-    else:
-        dw_both = None
-        dwq_part = (
-            torch.empty((n_ctas, head_dim), dtype=torch.float32, device=q_in.device) if needs_dwq_active else q_in
-        )
-        dwk_part = (
-            torch.empty((n_ctas, head_dim), dtype=torch.float32, device=q_in.device) if needs_dwk_active else q_in
-        )
+    q_splits = 4 if (q_heads >= 16 and kv_heads <= 4) else (2 if q_heads >= 8 else 1)
+    q_heads_per_split = triton.cdiv(q_heads, q_splits)
+    max_ctas = max(1, min(sm_count * 2, triton.cdiv(n_tokens, 4)))
+    toks_per_cta = triton.cdiv(n_tokens, max_ctas)
+    n_ctas = triton.cdiv(n_tokens, toks_per_cta)
+    dwq_part = (
+        torch.empty((n_ctas * q_splits, head_dim), dtype=torch.float32, device=q_in.device)
+        if needs_dwq_active
+        else q_in
+    )
+    dwk_part = torch.empty((n_ctas, head_dim), dtype=torch.float32, device=q_in.device) if needs_dwk_active else q_in
+    single_batch = batch == 1
+    pow2_seq = (not single_batch) and seq_len > 0 and (seq_len & (seq_len - 1)) == 0
+    seq_shift = (seq_len.bit_length() - 1) if pow2_seq else 0
     half_dim = head_dim // 2
     num_warps = _qkv_rotary_bwd_num_warps(half_dim)
     cs_sb, cs_ss = cos.stride(0), cos.stride(1)
@@ -4749,6 +4823,9 @@ def _launch_qkv_norm_rotary_bwd(
         needs_dwq_active,
         needs_dwk_active,
         aligned,
+        q_splits,
+        single_batch,
+        pow2_seq,
         num_warps,
     )
     max_in_elem = n_tokens * max(q_in_st, k_in_st, v_in_st)
@@ -4792,10 +4869,12 @@ def _launch_qkv_norm_rotary_bwd(
         dwk_part,
         n_tokens,
         seq_len,
+        seq_shift,
         q_heads,
         kv_heads,
         group,
         toks_per_cta,
+        q_heads_per_split,
         dq_sb,
         dq_ss,
         dq_skv,
@@ -4815,11 +4894,11 @@ def _launch_qkv_norm_rotary_bwd(
         v_in_off,
     )
     if not try_direct_launch(
-        _qkv_norm_rotary_bwd_kernel, n_ctas, 2, 1, cache_key, bwd_dev_idx, ptr_align, runtime_args
+        _qkv_norm_rotary_bwd_kernel, n_ctas, q_splits + 1, 1, cache_key, bwd_dev_idx, ptr_align, runtime_args
     ):
         launch_triton_kernel(
             _qkv_norm_rotary_bwd_kernel,
-            (n_ctas, 2),
+            (n_ctas, q_splits + 1),
             cache_key,
             bwd_dev_idx,
             ptr_align,
@@ -4838,39 +4917,27 @@ def _launch_qkv_norm_rotary_bwd(
                 "NEEDS_DWQ": needs_dwq_active,
                 "NEEDS_DWK": needs_dwk_active,
                 "ALIGNED": aligned,
+                "Q_SPLITS": q_splits,
+                "SINGLE_BATCH": single_batch,
+                "POW2_SEQ": pow2_seq,
                 "num_warps": num_warps,
             },
         )
-    if (needs_dwq_active or needs_dwk_active) and n_ctas > _QKV_ROTARY_MULTI_SM_REDUCE_MIN_CTAS:
-        if dw_both is not None:
-            dw_sum = dw_both.sum(dim=1).to(wq_c.dtype)
-            dwq_out, dwk_out = dw_sum[0], dw_sum[1]
-        else:
-            dwq_out = (
-                dwq_part.sum(dim=0).to(wq_c.dtype)
-                if needs_dwq_active
-                else (torch.zeros_like(wq_c) if needs_dwq else None)
-            )
-            dwk_out = (
-                dwk_part.sum(dim=0).to(wk_c.dtype)
-                if needs_dwk_active
-                else (torch.zeros_like(wk_c) if needs_dwk else None)
-            )
-    else:
-        dwq_out = torch.empty_like(wq_c) if needs_dwq_active else (torch.zeros_like(wq_c) if needs_dwq else None)
-        dwk_out = torch.empty_like(wk_c) if needs_dwk_active else (torch.zeros_like(wk_c) if needs_dwk else None)
-        if needs_dwq_active or needs_dwk_active:
-            _reduce_dual_partials(
-                dwq_part if needs_dwq_active else dwk_part,
-                dwq_out if needs_dwq_active else dwk_out,
-                dwk_part if needs_dwk_active else dwq_part,
-                dwk_out if needs_dwk_active else dwq_out,
-                n_ctas,
-                head_dim,
-                bwd_dev_idx,
-                needs_1=needs_dwq_active,
-                needs_2=needs_dwk_active,
-            )
+    dwq_out = torch.empty_like(wq_c) if needs_dwq_active else (torch.zeros_like(wq_c) if needs_dwq else None)
+    dwk_out = torch.empty_like(wk_c) if needs_dwk_active else (torch.zeros_like(wk_c) if needs_dwk else None)
+    if needs_dwq_active or needs_dwk_active:
+        _reduce_qkv_dw(
+            dwq_part if needs_dwq_active else dwk_part,
+            dwq_out if needs_dwq_active else dwk_out,
+            dwk_part if needs_dwk_active else dwq_part,
+            dwk_out if needs_dwk_active else dwq_out,
+            n_ctas,
+            q_splits,
+            head_dim,
+            bwd_dev_idx,
+            needs_dwq=needs_dwq_active,
+            needs_dwk=needs_dwk_active,
+        )
     return dwq_out, dwk_out
 
 
@@ -6808,17 +6875,21 @@ def warm_gemma4_norm_kernels(
                 cos_s = torch.ones((cos_b, 4, kv_shared_head_dim), dtype=dtype, device=device)
                 sin_s = torch.zeros((cos_b, 4, kv_shared_head_dim), dtype=dtype, device=device)
                 for lay in ("bhsd", "gh_bhsd"):
-                    qk_s = torch.zeros(
-                        (cos_b, 4, 4 * kv_shared_head_dim), dtype=dtype, device=device, requires_grad=True
-                    )
-                    with torch.no_grad():
-                        fused_qk_shared_rmsnorm_rotary(
-                            qk_s, wq_s, wk_s, cos_s, sin_s, 1e-6, 2, 2, kv_shared_head_dim, layout=lay
+                    for qh, kvh in ((2, 2), (16, 2)):
+                        qk_s = torch.zeros(
+                            (cos_b, 4, (qh + kvh) * kv_shared_head_dim),
+                            dtype=dtype,
+                            device=device,
+                            requires_grad=True,
                         )
-                    qo, ko, vo = fused_qk_shared_rmsnorm_rotary(
-                        qk_s, wq_s, wk_s, cos_s, sin_s, 1e-6, 2, 2, kv_shared_head_dim, layout=lay
-                    )
-                    (qo.sum() + ko.sum() + vo.sum()).backward()
+                        with torch.no_grad():
+                            fused_qk_shared_rmsnorm_rotary(
+                                qk_s, wq_s, wk_s, cos_s, sin_s, 1e-6, qh, kvh, kv_shared_head_dim, layout=lay
+                            )
+                        qo, ko, vo = fused_qk_shared_rmsnorm_rotary(
+                            qk_s, wq_s, wk_s, cos_s, sin_s, 1e-6, qh, kvh, kv_shared_head_dim, layout=lay
+                        )
+                        (qo.sum() + ko.sum() + vo.sum()).backward()
     if kv_packed_head_dim is not None and 1 <= kv_packed_head_dim <= _KV_SHARED_MAX_D:
         kv_p = torch.zeros((1, 4, 4 * kv_packed_head_dim), dtype=dtype, device=device, requires_grad=True)
         wk_p = torch.ones((kv_packed_head_dim,), dtype=dtype, device=device, requires_grad=True)
@@ -6834,14 +6905,18 @@ def warm_gemma4_norm_kernels(
                 cos_p = torch.ones((cos_b, 4, kv_packed_head_dim), dtype=dtype, device=device)
                 sin_p = torch.zeros((cos_b, 4, kv_packed_head_dim), dtype=dtype, device=device)
                 for lay in ("bshd", "bhsd"):
-                    qkv_p = torch.zeros(
-                        (cos_b, 4, 6 * kv_packed_head_dim), dtype=dtype, device=device, requires_grad=True
-                    )
-                    with torch.no_grad():
-                        fused_qkv_rmsnorm_rotary(
-                            qkv_p, wq_p, wk_p, cos_p, sin_p, 1e-6, 2, 2, kv_packed_head_dim, layout=lay
+                    for qh, kvh in ((2, 2), (16, 8)):
+                        qkv_p = torch.zeros(
+                            (cos_b, 4, (qh + 2 * kvh) * kv_packed_head_dim),
+                            dtype=dtype,
+                            device=device,
+                            requires_grad=True,
                         )
-                    qo, ko, vo = fused_qkv_rmsnorm_rotary(
-                        qkv_p, wq_p, wk_p, cos_p, sin_p, 1e-6, 2, 2, kv_packed_head_dim, layout=lay
-                    )
-                    (qo.sum() + ko.sum() + vo.sum()).backward()
+                        with torch.no_grad():
+                            fused_qkv_rmsnorm_rotary(
+                                qkv_p, wq_p, wk_p, cos_p, sin_p, 1e-6, qh, kvh, kv_packed_head_dim, layout=lay
+                            )
+                        qo, ko, vo = fused_qkv_rmsnorm_rotary(
+                            qkv_p, wq_p, wk_p, cos_p, sin_p, 1e-6, qh, kvh, kv_packed_head_dim, layout=lay
+                        )
+                        (qo.sum() + ko.sum() + vo.sum()).backward()

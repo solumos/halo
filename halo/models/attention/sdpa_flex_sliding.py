@@ -96,8 +96,10 @@ _TILED_WIDE_MIN_SEQ = 512
 _TILED_PREFER_OVER_MATMUL_SEQ = 2048
 _TILED_PREFER_OVER_MATMUL_BATCHED_SEQ = 1024
 _TILED_PREFER_OVER_MATMUL_MIN_TOKENS = 2048
-# Minimum B*S on Hopper where FA3's WGMMA throughput overcomes its launch overhead over PyTorch flash SDPA.
-_FA3_UNWINDOWED_MIN_TOKENS = 2048
+# Minimum B*S on Hopper/Blackwell where FA3/FA4 WGMMA throughput overcomes launch overhead over PyTorch flash SDPA.
+# Hopper FA3 wins from >=1k tokens (avoiding BSHD transpose copies on D=256 sliding layers); keep FA4 gated at 2k.
+_FA3_UNWINDOWED_MIN_TOKENS = 1024
+_FA4_UNWINDOWED_MIN_TOKENS = 2048
 # Bounded LRU size for analytic O(S) sliding-window ``BlockMask`` entries keyed on ``(seq, window, device)``.
 _SLIDING_BLOCK_MASK_CACHE_LIMIT = 64
 # ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
@@ -905,7 +907,7 @@ def _flash_sliding_attention(
     query, key, value = to_autocast_dtype(query, key, value)
     n_tokens = query.shape[0] * query.shape[-2]
     fa3_func = _hopper_fa3_func()
-    fa4_func = _blackwell_fa4_func() if window is None and n_tokens >= _FA3_UNWINDOWED_MIN_TOKENS else None
+    fa4_func = _blackwell_fa4_func() if window is None and n_tokens >= _FA4_UNWINDOWED_MIN_TOKENS else None
     use_fa3 = fa3_func is not None and (window is not None or n_tokens >= _FA3_UNWINDOWED_MIN_TOKENS)
     if use_fa3 or fa4_func is not None:
         q = query.transpose(1, 2)
@@ -982,7 +984,7 @@ def _flash_sliding_window(
         n_tokens = query.shape[0] * seq
         if _hopper_fa3_func() is not None and n_tokens >= _FA3_UNWINDOWED_MIN_TOKENS:
             return True, None
-        if _blackwell_fa4_func() is not None and n_tokens >= _FA3_UNWINDOWED_MIN_TOKENS:
+        if _blackwell_fa4_func() is not None and n_tokens >= _FA4_UNWINDOWED_MIN_TOKENS:
             return True, None
         return False, None
     if (
@@ -1049,8 +1051,8 @@ def uses_bshd_sliding_flash(
         if head_dim <= 192 or _supports_wide_flash_sdpa():
             return True
         n_tokens = batch * seq
-        return n_tokens >= _FA3_UNWINDOWED_MIN_TOKENS and (
-            _hopper_fa3_func() is not None or _blackwell_fa4_func() is not None
+        return (_hopper_fa3_func() is not None and n_tokens >= _FA3_UNWINDOWED_MIN_TOKENS) or (
+            _blackwell_fa4_func() is not None and n_tokens >= _FA4_UNWINDOWED_MIN_TOKENS
         )
     return (
         isinstance(attention_mask, BlockMask)
@@ -1291,8 +1293,8 @@ def warm_flex_sliding_kernels(
                 and call.head_dim == call.v_head_dim
                 and dtype in (torch.bfloat16, torch.float16)
             ):
-                fa4_seq = min(call.window, _FA3_UNWINDOWED_MIN_TOKENS)
-                fa4_batch = max(1, (_FA3_UNWINDOWED_MIN_TOKENS + fa4_seq - 1) // fa4_seq)
+                fa4_seq = min(call.window, _FA4_UNWINDOWED_MIN_TOKENS)
+                fa4_batch = max(1, (_FA4_UNWINDOWED_MIN_TOKENS + fa4_seq - 1) // fa4_seq)
                 q = torch.zeros(
                     (fa4_batch, call.heads, fa4_seq, call.head_dim), device=device, dtype=dtype, requires_grad=True
                 )

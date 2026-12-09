@@ -300,9 +300,27 @@ def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
         and hasattr(glu, "packed")
         and _can_fuse_gate_up_weights(self, x)
     ):
-        w_gate_up = try_alias_cat_dim0_no_grad(self.gate_proj.weight, self.up_proj.weight)
+        w1, w2 = self.gate_proj.weight, self.up_proj.weight
+        w_gate_up = try_alias_cat_dim0_no_grad(w1, w2)
+        gu_packed: torch.Tensor | None = None
         if w_gate_up is not None:
             gu_packed = F.linear(x, w_gate_up)
+        elif gu_slot is not None and x.is_cuda and x.numel() > 0 and w1.dtype == x.dtype and (w1.shape[0] % 8) == 0:
+            if x.nbytes > 2 * (w1.nbytes + w2.nbytes):
+                w_cat = torch.cat((w1, w2), dim=0)
+                gu_packed = F.linear(x, w_cat)
+                del w_cat
+            else:
+                x_2d = x.reshape(-1, x.shape[-1])
+                if 0 in x_2d.stride():
+                    x_2d = x_2d.contiguous()
+                m1 = w1.shape[0]
+                gu_2d = x.new_empty((x_2d.shape[0], 2 * m1))
+                with torch.amp.autocast(x.device.type, enabled=False):
+                    torch.mm(x_2d, w1.t(), out=gu_2d[:, :m1])
+                    torch.mm(x_2d, w2.t(), out=gu_2d[:, m1:])
+                gu_packed = gu_2d.view(*x.shape[:-1], 2 * m1)
+        if gu_packed is not None:
             if gu_slot is not None and scope is not None and not scope.is_recompute:
                 for stale_k in ("gu_packed", "gu"):
                     prev_s = gu_slot.pop(stale_k, None)
@@ -312,7 +330,7 @@ def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
                 gu_lease = reserve_fn(gu_packed.device, gu_packed.nbytes)
                 if gu_lease is not None:
                     gu_slot["gu_packed"] = (gu_packed.detach(), gu_lease)
-            return self.down_proj(glu.packed(gu_packed))
+            return linear_or_skip_recompute(self.down_proj, glu.packed(gu_packed))
     if gu_slot is not None and scope is not None:
         if not torch.is_grad_enabled() and not scope.is_recompute:
             g_out = self.gate_proj(x)

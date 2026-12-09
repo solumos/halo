@@ -75,7 +75,7 @@ logger = logging.getLogger(__name__)
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MIN_FUSED_QKV_A_TOKENS = 1024
-_MIN_FUSED_KV_B_TOKENS = 12288
+_MIN_FUSED_KV_B_TOKENS = 2048
 _MIN_MLA_REPLAY_TOKENS = 2048
 _MIN_SHARED_MLP_REPLAY_TOKENS = 2048
 # Fallback margins when Mistral4Attention / Mistral4DecoderLayer runs standalone outside Mistral4Model.forward:
@@ -93,6 +93,7 @@ _DECODER_FORWARD_ATTR = "_halo_mistral4_residual_rms_norm"
 _MLP_FORWARD_ATTR = "_halo_mistral4_mlp_recompute_skip"
 _MODEL_FORWARD_ATTR = "_halo_mistral4_model_forward"
 _NO_RNG_CKPT_ATTR = "_halo_mistral4_no_rng_ckpt"
+_ZERO_BASED_UNPACKED_POS_ATTR = "_halo_mistral4_zero_based_pos_ver"
 _CHAIN_PEAK_BYTES_ATTR = "_halo_mistral4_chain_peak_bytes"
 _ROTARY_CACHE_ATTR = "_halo_mistral4_rotary_cache"
 # Keep >=8 GiB unreserved margin above Step-1 peak (and >=16 GiB free headroom) and cap interior chaining at 4 GiB
@@ -102,6 +103,16 @@ _INTER_LAYER_CHAIN_MIN_FREE_BYTES = 16 * 1024**3
 _INTER_LAYER_CHAIN_MAX_EXTRA_BYTES = 4 * 1024**3
 _EXPECTED_FALLBACK = "off CUDA, empty input, or active KV cache"
 _warned_fallbacks: set[str] = set()
+
+
+def _is_unit_mla_scale(position_ids: torch.Tensor, seq_length: int, orig_max_pe: int, beta: float) -> bool:
+    if beta == 0.0:
+        return True
+    return (
+        seq_length <= orig_max_pe
+        and not position_ids.is_inference()
+        and getattr(position_ids, _ZERO_BASED_UNPACKED_POS_ATTR, None) == position_ids._version
+    )
 
 
 def uses_mistral4_mla_kernels() -> bool:
@@ -262,10 +273,38 @@ class _FusedStackedLinear(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(x, w1, w2)
+        m1, m2 = w1.shape[0], w2.shape[0]
+        total_out = m1 + m2
+        if x.numel() == 0:
+            out_dtype = (
+                torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else x.dtype
+            )
+            return x.new_empty((*x.shape[:-1], total_out), dtype=out_dtype)
         w_cat = _try_alias_cat2_dim0_no_grad(w1, w2)
         if w_cat is None:
+            if (
+                x.is_cuda
+                and not (
+                    torch.is_autocast_enabled(x.device.type) and x.dtype != torch.get_autocast_dtype(x.device.type)
+                )
+                and x.nbytes <= 2 * (w1.nbytes + w2.nbytes)
+                and w1.dtype == x.dtype
+                and w2.dtype == x.dtype
+                and w1.is_contiguous()
+                and w2.is_contiguous()
+                and (m1 % 8) == 0
+                and (m2 % 8) == 0
+            ):
+                x_2d = x.reshape(-1, x.shape[-1])
+                if 0 in x_2d.stride():
+                    x_2d = x_2d.contiguous()
+                out_2d = x.new_empty((x_2d.shape[0], total_out))
+                with torch.amp.autocast(x.device.type, enabled=False):
+                    torch.mm(x_2d, w1.t(), out=out_2d[:, :m1])
+                    torch.mm(x_2d, w2.t(), out=out_2d[:, m1:])
+                return out_2d.view(*x.shape[:-1], total_out)
             w_cat = torch.cat((w1, w2), dim=0)
-        ctx.save_for_backward(x, w1, w2)
         out = F.linear(x, w_cat)
         del w_cat
         return out
@@ -660,6 +699,7 @@ def _build_forward(original):
 
         cos, sin = position_embeddings
         beta, orig_max_pe = scale_params
+        unit_scale = _is_unit_mla_scale(position_ids, seq_length, orig_max_pe, beta)
         interleave = bool(self.config.rope_interleave)
         direct_flash = _resolve_direct_flash(self, attention_mask, position_ids, batch_size, seq_length, q_in, kwargs)
         is_varlen = direct_flash is not None and direct_flash[2]
@@ -720,6 +760,7 @@ def _build_forward(original):
                         orig_max_pe=orig_max_pe,
                         interleave=interleave,
                         in_place_dq=can_in_place_dq,
+                        unit_scale=unit_scale,
                     )
                     mla_qkv_replayed = True
             elif saved_q_only is not None:
@@ -757,6 +798,7 @@ def _build_forward(original):
                         interleave=interleave,
                         zero_copy_v=can_zero_copy_v,
                         in_place_dq=can_in_place_dq,
+                        unit_scale=unit_scale,
                     )
                     mla_qkv_replayed = True
 
@@ -825,6 +867,7 @@ def _build_forward(original):
                         in_place_q=in_place_q,
                         zero_copy_v=use_zero_copy_v,
                         in_place_dq=can_in_place_dq,
+                        unit_scale=unit_scale,
                     )
                 else:
                     kv_b = self.kv_b_proj(kv_normed).view(
@@ -847,6 +890,7 @@ def _build_forward(original):
                         in_place_q=in_place_q,
                         zero_copy_v=use_zero_copy_v and kv_b.is_contiguous(),
                         in_place_dq=can_in_place_dq,
+                        unit_scale=unit_scale,
                     )
                 query_states = query_states.view(batch_size, seq_length, -1, self.qk_head_dim)
                 if qkv_lease is not None:
@@ -1214,6 +1258,8 @@ def _resolve_synthesized_rotary(
 
     position_ids = torch.arange(seq_len, device=device).unsqueeze(0)
     mark_unpacked_position_ids(position_ids)
+    if not position_ids.is_inference():
+        setattr(position_ids, _ZERO_BASED_UNPACKED_POS_ATTR, position_ids._version)
     position_embeddings = rotary_emb(inputs_embeds, position_ids)
     if (
         can_cache

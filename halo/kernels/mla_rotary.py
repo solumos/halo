@@ -488,6 +488,7 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
     BLOCK_V: tl.constexpr,
     POW2_SEQ: tl.constexpr = False,
     SKIP_Q: tl.constexpr = False,
+    UNIT_SCALE: tl.constexpr = False,
 ):
     """Single-launch 1-D forward fusing Q rotary+llama-4 scale and KV rotary+expand in BSHD layout. With
     ``N_HEAD_TILES == 1`` (1 CTA/token, ``HEAD_TILE == NUM_HEADS``), a single CTA loads ``cos``/``sin``/``pos``/``k_rot``
@@ -505,7 +506,7 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
         kr_row = token * kr_s_stride
         cos_row = token * cos_s_stride
         sin_row = token * sin_s_stride
-        if not SKIP_Q:
+        if (not SKIP_Q) and (not UNIT_SCALE):
             pos_off = token * pos_s_stride
     else:
         if POW2_SEQ:
@@ -517,14 +518,14 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
         kr_row = batch_idx * kr_b_stride + seq_idx * kr_s_stride
         cos_row = batch_idx * cos_b_stride + seq_idx * cos_s_stride
         sin_row = batch_idx * sin_b_stride + seq_idx * sin_s_stride
-        if not SKIP_Q:
+        if (not SKIP_Q) and (not UNIT_SCALE):
             pos_off = batch_idx * pos_b_stride + seq_idx * pos_s_stride
     D_Q: tl.constexpr = D_NOPE + D_ROPE
     D_KV: tl.constexpr = D_NOPE + D_V
     HALF_ROPE: tl.constexpr = D_ROPE // 2
     out_dtype = k_out_ptr.dtype.element_ty
 
-    if not SKIP_Q:
+    if (not SKIP_Q) and (not UNIT_SCALE):
         pos_val = tl.load(pos_ptr + pos_off).to(tl.float32)
         # Warp-uniform check: 100% of tokens at 0 <= pos < orig_max_pe (16384 on Mistral4) have exact scale == 1.0.
         is_unit_scale = (pos_val >= 0.0) & (pos_val < orig_max_pe)
@@ -592,10 +593,38 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
     if EVEN_DIMS:
         rot_cols_all = tl.arange(0, 2 * BLOCK_ROPE_HALF)
     if not SKIP_Q:
-        if IN_PLACE_Q:
-            if not is_unit_scale:
+        if UNIT_SCALE:
+            if not IN_PLACE_Q:
+                q_nope_raw = _load_opt_mask(
+                    q_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True
+                )
+                _store_opt_mask(
+                    q_out_tok_ptr + q_rows[:, None] + nope_off[None, :], q_nope_raw, nope_mask, EVEN_DIMS, False
+                )
+            q_r1_out, q_r2_out = r1.to(out_dtype), r2.to(out_dtype)
+        else:
+            if IN_PLACE_Q:
+                if not is_unit_scale:
+                    q_nope = _load_opt_mask(
+                        q_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, False
+                    ).to(tl.float32)
+                    _store_opt_mask(
+                        q_out_tok_ptr + q_rows[:, None] + nope_off[None, :],
+                        (q_nope * scale).to(out_dtype),
+                        nope_mask,
+                        EVEN_DIMS,
+                        False,
+                    )
+            elif is_unit_scale:
+                q_nope_raw = _load_opt_mask(
+                    q_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True
+                )
+                _store_opt_mask(
+                    q_out_tok_ptr + q_rows[:, None] + nope_off[None, :], q_nope_raw, nope_mask, EVEN_DIMS, False
+                )
+            else:
                 q_nope = _load_opt_mask(
-                    q_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, False
+                    q_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True
                 ).to(tl.float32)
                 _store_opt_mask(
                     q_out_tok_ptr + q_rows[:, None] + nope_off[None, :],
@@ -604,26 +633,10 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
                     EVEN_DIMS,
                     False,
                 )
-        elif is_unit_scale:
-            q_nope_raw = _load_opt_mask(q_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True)
-            _store_opt_mask(
-                q_out_tok_ptr + q_rows[:, None] + nope_off[None, :], q_nope_raw, nope_mask, EVEN_DIMS, False
-            )
-        else:
-            q_nope = _load_opt_mask(q_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True).to(
-                tl.float32
-            )
-            _store_opt_mask(
-                q_out_tok_ptr + q_rows[:, None] + nope_off[None, :],
-                (q_nope * scale).to(out_dtype),
-                nope_mask,
-                EVEN_DIMS,
-                False,
-            )
-        if is_unit_scale:
-            q_r1_out, q_r2_out = r1.to(out_dtype), r2.to(out_dtype)
-        else:
-            q_r1_out, q_r2_out = (r1 * scale).to(out_dtype), (r2 * scale).to(out_dtype)
+            if is_unit_scale:
+                q_r1_out, q_r2_out = r1.to(out_dtype), r2.to(out_dtype)
+            else:
+                q_r1_out, q_r2_out = (r1 * scale).to(out_dtype), (r2 * scale).to(out_dtype)
         if EVEN_DIMS:
             q_rot_out = tl.reshape(
                 tl.permute(tl.join(q_r1_out, q_r2_out), (0, 2, 1)), (HEAD_TILE, 2 * BLOCK_ROPE_HALF)
@@ -723,6 +736,7 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
     UNIFIED: tl.constexpr = False,
     POW2_SEQ: tl.constexpr = False,
     IN_PLACE_DQ: tl.constexpr = False,
+    UNIT_SCALE: tl.constexpr = False,
 ):
     """Single-launch 1-D backward. With ``UNIFIED=True`` (1 CTA/token, ``HEAD_TILE == NUM_HEADS``), a single CTA
     computes ``dk_rot``, ``dq``, and ``dk_nope`` contiguously with zero role-split div/mod and 1x ``cos``/``sin``
@@ -815,15 +829,16 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
         if not UNIFIED:
             return
 
-    if SINGLE_BATCH:  # noqa: SIM108
-        pos_off = token * pos_s_stride
-    else:
-        pos_off = batch_idx * pos_b_stride + seq_idx * pos_s_stride
-    pos_val = tl.load(pos_ptr + pos_off).to(tl.float32)
-    is_unit_scale = (pos_val >= 0.0) & (pos_val < orig_max_pe)
-    scale = tl.full((), 1.0, dtype=tl.float32)
-    if not is_unit_scale:
-        scale = (1.0 + beta * tl.math.log(1.0 + tl.math.floor(pos_val / orig_max_pe))).to(out_dtype).to(tl.float32)
+    if not UNIT_SCALE:
+        if SINGLE_BATCH:  # noqa: SIM108
+            pos_off = token * pos_s_stride
+        else:
+            pos_off = batch_idx * pos_b_stride + seq_idx * pos_s_stride
+        pos_val = tl.load(pos_ptr + pos_off).to(tl.float32)
+        is_unit_scale = (pos_val >= 0.0) & (pos_val < orig_max_pe)
+        scale = tl.full((), 1.0, dtype=tl.float32)
+        if not is_unit_scale:
+            scale = (1.0 + beta * tl.math.log(1.0 + tl.math.floor(pos_val / orig_max_pe))).to(out_dtype).to(tl.float32)
 
     dq_out_tok_ptr = dq_out_ptr + token_heads * D_Q
     dq_tok_ptr = dq_ptr + token_heads * D_Q
@@ -838,7 +853,7 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
     # evict_first on dq stores keeps dk_nope resident in L2.
     nope_off = tl.arange(0, BLOCK_NOPE)
     nope_mask = h_mask[:, None] & (nope_off < D_NOPE)[None, :]
-    if is_unit_scale:
+    if UNIT_SCALE:
         if not IN_PLACE_DQ:
             dy_nope_raw = _load_opt_mask(
                 dq_out_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True
@@ -847,47 +862,68 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
                 dq_tok_ptr + q_rows[:, None] + nope_off[None, :], dy_nope_raw, nope_mask, EVEN_DIMS, SKIP_DV_COPY
             )
     else:
-        dy_nope = _load_opt_mask(dq_out_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True).to(
-            tl.float32
-        )
-        _store_opt_mask(
-            dq_tok_ptr + q_rows[:, None] + nope_off[None, :],
-            (dy_nope * scale).to(out_dtype),
-            nope_mask,
-            EVEN_DIMS,
-            SKIP_DV_COPY,
-        )
+        if is_unit_scale:
+            if not IN_PLACE_DQ:
+                dy_nope_raw = _load_opt_mask(
+                    dq_out_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True
+                )
+                _store_opt_mask(
+                    dq_tok_ptr + q_rows[:, None] + nope_off[None, :], dy_nope_raw, nope_mask, EVEN_DIMS, SKIP_DV_COPY
+                )
+        else:
+            dy_nope = _load_opt_mask(
+                dq_out_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True
+            ).to(tl.float32)
+            _store_opt_mask(
+                dq_tok_ptr + q_rows[:, None] + nope_off[None, :],
+                (dy_nope * scale).to(out_dtype),
+                nope_mask,
+                EVEN_DIMS,
+                SKIP_DV_COPY,
+            )
 
     j_mask_2d = h_mask[:, None] & j_mask[None, :]
     if EVEN_DIMS:
         dy_rot = tl.load(dq_out_tok_ptr + q_rows[:, None] + D_NOPE + rot_cols[None, :], eviction_policy="evict_first")
         dy1_raw, dy2_raw = tl.split(tl.permute(tl.reshape(dy_rot, (HEAD_TILE, 2, BLOCK_ROPE_HALF)), (0, 2, 1)))
-        if is_unit_scale:
+        if UNIT_SCALE:
             dy1_f, dy2_f = dy1_raw.to(tl.float32), dy2_raw.to(tl.float32)
         else:
-            dy1_f = (dy1_raw.to(tl.float32) * scale).to(out_dtype).to(tl.float32)
-            dy2_f = (dy2_raw.to(tl.float32) * scale).to(out_dtype).to(tl.float32)
-    elif is_unit_scale:
-        dy1_f = _load_opt_mask(dq_out_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :], j_mask_2d, EVEN_DIMS, True).to(
-            tl.float32
-        )
-        dy2_f = _load_opt_mask(
-            dq_out_tok_ptr + q_rows[:, None] + D_NOPE + HALF_ROPE + j[None, :], j_mask_2d, EVEN_DIMS, True
-        ).to(tl.float32)
+            if is_unit_scale:
+                dy1_f, dy2_f = dy1_raw.to(tl.float32), dy2_raw.to(tl.float32)
+            else:
+                dy1_f = (dy1_raw.to(tl.float32) * scale).to(out_dtype).to(tl.float32)
+                dy2_f = (dy2_raw.to(tl.float32) * scale).to(out_dtype).to(tl.float32)
     else:
-        dy1 = (
-            _load_opt_mask(dq_out_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :], j_mask_2d, EVEN_DIMS, True).to(
-                tl.float32
-            )
-            * scale
-        ).to(out_dtype)
-        dy2 = (
-            _load_opt_mask(
+        if UNIT_SCALE:
+            dy1_f = _load_opt_mask(
+                dq_out_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :], j_mask_2d, EVEN_DIMS, True
+            ).to(tl.float32)
+            dy2_f = _load_opt_mask(
                 dq_out_tok_ptr + q_rows[:, None] + D_NOPE + HALF_ROPE + j[None, :], j_mask_2d, EVEN_DIMS, True
             ).to(tl.float32)
-            * scale
-        ).to(out_dtype)
-        dy1_f, dy2_f = dy1.to(tl.float32), dy2.to(tl.float32)
+        else:
+            if is_unit_scale:
+                dy1_f = _load_opt_mask(
+                    dq_out_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :], j_mask_2d, EVEN_DIMS, True
+                ).to(tl.float32)
+                dy2_f = _load_opt_mask(
+                    dq_out_tok_ptr + q_rows[:, None] + D_NOPE + HALF_ROPE + j[None, :], j_mask_2d, EVEN_DIMS, True
+                ).to(tl.float32)
+            else:
+                dy1 = (
+                    _load_opt_mask(
+                        dq_out_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :], j_mask_2d, EVEN_DIMS, True
+                    ).to(tl.float32)
+                    * scale
+                ).to(out_dtype)
+                dy2 = (
+                    _load_opt_mask(
+                        dq_out_tok_ptr + q_rows[:, None] + D_NOPE + HALF_ROPE + j[None, :], j_mask_2d, EVEN_DIMS, True
+                    ).to(tl.float32)
+                    * scale
+                ).to(out_dtype)
+                dy1_f, dy2_f = dy1.to(tl.float32), dy2.to(tl.float32)
     if INTERLEAVE:
         dq1 = (dy1_f * c[None, :] + dy2_f * s[None, :]).to(out_dtype)
         dq2 = (-dy1_f * s[None, :] + dy2_f * c[None, :]).to(out_dtype)
@@ -1141,6 +1177,7 @@ def _launch_mla_qkv_fwd(
     in_place_q: bool,
     zero_copy_v: bool,
     skip_q: bool = False,
+    unit_scale: bool = False,
 ):
     d_q = d_nope + d_rope
     if q.ndim == 3:
@@ -1186,10 +1223,11 @@ def _launch_mla_qkv_fwd(
     single_batch = batch_size == 1
     pow2_seq = (not single_batch) and seq_len > 0 and (seq_len & (seq_len - 1)) == 0
     seq_shift = (seq_len.bit_length() - 1) if pow2_seq else 0
+    unit_scale = unit_scale and not skip_q
     use_unified_fwd = _use_unified_fwd and even_dims and num_heads in (16, 32)
     fwd_head_tile = num_heads if use_unified_fwd else _KV_HEAD_TILE
     fwd_n_tiles = 1 if use_unified_fwd else n_head_tiles
-    fwd_warps = 8 if (use_unified_fwd and num_heads == 32) else 4
+    fwd_warps = 4 if (unit_scale and use_in_place_q) else (8 if (use_unified_fwd and num_heads == 32) else 4)
     gx = batch_size * seq_len * fwd_n_tiles
     cache_key = (
         _mla_qkv_rope_scale_expand_fwd_kernel,
@@ -1211,6 +1249,7 @@ def _launch_mla_qkv_fwd(
         pow2_seq,
         use_unified_fwd,
         skip_q,
+        unit_scale,
     )
     runtime_args = (
         q_arg,
@@ -1262,6 +1301,7 @@ def _launch_mla_qkv_fwd(
                 "BLOCK_V": block_v,
                 "POW2_SEQ": pow2_seq,
                 "SKIP_Q": skip_q,
+                "UNIT_SCALE": unit_scale,
                 "num_warps": fwd_warps,
             },
         )
@@ -1296,6 +1336,7 @@ def _launch_mla_qkv_bwd_fused(
     *,
     skip_dv_copy: bool,
     in_place_dq: bool = False,
+    unit_scale: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     batch_size, seq_len, num_heads, _ = dy.shape
     cos_b_s, cos_s_s, sin_b_s, sin_s_s, pos_b_s, pos_s_s = strides
@@ -1334,7 +1375,7 @@ def _launch_mla_qkv_bwd_fused(
     use_unified = _use_unified_bwd and even_dims and num_heads in (16, 32)
     bwd_head_tile = num_heads if use_unified else _KV_HEAD_TILE
     bwd_n_tiles = 1 if use_unified else n_head_tiles
-    bwd_warps = 8 if (use_unified and num_heads == 32) else 4
+    bwd_warps = 4 if (unit_scale and use_in_place_dq) else (8 if (use_unified and num_heads == 32) else 4)
     gx = (batch_size * seq_len) if use_unified else (batch_size * seq_len * (n_head_tiles + 1))
     cache_key = (
         _mla_qkv_rope_scale_expand_bwd_kernel,
@@ -1355,6 +1396,7 @@ def _launch_mla_qkv_bwd_fused(
         skip_dv_copy,
         use_unified,
         use_in_place_dq,
+        unit_scale,
     )
     runtime_args = (
         dy,
@@ -1406,6 +1448,7 @@ def _launch_mla_qkv_bwd_fused(
                 "UNIFIED": use_unified,
                 "POW2_SEQ": pow2_seq,
                 "IN_PLACE_DQ": use_in_place_dq,
+                "UNIT_SCALE": unit_scale,
                 "num_warps": bwd_warps,
             },
         )
@@ -1431,6 +1474,7 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
         in_place_q: bool = False,
         zero_copy_v: bool = False,
         in_place_dq: bool = False,
+        unit_scale: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         q_out, k_out, v_out, q_c, use_in_place_q, cos_t, sin_t, pos_t, strides = _launch_mla_qkv_fwd(
             q,
@@ -1447,6 +1491,7 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
             interleave,
             in_place_q=in_place_q,
             zero_copy_v=zero_copy_v,
+            unit_scale=unit_scale,
         )
         if use_in_place_q:
             ctx.mark_dirty(q_c)
@@ -1457,6 +1502,7 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
         ctx.q_shape = q.shape
         ctx.k_rot_shape = k_rot.shape
         ctx.in_place_dq = in_place_dq
+        ctx.unit_scale = unit_scale
         return q_out, k_out, v_out
 
     @staticmethod
@@ -1505,11 +1551,13 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
                 ctx.k_rot_shape,
                 skip_dv_copy=False,
                 in_place_dq=ctx.in_place_dq,
+                unit_scale=ctx.unit_scale,
             )
             return (
                 dq.view(ctx.q_shape),
                 dkv_b if ctx.needs_input_grad[1] else None,
                 dk_rot if ctx.needs_input_grad[2] else None,
+                None,
                 None,
                 None,
                 None,
@@ -1620,6 +1668,7 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -1671,6 +1720,7 @@ def mla_qkv_rope_scale_expand(
     in_place_q: bool = False,
     zero_copy_v: bool = False,
     in_place_dq: bool = False,
+    unit_scale: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Single-launch BSHD MLA Q-RoPE+llama-4 scale and KV-RoPE+expand, loading ``cos``/``sin`` once per token.
     ``in_place_q`` overwrites a non-leaf non-view contiguous ``q`` and skips ``q_nope`` where ``scale == 1.0``;
@@ -1691,6 +1741,7 @@ def mla_qkv_rope_scale_expand(
             interleave,
             in_place_q=in_place_q,
             zero_copy_v=zero_copy_v,
+            unit_scale=unit_scale,
         )
         return q_out, k_out, v_out
     return _MlaQkvRopeScaleExpand.apply(
@@ -1709,7 +1760,71 @@ def mla_qkv_rope_scale_expand(
         in_place_q,
         zero_copy_v,
         in_place_dq,
+        unit_scale,
     )
+
+
+@triton.jit(do_not_specialize=["d_nope", "d_v", "kv_rank"])
+def _split_w_kv_b_kernel(
+    w_ptr,
+    wk_ptr,
+    wv_ptr,
+    d_nope,
+    d_v,
+    kv_rank,
+    BLOCK_K: tl.constexpr,
+    EVEN_K: tl.constexpr,
+):
+    """Single-pass coalesced unpack of contiguous ``w_kv_b [H, d_nope + d_v, kv_rank]`` into ``w_k`` and ``w_v``."""
+    h = tl.program_id(0).to(tl.int64)
+    local_r = tl.program_id(1).to(tl.int64)
+    d_kv = d_nope + d_v
+    src_base = (h * d_kv + local_r) * kv_rank
+    is_k = local_r < d_nope
+    dst_base = (h * d_nope + local_r) * kv_rank if is_k else (h * d_v + (local_r - d_nope)) * kv_rank
+    offs = tl.arange(0, BLOCK_K)
+    for col in range(0, kv_rank, BLOCK_K):
+        c = col + offs
+        if EVEN_K:
+            vals = tl.load(w_ptr + src_base + c, eviction_policy="evict_first")
+            if is_k:
+                tl.store(wk_ptr + dst_base + c, vals)
+            else:
+                tl.store(wv_ptr + dst_base + c, vals)
+        else:
+            mask = c < kv_rank
+            vals = tl.load(w_ptr + src_base + c, mask=mask, other=0, eviction_policy="evict_first")
+            if is_k:
+                tl.store(wk_ptr + dst_base + c, vals, mask=mask)
+            else:
+                tl.store(wv_ptr + dst_base + c, vals, mask=mask)
+
+
+def _split_w_kv_b(w_kv_b: torch.Tensor, num_heads: int, d_nope: int, d_v: int) -> tuple[torch.Tensor, torch.Tensor]:
+    kv_rank = w_kv_b.shape[-1]
+    wk = w_kv_b.new_empty(num_heads * d_nope, kv_rank)
+    wv = w_kv_b.new_empty(num_heads * d_v, kv_rank)
+    block_k = min(512, max(64, triton.next_power_of_2(kv_rank)))
+    even_k = kv_rank % block_k == 0
+    dev_idx = (w_kv_b.device.index or 0) if w_kv_b.device.type == "cuda" else -1
+    align_or = ((w_kv_b.data_ptr() | wk.data_ptr() | wv.data_ptr()) & 15) | (
+        (num_heads * (d_nope + d_v) * kv_rank) >> 31
+    )
+    cache_key = (_split_w_kv_b_kernel, dev_idx, w_kv_b.dtype, block_k, even_k)
+    runtime_args = (w_kv_b, wk, wv, d_nope, d_v, kv_rank)
+    if not try_direct_launch(
+        _split_w_kv_b_kernel, num_heads, d_nope + d_v, 1, cache_key, dev_idx, align_or, runtime_args
+    ):
+        launch_triton_kernel(
+            _split_w_kv_b_kernel,
+            (num_heads, d_nope + d_v),
+            cache_key,
+            dev_idx,
+            align_or,
+            runtime_args,
+            {"BLOCK_K": block_k, "EVEN_K": even_k, "num_warps": 4},
+        )
+    return wk, wv
 
 
 def _mla_kv_proj_bwd_core(
@@ -1731,6 +1846,7 @@ def _mla_kv_proj_bwd_core(
     need_k_rot: bool,
     skip_dv_copy: bool = True,
     in_place_dq: bool = False,
+    unit_scale: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Shared backward for ``_MlaKvProjQkvRopeScaleExpand`` and ``_ReplayMlaPreAttn``."""
     d_nope, d_rope, d_v, beta, orig_max_pe, interleave = dims
@@ -1783,6 +1899,7 @@ def _mla_kv_proj_bwd_core(
                 k_rot_shape,
                 skip_dv_copy=False,
                 in_place_dq=in_place_dq,
+                unit_scale=unit_scale,
             )
             d_kv_normed = None
             d_w_kv_b = None
@@ -1810,6 +1927,7 @@ def _mla_kv_proj_bwd_core(
             k_rot_shape,
             skip_dv_copy=True,
             in_place_dq=in_place_dq,
+            unit_scale=unit_scale,
         )
         d_kv_normed = None
         d_w_kv_b = None
@@ -1821,15 +1939,20 @@ def _mla_kv_proj_bwd_core(
                 else None
             )
             # Consume freshly written dk_nope first while hot in L2, then pair both dv GEMMs together.
-            w_3d = w_kv_b.view(num_heads, d_nope + d_v, kv_rank) if need_kv_in else None
+            if need_kv_in and dv_2d is not None and w_kv_b.is_cuda and w_kv_b.is_contiguous():
+                w_k_2d, w_v_2d = _split_w_kv_b(w_kv_b, num_heads, d_nope, d_v)
+            elif need_kv_in:
+                w_3d = w_kv_b.view(num_heads, d_nope + d_v, kv_rank)
+                w_k_2d = w_3d[:, :d_nope, :].reshape(num_heads * d_nope, kv_rank)
+                w_v_2d = w_3d[:, d_nope:, :].reshape(num_heads * d_v, kv_rank) if dv_2d is not None else None
+            else:
+                w_k_2d = w_v_2d = None
             kv_2d = kv_normed.reshape(n_tokens, kv_rank) if need_w_kv else None
-            d_kv_2d = (
-                torch.mm(dk_nope_2d, w_3d[:, :d_nope, :].reshape(num_heads * d_nope, kv_rank)) if need_kv_in else None
-            )
+            d_kv_2d = torch.mm(dk_nope_2d, w_k_2d) if (need_kv_in and w_k_2d is not None) else None
             dw_k = torch.mm(dk_nope_2d.t(), kv_2d).view(num_heads, d_nope, kv_rank) if need_w_kv else None
             if dv_2d is not None:
-                if need_kv_in:
-                    torch.addmm(d_kv_2d, dv_2d, w_3d[:, d_nope:, :].reshape(num_heads * d_v, kv_rank), out=d_kv_2d)
+                if need_kv_in and w_v_2d is not None:
+                    torch.addmm(d_kv_2d, dv_2d, w_v_2d, out=d_kv_2d)
                 if need_w_kv:
                     dw_v = torch.mm(dv_2d.t(), kv_2d).view(num_heads, d_v, kv_rank)
             elif need_w_kv:
@@ -1977,6 +2100,7 @@ class _MlaKvProjQkvRopeScaleExpand(torch.autograd.Function):
         in_place_q: bool = False,
         zero_copy_v: bool = False,
         in_place_dq: bool = False,
+        unit_scale: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if q.ndim == 3:
             batch_size, seq_len, flat_q = q.shape
@@ -1999,6 +2123,7 @@ class _MlaKvProjQkvRopeScaleExpand(torch.autograd.Function):
             interleave,
             in_place_q=in_place_q,
             zero_copy_v=zero_copy_v,
+            unit_scale=unit_scale,
         )
         if use_in_place_q:
             ctx.mark_dirty(q_c)
@@ -2009,6 +2134,7 @@ class _MlaKvProjQkvRopeScaleExpand(torch.autograd.Function):
         ctx.q_shape = q.shape
         ctx.k_rot_shape = k_rot.shape
         ctx.in_place_dq = in_place_dq
+        ctx.unit_scale = unit_scale
         return q_out, k_out, v_out
 
     @staticmethod
@@ -2032,12 +2158,14 @@ class _MlaKvProjQkvRopeScaleExpand(torch.autograd.Function):
             need_w_kv=ctx.needs_input_grad[2],
             need_k_rot=ctx.needs_input_grad[3],
             in_place_dq=ctx.in_place_dq,
+            unit_scale=ctx.unit_scale,
         )
         return (
             dq.view(ctx.q_shape) if dq is not None else None,
             d_kv_normed,
             d_w_kv_b,
             dk_rot,
+            None,
             None,
             None,
             None,
@@ -2077,6 +2205,7 @@ def _replay_mla_bwd_core(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor 
         need_k_rot=ctx.needs_input_grad[4],
         skip_dv_copy=n_tokens >= _MIN_SKIP_DV_COPY_TOKENS,
         in_place_dq=getattr(ctx, "in_place_dq", False),
+        unit_scale=getattr(ctx, "unit_scale", False),
     )
     d_q_in = None
     d_w_q = None
@@ -2124,6 +2253,7 @@ class _ReplayMlaPreAttn(torch.autograd.Function):
         orig_max_pe: int,
         interleave: bool,
         in_place_dq: bool = False,
+        unit_scale: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         cos_t, cos_b_s, cos_s_s = _prepare_bs_strides(cos, has_feature_dim=True)
         sin_t, sin_b_s, sin_s_s = _prepare_bs_strides(sin, has_feature_dim=True)
@@ -2134,6 +2264,7 @@ class _ReplayMlaPreAttn(torch.autograd.Function):
         ctx.dims = (d_nope, d_rope, d_v, float(beta), float(orig_max_pe), interleave)
         ctx.k_rot_shape = k_rot.shape
         ctx.in_place_dq = in_place_dq
+        ctx.unit_scale = unit_scale
         q_out = saved_q.detach()
         k_out = saved_k.detach()
         v_out = saved_v.detach()
@@ -2147,7 +2278,7 @@ class _ReplayMlaPreAttn(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
-        return (*_replay_mla_bwd_core(ctx, grad_q, grad_k, grad_v), *(None,) * 13)
+        return (*_replay_mla_bwd_core(ctx, grad_q, grad_k, grad_v), *(None,) * 14)
 
 
 class _ReplayMlaQProj(torch.autograd.Function):
@@ -2174,6 +2305,7 @@ class _ReplayMlaQProj(torch.autograd.Function):
         interleave: bool,
         zero_copy_v: bool = True,
         in_place_dq: bool = False,
+        unit_scale: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         batch_size, seq_len, num_heads, _ = saved_q.shape
         kv_b = F.linear(kv_normed, w_kv_b).view(batch_size, seq_len, num_heads, d_nope + d_v)
@@ -2193,6 +2325,7 @@ class _ReplayMlaQProj(torch.autograd.Function):
             in_place_q=False,
             zero_copy_v=zero_copy_v,
             skip_q=True,
+            unit_scale=unit_scale,
         )
         ctx.set_materialize_grads(False)
         ctx.save_for_backward(q_in, w_q, kv_normed, w_kv_b, cos_t, sin_t, pos_t)
@@ -2200,6 +2333,7 @@ class _ReplayMlaQProj(torch.autograd.Function):
         ctx.dims = (d_nope, d_rope, d_v, float(beta), float(orig_max_pe), interleave)
         ctx.k_rot_shape = k_rot.shape
         ctx.in_place_dq = in_place_dq
+        ctx.unit_scale = unit_scale
         q_out = saved_q.detach()
         if q_out.is_cuda:
             q_out.record_stream(torch.cuda.current_stream(q_out.device))
@@ -2208,7 +2342,7 @@ class _ReplayMlaQProj(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
-        return (*_replay_mla_bwd_core(ctx, grad_q, grad_k, grad_v), *(None,) * 12)
+        return (*_replay_mla_bwd_core(ctx, grad_q, grad_k, grad_v), *(None,) * 13)
 
 
 def mla_q_replay_kv_proj_rope_expand(
@@ -2230,6 +2364,7 @@ def mla_q_replay_kv_proj_rope_expand(
     interleave: bool,
     zero_copy_v: bool = True,
     in_place_dq: bool = False,
+    unit_scale: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Lean Pass-2 MLA replay: reuses Pass-1 ``saved_q`` while recomputing ``kv_b_proj`` + KV RoPE-expand."""
     return _ReplayMlaQProj.apply(
@@ -2250,6 +2385,7 @@ def mla_q_replay_kv_proj_rope_expand(
         interleave,
         zero_copy_v,
         in_place_dq,
+        unit_scale,
     )
 
 
@@ -2273,6 +2409,7 @@ def mla_pre_attn_replay(
     orig_max_pe: int,
     interleave: bool,
     in_place_dq: bool = False,
+    unit_scale: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pass-2 recompute replay for ``q_proj/q_b_proj`` + ``kv_b_proj`` + MLA RoPE+scale+expand."""
     return _ReplayMlaPreAttn.apply(
@@ -2294,6 +2431,7 @@ def mla_pre_attn_replay(
         orig_max_pe,
         interleave,
         in_place_dq,
+        unit_scale,
     )
 
 
@@ -2315,6 +2453,7 @@ def mla_kv_proj_qkv_rope_scale_expand(
     in_place_q: bool = False,
     zero_copy_v: bool = False,
     in_place_dq: bool = False,
+    unit_scale: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused ``kv_b_proj`` + ``mla_qkv_rope_scale_expand`` avoiding the ``dv`` backward packing copy into ``dkv_b``."""
     return _MlaKvProjQkvRopeScaleExpand.apply(
@@ -2334,6 +2473,7 @@ def mla_kv_proj_qkv_rope_scale_expand(
         in_place_q,
         zero_copy_v,
         in_place_dq,
+        unit_scale,
     )
 
 
@@ -2372,54 +2512,64 @@ def warm_mla_rotary_kernels(
                 q_shape = (bsz, seq_len, num_heads, d_nope + d_rope)
                 if warm_unfused:
                     for zero_copy_v in zero_copy_v_choices:
-                        q_base = torch.zeros(q_shape, device=device, dtype=dtype, requires_grad=True)
-                        q_in = q_base + 0
-                        q_out, k_out, v_out = mla_qkv_rope_scale_expand(
-                            q_in,
-                            kv_b,
-                            k_rot,
-                            cos,
-                            sin,
-                            pos,
-                            d_nope=d_nope,
-                            d_rope=d_rope,
-                            d_v=d_v,
-                            beta=0.1,
-                            orig_max_pe=16384,
-                            interleave=interleave,
-                            in_place_q=True,
-                            zero_copy_v=zero_copy_v,
-                        )
-                        loss = q_out.sum() + k_out.sum() + v_out.sum()
-                        torch.autograd.grad(loss, (q_base, kv_b, k_rot))
+                        for unit_scale in (False, True):
+                            q_base = torch.zeros(q_shape, device=device, dtype=dtype, requires_grad=True)
+                            q_in = q_base + 0
+                            q_out, k_out, v_out = mla_qkv_rope_scale_expand(
+                                q_in,
+                                kv_b,
+                                k_rot,
+                                cos,
+                                sin,
+                                pos,
+                                d_nope=d_nope,
+                                d_rope=d_rope,
+                                d_v=d_v,
+                                beta=0.1,
+                                orig_max_pe=16384,
+                                interleave=interleave,
+                                in_place_q=True,
+                                zero_copy_v=zero_copy_v,
+                                unit_scale=unit_scale,
+                            )
+                            loss = q_out.sum() + k_out.sum() + v_out.sum()
+                            torch.autograd.grad(loss, (q_base, kv_b, k_rot))
                 if warm_fused:
+                    _split_w_kv_b(
+                        torch.zeros(num_heads * (d_nope + d_v), 512, device=device, dtype=dtype),
+                        num_heads,
+                        d_nope,
+                        d_v,
+                    )
                     kv_normed = torch.zeros(bsz, seq_len, 16, device=device, dtype=dtype, requires_grad=True)
                     w_kv_b = torch.zeros(
                         num_heads * (d_nope + d_v), 16, device=device, dtype=dtype, requires_grad=True
                     )
                     for zero_copy_v in zero_copy_v_choices:
-                        q_base = torch.zeros(q_shape, device=device, dtype=dtype, requires_grad=True)
-                        q_out, k_out, v_out = mla_kv_proj_qkv_rope_scale_expand(
-                            q_base + 0,
-                            kv_normed,
-                            w_kv_b,
-                            k_rot,
-                            cos,
-                            sin,
-                            pos,
-                            d_nope=d_nope,
-                            d_rope=d_rope,
-                            d_v=d_v,
-                            beta=0.1,
-                            orig_max_pe=16384,
-                            interleave=interleave,
-                            in_place_q=True,
-                            zero_copy_v=zero_copy_v,
-                            in_place_dq=True,
-                        )
-                        torch.autograd.grad(
-                            q_out.sum() + k_out.sum() + v_out.sum(), (q_base, kv_normed, w_kv_b, k_rot)
-                        )
+                        for unit_scale in (False, True):
+                            q_base = torch.zeros(q_shape, device=device, dtype=dtype, requires_grad=True)
+                            q_out, k_out, v_out = mla_kv_proj_qkv_rope_scale_expand(
+                                q_base + 0,
+                                kv_normed,
+                                w_kv_b,
+                                k_rot,
+                                cos,
+                                sin,
+                                pos,
+                                d_nope=d_nope,
+                                d_rope=d_rope,
+                                d_v=d_v,
+                                beta=0.1,
+                                orig_max_pe=16384,
+                                interleave=interleave,
+                                in_place_q=True,
+                                zero_copy_v=zero_copy_v,
+                                in_place_dq=True,
+                                unit_scale=unit_scale,
+                            )
+                            torch.autograd.grad(
+                                q_out.sum() + k_out.sum() + v_out.sum(), (q_base, kv_normed, w_kv_b, k_rot)
+                            )
                         q_in_r = torch.zeros(bsz, seq_len, 16, device=device, dtype=dtype, requires_grad=True)
                         w_q_r = torch.zeros(
                             num_heads * (d_nope + d_rope), 16, device=device, dtype=dtype, requires_grad=True

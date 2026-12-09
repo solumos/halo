@@ -246,11 +246,38 @@ class _FusedStackedLinear(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, *weights: torch.Tensor) -> torch.Tensor:
+        out_sizes = tuple(w.shape[0] for w in weights)
+        ctx.save_for_backward(x, *weights)
+        ctx.out_sizes = out_sizes
+        total_out = sum(out_sizes)
+        if x.numel() == 0:
+            out_dtype = (
+                torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else x.dtype
+            )
+            return x.new_empty((*x.shape[:-1], total_out), dtype=out_dtype)
         w_cat = _try_alias_cat_dim0_no_grad(*weights)
         if w_cat is None:
+            weights_bytes = sum(w.nbytes for w in weights)
+            use_strided = (
+                x.is_cuda
+                and not (
+                    torch.is_autocast_enabled(x.device.type) and x.dtype != torch.get_autocast_dtype(x.device.type)
+                )
+                and x.nbytes <= 2 * weights_bytes
+                and all(w.dtype == x.dtype and w.is_contiguous() and (w.shape[0] % 8) == 0 for w in weights)
+            )
+            if use_strided:
+                x_2d = x.reshape(-1, x.shape[-1])
+                if 0 in x_2d.stride():
+                    x_2d = x_2d.contiguous()
+                out_2d = x.new_empty((x_2d.shape[0], total_out))
+                col = 0
+                with torch.amp.autocast(x.device.type, enabled=False):
+                    for w, size in zip(weights, out_sizes, strict=True):
+                        torch.mm(x_2d, w.t(), out=out_2d[:, col : col + size])
+                        col += size
+                return out_2d.view(*x.shape[:-1], total_out)
             w_cat = torch.cat(weights, dim=0)
-        ctx.save_for_backward(x, *weights)
-        ctx.out_sizes = tuple(w.shape[0] for w in weights)
         out = F.linear(x, w_cat)
         del w_cat
         return out
@@ -2304,6 +2331,7 @@ def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor, *, fused_layer: bool) -> to
                 and (
                     _can_alias_cat_dim0(gate.weight, up.weight)
                     or (x.numel() // x.shape[-1]) >= _FUSED_GATE_UP_MIN_ROWS
+                    or (gate.weight.shape[0] % 8) == 0
                 )
             ):
                 gu_packed = _stacked_linear_with_replay(
