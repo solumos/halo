@@ -3241,7 +3241,7 @@ def _gemma4_decoder_layer_forward_impl(
             and not (scope is not None and (scope.is_recompute or not scope.is_reentrant))
             and not torch.compiler.is_compiling()
             and not is_cuda_stream_capturing()
-            and not torch.is_deterministic_algorithms_enabled()
+            and not torch.are_deterministic_algorithms_enabled()
             and not torch.is_anomaly_enabled()
             and not any(_has_module_hooks(m) for m in self.mlp.modules())
             and (not torch.is_grad_enabled() or residual.requires_grad)

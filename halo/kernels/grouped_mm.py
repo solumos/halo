@@ -125,7 +125,7 @@ def _can_async_grouped_mm_dw(
         and uses_ep_async_dw()
         and not torch.compiler.is_compiling()
         and not is_cuda_stream_capturing()
-        and not torch.is_deterministic_algorithms_enabled()
+        and not torch.are_deterministic_algorithms_enabled()
         and not torch.is_anomaly_enabled()
         and torch._C._current_graph_task_id() != -1
     )
