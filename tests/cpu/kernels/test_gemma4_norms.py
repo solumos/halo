@@ -17,6 +17,7 @@ from halo.kernels.gemma4_norms import (
     _geglu_launch_shape,
     _post_attn_triple_rmsnorm_bwd_split_kernel,
     _post_ffn_norm_res_scale_bwd_split_kernel,
+    _post_ffn_norm_res_scale_split_fwd_kernel,
     _qkv_norm_rotary_bwd_kernel,
     _qkv_norm_rotary_fwd_kernel,
     _qkv_rotary_bwd_num_warps,
@@ -27,6 +28,7 @@ from halo.kernels.gemma4_norms import (
     fused_kv_shared_rmsnorm_bhsd,
     fused_post_attn_triple_rmsnorm,
     fused_post_attn_triple_rmsnorm_with_rstd,
+    fused_post_ffn_norm_res_scale_with_next_rstd,
     fused_qk_shared_rmsnorm_rotary,
     fused_qkv_rmsnorm_rotary,
     fused_residual_add_scale,
@@ -621,9 +623,47 @@ def test_gemma4_launch_shapes_and_offline_ptx_zero_spills():
                 "BLOCK_1": 1024,
             },
         )
-        compiled_pffn = triton.compile(pffn_src, target=target, options={"num_warps": 8})
-        assert getattr(compiled_pffn, "n_spills", 0) == 0, f"SM{cc} post_ffn 8w spilled CUBIN"
-        assert ".local" not in compiled_pffn.asm["ptx"], f"SM{cc} post_ffn 8w spilled to .local"
+        for bwd_warps in (8, 16):
+            compiled_pffn = triton.compile(pffn_src, target=target, options={"num_warps": bwd_warps})
+            assert getattr(compiled_pffn, "n_spills", 0) == 0, f"SM{cc} post_ffn {bwd_warps}w spilled CUBIN"
+            assert ".local" not in compiled_pffn.asm["ptx"], f"SM{cc} post_ffn {bwd_warps}w spilled to .local"
+
+        pffn_fwd_src = ASTSource(
+            fn=_post_ffn_norm_res_scale_split_fwd_kernel,
+            signature={
+                "m1_ptr": "*bf16",
+                "m2_ptr": "*bf16",
+                "res_ptr": "*bf16",
+                "w1_ptr": "*bf16",
+                "w2_ptr": "*bf16",
+                "w3_ptr": "*bf16",
+                "scale_ptr": "*bf16",
+                "out_ptr": "*bf16",
+                "rstd1_ptr": "*fp32",
+                "rstd2_ptr": "*fp32",
+                "rstd3_ptr": "*fp32",
+                "next_rstd_ptr": "*fp32",
+                "n_rows": "i32",
+                "hidden": "i32",
+                "rows_per_cta": "i32",
+                "eps1": "fp32",
+                "eps2": "fp32",
+                "eps3": "fp32",
+                "next_eps": "fp32",
+            },
+            constexprs={
+                "SAVE_RSTD": True,
+                "SKIP_TERMINAL": False,
+                "COMPUTE_NEXT_RSTD": True,
+                "ALIGNED_H": True,
+                "EVEN_1": False,
+                "BLOCK_0": 2048,
+                "BLOCK_1": 1024,
+            },
+        )
+        compiled_pffn_fwd = triton.compile(pffn_fwd_src, target=target, options={"num_warps": 8})
+        assert getattr(compiled_pffn_fwd, "n_spills", 0) == 0, f"SM{cc} post_ffn fwd next_rstd spilled CUBIN"
+        assert ".local" not in compiled_pffn_fwd.asm["ptx"], f"SM{cc} post_ffn fwd next_rstd spilled to .local"
 
         for half_dim, shared_kv in ((128, False), (256, True)):
             fwd_warps = _qkv_rotary_num_warps(half_dim)
@@ -852,6 +892,46 @@ def test_post_attn_triple_bwd_split_zero_spill_ptx(cc: int):
     ptx = compiled.asm["ptx"]
     assert getattr(compiled, "n_spills", 0) == 0, f"SM{cc} post_attn_triple bwd split spilled CUBIN"
     assert ".local" not in ptx, f"SM{cc} post_attn_triple bwd split spilled to .local"
+
+
+def test_fused_post_ffn_norm_res_scale_with_next_rstd_cpu_fallback_parity():
+    torch.manual_seed(43)
+    m1 = torch.randn(2, 6, 32, dtype=torch.bfloat16, requires_grad=True)
+    m2 = torch.randn(2, 6, 32, dtype=torch.bfloat16, requires_grad=True)
+    res = torch.randn(2, 6, 32, dtype=torch.bfloat16, requires_grad=True)
+    w1 = torch.randn(32, dtype=torch.bfloat16, requires_grad=True)
+    w2 = torch.randn(32, dtype=torch.bfloat16, requires_grad=True)
+    w3 = torch.randn(32, dtype=torch.bfloat16, requires_grad=True)
+    scale = torch.tensor([0.5], dtype=torch.bfloat16)
+
+    out, next_rstd = fused_post_ffn_norm_res_scale_with_next_rstd(
+        m1, m2, res, w1, w2, w3, scale, 1e-6, 1e-6, 1e-6, 1e-6
+    )
+    assert next_rstd is None
+    g = torch.randn_like(out)
+    out.backward(g)
+
+    m1_r = m1.detach().clone().requires_grad_(True)
+    m2_r = m2.detach().clone().requires_grad_(True)
+    res_r = res.detach().clone().requires_grad_(True)
+    w1_r = w1.detach().clone().requires_grad_(True)
+    w2_r = w2.detach().clone().requires_grad_(True)
+    w3_r = w3.detach().clone().requires_grad_(True)
+    h1 = torch.nn.functional.rms_norm(m1_r, (32,), w1_r, 1e-6)
+    h2 = torch.nn.functional.rms_norm(m2_r, (32,), w2_r, 1e-6)
+    y3 = torch.nn.functional.rms_norm(h1 + h2, (32,), w3_r, 1e-6)
+    out_r = (res_r + y3) * scale
+    out_r.backward(g)
+    assert torch.equal(out, out_r)
+    for got, ref in (
+        (m1.grad, m1_r.grad),
+        (m2.grad, m2_r.grad),
+        (res.grad, res_r.grad),
+        (w1.grad, w1_r.grad),
+        (w2.grad, w2_r.grad),
+        (w3.grad, w3_r.grad),
+    ):
+        torch.testing.assert_close(got, ref, rtol=1e-2, atol=1e-2)
 
 
 if __name__ == "__main__":

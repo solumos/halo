@@ -40,6 +40,7 @@ _ASYNC_DW_RING_SIZE = 2
 _grouped_mm_replay_tls = threading.local()
 _overlap_stream_lock = threading.Lock()
 _overlap_streams: dict[int, torch.cuda.Stream] = {}
+_lm_head_overlap_streams: dict[int, torch.cuda.Stream] = {}
 _dw_ring_events: dict[int, list[torch.cuda.Event]] = {}
 _dw_ring_cursors: dict[int, int] = {}
 _dw_sync_queued_tasks: set[tuple[int, int]] = set()
@@ -64,6 +65,20 @@ def get_ep_overlap_stream(device: torch.device) -> torch.cuda.Stream:
         return stream
 
 
+def get_lm_head_overlap_stream(device: torch.device) -> torch.cuda.Stream:
+    """Dedicated per-device side CUDA stream for overlapping ``dW_lm_head`` without blocking EP ``dW`` ring events."""
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _lm_head_overlap_streams.get(dev_idx)
+    if stream is not None:
+        return stream
+    with _overlap_stream_lock:
+        stream = _lm_head_overlap_streams.get(dev_idx)
+        if stream is None:
+            stream = torch.cuda.Stream(device=dev_idx)
+            _lm_head_overlap_streams[dev_idx] = stream
+        return stream
+
+
 def sync_ep_overlap_stream_on_backward_exit(device: torch.device) -> None:
     """Register a one-shot autograd final callback syncing the current stream with ``get_ep_overlap_stream(device)``."""
     task_id = torch._C._current_graph_task_id()
@@ -82,8 +97,12 @@ def sync_ep_overlap_stream_on_backward_exit(device: torch.device) -> None:
             _async_dw_pending_params.pop(dev_idx, None)
             _async_dw_external_events.pop(dev_idx, None)
             stream = _overlap_streams.get(dev_idx)
+            lm_stream = _lm_head_overlap_streams.get(dev_idx)
+        cur = torch.cuda.current_stream(dev_idx)
         if stream is not None:
-            torch.cuda.current_stream(dev_idx).wait_stream(stream)
+            cur.wait_stream(stream)
+        if lm_stream is not None:
+            cur.wait_stream(lm_stream)
 
     torch.autograd.Variable._execution_engine.queue_callback(_sync_cb)
 

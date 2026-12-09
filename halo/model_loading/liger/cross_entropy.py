@@ -48,7 +48,7 @@ from halo.hardware import is_cuda_stream_capturing, read_cuda_memory_watermarks
 from halo.kernels.grouped_mm import (
     clear_tied_embed_sync_armed,
     consume_tied_embed_sync_armed,
-    get_ep_overlap_stream,
+    get_lm_head_overlap_stream,
     record_ep_async_dw_event,
     sync_ep_async_dw_events,
     sync_ep_overlap_stream_on_backward_exit,
@@ -1859,7 +1859,7 @@ def _finish_lm_head_grad_weight(ctx, grad_weight: torch.Tensor, scale: torch.Ten
         _scale_flat_or_2d(grad_weight, scale)
         return
     dev = ctx.async_dw_device
-    overlap_stream = get_ep_overlap_stream(dev)
+    overlap_stream = get_lm_head_overlap_stream(dev)
     default_stream = torch.cuda.current_stream(dev)
     overlap_stream.wait_stream(default_stream)
     scale.record_stream(overlap_stream)
@@ -2313,7 +2313,8 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             and grad_weight is not None
             and grad_bias is None
             and device.type == "cuda"
-            and active_rows > 0
+            and vocab_size >= 65536
+            and active_rows >= 256
             and uses_ep_async_dw()
             and weight.is_leaf
             and type(weight) is nn.Parameter
@@ -2598,7 +2599,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 is_first = start_idx == 0
                 run_dw_async = can_async_dw and (end_idx == active_rows)
                 if run_dw_async:
-                    overlap_stream = get_ep_overlap_stream(device)
+                    overlap_stream = get_lm_head_overlap_stream(device)
                     default_stream = torch.cuda.current_stream(device)
                     overlap_stream.wait_stream(default_stream)
                     grad_logits_t.record_stream(overlap_stream)

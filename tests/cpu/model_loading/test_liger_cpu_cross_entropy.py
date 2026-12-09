@@ -764,6 +764,7 @@ def test_flce_b300_trained_head_8gib_tier_and_frozen_head_8gib_preserved(monkeyp
         reduction: str = "mean",
     ) -> int:
         seen_budgets.clear()
+        cross_entropy._flce_budget_cache.clear()
         monkeypatch.setattr(cross_entropy, "_device_total_memory", lambda _dev: total_gib * 1024**3)
         monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev=0: (total_gib - 20) * 1024**3)
         monkeypatch.setattr(
