@@ -20,9 +20,9 @@ _SPLIT_BLOCK_1 = 1024
 _SPLIT_MAX_HIDDEN = _SPLIT_BLOCK_0 + _SPLIT_BLOCK_1
 _FWD_MULTI_ROW_MIN_ROWS = 2048
 _FWD_ROWS_PER_CTA = 4
-# Split-tile 2048+1024 triple_rmsnorm avoids 31% dead lanes on H=2816 and beats 3 separate ATen norms from >=2k rows.
-_TRIPLE_NORM_MIN_ROWS = 2048
-TRIPLE_NORM_REPLAY_MIN_ROWS = 2048
+# Split-tile 2048+1024 triple_rmsnorm avoids 31% dead lanes on H=2816 and beats 3 separate ATen norms from >=1k rows.
+_TRIPLE_NORM_MIN_ROWS = 1024
+TRIPLE_NORM_REPLAY_MIN_ROWS = 1024
 
 
 def _uses_split_tile(hidden: int) -> bool:
@@ -30,9 +30,9 @@ def _uses_split_tile(hidden: int) -> bool:
     return _SPLIT_BLOCK_0 < hidden <= _SPLIT_MAX_HIDDEN
 
 
-# Fused 5-op post-FFN tail beats ATen from >=4k tokens (below 4k, 16-warp split bwd + partials exceed ATen eager).
-_POST_FFN_MIN_ROWS = 4096
-POST_FFN_REPLAY_MIN_ROWS = 4096
+# Fused 5-op post-FFN tail beats ATen from >=2k tokens with split-tile 2048+1024 (raising to 4k regressed 2k +22ms).
+_POST_FFN_MIN_ROWS = 2048
+POST_FFN_REPLAY_MIN_ROWS = 2048
 _REDUCE_BLOCK_H = 128
 _REDUCE_QKV_BLOCK_C = 32
 # Vectorized residual-add-scale beats ATen from >=8k tokens (8192: 1.04x, 10240: 1.26x on H200) with 0-ULP parity.

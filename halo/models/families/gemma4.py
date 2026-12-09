@@ -118,10 +118,6 @@ _GEMMA4_TIER3_REPLAY_MARGIN_BYTES = 4 << 30
 _GEMMA4_MOE_DOWN_REPLAY_MARGIN_BYTES = 8 << 30
 # QKV norm+rotary Pass-2 replay wins at >=8k tokens (2.028x @8k in job-1970) while adding launch/stash overhead <=4k.
 _GEMMA4_QKV_NR_REPLAY_MIN_TOKENS = 8192
-# Below 8k, ATen F.rms_norm beats Triton's 2-kernel split backward on H=2816 (48 MiB crossover in rms_norm.py).
-_GEMMA4_INPUT_LN_REPLAY_MIN_TOKENS = 8192
-# At 1k, router.proj + fused post-proj takes ~11us/layer; replay bookkeeping only pays off from >=2k tokens.
-_GEMMA4_ROUTER_REPLAY_MIN_TOKENS = 2048
 
 
 def _reserve_gemma4_gmm_replay_call(call_idx: int, device: torch.device, nbytes: int):
@@ -2423,14 +2419,8 @@ def _router_project_and_select(
     Pass-1->Pass-2 zero-alloc ``router.proj`` replay under reentrant gradient checkpointing."""
     top_k = router.config.top_k_experts
     per_scale = router.per_expert_scale
-    n_tok_r = (
-        scaled_hidden.numel() // scaled_hidden.shape[-1]
-        if scaled_hidden.ndim >= 2 and scaled_hidden.shape[-1] > 0
-        else 0
-    )
     can_replay = (
         fused_layer
-        and n_tok_r >= _GEMMA4_ROUTER_REPLAY_MIN_TOKENS
         and scope is not None
         and scope.is_reentrant
         and scope.grad_enabled
@@ -2719,7 +2709,6 @@ def _gemma4_decoder_layer_forward(
     can_replay_in_norm = (
         fused_layer
         and can_replay_runtime
-        and n_tok_in >= _GEMMA4_INPUT_LN_REPLAY_MIN_TOKENS
         and in_eps is not None
         and in_w is not None
         and in_w.shape == (hidden_states.shape[-1],)
