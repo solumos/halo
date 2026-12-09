@@ -5,12 +5,21 @@ from __future__ import annotations
 
 import pytest
 import torch
+import triton
 from transformers import Gemma4Config, Gemma4ForCausalLM, Gemma4ForConditionalGeneration, Gemma4TextConfig
 from transformers.models.gemma4 import modeling_gemma4
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 
 import halo.hardware as hw
 from halo.hardware import begin_cuda_capture_scope, end_cuda_capture_scope, is_cuda_stream_capturing
 from halo.kernels.gemma4_norms import (
+    _geglu_launch_shape,
+    _post_ffn_norm_res_scale_bwd_split_kernel,
+    _qkv_norm_rotary_bwd_kernel,
+    _qkv_norm_rotary_fwd_kernel,
+    _qkv_rotary_bwd_num_warps,
+    _qkv_rotary_num_warps,
     fused_geglu,
     fused_geglu_packed,
     fused_kv_packed_rmsnorm,
@@ -558,6 +567,194 @@ def test_fused_post_attn_triple_rmsnorm_cpu_fallback_parity():
     assert torch.equal(y3, y3_ref)
     assert torch.equal(rstd_p, rstd_p_ref)
     assert torch.equal(rstd_t, rstd_t_ref)
+
+
+def test_gemma4_launch_shapes_and_offline_ptx_zero_spills():
+    """Verify Gemma 4 launch selectors and zero-spill PTX across SM90/100/103."""
+    assert _geglu_launch_shape(1024, 2112) == (64, 16, True)
+    assert _geglu_launch_shape(32, 2112) == (512, 1, False)
+    assert _geglu_launch_shape(128, 2048) == (512, 1, True)
+    assert _geglu_launch_shape(1024, 2048) == (512, 4, True)
+    assert _geglu_launch_shape(4096, 2048) == (512, 4, True)
+    assert _qkv_rotary_num_warps(128) == 1
+    assert _qkv_rotary_num_warps(256) == 2
+    assert _qkv_rotary_bwd_num_warps(128) == 1
+    assert _qkv_rotary_bwd_num_warps(256) == 2
+
+    for cc in (90, 100, 103):
+        target = GPUTarget("cuda", cc, 32)
+        pffn_src = ASTSource(
+            fn=_post_ffn_norm_res_scale_bwd_split_kernel,
+            signature={
+                "m1_ptr": "*bf16",
+                "m2_ptr": "*bf16",
+                "dout_ptr": "*bf16",
+                "rstd1_ptr": "*fp32",
+                "rstd2_ptr": "*fp32",
+                "rstd3_ptr": "*fp32",
+                "w1_ptr": "*bf16",
+                "w2_ptr": "*bf16",
+                "w3_ptr": "*bf16",
+                "scale_ptr": "*bf16",
+                "dm1_ptr": "*bf16",
+                "dm2_ptr": "*bf16",
+                "dres_ptr": "*bf16",
+                "dw1_part_ptr": "*fp32",
+                "dw2_part_ptr": "*fp32",
+                "dw3_part_ptr": "*fp32",
+                "n_rows": "i32",
+                "hidden": "i32",
+                "rows_per_cta": "i32",
+            },
+            constexprs={
+                "NEEDS_DM1": True,
+                "NEEDS_DM2": True,
+                "NEEDS_DRES": True,
+                "NEEDS_DW1": True,
+                "NEEDS_DW2": True,
+                "NEEDS_DW3": True,
+                "ALIGNED_H": True,
+                "EVEN_1": False,
+                "BLOCK_0": 2048,
+                "BLOCK_1": 1024,
+            },
+        )
+        compiled_pffn = triton.compile(pffn_src, target=target, options={"num_warps": 8})
+        assert getattr(compiled_pffn, "n_spills", 0) == 0, f"SM{cc} post_ffn 8w spilled CUBIN"
+        assert ".local" not in compiled_pffn.asm["ptx"], f"SM{cc} post_ffn 8w spilled to .local"
+
+        for half_dim, shared_kv in ((128, False), (256, True)):
+            fwd_warps = _qkv_rotary_num_warps(half_dim)
+            qkv_fwd_src = ASTSource(
+                fn=_qkv_norm_rotary_fwd_kernel,
+                signature={
+                    "q_ptr": "*bf16",
+                    "k_ptr": "*bf16",
+                    "v_ptr": "*bf16",
+                    "rstd_ptr": "*fp32",
+                    "wq_ptr": "*bf16",
+                    "wk_ptr": "*bf16",
+                    "cos_ptr": "*bf16",
+                    "sin_ptr": "*bf16",
+                    "oq_ptr": "*bf16",
+                    "ok_ptr": "*bf16",
+                    "ov_ptr": "*bf16",
+                    "seq_len": "i32",
+                    "seq_shift": "i32",
+                    "q_heads": "i32",
+                    "kv_heads": "i32",
+                    "group": "i32",
+                    "q_tiles": "i32",
+                    "k_tiles": "i32",
+                    "oq_sb": "i32",
+                    "oq_ss": "i32",
+                    "oq_skv": "i32",
+                    "oq_sg": "i32",
+                    "ok_sb": "i32",
+                    "ok_ss": "i32",
+                    "ok_sh": "i32",
+                    "ov_sb": "i32",
+                    "ov_ss": "i32",
+                    "ov_sh": "i32",
+                    "cs_sb": "i32",
+                    "cs_ss": "i32",
+                    "q_in_st": "i32",
+                    "k_in_st": "i32",
+                    "v_in_st": "i32",
+                    "k_in_off": "i32",
+                    "v_in_off": "i32",
+                    "eps": "fp32",
+                },
+                constexprs={
+                    "HALF_DIM": half_dim,
+                    "HEADS_PER_CTA": 4,
+                    "IS_GH": False,
+                    "IS_SHARED_KV": shared_kv,
+                    "COS_B_IS_ONE": True,
+                    "ALIGNED": True,
+                    "SAVE_RSTD": True,
+                    "SINGLE_BATCH": True,
+                    "POW2_SEQ": False,
+                },
+            )
+            compiled_qkv_fwd = triton.compile(qkv_fwd_src, target=target, options={"num_warps": fwd_warps})
+            ptx_qkv_fwd = compiled_qkv_fwd.asm["ptx"]
+            assert getattr(compiled_qkv_fwd, "n_spills", 0) == 0, f"SM{cc} qkv fwd hd={half_dim} spilled CUBIN"
+            assert ".local" not in ptx_qkv_fwd, f"SM{cc} qkv fwd hd={half_dim} spilled to .local"
+            if fwd_warps == 1:
+                assert ptx_qkv_fwd.count("bar.sync") == 0, f"SM{cc} qkv fwd hd={half_dim} w=1 emitted bar.sync"
+
+            warps = _qkv_rotary_bwd_num_warps(half_dim)
+            qkv_src = ASTSource(
+                fn=_qkv_norm_rotary_bwd_kernel,
+                signature={
+                    "q_ptr": "*bf16",
+                    "k_ptr": "*bf16",
+                    "v_ptr": "*bf16",
+                    "rstd_ptr": "*fp32",
+                    "wq_ptr": "*bf16",
+                    "wk_ptr": "*bf16",
+                    "cos_ptr": "*bf16",
+                    "sin_ptr": "*bf16",
+                    "dq_in_ptr": "*bf16",
+                    "dk_in_ptr": "*bf16",
+                    "dv_in_ptr": "*bf16",
+                    "dq_out_ptr": "*bf16",
+                    "dk_out_ptr": "*bf16",
+                    "dv_out_ptr": "*bf16",
+                    "dwq_part_ptr": "*fp32",
+                    "dwk_part_ptr": "*fp32",
+                    "n_tokens": "i32",
+                    "seq_len": "i32",
+                    "seq_shift": "i32",
+                    "q_heads": "i32",
+                    "kv_heads": "i32",
+                    "group": "i32",
+                    "toks_per_cta": "i32",
+                    "q_heads_per_split": "i32",
+                    "dq_sb": "i32",
+                    "dq_ss": "i32",
+                    "dq_skv": "i32",
+                    "dq_sg": "i32",
+                    "dk_sb": "i32",
+                    "dk_ss": "i32",
+                    "dk_sh": "i32",
+                    "dv_sb": "i32",
+                    "dv_ss": "i32",
+                    "dv_sh": "i32",
+                    "cs_sb": "i32",
+                    "cs_ss": "i32",
+                    "q_in_st": "i32",
+                    "k_in_st": "i32",
+                    "v_in_st": "i32",
+                    "k_in_off": "i32",
+                    "v_in_off": "i32",
+                },
+                constexprs={
+                    "HALF_DIM": half_dim,
+                    "IS_GH": False,
+                    "IS_SHARED_KV": shared_kv,
+                    "COS_B_IS_ONE": True,
+                    "HAS_DQ": True,
+                    "HAS_DK": True,
+                    "HAS_DV": True,
+                    "NEEDS_DQ": True,
+                    "NEEDS_DK": True,
+                    "NEEDS_DV": True,
+                    "NEEDS_DWQ": True,
+                    "NEEDS_DWK": True,
+                    "ALIGNED": True,
+                    "Q_SPLITS": 2,
+                    "SINGLE_BATCH": True,
+                    "POW2_SEQ": False,
+                },
+            )
+            compiled_qkv = triton.compile(qkv_src, target=target, options={"num_warps": warps})
+            ptx_qkv = compiled_qkv.asm["ptx"]
+            assert getattr(compiled_qkv, "n_spills", 0) == 0, f"SM{cc} qkv bwd hd={half_dim} spilled CUBIN"
+            assert ".local" not in ptx_qkv, f"SM{cc} qkv bwd hd={half_dim} spilled to .local"
+            if warps == 1:
+                assert ptx_qkv.count("bar.sync") == 0, f"SM{cc} qkv bwd hd={half_dim} w=1 emitted bar.sync"
 
 
 if __name__ == "__main__":

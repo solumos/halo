@@ -66,7 +66,7 @@ _PERSISTENT_CACHE_MIN_SLACK_BYTES = 1 << 30
 _PERSISTENT_CACHE_MAX_SLACK_BYTES = 4 << 30
 _PERSISTENT_CACHE_EVICT_RATIO = 0.75
 _PERSISTENT_MEM_POLL_FAST_RATIO = 0.90
-_PERSISTENT_MEM_POLL_INTERVAL = 64
+_PERSISTENT_MEM_POLL_INTERVAL = 512
 # Carve out steady-state Pass-1 replay headroom (attention + attn projections + gate_up/down outputs, ~5-35 ms/GiB)
 # ahead of persistent dequantized bank pinning (~0.65 ms/GiB) only at >=160 MiB activations (2k+/4k+ batches where
 # Pass-2 replay beats bank pinning; small 1024x1 batches keep full persistent pinning with zero replay carve-out).

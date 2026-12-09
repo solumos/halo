@@ -1747,8 +1747,12 @@ def rotary_qkv_half_bwd_inplace_dq_packed_dkv(
     dev_idx = device.index
     sm_count = device_sm_count(dev_idx)
     block_half = head_dim // 2
-    num_warps = 1 if block_half <= 32 else (2 if block_half <= 64 else 4)
-    ctas_per_sm = 12 if num_warps == 1 else (8 if num_warps == 2 else 4)
+    if n_tokens >= 4096:
+        num_warps = 1 if block_half <= 32 else (2 if block_half <= 64 else 4)
+        ctas_per_sm = 12 if num_warps == 1 else (8 if num_warps == 2 else 4)
+    else:
+        num_warps = 4
+        ctas_per_sm = 4
     n_tok_ctas = min(n_tokens, max(1, triton.cdiv(sm_count * ctas_per_sm, total_blocks)))
     rows_per_cta = triton.cdiv(n_tokens, n_tok_ctas)
     if eff_need_dq:

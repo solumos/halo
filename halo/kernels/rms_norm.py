@@ -252,18 +252,18 @@ def _residual_add_rms_norm_split_fwd_kernel(
         row_off = row * hidden
         off0 = row_off + cols0
         off1 = row_off + BLOCK_0 + cols1
-        # Stage tile 0 -> res0 -> store before loading tile 1 to halve live input tile registers.
+        # Overlap tile-0 and tile-1 loads in flight before storing res_out so 1-CTA/SM grids avoid load serialization.
         r0 = tl.load(res_ptr + off0, eviction_policy="evict_first").to(tl.float32)
         d0 = tl.load(delta_ptr + off0, eviction_policy="evict_first").to(tl.float32)
-        res0 = (r0 + d0).to(x_dtype)
-        tl.store(res_out_ptr + off0, res0, eviction_policy="evict_first")
         if EVEN_1:
             r1 = tl.load(res_ptr + off1, eviction_policy="evict_first").to(tl.float32)
             d1 = tl.load(delta_ptr + off1, eviction_policy="evict_first").to(tl.float32)
         else:
             r1 = tl.load(res_ptr + off1, mask=mask1, other=0.0, eviction_policy="evict_first").to(tl.float32)
             d1 = tl.load(delta_ptr + off1, mask=mask1, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        res0 = (r0 + d0).to(x_dtype)
         res1 = (r1 + d1).to(x_dtype)
+        tl.store(res_out_ptr + off0, res0, eviction_policy="evict_first")
         if EVEN_1:
             tl.store(res_out_ptr + off1, res1, eviction_policy="evict_first")
         else:
@@ -670,59 +670,52 @@ def _rms_norm_bwd_split_1d_kernel(
         x_base = row * x_row_stride
         dy_base = row * dy_row_stride
         rstd = tl.load(rstd_ptr + row)
-        # Stage tile 0 (x0, dy0 -> dw0, m0) before loading tile 1 and defer dres loads until after dot so peak
-        # live registers stay under 64/thread for 4 CTAs/SM residency even when COMPUTE_DB and HAS_D_RES are true.
+        # Overlap tile-0 and tile-1 loads before the reduction barriers while keeping w0_raw/w1_raw in native dtype.
         x0_raw = tl.load(x_ptr + x_base + cols0, eviction_policy="evict_first")
         dy0_raw = tl.load(dy_ptr + dy_base + cols0, eviction_policy="evict_first")
-        x0 = x0_raw.to(tl.float32)
-        dy0 = dy0_raw.to(tl.float32)
-        if COMPUTE_DW:
-            norm0 = (x0 * rstd).to(x0_raw.dtype).to(tl.float32) if LLAMA_CAST else (x0 * rstd)
-            dw0_acc += dy0 * norm0
-        if COMPUTE_DX:
-            w0 = w0_raw if W_IS_FP32 else w0_raw.to(tl.float32)
-            if (not W_IS_FP32) and OFFSET_ONE:
-                w0 = w0 + 1.0
-            m0 = dy0 * w0
-            dot0 = tl.sum(m0 * x0, axis=0)
         if EVEN_1:
             x1_raw = tl.load(x_ptr + x_base + BLOCK_0 + cols1, eviction_policy="evict_first")
             dy1_raw = tl.load(dy_ptr + dy_base + BLOCK_0 + cols1, eviction_policy="evict_first")
         else:
             x1_raw = tl.load(x_ptr + x_base + BLOCK_0 + cols1, mask=mask1, other=0.0, eviction_policy="evict_first")
             dy1_raw = tl.load(dy_ptr + dy_base + BLOCK_0 + cols1, mask=mask1, other=0.0, eviction_policy="evict_first")
+        x0 = x0_raw.to(tl.float32)
+        dy0 = dy0_raw.to(tl.float32)
         x1 = x1_raw.to(tl.float32)
         dy1 = dy1_raw.to(tl.float32)
         if COMPUTE_DW:
+            norm0 = (x0 * rstd).to(x0_raw.dtype).to(tl.float32) if LLAMA_CAST else (x0 * rstd)
             norm1 = (x1 * rstd).to(x1_raw.dtype).to(tl.float32) if LLAMA_CAST else (x1 * rstd)
+            dw0_acc += dy0 * norm0
             dw1_acc += dy1 * norm1
         if COMPUTE_DX:
+            w0 = w0_raw if W_IS_FP32 else w0_raw.to(tl.float32)
             w1 = w1_raw if W_IS_FP32 else w1_raw.to(tl.float32)
             if (not W_IS_FP32) and OFFSET_ONE:
+                w0 = w0 + 1.0
                 w1 = w1 + 1.0
+            m0 = dy0 * w0
             m1 = dy1 * w1
-            dot = dot0 + tl.sum(m1 * x1, axis=0)
+            dot = tl.sum(m0 * x0, axis=0) + tl.sum(m1 * x1, axis=0)
             scale = rstd * rstd * dot * inv_hidden
             dx_base = row * hidden
             dres_base = row * dres_row_stride
-            dx0 = (rstd * (m0 - x0_raw.to(tl.float32) * scale)).to(x0_raw.dtype)
+            dx0 = (rstd * (m0 - x0 * scale)).to(x0_raw.dtype)
+            dx1 = (rstd * (m1 - x1 * scale)).to(x1_raw.dtype)
             if HAS_D_RES:
                 dres0_raw = tl.load(dres_ptr + dres_base + cols0, eviction_policy="evict_first")
-                dx0 = (dx0.to(tl.float32) + dres0_raw.to(tl.float32)).to(x0_raw.dtype)
-            if COMPUTE_DB:
-                db0_acc += dx0.to(tl.float32)
-            tl.store(dx_ptr + dx_base + cols0, dx0)
-            dx1 = (rstd * (m1 - x1_raw.to(tl.float32) * scale)).to(x1_raw.dtype)
-            if HAS_D_RES:
                 if EVEN_1:
                     dres1_raw = tl.load(dres_ptr + dres_base + BLOCK_0 + cols1, eviction_policy="evict_first")
                 else:
                     dres1_raw = tl.load(
                         dres_ptr + dres_base + BLOCK_0 + cols1, mask=mask1, other=0.0, eviction_policy="evict_first"
                     )
+                dx0 = (dx0.to(tl.float32) + dres0_raw.to(tl.float32)).to(x0_raw.dtype)
                 dx1 = (dx1.to(tl.float32) + dres1_raw.to(tl.float32)).to(x1_raw.dtype)
             if COMPUTE_DB:
+                db0_acc += dx0.to(tl.float32)
                 db1_acc += dx1.to(tl.float32)
+            tl.store(dx_ptr + dx_base + cols0, dx0)
             if EVEN_1:
                 tl.store(dx_ptr + dx_base + BLOCK_0 + cols1, dx1)
             else:
@@ -1189,11 +1182,15 @@ def reduce_dw_part(dw_part: torch.Tensor, out_dtype: torch.dtype) -> torch.Tenso
         row0 = dw_part[0]
         return row0 if row0.dtype == out_dtype else row0.to(out_dtype)
     out = torch.empty((width,), device=dw_part.device, dtype=out_dtype)
-    block_w, num_warps = (16, 2) if 1024 <= width <= 2048 else ((32, 2) if width > 2048 else (32, 4))
+    block_w, num_warps = (
+        (16, 2)
+        if (1024 <= width <= 3072 or (n_ctas <= 64 and 1024 <= width <= 6144))
+        else ((32, 2) if width > 3072 else (32, 4))
+    )
     gx = (width + block_w - 1) // block_w
     dev_idx = (dw_part.device.index or 0) if dw_part.device.type == "cuda" else -1
     align_or = ((dw_part.data_ptr() | out.data_ptr()) & 15) | ((n_ctas | width) >> 31)
-    cache_key = (_reduce_dw_part_kernel, dev_idx, dw_part.dtype, out_dtype, width)
+    cache_key = (_reduce_dw_part_kernel, dev_idx, dw_part.dtype, out_dtype, width, block_w)
     runtime_args = (dw_part, out, n_ctas, width)
     if not try_direct_launch(_reduce_dw_part_kernel, gx, 1, 1, cache_key, dev_idx, align_or, runtime_args):
         launch_triton_kernel(
@@ -1263,11 +1260,11 @@ def _bwd_grid_cached(
     if not compute_dw:
         return block_m, triton.cdiv(n_rows, block_m)
     sm_count = _sm_count(dev_index) if dev_index >= 0 else 1
-    # Scale min_rows (8/16) with n_rows so 1k fills ~1 wave (128 CTAs on 132 SMs) without 2-wave dw_part bloat.
+    # Narrow 2-warp norms (MLA dual_rms) use min_rows=8 for <=8k; wide norms keep min_rows=16 so 1k avoids dw_part bloat.
     ctas_per_sm = min(
         max_ctas_per_sm, 12 if num_warps <= 2 else (8 if num_warps <= 4 else (4 if num_warps == 8 else 2))
     )
-    min_rows = max(block_m, 8 if n_rows <= 8192 else 16)
+    min_rows = max(block_m, 8 if (num_warps <= 2 and n_rows <= 8192) else 16)
     raw_rows = max(min_rows, triton.cdiv(n_rows, sm_count * ctas_per_sm))
     rows_per_cta = triton.cdiv(raw_rows, block_m) * block_m
     return rows_per_cta, triton.cdiv(n_rows, rows_per_cta)

@@ -765,5 +765,20 @@ def test_split_tile_rms_norm_kernels_zero_spills(capability, compute_db):
         assert ".local" not in compiled_scale.asm["ptx"], f"SM{capability} split scale fwd spilled"
 
 
+def test_bwd_grid_keeps_1k_wide_norms_compact_and_narrow_norms_saturated(monkeypatch):
+    """Wide norms keep min_rows=16 at 1k (avoiding dw_part bloat); narrow 2-warp norms use min_rows=8."""
+    rms_norm_mod._bwd_grid_cached.cache_clear()
+    monkeypatch.setattr(rms_norm_mod, "_sm_count", lambda _dev: 132)
+    try:
+        rows_wide_1k, ctas_wide_1k = rms_norm_mod._bwd_grid_cached(0, 1024, 1, 8, True, 2)
+        assert (rows_wide_1k, ctas_wide_1k) == (16, 64)
+        rows_wide_4k, ctas_wide_4k = rms_norm_mod._bwd_grid_cached(0, 4096, 1, 8, True, 2)
+        assert (rows_wide_4k, ctas_wide_4k) == (16, 256)
+        rows_narrow_1k, ctas_narrow_1k = rms_norm_mod._bwd_grid_cached(0, 1024, 1, 2, True, 12)
+        assert (rows_narrow_1k, ctas_narrow_1k) == (8, 128)
+    finally:
+        rms_norm_mod._bwd_grid_cached.cache_clear()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

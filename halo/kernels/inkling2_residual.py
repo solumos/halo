@@ -70,14 +70,14 @@ def _residual_tiled_launch(
         p0 = 1 << (hidden.bit_length() - 1)
         p1 = hidden - p0
         if hidden <= _SINGLE_TILE_MAX_H and 256 <= p1 < p0 <= 4096 and (p1 & (p1 - 1)) == 0:
-            return True, True, min(512, p1), p0, p1, 4
+            return True, True, min(512, p1), p0, p1, 8 if (num_q == 3 and p0 >= 4096) else 4
         if num_q == 1 and hidden <= 4096 and (hidden & (hidden - 1)) == 0:
             return False, False, 1, 1, 1, 1
         return True, False, 256, 1, 1, 1
-    if num_q == 1 and max_blocks == 1 and (hidden % 512) == 0:
+    if num_q == 1 and max_blocks <= 3 and (hidden % 512) == 0:
         return True, False, 512, 1, 1, 4
-    if num_q == 1 and max_blocks == 1 and (hidden % 256) == 0:
-        return True, False, 256, 1, 1, 2
+    if num_q == 1 and (hidden % 256) == 0:
+        return True, False, 256, 1, 1, 2 if max_blocks == 1 else 4
     return True, False, 128, 1, 1, 1
 
 

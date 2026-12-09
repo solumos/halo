@@ -39,7 +39,7 @@ _FACTORIZED_BIAS_XL_GRAD_MIN_FREE_BYTES = 14 * 1024 * 1024 * 1024
 _FACTORIZED_BIAS_XXL_BUDGET_BYTES = 3200 * 1024 * 1024
 _FACTORIZED_BIAS_XXL_NOGRAD_MIN_FREE_BYTES = 10 * 1024 * 1024 * 1024
 _FACTORIZED_BIAS_XXL_GRAD_MIN_FREE_BYTES = 22 * 1024 * 1024 * 1024
-_BIAS_HEADROOM_POLL_INTERVAL = 64
+_BIAS_HEADROOM_POLL_INTERVAL = 512
 _BIAS_POLL_ALLOC_DELTA_BYTES = 256 * 1024 * 1024
 # Split dKV across GQA heads when base CTA count under-subscribes Hopper/Blackwell SMs.
 _DKV_SPLIT_THRESHOLD_CTAS = 384
@@ -341,7 +341,7 @@ def _resolve_fwd_config(
         return 32, 32, 32, 4, 2
     if use_wide_far:
         return 128, 32, 64, 8, 2
-    return 64, 32, 32, 4, 2
+    return 64, 32, 32, 4, 3
 
 
 def _resolve_bwd_dq_config(
@@ -355,7 +355,7 @@ def _resolve_bwd_dq_config(
         return 32, 32, 32, 4, 2
     if use_wide_far:
         return 128, 32, 64, 8, 2
-    return 64, 32, 32, 4, 2
+    return 64, 32, 32, 4, 3
 
 
 def _resolve_bwd_dkv_config(dtype: torch.dtype, head_dim_padded: int) -> tuple[int, int, int, int]:
@@ -383,11 +383,12 @@ def _resolve_dkv_split_g(
     if group_size <= 1 or base_ctas <= 0:
         return 1
     if base_ctas < _DKV_SPLIT_THRESHOLD_CTAS:
+        target_ctas = min(_DKV_TARGET_CTAS, (num_sms * 29) // 10) if num_sms > 0 else _DKV_TARGET_CTAS
         best = 1
         for divisor in range(2, group_size + 1):
             if group_size % divisor == 0:
                 best = divisor
-                if base_ctas * divisor >= _DKV_TARGET_CTAS:
+                if base_ctas * divisor >= target_ctas:
                     break
         return best
     if num_sms > 0 and base_ctas <= 6 * num_sms:

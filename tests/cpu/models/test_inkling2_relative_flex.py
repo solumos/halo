@@ -644,8 +644,9 @@ def _compile_attn_ptx(
 
 def test_dkv_split_g_handles_b300_wave_tail_without_splitting_h200():
     """B300 (160 SMs) splits 512-CTA sliding and factorized full dKV (3.20 waves = 80% eff) to split_g=2 (91.4% eff);
-    H200 (132 SMs, 97% eff) stays unsplit, while under-subscribed short sequences still split."""
-    assert _resolve_dkv_split_g(1, 8, 6, 16, has_far=False, num_sms=132) == 6
+    H200 (132 SMs, 97% eff) stays unsplit, while under-subscribed short sequences cap at ~3 waves to avoid redundant KV traffic."""
+    assert _resolve_dkv_split_g(1, 8, 6, 16, has_far=False, num_sms=132) == 3
+    assert _resolve_dkv_split_g(1, 8, 6, 16, has_far=False, num_sms=160) == 6
     assert _resolve_dkv_split_g(1, 8, 6, 64, has_far=False, num_sms=132) == 1
     assert _resolve_dkv_split_g(1, 8, 6, 64, has_far=False, num_sms=160) == 2
     assert _resolve_dkv_split_g(1, 8, 6, 64, has_far=True, num_sms=160) == 2

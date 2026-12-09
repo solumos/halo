@@ -3627,32 +3627,36 @@ def _patch_gemma4_text_model() -> None:
         if not isinstance(shared_kv_states, modeling_gemma4.KVSharingDict):
             shared_kv_states = modeling_gemma4.KVSharingDict(shared_kv_states)
 
-        for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
-            if i == self.first_kv_shared_layer_idx:
-                hidden_states, per_layer_inputs, position_embeddings, causal_mask_mapping = (
-                    self._maybe_slice_kv_shared_inputs(
-                        hidden_states,
-                        per_layer_inputs,
-                        position_embeddings,
-                        causal_mask_mapping,
-                        logits_to_keep,
-                        cache=cache,
-                        **kwargs,
+        cap_owned = begin_cuda_capture_scope(hidden_states.is_cuda)
+        try:
+            for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
+                if i == self.first_kv_shared_layer_idx:
+                    hidden_states, per_layer_inputs, position_embeddings, causal_mask_mapping = (
+                        self._maybe_slice_kv_shared_inputs(
+                            hidden_states,
+                            per_layer_inputs,
+                            position_embeddings,
+                            causal_mask_mapping,
+                            logits_to_keep,
+                            cache=cache,
+                            **kwargs,
+                        )
                     )
+                per_layer_input = per_layer_inputs[:, :, i, :] if per_layer_inputs is not None else None
+                hidden_states = decoder_layer(
+                    hidden_states,
+                    per_layer_input,
+                    shared_kv_states=shared_kv_states,
+                    position_embeddings=position_embeddings[self.config.layer_types[i]],
+                    attention_mask=causal_mask_mapping[self.config.layer_types[i]],
+                    position_ids=position_ids,
+                    cache=cache,
+                    **kwargs,
                 )
-            per_layer_input = per_layer_inputs[:, :, i, :] if per_layer_inputs is not None else None
-            hidden_states = decoder_layer(
-                hidden_states,
-                per_layer_input,
-                shared_kv_states=shared_kv_states,
-                position_embeddings=position_embeddings[self.config.layer_types[i]],
-                attention_mask=causal_mask_mapping[self.config.layer_types[i]],
-                position_ids=position_ids,
-                cache=cache,
-                **kwargs,
-            )
 
-        hidden_states = self.norm(hidden_states)
+            hidden_states = self.norm(hidden_states)
+        finally:
+            end_cuda_capture_scope(cap_owned)
         return modeling_gemma4.Gemma4TextModelOutputWithPast(
             last_hidden_state=hidden_states,
             cache=cache,

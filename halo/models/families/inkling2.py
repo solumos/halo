@@ -3400,99 +3400,103 @@ def _text_model_forward(upstream):
                     attn_m = getattr(dec, "self_attn", None)
                     if attn_m is not None:
                         _attn_remaining_layers[attn_m] = num_layers - 1 - idx
-        for layer_idx, decoder_layer in enumerate(self.layers):
-            if grad_enabled and getattr(decoder_layer, "gradient_checkpointing", False):
-                _maybe_disable_ckpt_rng_state(decoder_layer)
+        cap_owned = begin_cuda_capture_scope(hidden_states.is_cuda)
+        try:
+            for layer_idx, decoder_layer in enumerate(self.layers):
+                if grad_enabled and getattr(decoder_layer, "gradient_checkpointing", False):
+                    _maybe_disable_ckpt_rng_state(decoder_layer)
+                if blocks and blocks[-1].device != hidden_states.device:
+                    blocks = [b.to(hidden_states.device) for b in blocks]
+                if cross_dx_box is not None:
+                    in_mask = cross_mask
+                    if in_mask != 0 and not hidden_states.requires_grad:
+                        raise RuntimeError(
+                            "Cross-layer dx_blocks accumulation expected hidden_states.requires_grad=True once blocks "
+                            "are tracked."
+                        )
+                    track_new = (
+                        decoder_layer.is_block_boundary
+                        and hidden_states.requires_grad
+                        and not (layer_idx == 0 and frozen_embed_leaf)
+                    )
+                    out_mask = (in_mask | (1 << len(blocks))) if track_new else in_mask
+                    layer_blocks = tuple(b.detach() if ((in_mask >> k) & 1) else b for k, b in enumerate(blocks))
+                    cross_spec = _CrossLayerDxSpec(cross_dx_box, in_mask, out_mask) if out_mask != 0 else None
+                else:
+                    out_mask = 0
+                    layer_blocks = tuple(blocks)
+                    cross_spec = None
+                if layer_idx == 0 and frozen_embed_leaf:
+                    new_hidden_states = decoder_layer(
+                        hidden_states,
+                        *layer_blocks,
+                        attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+                        relative_distance=relative_distance_mapping[decoder_layer.attention_type],
+                        conv_mask=conv_mask,
+                        cache=None,
+                        position_ids=position_ids,
+                        _detach_frozen_input=True,
+                        **kwargs,
+                    )
+                elif cross_spec is not None:
+                    new_hidden_states = decoder_layer(
+                        hidden_states,
+                        *layer_blocks,
+                        attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+                        relative_distance=relative_distance_mapping[decoder_layer.attention_type],
+                        conv_mask=conv_mask,
+                        cache=None,
+                        position_ids=position_ids,
+                        _cross_dx_spec=cross_spec,
+                        **kwargs,
+                    )
+                else:
+                    new_hidden_states = decoder_layer(
+                        hidden_states,
+                        *layer_blocks,
+                        attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+                        relative_distance=relative_distance_mapping[decoder_layer.attention_type],
+                        conv_mask=conv_mask,
+                        cache=None,
+                        position_ids=position_ids,
+                        **kwargs,
+                    )
+                if decoder_layer.is_block_boundary:
+                    if layer_idx == 0 and frozen_embed_leaf and not blocks and new_hidden_states.requires_grad:
+                        blocks.append(hidden_states.detach())
+                    else:
+                        blocks.append(hidden_states)
+                if cross_dx_box is not None:
+                    cross_mask = out_mask
+                hidden_states = new_hidden_states
             if blocks and blocks[-1].device != hidden_states.device:
                 blocks = [b.to(hidden_states.device) for b in blocks]
-            if cross_dx_box is not None:
-                in_mask = cross_mask
-                if in_mask != 0 and not hidden_states.requires_grad:
+            if cross_dx_box is not None and cross_mask != 0:
+                if not hidden_states.requires_grad:
                     raise RuntimeError(
-                        "Cross-layer dx_blocks accumulation expected hidden_states.requires_grad=True once blocks "
-                        "are tracked."
+                        "Cross-layer dx_blocks accumulation expected hidden_states.requires_grad=True at final_input."
                     )
-                track_new = (
-                    decoder_layer.is_block_boundary
-                    and hidden_states.requires_grad
-                    and not (layer_idx == 0 and frozen_embed_leaf)
+                final_blocks = tuple(b.detach() if ((cross_mask >> k) & 1) else b for k, b in enumerate(blocks))
+                (hidden_states,), fused_final = _apply_residual_rms_norm_cast(
+                    self.final_input,
+                    (self.norm,),
+                    final_blocks,
+                    hidden_states,
+                    inputs_embeds.dtype,
+                    emit_dx_blocks_box=cross_dx_box,
+                    emit_block_grad_mask=cross_mask,
                 )
-                out_mask = (in_mask | (1 << len(blocks))) if track_new else in_mask
-                layer_blocks = tuple(b.detach() if ((in_mask >> k) & 1) else b for k, b in enumerate(blocks))
-                cross_spec = _CrossLayerDxSpec(cross_dx_box, in_mask, out_mask) if out_mask != 0 else None
+                if not fused_final:
+                    raise RuntimeError(
+                        "Cross-layer dx_blocks accumulation expected fused final_input; falling back would drop "
+                        "detached block gradients."
+                    )
             else:
-                out_mask = 0
-                layer_blocks = tuple(blocks)
-                cross_spec = None
-            if layer_idx == 0 and frozen_embed_leaf:
-                new_hidden_states = decoder_layer(
-                    hidden_states,
-                    *layer_blocks,
-                    attention_mask=causal_mask_mapping[decoder_layer.attention_type],
-                    relative_distance=relative_distance_mapping[decoder_layer.attention_type],
-                    conv_mask=conv_mask,
-                    cache=None,
-                    position_ids=position_ids,
-                    _detach_frozen_input=True,
-                    **kwargs,
+                (hidden_states,), _ = _apply_residual_rms_norm_cast(
+                    self.final_input, (self.norm,), tuple(blocks), hidden_states, inputs_embeds.dtype
                 )
-            elif cross_spec is not None:
-                new_hidden_states = decoder_layer(
-                    hidden_states,
-                    *layer_blocks,
-                    attention_mask=causal_mask_mapping[decoder_layer.attention_type],
-                    relative_distance=relative_distance_mapping[decoder_layer.attention_type],
-                    conv_mask=conv_mask,
-                    cache=None,
-                    position_ids=position_ids,
-                    _cross_dx_spec=cross_spec,
-                    **kwargs,
-                )
-            else:
-                new_hidden_states = decoder_layer(
-                    hidden_states,
-                    *layer_blocks,
-                    attention_mask=causal_mask_mapping[decoder_layer.attention_type],
-                    relative_distance=relative_distance_mapping[decoder_layer.attention_type],
-                    conv_mask=conv_mask,
-                    cache=None,
-                    position_ids=position_ids,
-                    **kwargs,
-                )
-            if decoder_layer.is_block_boundary:
-                if layer_idx == 0 and frozen_embed_leaf and not blocks and new_hidden_states.requires_grad:
-                    blocks.append(hidden_states.detach())
-                else:
-                    blocks.append(hidden_states)
-            if cross_dx_box is not None:
-                cross_mask = out_mask
-            hidden_states = new_hidden_states
-        if blocks and blocks[-1].device != hidden_states.device:
-            blocks = [b.to(hidden_states.device) for b in blocks]
-        if cross_dx_box is not None and cross_mask != 0:
-            if not hidden_states.requires_grad:
-                raise RuntimeError(
-                    "Cross-layer dx_blocks accumulation expected hidden_states.requires_grad=True at final_input."
-                )
-            final_blocks = tuple(b.detach() if ((cross_mask >> k) & 1) else b for k, b in enumerate(blocks))
-            (hidden_states,), fused_final = _apply_residual_rms_norm_cast(
-                self.final_input,
-                (self.norm,),
-                final_blocks,
-                hidden_states,
-                inputs_embeds.dtype,
-                emit_dx_blocks_box=cross_dx_box,
-                emit_block_grad_mask=cross_mask,
-            )
-            if not fused_final:
-                raise RuntimeError(
-                    "Cross-layer dx_blocks accumulation expected fused final_input; falling back would drop "
-                    "detached block gradients."
-                )
-        else:
-            (hidden_states,), _ = _apply_residual_rms_norm_cast(
-                self.final_input, (self.norm,), tuple(blocks), hidden_states, inputs_embeds.dtype
-            )
+        finally:
+            end_cuda_capture_scope(cap_owned)
         return inkling2_modeling.MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=None)
 
     return forward

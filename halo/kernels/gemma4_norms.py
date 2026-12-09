@@ -33,7 +33,8 @@ def _uses_split_tile(hidden: int) -> bool:
 # Fused 5-op post-FFN tail beats ATen from >=2k tokens with split-tile 2048+1024 (raising to 4k regressed 2k +22ms).
 _POST_FFN_MIN_ROWS = 2048
 POST_FFN_REPLAY_MIN_ROWS = 2048
-_REDUCE_BLOCK_H = 128
+_REDUCE_BLOCK_H = 32
+_REDUCE_WARPS = 1
 _REDUCE_QKV_BLOCK_C = 32
 # Vectorized residual-add-scale beats ATen from >=8k tokens (8192: 1.04x, 10240: 1.26x on H200) with 0-ULP parity.
 _RES_SCALE_MIN_ROWS = 8192
@@ -1117,7 +1118,7 @@ def _reduce_single_partial(part: torch.Tensor, dst: torch.Tensor, n_ctas: int, h
                 "NEEDS_DW2": False,
                 "NEEDS_DR": False,
                 "BLOCK_C": _REDUCE_BLOCK_H,
-                "num_warps": 4,
+                "num_warps": _REDUCE_WARPS,
             },
         )
 
@@ -1469,7 +1470,9 @@ class _TripleRMSNorm(torch.autograd.Function):
         else:
             bwd_dev_idx = -1
             sm_count = 1
-        n_ctas = min(sm_count, max(1, triton.cdiv(n_rows, 16)))
+        cta_cap = sm_count * 2 if (_uses_split_tile(hidden) and n_rows >= 4096) else sm_count
+        min_rows = 8 if n_rows <= 4096 else 16
+        n_ctas = min(cta_cap, max(1, triton.cdiv(n_rows, min_rows)))
         rows_per_cta = triton.cdiv(n_rows, n_ctas)
         n_ctas = triton.cdiv(n_rows, rows_per_cta)
         dw1_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=x_2d.device) if needs_dw1 else x_2d
@@ -1674,7 +1677,7 @@ class _TripleRMSNorm(torch.autograd.Function):
                         "NEEDS_DW2": needs_dw2,
                         "NEEDS_DR": needs_dr,
                         "BLOCK_C": _REDUCE_BLOCK_H,
-                        "num_warps": 4,
+                        "num_warps": _REDUCE_WARPS,
                     },
                 )
         return dx_out, dw1_out, dw2_out, dr_out, None, None
@@ -2082,7 +2085,8 @@ class _ReplayPostAttnNormResAdd(torch.autograd.Function):
             sm_count = 1
         use_split = _uses_split_tile(hidden)
         cta_cap = sm_count * 2 if (use_split and n_rows >= 4096) else sm_count
-        n_ctas = min(cta_cap, max(1, triton.cdiv(n_rows, 16)))
+        min_rows = 8 if n_rows <= 4096 else 16
+        n_ctas = min(cta_cap, max(1, triton.cdiv(n_rows, min_rows)))
         rows_per_cta = triton.cdiv(n_rows, n_ctas)
         n_ctas = triton.cdiv(n_rows, rows_per_cta)
         dw_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=o_2d.device) if need_w else o_2d
@@ -2592,6 +2596,14 @@ def _geglu_bwd_kernel(
     tl.store(dup_ptr + rows[:, None] * dup_stride + cols[None, :], dy * act, mask=mask)
 
 
+def _geglu_launch_shape(n_rows: int, width: int) -> tuple[int, int, bool]:
+    """Choose ``(block_m, rows, even_w)``: exact 64x16 mask-free tiles for widths like Gemma 4 ``M=2112`` (33x64)."""
+    if width % _GEGLU_BLOCK_M != 0 and width % 64 == 0 and n_rows >= 64:
+        return 64, 16, True
+    rows = _GEGLU_MULTI_ROWS if n_rows >= _GEGLU_MULTI_MIN_ROWS else _GEGLU_ROWS
+    return _GEGLU_BLOCK_M, rows, width % _GEGLU_BLOCK_M == 0
+
+
 class _FusedGeGLU(torch.autograd.Function):
     @staticmethod
     def forward(ctx, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
@@ -2601,12 +2613,11 @@ class _FusedGeGLU(torch.autograd.Function):
         n_rows = g_c.numel() // width if width > 0 else 0
         out = torch.empty_like(g_c)
         if n_rows > 0 and width > 0:
-            rows = _GEGLU_MULTI_ROWS if n_rows >= _GEGLU_MULTI_MIN_ROWS else _GEGLU_ROWS
+            block_m, rows, even_w = _geglu_launch_shape(n_rows, width)
             gx = triton.cdiv(n_rows, rows)
-            gy = triton.cdiv(width, _GEGLU_BLOCK_M)
+            gy = triton.cdiv(width, block_m)
             dev_idx = g_c.device.index if g_c.is_cuda and g_c.device.index is not None else -1
-            even_w = width % _GEGLU_BLOCK_M == 0
-            cache_key = ("g4_geglu_fwd", dev_idx, g_c.dtype, u_c.dtype, even_w, rows)
+            cache_key = ("g4_geglu_fwd", dev_idx, g_c.dtype, u_c.dtype, block_m, even_w, rows)
             ptr_align = (g_c.data_ptr() | u_c.data_ptr() | out.data_ptr()) & 15
             runtime_args = (g_c, u_c, out, n_rows, width, width, width, width)
             if not try_direct_launch(_geglu_fwd_kernel, gx, gy, 1, cache_key, dev_idx, ptr_align, runtime_args):
@@ -2617,7 +2628,7 @@ class _FusedGeGLU(torch.autograd.Function):
                     dev_idx,
                     ptr_align,
                     runtime_args,
-                    {"BLOCK_M": _GEGLU_BLOCK_M, "ROWS": rows, "EVEN_W": even_w, "num_warps": _GEGLU_WARPS},
+                    {"BLOCK_M": block_m, "ROWS": rows, "EVEN_W": even_w, "num_warps": _GEGLU_WARPS},
                 )
         if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
             ctx.save_for_backward(g_c, u_c)
@@ -2635,12 +2646,11 @@ class _FusedGeGLU(torch.autograd.Function):
         dgate = torch.empty_like(g_c)
         dup = torch.empty_like(u_c)
         if n_rows > 0 and width > 0:
-            rows = _GEGLU_MULTI_ROWS if n_rows >= _GEGLU_MULTI_MIN_ROWS else _GEGLU_ROWS
+            block_m, rows, even_w = _geglu_launch_shape(n_rows, width)
             gx = triton.cdiv(n_rows, rows)
-            gy = triton.cdiv(width, _GEGLU_BLOCK_M)
+            gy = triton.cdiv(width, block_m)
             dev_idx = g_c.device.index if g_c.is_cuda and g_c.device.index is not None else -1
-            even_w = width % _GEGLU_BLOCK_M == 0
-            cache_key = ("g4_geglu_bwd", dev_idx, g_c.dtype, u_c.dtype, even_w, rows)
+            cache_key = ("g4_geglu_bwd", dev_idx, g_c.dtype, u_c.dtype, block_m, even_w, rows)
             ptr_align = (g_c.data_ptr() | u_c.data_ptr() | dout_c.data_ptr() | dgate.data_ptr() | dup.data_ptr()) & 15
             runtime_args = (g_c, u_c, dout_c, dgate, dup, n_rows, width, width, width, width, width, width)
             if not try_direct_launch(_geglu_bwd_kernel, gx, gy, 1, cache_key, dev_idx, ptr_align, runtime_args):
@@ -2651,7 +2661,7 @@ class _FusedGeGLU(torch.autograd.Function):
                     dev_idx,
                     ptr_align,
                     runtime_args,
-                    {"BLOCK_M": _GEGLU_BLOCK_M, "ROWS": rows, "EVEN_W": even_w, "num_warps": _GEGLU_WARPS},
+                    {"BLOCK_M": block_m, "ROWS": rows, "EVEN_W": even_w, "num_warps": _GEGLU_WARPS},
                 )
         return (dgate if ctx.needs_input_grad[0] else None), (dup if ctx.needs_input_grad[1] else None)
 
@@ -2668,12 +2678,11 @@ class _FusedGeGLUPacked(torch.autograd.Function):
             gu_2d = gu_c.view(n_rows, 2 * width)
             gate_v = gu_2d[:, :width]
             up_v = gu_2d[:, width:]
-            rows = _GEGLU_MULTI_ROWS if n_rows >= _GEGLU_MULTI_MIN_ROWS else _GEGLU_ROWS
+            block_m, rows, even_w = _geglu_launch_shape(n_rows, width)
             gx = triton.cdiv(n_rows, rows)
-            gy = triton.cdiv(width, _GEGLU_BLOCK_M)
+            gy = triton.cdiv(width, block_m)
             dev_idx = gu_c.device.index if gu_c.is_cuda and gu_c.device.index is not None else -1
-            even_w = width % _GEGLU_BLOCK_M == 0
-            cache_key = ("g4_geglu_fwd", dev_idx, gu_c.dtype, gu_c.dtype, even_w, rows)
+            cache_key = ("g4_geglu_fwd", dev_idx, gu_c.dtype, gu_c.dtype, block_m, even_w, rows)
             ptr_align = (gate_v.data_ptr() | up_v.data_ptr() | out.data_ptr()) & 15
             runtime_args = (gate_v, up_v, out, n_rows, width, 2 * width, 2 * width, width)
             if not try_direct_launch(_geglu_fwd_kernel, gx, gy, 1, cache_key, dev_idx, ptr_align, runtime_args):
@@ -2684,7 +2693,7 @@ class _FusedGeGLUPacked(torch.autograd.Function):
                     dev_idx,
                     ptr_align,
                     runtime_args,
-                    {"BLOCK_M": _GEGLU_BLOCK_M, "ROWS": rows, "EVEN_W": even_w, "num_warps": _GEGLU_WARPS},
+                    {"BLOCK_M": block_m, "ROWS": rows, "EVEN_W": even_w, "num_warps": _GEGLU_WARPS},
                 )
         if ctx.needs_input_grad[0]:
             ctx.save_for_backward(gu_c)
@@ -2707,12 +2716,11 @@ class _FusedGeGLUPacked(torch.autograd.Function):
             up_v = gu_2d[:, width:]
             dgate_v = dgu_2d[:, :width]
             dup_v = dgu_2d[:, width:]
-            rows = _GEGLU_MULTI_ROWS if n_rows >= _GEGLU_MULTI_MIN_ROWS else _GEGLU_ROWS
+            block_m, rows, even_w = _geglu_launch_shape(n_rows, width)
             gx = triton.cdiv(n_rows, rows)
-            gy = triton.cdiv(width, _GEGLU_BLOCK_M)
+            gy = triton.cdiv(width, block_m)
             dev_idx = gu_c.device.index if gu_c.is_cuda and gu_c.device.index is not None else -1
-            even_w = width % _GEGLU_BLOCK_M == 0
-            cache_key = ("g4_geglu_bwd", dev_idx, gu_c.dtype, gu_c.dtype, even_w, rows)
+            cache_key = ("g4_geglu_bwd", dev_idx, gu_c.dtype, gu_c.dtype, block_m, even_w, rows)
             ptr_align = (
                 gate_v.data_ptr() | up_v.data_ptr() | dout_c.data_ptr() | dgate_v.data_ptr() | dup_v.data_ptr()
             ) & 15
@@ -2738,7 +2746,7 @@ class _FusedGeGLUPacked(torch.autograd.Function):
                     dev_idx,
                     ptr_align,
                     runtime_args,
-                    {"BLOCK_M": _GEGLU_BLOCK_M, "ROWS": rows, "EVEN_W": even_w, "num_warps": _GEGLU_WARPS},
+                    {"BLOCK_M": block_m, "ROWS": rows, "EVEN_W": even_w, "num_warps": _GEGLU_WARPS},
                 )
         return dgu
 
@@ -3090,9 +3098,13 @@ def _router_post_proj_bwd_core(ctx, dout: torch.Tensor) -> tuple[torch.Tensor | 
                 "num_warps": num_warps,
             },
         )
+    dscale_out = None
+    if needs_dscale:
+        dscale_out = torch.empty_like(scale_c)
+        _reduce_single_partial(dscale_part, dscale_out, n_ctas, n_experts, bwd_dev_idx)
     return (
         dscores.view(ctx.scores_shape) if needs_dscores else None,
-        dscale_part.sum(dim=0).to(scale_c.dtype) if needs_dscale else None,
+        dscale_out,
     )
 
 
@@ -3866,7 +3878,8 @@ class _FusedRouterNormScale(torch.autograd.Function):
             sm_count = 1
         use_split = _uses_split_tile(hidden)
         cta_cap = sm_count * 2 if (use_split and n_rows >= 4096) else sm_count
-        n_ctas = min(cta_cap, max(1, triton.cdiv(n_rows, 16)))
+        min_rows = 8 if n_rows <= 4096 else 16
+        n_ctas = min(cta_cap, max(1, triton.cdiv(n_rows, min_rows)))
         rows_per_cta = triton.cdiv(n_rows, n_ctas)
         n_ctas = triton.cdiv(n_rows, rows_per_cta)
         ds_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=x_2d.device) if needs_ds else x_2d
@@ -4554,11 +4567,11 @@ def _qkv_norm_rotary_bwd_kernel(
     POW2_SEQ: tl.constexpr = False,
 ):
     """Fused inverse-RoPE + Q/K/V RMSNorm backward writing directly into packed or separate ``dq/dk/dv`` + per-CTA
-    ``dwq/dwk``. 2-D grid ``(n_ctas, Q_SPLITS + 1)`` splits Q heads across ``Q_SPLITS`` tiles and isolates K/V on
-    ``pid_y == Q_SPLITS`` so live fp32 register ranges stay disjoint and Q/KV work stays balanced across ``D=256/512``."""
+    ``dwq/dwk``. 2-D grid ``(n_ctas, Q_SPLITS + 1/2)`` splits Q heads across ``Q_SPLITS`` tiles, isolates K (or shared
+    K+V) on ``pid_y == Q_SPLITS``, and places non-shared V on ``pid_y == Q_SPLITS + 1`` so live fp32 registers stay
+    disjoint and work stays balanced across ``D=256/512``."""
     pid = tl.program_id(0).to(tl.int64)
     pid_y = tl.program_id(1)
-    is_kv = pid_y == Q_SPLITS
     cols = tl.arange(0, HALF_DIM)
     dim = 2 * HALF_DIM
     inv_d = 1.0 / dim
@@ -4568,7 +4581,7 @@ def _qkv_norm_rotary_bwd_kernel(
 
     t0 = pid * toks_per_cta
     t1 = tl.minimum(t0 + toks_per_cta, n_tokens)
-    if not is_kv:
+    if pid_y < Q_SPLITS:
         wq1 = tl.load(wq_ptr + cols).to(tl.float32) if (HAS_DQ and NEEDS_DQ) else 0.0
         wq2 = tl.load(wq_ptr + HALF_DIM + cols).to(tl.float32) if (HAS_DQ and NEEDS_DQ) else 0.0
         dwq1 = tl.zeros((HALF_DIM,), dtype=tl.float32)
@@ -4652,7 +4665,7 @@ def _qkv_norm_rotary_bwd_kernel(
             dwq_row = (pid * Q_SPLITS + pid_y.to(tl.int64)) * dim
             tl.store(dwq_part_ptr + dwq_row + cols, dwq1)
             tl.store(dwq_part_ptr + dwq_row + HALF_DIM + cols, dwq2)
-    else:
+    elif pid_y == Q_SPLITS:
         wk1 = tl.load(wk_ptr + cols).to(tl.float32) if (HAS_DK and NEEDS_DK) else 0.0
         wk2 = tl.load(wk_ptr + HALF_DIM + cols).to(tl.float32) if (HAS_DK and NEEDS_DK) else 0.0
         dwk1 = tl.zeros((HALF_DIM,), dtype=tl.float32)
@@ -4684,7 +4697,6 @@ def _qkv_norm_rotary_bwd_kernel(
             dk_tok = b * dk_sb + s * dk_ss
             dv_tok = b * dv_sb + s * dv_ss
             k_tok_off = tok * k_in_st + k_in_off
-            v_tok_off = tok * v_in_st + v_in_off
             for h in range(0, kv_heads):
                 k_row_id = tok * total_heads + q_heads + h
                 k_off = k_tok_off + h.to(tl.int64) * dim
@@ -4782,50 +4794,63 @@ def _qkv_norm_rotary_bwd_kernel(
                     elif NEEDS_DK:
                         tl.store(dk_out_ptr + k_off + cols, zero_half, eviction_policy="evict_first")
                         tl.store(dk_out_ptr + k_off + HALF_DIM + cols, zero_half, eviction_policy="evict_first")
-
-                    if NEEDS_DV:
-                        v_row_id = k_row_id + kv_heads
-                        v_off = v_tok_off + h.to(tl.int64) * dim
-                        if ALIGNED:
-                            v_off = tl.multiple_of(v_off, 8)
-                        if HAS_DV:
-                            dv_in_off = dv_tok + h.to(tl.int64) * dv_sh
-                            if ALIGNED:
-                                dv_in_off = tl.multiple_of(dv_in_off, 8)
-                            v1 = tl.load(v_ptr + v_off + cols, eviction_policy="evict_first").to(tl.float32)
-                            v2 = tl.load(v_ptr + v_off + HALF_DIM + cols, eviction_policy="evict_first").to(tl.float32)
-                            rstd_v = tl.load(rstd_ptr + v_row_id).to(tl.float32)
-                            vh1 = v1 * rstd_v
-                            vh2 = v2 * rstd_v
-                            dv1 = tl.load(dv_in_ptr + dv_in_off + cols, eviction_policy="evict_first").to(tl.float32)
-                            dv2 = tl.load(dv_in_ptr + dv_in_off + HALF_DIM + cols, eviction_policy="evict_first").to(
-                                tl.float32
-                            )
-                            dot_v = (tl.sum(dv1 * vh1, axis=0) + tl.sum(dv2 * vh2, axis=0)) * inv_d
-                            tl.store(
-                                dv_out_ptr + v_off + cols,
-                                ((dv1 - vh1 * dot_v) * rstd_v).to(out_ty),
-                                eviction_policy="evict_first",
-                            )
-                            tl.store(
-                                dv_out_ptr + v_off + HALF_DIM + cols,
-                                ((dv2 - vh2 * dot_v) * rstd_v).to(out_ty),
-                                eviction_policy="evict_first",
-                            )
-                        else:
-                            tl.store(dv_out_ptr + v_off + cols, zero_half, eviction_policy="evict_first")
-                            tl.store(dv_out_ptr + v_off + HALF_DIM + cols, zero_half, eviction_policy="evict_first")
         if NEEDS_DWK:
             tl.store(dwk_part_ptr + pid * dim + cols, dwk1)
             tl.store(dwk_part_ptr + pid * dim + HALF_DIM + cols, dwk2)
+    elif (not IS_SHARED_KV) and NEEDS_DV:
+        # Dedicated V slice balances non-shared sliding layers (8 Q / 8 Q / 8 K / 8 V) with zero cos/sin/wk pressure.
+        for tok in range(t0, t1):
+            if SINGLE_BATCH:
+                s = tok
+                b = tl.full((), 0, dtype=tl.int64)
+            elif POW2_SEQ:
+                s = tok & (seq_len - 1)
+                b = tok >> seq_shift
+            else:
+                s = tok % seq_len
+                b = tok // seq_len
+            dv_tok = b * dv_sb + s * dv_ss
+            v_tok_off = tok * v_in_st + v_in_off
+            for h in range(0, kv_heads):
+                v_row_id = tok * total_heads + q_heads + kv_heads + h
+                v_off = v_tok_off + h.to(tl.int64) * dim
+                if ALIGNED:
+                    v_off = tl.multiple_of(v_off, 8)
+                if HAS_DV:
+                    dv_in_off = dv_tok + h.to(tl.int64) * dv_sh
+                    if ALIGNED:
+                        dv_in_off = tl.multiple_of(dv_in_off, 8)
+                    v1 = tl.load(v_ptr + v_off + cols, eviction_policy="evict_first").to(tl.float32)
+                    v2 = tl.load(v_ptr + v_off + HALF_DIM + cols, eviction_policy="evict_first").to(tl.float32)
+                    rstd_v = tl.load(rstd_ptr + v_row_id).to(tl.float32)
+                    vh1 = v1 * rstd_v
+                    vh2 = v2 * rstd_v
+                    dv1 = tl.load(dv_in_ptr + dv_in_off + cols, eviction_policy="evict_first").to(tl.float32)
+                    dv2 = tl.load(dv_in_ptr + dv_in_off + HALF_DIM + cols, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+                    dot_v = (tl.sum(dv1 * vh1, axis=0) + tl.sum(dv2 * vh2, axis=0)) * inv_d
+                    tl.store(
+                        dv_out_ptr + v_off + cols,
+                        ((dv1 - vh1 * dot_v) * rstd_v).to(out_ty),
+                        eviction_policy="evict_first",
+                    )
+                    tl.store(
+                        dv_out_ptr + v_off + HALF_DIM + cols,
+                        ((dv2 - vh2 * dot_v) * rstd_v).to(out_ty),
+                        eviction_policy="evict_first",
+                    )
+                else:
+                    tl.store(dv_out_ptr + v_off + cols, zero_half, eviction_policy="evict_first")
+                    tl.store(dv_out_ptr + v_off + HALF_DIM + cols, zero_half, eviction_policy="evict_first")
 
 
 def _qkv_rotary_num_warps(half_dim: int) -> int:
-    return 4 if half_dim >= 128 else 2
+    return 2 if half_dim >= 256 else 1
 
 
 def _qkv_rotary_bwd_num_warps(half_dim: int) -> int:
-    return 4 if half_dim >= 256 else 2
+    return 2 if half_dim >= 256 else 1
 
 
 def _launch_qkv_norm_rotary_fwd(
@@ -5230,12 +5255,13 @@ def _launch_qkv_norm_rotary_bwd(
         k_in_off,
         v_in_off,
     )
+    grid_y = (q_splits + 2) if ((not shared_kv) and needs_dv) else (q_splits + 1)
     if not try_direct_launch(
-        _qkv_norm_rotary_bwd_kernel, n_ctas, q_splits + 1, 1, cache_key, bwd_dev_idx, ptr_align, runtime_args
+        _qkv_norm_rotary_bwd_kernel, n_ctas, grid_y, 1, cache_key, bwd_dev_idx, ptr_align, runtime_args
     ):
         launch_triton_kernel(
             _qkv_norm_rotary_bwd_kernel,
-            (n_ctas, q_splits + 1),
+            (n_ctas, grid_y),
             cache_key,
             bwd_dev_idx,
             ptr_align,
@@ -6448,17 +6474,6 @@ def _post_ffn_norm_res_scale_bwd_split_kernel(
     inv_h = 1.0 / hidden.to(tl.float32)
     out_ty = dout_ptr.dtype.element_ty
 
-    w1_0 = tl.load(w1_ptr + cols0).to(tl.float32)
-    w2_0 = tl.load(w2_ptr + cols0).to(tl.float32)
-    w3_0 = tl.load(w3_ptr + cols0).to(tl.float32)
-    if EVEN_1:
-        w1_1 = tl.load(w1_ptr + BLOCK_0 + cols1).to(tl.float32)
-        w2_1 = tl.load(w2_ptr + BLOCK_0 + cols1).to(tl.float32)
-        w3_1 = tl.load(w3_ptr + BLOCK_0 + cols1).to(tl.float32)
-    else:
-        w1_1 = tl.load(w1_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
-        w2_1 = tl.load(w2_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
-        w3_1 = tl.load(w3_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
     scale = tl.load(scale_ptr).to(tl.float32)
 
     dw1_0 = tl.zeros((BLOCK_0,), dtype=tl.float32)
@@ -6493,6 +6508,7 @@ def _post_ffn_norm_res_scale_bwd_split_kernel(
         dy3_0 = d_res0.to(tl.float32)
         dy3_1 = d_res1.to(tl.float32)
 
+        # Load w1/w2/w3 on-demand from L1 (5.6 KiB each) so 8-warp split bwd avoids 16-warp occupancy drop & spills.
         m1_0 = tl.load(m1_ptr + base + cols0, eviction_policy="evict_first").to(tl.float32)
         m1_1 = (
             tl.load(m1_ptr + base + BLOCK_0 + cols1, eviction_policy="evict_first").to(tl.float32)
@@ -6504,6 +6520,12 @@ def _post_ffn_norm_res_scale_bwd_split_kernel(
         rstd1 = tl.load(rstd1_ptr + row).to(tl.float32)
         m1h_0 = m1_0 * rstd1
         m1h_1 = m1_1 * rstd1
+        w1_0 = tl.load(w1_ptr + cols0).to(tl.float32)
+        w1_1 = (
+            tl.load(w1_ptr + BLOCK_0 + cols1).to(tl.float32)
+            if EVEN_1
+            else tl.load(w1_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
+        )
         h1_0 = (m1h_0 * w1_0).to(out_ty)
         h1_1 = (m1h_1 * w1_1).to(out_ty)
 
@@ -6518,6 +6540,12 @@ def _post_ffn_norm_res_scale_bwd_split_kernel(
         rstd2 = tl.load(rstd2_ptr + row).to(tl.float32)
         m2h_0 = m2_0 * rstd2
         m2h_1 = m2_1 * rstd2
+        w2_0 = tl.load(w2_ptr + cols0).to(tl.float32)
+        w2_1 = (
+            tl.load(w2_ptr + BLOCK_0 + cols1).to(tl.float32)
+            if EVEN_1
+            else tl.load(w2_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
+        )
         h2_0 = (m2h_0 * w2_0).to(out_ty)
         h2_1 = (m2h_1 * w2_1).to(out_ty)
 
@@ -6529,6 +6557,12 @@ def _post_ffn_norm_res_scale_bwd_split_kernel(
         if NEEDS_DW3:
             dw3_0 += dy3_0 * s12h_0
             dw3_1 += dy3_1 * s12h_1
+        w3_0 = tl.load(w3_ptr + cols0).to(tl.float32)
+        w3_1 = (
+            tl.load(w3_ptr + BLOCK_0 + cols1).to(tl.float32)
+            if EVEN_1
+            else tl.load(w3_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
+        )
         g3_0 = dy3_0 * w3_0
         g3_1 = dy3_1 * w3_1
         c3 = (tl.sum(g3_0 * s12h_0, axis=0) + tl.sum(g3_1 * s12h_1, axis=0)) * inv_h
@@ -6539,8 +6573,14 @@ def _post_ffn_norm_res_scale_bwd_split_kernel(
             dw1_0 += ds12_0 * m1h_0
             dw1_1 += ds12_1 * m1h_1
         if NEEDS_DM1:
-            g1_0 = ds12_0 * w1_0
-            g1_1 = ds12_1 * w1_1
+            w1_b0 = tl.load(w1_ptr + cols0).to(tl.float32)
+            w1_b1 = (
+                tl.load(w1_ptr + BLOCK_0 + cols1).to(tl.float32)
+                if EVEN_1
+                else tl.load(w1_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
+            )
+            g1_0 = ds12_0 * w1_b0
+            g1_1 = ds12_1 * w1_b1
             c1 = (tl.sum(g1_0 * m1h_0, axis=0) + tl.sum(g1_1 * m1h_1, axis=0)) * inv_h
             tl.store(dm1_ptr + base + cols0, ((g1_0 - m1h_0 * c1) * rstd1).to(out_ty))
             if EVEN_1:
@@ -6552,8 +6592,14 @@ def _post_ffn_norm_res_scale_bwd_split_kernel(
             dw2_0 += ds12_0 * m2h_0
             dw2_1 += ds12_1 * m2h_1
         if NEEDS_DM2:
-            g2_0 = ds12_0 * w2_0
-            g2_1 = ds12_1 * w2_1
+            w2_b0 = tl.load(w2_ptr + cols0).to(tl.float32)
+            w2_b1 = (
+                tl.load(w2_ptr + BLOCK_0 + cols1).to(tl.float32)
+                if EVEN_1
+                else tl.load(w2_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
+            )
+            g2_0 = ds12_0 * w2_b0
+            g2_1 = ds12_1 * w2_b1
             c2 = (tl.sum(g2_0 * m2h_0, axis=0) + tl.sum(g2_1 * m2h_1, axis=0)) * inv_h
             tl.store(dm2_ptr + base + cols0, ((g2_0 - m2h_0 * c2) * rstd2).to(out_ty))
             if EVEN_1:
@@ -6791,7 +6837,9 @@ class _FusedPostFfnNormResScale(torch.autograd.Function):
         dres_2d = torch.empty_like(dout_2d) if needs_res else dout_2d
         dev_idx = m1_2d.device.index
         sm_count = device_sm_count(dev_idx)
-        n_ctas = min(sm_count, max(1, triton.cdiv(n_rows, 8)))
+        use_split_pffn = _uses_split_tile(hidden)
+        cta_cap_pffn = sm_count * 2 if (use_split_pffn and n_rows >= 4096) else sm_count
+        n_ctas = min(cta_cap_pffn, max(1, triton.cdiv(n_rows, 8)))
         rows_per_cta = triton.cdiv(n_rows, n_ctas)
         n_ctas = triton.cdiv(n_rows, rows_per_cta)
         dw1_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=m1_2d.device) if needs_w1 else rstd1
@@ -6876,7 +6924,7 @@ class _FusedPostFfnNormResScale(torch.autograd.Function):
                         "EVEN_1": even_1,
                         "BLOCK_0": _SPLIT_BLOCK_0,
                         "BLOCK_1": _SPLIT_BLOCK_1,
-                        "num_warps": 16,
+                        "num_warps": 8,
                     },
                 )
         else:
@@ -6955,7 +7003,7 @@ class _FusedPostFfnNormResScale(torch.autograd.Function):
                         "NEEDS_DW2": needs_w2,
                         "NEEDS_DR": needs_w3,
                         "BLOCK_C": _REDUCE_BLOCK_H,
-                        "num_warps": 4,
+                        "num_warps": _REDUCE_WARPS,
                     },
                 )
         return (

@@ -2707,6 +2707,18 @@ def patch_gpt_oss_decoder_layer() -> None:
         prev_mlp_out: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if getattr(_model_fwd_tls, "ctx", None) is not None:
+            return _forward_impl(
+                self,
+                hidden_states,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                use_cache=use_cache,
+                position_embeddings=position_embeddings,
+                prev_mlp_out=prev_mlp_out,
+                **kwargs,
+            )
         h_cuda = hidden_states[0].is_cuda if isinstance(hidden_states, tuple) else hidden_states.is_cuda
         cap_owned = begin_cuda_capture_scope(h_cuda)
         try:
