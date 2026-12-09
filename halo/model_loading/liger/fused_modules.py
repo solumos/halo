@@ -32,6 +32,7 @@ from halo.kernels.rms_norm import (
 )
 from halo.model_loading.liger.cross_entropy import build_lce_forward, build_wrapper_lce_forward
 from halo.model_loading.liger.family_specs import WRAPPER_CAUSAL_LM_HEADS, LigerFamilySpec
+from halo.models.adaptive_checkpointing import is_adaptive_probe_active
 from halo.models.attention.backend_setup import reserve_recompute_replay_bytes
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.recompute_terminal import (
@@ -54,6 +55,8 @@ _PATCHED_MARKER = "_halo_liger_patched_role"
 _WRAPPER_LCE_MARKER = "_halo_wrapper_lce_head"
 _WRAPPER_HEAD_CLASS_NAMES = frozenset(class_name for _, class_name in WRAPPER_CAUSAL_LM_HEADS.values())
 _MIN_PACKED_GU_REPLAY_TOKENS = 2048
+# Minimum intermediate activation bytes before dropping GLU act via fused_glu_down_proj on uncheckpointed layers.
+_FUSED_GLU_DOWN_MIN_ACT_BYTES = 32 << 20
 
 # The resolved fused activation-and-multiply, latched per module at construction.
 _GLU_MUL_ATTR = "_halo_glu_mul"
@@ -289,7 +292,7 @@ def _can_fuse_gate_up_weights(module: nn.Module, x: torch.Tensor) -> bool:
     )
 
 
-def _can_fuse_glu_down_proj(module: nn.Module, x: torch.Tensor, glu) -> bool:
+def _can_fuse_glu_down_proj(module: nn.Module, x: torch.Tensor, glu, *, scope=None) -> bool:
     if (
         not x.is_cuda
         or x.dtype not in (torch.bfloat16, torch.float16)
@@ -297,9 +300,16 @@ def _can_fuse_glu_down_proj(module: nn.Module, x: torch.Tensor, glu) -> bool:
         or torch.is_anomaly_enabled()
         or torch.compiler.is_compiling()
         or not supports_fused_glu_down_proj(glu)
+        or not is_plain_replay_linear(module.down_proj, x)
     ):
         return False
-    return is_plain_replay_linear(module.down_proj, x)
+    if is_recompute_skip_target(module.down_proj):
+        return True
+    if scope is not None and not is_adaptive_probe_active():
+        return False
+    n_tokens = x.numel() // x.shape[-1] if x.ndim >= 2 and x.shape[-1] > 0 else 0
+    act_bytes = n_tokens * module.down_proj.weight.shape[1] * x.element_size()
+    return act_bytes >= _FUSED_GLU_DOWN_MIN_ACT_BYTES or is_adaptive_probe_active()
 
 
 def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
@@ -388,7 +398,7 @@ def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
                     and gu_s.device == x.device
                 ):
                     gu_out = ReplayPackedDualLinear.apply(x, self.gate_proj.weight, self.up_proj.weight, gu_s)
-                    if _can_fuse_glu_down_proj(self, gu_out, glu):
+                    if _can_fuse_glu_down_proj(self, gu_out, glu, scope=scope):
                         skip_term = is_recompute_skip_target(self.down_proj) and (
                             gu_out.requires_grad or self.down_proj.weight.requires_grad
                         )
@@ -407,7 +417,7 @@ def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
                     and g_s.device == x.device
                 ):
                     g_out, u_out = ReplayDualLinear.apply(x, self.gate_proj.weight, self.up_proj.weight, g_s, u_s)
-                    if _can_fuse_glu_down_proj(self, g_out, glu):
+                    if _can_fuse_glu_down_proj(self, g_out, glu, scope=scope):
                         skip_term = is_recompute_skip_target(self.down_proj) and (
                             g_out.requires_grad or u_out.requires_grad or self.down_proj.weight.requires_grad
                         )
@@ -424,7 +434,7 @@ def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
         )
     ):
         w1, w2 = self.gate_proj.weight, self.up_proj.weight
-        fuse_down = _can_fuse_glu_down_proj(self, x, glu)
+        fuse_down = _can_fuse_glu_down_proj(self, x, glu, scope=scope)
         is_skip_target = is_recompute_skip_target(self.down_proj) if fuse_down else False
         if (
             hasattr(glu, "packed")
