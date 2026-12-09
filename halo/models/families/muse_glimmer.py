@@ -24,7 +24,12 @@ from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.env import env_flag, uses_direct_flash_replay
-from halo.hardware import supports_flash_attention
+from halo.hardware import (
+    begin_cuda_capture_scope,
+    end_cuda_capture_scope,
+    is_cuda_stream_capturing,
+    supports_flash_attention,
+)
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.muse_glimmer import (
     MAX_SINGLE_PASS_NORM,
@@ -285,7 +290,12 @@ def _extract_fusable_lora_proj(
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, float] | None:
     """Return ``(base_w, base_b, lora_a, lora_b, scaling)`` when ``proj`` is a plain single-adapter frozen-base PEFT
     LoRA linear without dropout, DoRA, magnitude, or non-FSDP hooks."""
-    if _has_non_fsdp_hooks(proj) or getattr(proj, "merged", False) or getattr(proj, "disable_adapters", False):
+    if (
+        type(proj) is nn.Linear
+        or _has_non_fsdp_hooks(proj)
+        or getattr(proj, "merged", False)
+        or getattr(proj, "disable_adapters", False)
+    ):
         return None
     if getattr(proj, "use_dora", None) and any(proj.use_dora.values()):
         return None
@@ -1146,7 +1156,7 @@ def _can_use_glimmer_replay(
         and scope.grad_enabled
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
-        and not torch.cuda.is_current_stream_capturing()
+        and not is_cuda_stream_capturing()
         and has_only_chaining_safe_hooks(module)
     )
 
@@ -2392,7 +2402,7 @@ def _resolve_synthesized_rotary(
         and isinstance(inv_freq, torch.Tensor)
         and not inv_freq.requires_grad
         and not inv_freq.is_inference()
-        and (device.type != "cuda" or not torch.cuda.is_current_stream_capturing())
+        and (device.type != "cuda" or not is_cuda_stream_capturing())
     )
     key = None
     if can_cache:
@@ -2458,7 +2468,7 @@ def _can_use_glimmer_norm_replay(layer: nn.Module, layer_scope, x: torch.Tensor,
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
         and has_only_chaining_safe_hooks(layer)
-        and not (x.is_cuda and torch.cuda.is_current_stream_capturing())
+        and not (x.is_cuda and is_cuda_stream_capturing())
     )
 
 
@@ -2600,8 +2610,7 @@ def _run_centered_input_ln_with_replay(
     return out.view(x.shape)
 
 
-@takes_legacy_cache_names
-def _decoder_layer_forward(
+def _decoder_layer_forward_impl(
     self,
     hidden_states: torch.Tensor,
     position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -2753,7 +2762,7 @@ def _decoder_layer_forward(
             and not torch.compiler.is_compiling()
             and not torch.is_inference_mode_enabled()
             and has_only_chaining_safe_hooks(self)
-            and not (x_2d.is_cuda and torch.cuda.is_current_stream_capturing())
+            and not (x_2d.is_cuda and is_cuda_stream_capturing())
         )
         term_slot = layer_scope.slot(self, "post_ffn_rstd") if can_term_rstd else None
         term_sig = (
@@ -2792,6 +2801,33 @@ def _decoder_layer_forward(
         hidden_states = post_ffn(hidden_states)
         hidden_states = residual + hidden_states
     return hidden_states
+
+
+@takes_legacy_cache_names
+def _decoder_layer_forward(
+    self,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    cache=None,
+    prev_mlp_out: torch.Tensor | None = None,
+    **kwargs,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    cap_owned = begin_cuda_capture_scope(hidden_states.is_cuda)
+    try:
+        return _decoder_layer_forward_impl(
+            self,
+            hidden_states=hidden_states,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            prev_mlp_out=prev_mlp_out,
+            **kwargs,
+        )
+    finally:
+        end_cuda_capture_scope(cap_owned)
 
 
 _RAW_DECODER_LAYER_FORWARD = inspect.unwrap(_decoder_layer_forward)
@@ -2893,7 +2929,7 @@ def _build_model_forward(original):
             and (has_pending_async_unpad_stats(attention_mask) or not is_memoized_all_ones_mask(attention_mask))
             and "cu_seq_lens_q" not in kwargs
             and "cu_seq_lens_k" not in kwargs
-            and not torch.cuda.is_current_stream_capturing()
+            and not is_cuda_stream_capturing()
             and n_layers > 0
             and isinstance(self.embed_tokens, nn.Embedding)
             and getattr(self.embed_tokens, "weight", None) is not None
@@ -2999,7 +3035,7 @@ def _build_model_forward(original):
                 and attention_mask.shape == (orig_bsz, orig_seq)
                 and "cu_seq_lens_q" not in kwargs
                 and "cu_seq_lens_k" not in kwargs
-                and not torch.cuda.is_current_stream_capturing()
+                and not is_cuda_stream_capturing()
                 and n_layers > 0
                 and isinstance(self.norm, (modeling_muse_glimmer.MuseGlimmerRMSNorm, nn.Identity))
                 and (hooks_preverified or not _has_non_fsdp_hooks(self.norm))
@@ -3120,7 +3156,7 @@ def _build_model_forward(original):
                 and cache is None
                 and not torch.compiler.is_compiling()
                 and not torch.is_inference_mode_enabled()
-                and not torch.cuda.is_current_stream_capturing()
+                and not is_cuda_stream_capturing()
             )
             else None
         )

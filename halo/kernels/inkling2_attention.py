@@ -14,7 +14,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
-from halo.hardware import read_cuda_memory_watermarks
+from halo.hardware import is_cuda_stream_capturing, read_cuda_memory_watermarks
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _RCP_LN2 = tl.constexpr(1.4426950408889634)
@@ -199,7 +199,7 @@ def should_factorize_relative_bias(
         or device.type != "cuda"
         or _FACTORIZED_BIAS_BUDGET_BYTES < _FACTORIZED_BIAS_DEFAULT_BUDGET_BYTES
         or nbytes > _FACTORIZED_BIAS_XXL_BUDGET_BYTES
-        or torch.cuda.is_current_stream_capturing()
+        or is_cuda_stream_capturing()
     ):
         return True
     if nbytes <= _FACTORIZED_BIAS_LARGE_BUDGET_BYTES:
@@ -228,7 +228,7 @@ def _resolve_active_factorized_budget_bytes(device: torch.device | None, *, grad
         device is not None
         and device.type == "cuda"
         and _FACTORIZED_BIAS_BUDGET_BYTES >= _FACTORIZED_BIAS_DEFAULT_BUDGET_BYTES
-        and not torch.cuda.is_current_stream_capturing()
+        and not is_cuda_stream_capturing()
     ):
         use_grad = torch.is_grad_enabled() if grad_enabled is None else grad_enabled
         large_min_free = (

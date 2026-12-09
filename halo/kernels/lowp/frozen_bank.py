@@ -20,7 +20,7 @@ import torch.nn.functional as F
 from torch.autograd import Function
 
 from halo.env import env_flag, env_str, parse_flag
-from halo.hardware import is_cuda_memory_stats_monkeypatched, read_cuda_memory_watermarks
+from halo.hardware import is_cuda_memory_stats_monkeypatched, is_cuda_stream_capturing, read_cuda_memory_watermarks
 from halo.kernels.grouped_mm import grouped_mm_grads
 from halo.kernels.lowp.dequant_triton import (
     FUSED_DEQUANT_BLOCK,
@@ -708,7 +708,7 @@ def evict_persistent_for_headroom(device: torch.device, required_bytes: int) -> 
     dev = _device_key(device)
     if (
         _persistent_cache_bytes.get(dev, 0) == 0
-        or torch.cuda.is_current_stream_capturing()
+        or is_cuda_stream_capturing()
         or torch.compiler.is_compiling()
         or (torch.cuda.is_initialized() and torch.cuda.get_sync_debug_mode() != 0)
     ):
@@ -758,10 +758,7 @@ def _observe_and_evict_persistent(
     if (
         device.type != "cuda"
         or torch.compiler.is_compiling()
-        or (
-            torch.cuda.is_initialized()
-            and (torch.cuda.is_current_stream_capturing() or torch.cuda.get_sync_debug_mode() != 0)
-        )
+        or (torch.cuda.is_initialized() and (is_cuda_stream_capturing() or torch.cuda.get_sync_debug_mode() != 0))
     ):
         return
     dev = _device_key(device)
@@ -890,7 +887,7 @@ def _maybe_store_persistent_weight(
     """Pin ``weight`` in the persistent bank cache once warmup transitions have completed and budget allows."""
     if not _uses_persistent_bank_cache() or torch.compiler.is_compiling():
         return
-    if bank.data.is_cuda and torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing():
+    if bank.data.is_cuda and torch.cuda.is_initialized() and is_cuda_stream_capturing():
         return
     if key is None:
         key = _persistent_cache_key(bank, out_dtype)
@@ -1139,7 +1136,7 @@ def try_prefetch_frozen_bank(
         not _uses_frozen_bank_prefetch()
         or n_tokens < _PREFETCH_MIN_TOKENS
         or not _can_prefetch_bank(bank, out_dtype)
-        or torch.cuda.is_current_stream_capturing()
+        or is_cuda_stream_capturing()
     ):
         return -1
     device = bank.data.device
@@ -1187,7 +1184,7 @@ def try_prefetch_frozen_banks(
         or not _uses_frozen_bank_prefetch()
         or n_tokens < _PREFETCH_MIN_TOKENS
         or out_dtype != torch.bfloat16
-        or torch.cuda.is_current_stream_capturing()
+        or is_cuda_stream_capturing()
     ):
         return 0, ()
     device = banks[0].data.device
@@ -1373,7 +1370,7 @@ def _can_chunk_frozen_bank_mm(mat_a: torch.Tensor, offs: torch.Tensor | None, ba
         and mat_a.ndim == 2
         and bank.num_experts >= _CHUNKED_RESCUE_MIN_EXPERTS
         and bank.data.is_cuda
-        and not torch.cuda.is_current_stream_capturing()
+        and not is_cuda_stream_capturing()
         and not torch.compiler.is_compiling()
         and torch.cuda.get_sync_debug_mode() == 0
     )
@@ -1961,7 +1958,7 @@ def frozen_bank_grouped_mm(mat_a: torch.Tensor, bank: FrozenExpertBank, *, offs:
             and not replay_state[1]
             and not torch.compiler.is_compiling()
             and not torch.is_inference_mode_enabled()
-            and (not bank.data.is_cuda or not torch.cuda.is_current_stream_capturing())
+            and (not bank.data.is_cuda or not is_cuda_stream_capturing())
         ):
             mode = _frozen_bank_replay_mode()
             auto_lease: _AutoReplayLease | None = None

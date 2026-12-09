@@ -24,6 +24,7 @@ from halo.env import (
     uses_gptoss_fused_router,
     uses_gptoss_residual_norm,
 )
+from halo.hardware import begin_cuda_capture_scope, end_cuda_capture_scope, is_cuda_stream_capturing
 from halo.kernels.grouped_mm import grouped_mm_output_replay
 from halo.kernels.histogram import sync_free_bincount, sync_free_masked_bincount
 from halo.kernels.moe_routing import (
@@ -850,11 +851,12 @@ def _extract_fusable_lora_proj(
     """Return ``(base_w, base_b, lora_a_w, lora_b_w, scaling)`` when ``proj`` is a plain single-adapter frozen-base
     LoRA linear with zero dropout, else ``None``."""
     if (
-        not x.is_cuda
+        type(proj) is nn.Linear
+        or not x.is_cuda
         or x.numel() == 0
         or type(x) is not torch.Tensor
         or torch.compiler.is_compiling()
-        or torch.cuda.is_current_stream_capturing()
+        or is_cuda_stream_capturing()
         or nn.modules.module._global_forward_hooks
         or nn.modules.module._global_forward_pre_hooks
         or nn.modules.module._global_backward_hooks
@@ -1731,7 +1733,7 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
             and uses_direct_flash_replay()
             and not torch.compiler.is_compiling()
             and not torch.is_inference_mode_enabled()
-            and not (hidden_states.is_cuda and torch.cuda.is_current_stream_capturing())
+            and not (hidden_states.is_cuda and is_cuda_stream_capturing())
         )
 
         # Short-row fast path (T < 8192): collapse 3 nn.Linears + half-cos RoPE into 1 autograd node with fused d_bias
@@ -2207,9 +2209,7 @@ def patch_gpt_oss_decoder_layer() -> None:
     original_forward = layer_cls.forward
     verify_upstream_parameters(original_forward, _DECODER_LAYER_PARAMS, "patch_gpt_oss_decoder_layer")
 
-    @takes_legacy_cache_names
-    @functools.wraps(original_forward)
-    def forward(
+    def _forward_impl(
         self,
         hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None = None,
@@ -2265,7 +2265,7 @@ def patch_gpt_oss_decoder_layer() -> None:
                     in_slot is not None
                     and not scope.is_recompute
                     and not torch.is_grad_enabled()
-                    and not (prev_residual.is_cuda and torch.cuda.is_current_stream_capturing())
+                    and not (prev_residual.is_cuda and is_cuda_stream_capturing())
                 ):
                     residual, hidden_states, in_rstd = residual_add_rms_norm_with_rstd(
                         prev_residual, prev_delta, in_norm.weight, in_eps, casting_mode="gemma"
@@ -2323,7 +2323,7 @@ def patch_gpt_oss_decoder_layer() -> None:
                     in_slot is not None
                     and not scope.is_recompute
                     and not torch.is_grad_enabled()
-                    and not (hidden_states.is_cuda and torch.cuda.is_current_stream_capturing())
+                    and not (hidden_states.is_cuda and is_cuda_stream_capturing())
                 ):
                     residual = hidden_states
                     hidden_states, in_rstd = fused_rms_norm_with_rstd(
@@ -2386,7 +2386,7 @@ def patch_gpt_oss_decoder_layer() -> None:
                     and o_proj_mod.base_layer.weight.shape[0] == residual.shape[-1]
                 )
             )
-            and (not residual.is_cuda or not torch.cuda.is_current_stream_capturing())
+            and (not residual.is_cuda or not is_cuda_stream_capturing())
         )
         post_slot = scope.slot(self, "gpt_oss_post_attn_replay") if can_replay_post_norm else None
         post_pass1 = post_slot is not None and not scope.is_recompute and not torch.is_grad_enabled()
@@ -2514,7 +2514,7 @@ def patch_gpt_oss_decoder_layer() -> None:
             and getattr(getattr(self.mlp, "expert_lora_dropout", None), "p", 0.0) == 0.0
             and not torch.compiler.is_compiling()
             and not torch.is_inference_mode_enabled()
-            and not (hidden_states.is_cuda and torch.cuda.is_current_stream_capturing())
+            and not (hidden_states.is_cuda and is_cuda_stream_capturing())
         ):
             with grouped_mm_output_replay(
                 scope.slot(self, "gpt_oss_gmm_replay"),
@@ -2549,6 +2549,36 @@ def patch_gpt_oss_decoder_layer() -> None:
         )
         return add_or_skip_recompute(residual, hidden_states, skip_terminal=skip_terminal)
 
+    @takes_legacy_cache_names
+    @functools.wraps(original_forward)
+    def forward(
+        self,
+        hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        use_cache: bool | None = False,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prev_mlp_out: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        h_cuda = hidden_states[0].is_cuda if isinstance(hidden_states, tuple) else hidden_states.is_cuda
+        cap_owned = begin_cuda_capture_scope(h_cuda)
+        try:
+            return _forward_impl(
+                self,
+                hidden_states,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                use_cache=use_cache,
+                position_embeddings=position_embeddings,
+                prev_mlp_out=prev_mlp_out,
+                **kwargs,
+            )
+        finally:
+            end_cuda_capture_scope(cap_owned)
+
     forward._halo_residual_norm = True
     patch_layer_forward(layer_cls, forward)
     if is_global_main_process():
@@ -2577,7 +2607,7 @@ def _resolve_synthesized_rotary(
         and isinstance(inv_freq, torch.Tensor)
         and not inv_freq.requires_grad
         and not inv_freq.is_inference()
-        and (device.type != "cuda" or not torch.cuda.is_current_stream_capturing())
+        and (device.type != "cuda" or not is_cuda_stream_capturing())
     )
     key = None
     if can_cache:

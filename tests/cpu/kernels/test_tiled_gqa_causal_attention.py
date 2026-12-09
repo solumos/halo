@@ -159,7 +159,12 @@ def test_resolve_tile_budget_and_should_save_probs_gates(monkeypatch):
         )
     assert tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, 80_000_000, records_grad=True, has_docs=False)
     assert not tiled_attn._should_save_probs(cuda_dev, torch.float16, 80_000_000, records_grad=True, has_docs=False)
-    assert not tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, 40_000_000, records_grad=True, has_docs=False)
+    assert not tiled_attn._should_save_probs(
+        cuda_dev, torch.bfloat16, tiled_attn._SAVE_PROBS_MIN_ELEMS - 1, records_grad=True, has_docs=False
+    )
+    assert tiled_attn._should_save_probs(
+        cuda_dev, torch.bfloat16, tiled_attn._SAVE_PROBS_MIN_ELEMS, records_grad=True, has_docs=False
+    )
     assert not tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, 80_000_000, records_grad=False, has_docs=False)
     assert not tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, 80_000_000, records_grad=True, has_docs=True)
     assert not tiled_attn._should_save_probs(cuda_dev, torch.float32, 80_000_000, records_grad=True, has_docs=False)

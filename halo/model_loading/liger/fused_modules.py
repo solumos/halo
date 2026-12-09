@@ -284,16 +284,18 @@ def _can_fuse_gate_up_weights(module: nn.Module, x: torch.Tensor) -> bool:
 
 def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
     scope = active_recompute_scope()
+    plain_gu: bool | None = None
     can_replay_gu = (
         scope is not None
         and scope.is_reentrant
         and scope.grad_enabled
         and uses_direct_flash_replay()
-        and is_plain_replay_linear(self.gate_proj, x)
-        and is_plain_replay_linear(self.up_proj, x)
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
     )
+    if can_replay_gu:
+        plain_gu = is_plain_replay_linear(self.gate_proj, x) and is_plain_replay_linear(self.up_proj, x)
+        can_replay_gu = plain_gu
     gu_slot = scope.slot(self, "glu_gate_up_replay") if (can_replay_gu and scope is not None) else None
     if (
         not torch.is_grad_enabled()
@@ -385,8 +387,11 @@ def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
         torch.is_grad_enabled()
         and not torch.compiler.is_compiling()
         and not torch.is_anomaly_enabled()
-        and is_plain_replay_linear(self.gate_proj, x)
-        and is_plain_replay_linear(self.up_proj, x)
+        and (
+            plain_gu
+            if plain_gu is not None
+            else (is_plain_replay_linear(self.gate_proj, x) and is_plain_replay_linear(self.up_proj, x))
+        )
     ):
         w1, w2 = self.gate_proj.weight, self.up_proj.weight
         if (

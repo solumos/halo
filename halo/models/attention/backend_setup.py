@@ -22,7 +22,12 @@ from transformers.integrations import sdpa_attention as _sdpa_mod
 from transformers.integrations.flex_attention import WrappedFlexAttention, flex_attention
 
 from halo.env import env_pinned, uses_direct_flash_replay
-from halo.hardware import is_cuda_memory_stats_monkeypatched, is_hopper_gpu, read_cuda_memory_watermarks
+from halo.hardware import (
+    is_cuda_memory_stats_monkeypatched,
+    is_cuda_stream_capturing,
+    is_hopper_gpu,
+    read_cuda_memory_watermarks,
+)
 from halo.models.attention.fa4_entry_points import install_fa4_entry_point_wrapper
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import attention_calls, non_causal_attention_calls
@@ -496,7 +501,7 @@ def resolve_flash_mask_check(attention_mask: torch.Tensor | None) -> tuple[torch
         or attention_mask.is_floating_point()
         or attention_mask.is_inference()
         or torch.cuda.get_sync_debug_mode() != 0
-        or torch.cuda.is_current_stream_capturing()
+        or is_cuda_stream_capturing()
         or torch.compiler.is_compiling()
     ):
         return None
@@ -525,7 +530,7 @@ def start_async_flash_mask_check(attention_mask: torch.Tensor | None, side_strea
         or attention_mask.is_floating_point()
         or attention_mask.is_inference()
         or torch.cuda.get_sync_debug_mode() != 0
-        or torch.cuda.is_current_stream_capturing()
+        or is_cuda_stream_capturing()
         or torch.compiler.is_compiling()
     ):
         return
@@ -592,7 +597,7 @@ def start_async_unpad_stats_check(
         or attention_mask.is_inference()
         or attention_mask.numel() < WHOLE_BACKBONE_UNPAD_MIN_TOKENS
         or torch.cuda.get_sync_debug_mode() != 0
-        or torch.cuda.is_current_stream_capturing()
+        or is_cuda_stream_capturing()
         or torch.compiler.is_compiling()
     ):
         return
@@ -1625,7 +1630,7 @@ def run_replayed_direct_flash(
                             )
             elif (
                 torch.is_grad_enabled()
-                and not torch.cuda.is_current_stream_capturing()
+                and not is_cuda_stream_capturing()
                 and (query_states.requires_grad or key_states.requires_grad or value_states.requires_grad)
             ):
                 # Non-reentrant checkpointing runs both passes with grad enabled and requires matching save_for_backward

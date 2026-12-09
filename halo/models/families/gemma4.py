@@ -20,7 +20,12 @@ from halo.env import (
     uses_gemma4_fused_layer,
     uses_gemma4_fused_qkv_sep,
 )
-from halo.hardware import supports_flash_attention
+from halo.hardware import (
+    begin_cuda_capture_scope,
+    end_cuda_capture_scope,
+    is_cuda_stream_capturing,
+    supports_flash_attention,
+)
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.fused_rotary import (
     fused_rotary_bshd_to_bhsd,
@@ -39,6 +44,7 @@ from halo.kernels.gemma4_norms import (
     fused_geglu_packed,
     fused_kv_packed_rmsnorm,
     fused_kv_shared_rmsnorm_bhsd,
+    fused_post_attn_triple_rmsnorm_with_rstd,
     fused_post_ffn_norm_res_scale,
     fused_post_ffn_norm_res_scale_with_rstd,
     fused_qk_shared_rmsnorm_rotary,
@@ -325,7 +331,7 @@ def _stacked_linear_with_replay(
         and uses_direct_flash_replay()
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
-        and not (x.is_cuda and torch.cuda.is_current_stream_capturing())
+        and not (x.is_cuda and is_cuda_stream_capturing())
     ):
         slot = scope.slot(owner, slot_name)
         total_out = sum(w.shape[0] for w in weights)
@@ -374,7 +380,7 @@ def _multi_proj_with_replay(
         and uses_direct_flash_replay()
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
-        and not (x.is_cuda and torch.cuda.is_current_stream_capturing())
+        and not (x.is_cuda and is_cuda_stream_capturing())
     ):
         slot = scope.slot(owner, slot_name)
         if not scope.is_recompute:
@@ -420,20 +426,25 @@ def _plain_linear_with_replay(
     *,
     scope,
     margin_bytes: int,
+    can_replay: bool | None = None,
 ) -> torch.Tensor:
     """Run a bias-free plain ``nn.Linear`` with budgeted Pass-1->Pass-2 replay under reentrant checkpointing."""
-    if (
-        scope is not None
-        and scope.is_reentrant
-        and scope.grad_enabled
-        and uses_direct_flash_replay()
-        and not torch.compiler.is_compiling()
-        and not torch.is_inference_mode_enabled()
-        and is_plain_replay_linear(linear, x)
-    ):
+    replay_ok = (
+        can_replay
+        if can_replay is not None
+        else (
+            scope is not None
+            and scope.is_reentrant
+            and scope.grad_enabled
+            and uses_direct_flash_replay()
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+        )
+    )
+    if replay_ok and scope is not None and is_plain_replay_linear(linear, x):
         slot = scope.slot(owner, slot_name)
         if not scope.is_recompute:
-            out = linear(x)
+            out = F.linear(x, linear.weight)
             if not torch.is_grad_enabled() and out.shape == (*x.shape[:-1], linear.weight.shape[0]):
                 lease = reserve_recompute_replay_bytes(x.device, out.nbytes, reserve_margin_bytes=margin_bytes)
                 if lease is not None:
@@ -590,7 +601,7 @@ def _cached_zero_1(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
 
 
 def _zero_1(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+    if device.type == "cuda" and is_cuda_stream_capturing():
         return torch.zeros(1, device=device, dtype=dtype)
     return _cached_zero_1(device, dtype)
 
@@ -650,7 +661,7 @@ def _extract_fusable_lora_proj(
         or type(x) is not torch.Tensor
         or x.dtype not in _LORA_DTYPES
         or torch.compiler.is_compiling()
-        or torch.cuda.is_current_stream_capturing()
+        or is_cuda_stream_capturing()
         or _has_global_hooks()
     ):
         return None
@@ -1042,7 +1053,7 @@ def _multi_proj_lora_with_replay(
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
         and not torch.is_anomaly_enabled()
-        and not (x.is_cuda and torch.cuda.is_current_stream_capturing())
+        and not (x.is_cuda and is_cuda_stream_capturing())
     )
     if not torch.is_grad_enabled():
         outs, _, h_all, a_cat, b_cast, *_ = _fused_multi_proj_lora_fwd_impl(x, w_bases, b_bases, a_ws, b_ws, scales)
@@ -1325,7 +1336,7 @@ def _single_proj_lora_with_replay(
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
         and not torch.is_anomaly_enabled()
-        and not (x.is_cuda and torch.cuda.is_current_stream_capturing())
+        and not (x.is_cuda and is_cuda_stream_capturing())
     )
     if not torch.is_grad_enabled():
         out, _, h, a_c, b_c, *_ = _fused_single_proj_lora_fwd_impl(x, w_base, b_base, a_w, b_w, scale)
@@ -1383,10 +1394,11 @@ def _single_proj_lora_with_replay(
 
 def _o_proj_with_replay(attn: nn.Module, attn_output: torch.Tensor, scope) -> torch.Tensor:
     post_ctx = getattr(_post_attn_tls, "ctx", None)
-    post_active = post_ctx is not None and post_ctx.get("attn") is attn
-    post_eligible = post_active and bool(post_ctx.get("post_eligible", False))
-    post_pass1 = post_active and bool(post_ctx.get("post_pass1", False))
-    post_pass2 = post_active and bool(post_ctx.get("post_pass2", False))
+    post_active = post_ctx is not None and post_ctx[0] is attn
+    post_eligible = post_active and post_ctx[1]
+    post_pass1 = post_active and post_ctx[2]
+    post_pass2 = post_active and post_ctx[3]
+    can_replay = post_ctx[4] if post_active else None
     lora_parts = _extract_fusable_lora_proj(attn.o_proj, attn_output) if uses_gemma4_fused_layer() else None
     if lora_parts is not None:
         return _single_proj_lora_with_replay(
@@ -1407,9 +1419,9 @@ def _o_proj_with_replay(attn: nn.Module, attn_output: torch.Tensor, scope) -> to
     ):
         return SkipFwdLinearZeroAlloc.apply(attn_output, attn.o_proj.weight)
     if post_eligible and is_plain_replay_linear(attn.o_proj, attn_output):
-        return attn.o_proj(attn_output)
+        return F.linear(attn_output, attn.o_proj.weight)
     return _plain_linear_with_replay(
-        attn, "gemma4_o_proj_replay", attn.o_proj, attn_output, scope=scope, margin_bytes=0
+        attn, "gemma4_o_proj_replay", attn.o_proj, attn_output, scope=scope, margin_bytes=0, can_replay=can_replay
     )
 
 
@@ -1570,7 +1582,7 @@ def _qkv_norm_rotary_packed_with_replay(
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
         and not torch.is_anomaly_enabled()
-        and not (qkv_packed.is_cuda and torch.cuda.is_current_stream_capturing())
+        and not (qkv_packed.is_cuda and is_cuda_stream_capturing())
     )
     if can_replay:
         slot = scope.slot(attn, slot_key)
@@ -1683,7 +1695,7 @@ def _qkv_norm_rotary_sep_with_replay(
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
         and not torch.is_anomaly_enabled()
-        and not (q_raw.is_cuda and torch.cuda.is_current_stream_capturing())
+        and not (q_raw.is_cuda and is_cuda_stream_capturing())
     )
     if can_replay:
         slot = scope.slot(attn, slot_key)
@@ -2298,7 +2310,15 @@ def _gemma4_attention_forward(
     return attn_output, attn_weights
 
 
-def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor, *, fused_layer: bool) -> torch.Tensor:
+def _run_gemma4_mlp(
+    mlp: nn.Module,
+    x: torch.Tensor,
+    *,
+    fused_layer: bool,
+    scope=None,
+    scope_resolved: bool = False,
+    can_replay: bool | None = None,
+) -> torch.Tensor:
     """Run ``Gemma4TextMLP`` with direct C-launched bit-exact GeGLU, ROI-ordered Pass-2 replay, and fused
     ``[gate_proj; up_proj]`` at >=4k rows."""
     if x.is_cuda and fused_layer and fused_glu_enabled() and "forward" not in vars(mlp):
@@ -2319,7 +2339,8 @@ def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor, *, fused_layer: bool) -> to
             and not _has_module_hooks(gate)
             and not _has_module_hooks(up)
         ):
-            scope = active_recompute_scope()
+            if not scope_resolved:
+                scope = active_recompute_scope()
             if (
                 uses_gemma4_fused_gate_up()
                 and not (
@@ -2351,19 +2372,24 @@ def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor, *, fused_layer: bool) -> to
                     act,
                     scope=scope,
                     margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
+                    can_replay=can_replay,
                 )
             if _can_use_fused_projs(x, gate, up):
                 can_dual_rep = (
-                    scope is not None
-                    and scope.is_reentrant
-                    and scope.grad_enabled
-                    and uses_direct_flash_replay()
-                    and not torch.compiler.is_compiling()
-                    and not torch.is_inference_mode_enabled()
-                    and not torch.cuda.is_current_stream_capturing()
+                    can_replay
+                    if can_replay is not None
+                    else (
+                        scope is not None
+                        and scope.is_reentrant
+                        and scope.grad_enabled
+                        and uses_direct_flash_replay()
+                        and not torch.compiler.is_compiling()
+                        and not torch.is_inference_mode_enabled()
+                        and not is_cuda_stream_capturing()
+                    )
                 )
                 g_out = u_out = None
-                if can_dual_rep:
+                if can_dual_rep and scope is not None:
                     slot = scope.slot(mlp, "gemma4_mlp_dual_replay")
                     if not scope.is_recompute:
                         g_out, u_out = _FusedMultiProjLinear.apply(x, gate.weight, up.weight)
@@ -2399,6 +2425,7 @@ def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor, *, fused_layer: bool) -> to
                     act,
                     scope=scope,
                     margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
+                    can_replay=can_replay,
                 )
             act = fused_geglu(gate(x), up(x))
             return _plain_linear_with_replay(
@@ -2408,28 +2435,33 @@ def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor, *, fused_layer: bool) -> to
                 act,
                 scope=scope,
                 margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
+                can_replay=can_replay,
             )
     return mlp(x)
 
 
 def _router_project_and_select(
-    router, scaled_hidden: torch.Tensor, *, fused_layer: bool, scope=None
+    router, scaled_hidden: torch.Tensor, *, fused_layer: bool, scope=None, can_replay_runtime: bool | None = None
 ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
     """Exact upstream ``Gemma4TextRouter`` projection and top-k selection with zero-probs-save fused backward and
     Pass-1->Pass-2 zero-alloc ``router.proj`` replay under reentrant gradient checkpointing."""
     top_k = router.config.top_k_experts
     per_scale = router.per_expert_scale
+    runtime_ok = (
+        can_replay_runtime
+        if can_replay_runtime is not None
+        else (
+            scope is not None
+            and scope.is_reentrant
+            and scope.grad_enabled
+            and uses_direct_flash_replay()
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+            and not torch.is_anomaly_enabled()
+        )
+    )
     can_replay = (
-        fused_layer
-        and scope is not None
-        and scope.is_reentrant
-        and scope.grad_enabled
-        and uses_direct_flash_replay()
-        and is_plain_replay_linear(router.proj, scaled_hidden)
-        and not torch.compiler.is_compiling()
-        and not torch.is_inference_mode_enabled()
-        and not torch.is_anomaly_enabled()
-        and not (scaled_hidden.is_cuda and torch.cuda.is_current_stream_capturing())
+        fused_layer and runtime_ok and scope is not None and is_plain_replay_linear(router.proj, scaled_hidden)
     )
     if can_replay:
         slot = scope.slot(router, "gemma4_router_replay")
@@ -2449,7 +2481,7 @@ def _router_project_and_select(
             prev = slot.pop("router", None)
             if prev is not None and prev[-1] is not None:
                 prev[-1].release()
-            expert_scores = router.proj(scaled_hidden)
+            expert_scores = F.linear(scaled_hidden, router.proj.weight)
             if supports_fused_router_post_proj(expert_scores, per_scale, top_k):
                 raw_w, top_k_index, top_k_weights = fused_router_post_proj_with_raw(expert_scores, per_scale, top_k)
                 stash_bytes = raw_w.nbytes + top_k_index.nbytes + top_k_weights.nbytes
@@ -2499,6 +2531,7 @@ def _run_post_ffn_norm_res_scale_with_replay(
     *,
     scope,
     skip_terminal: bool,
+    can_replay_runtime: bool | None = None,
 ) -> torch.Tensor:
     w1 = layer.post_feedforward_layernorm_1.weight
     w2 = layer.post_feedforward_layernorm_2.weight
@@ -2506,16 +2539,20 @@ def _run_post_ffn_norm_res_scale_with_replay(
     scale = layer.layer_scalar
     eps1, eps2, eps3 = post_ffn_eps
     can_replay = (
-        scope is not None
-        and scope.is_reentrant
-        and scope.grad_enabled
-        and uses_direct_flash_replay()
-        and not torch.compiler.is_compiling()
-        and not torch.is_inference_mode_enabled()
-        and not torch.is_anomaly_enabled()
-        and not (residual.is_cuda and torch.cuda.is_current_stream_capturing())
+        can_replay_runtime
+        if can_replay_runtime is not None
+        else (
+            scope is not None
+            and scope.is_reentrant
+            and scope.grad_enabled
+            and uses_direct_flash_replay()
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+            and not torch.is_anomaly_enabled()
+            and not (residual.is_cuda and is_cuda_stream_capturing())
+        )
     )
-    if can_replay:
+    if can_replay and scope is not None:
         slot = scope.slot(layer, "gemma4_post_ffn_rstd")
         p_sig = (
             mlp_out.shape,
@@ -2608,21 +2645,34 @@ def _run_gemma4_experts(
     moe_in: torch.Tensor,
     top_k_index: torch.Tensor,
     top_k_weights: torch.Tensor,
+    *,
+    scope=None,
+    scope_resolved: bool = False,
+    can_replay_runtime: bool | None = None,
 ) -> torch.Tensor:
     """Run ``layer.experts``, wrapping Pass-1/Pass-2 ``grouped_mm_output_replay`` under reentrant EP>1 GC."""
-    scope = active_recompute_scope() if getattr(layer, "gradient_checkpointing", False) else None
+    if not scope_resolved:
+        scope = active_recompute_scope() if getattr(layer, "gradient_checkpointing", False) else None
     experts = layer.experts
+    runtime_ok = (
+        can_replay_runtime
+        if can_replay_runtime is not None
+        else (
+            scope is not None
+            and scope.is_reentrant
+            and scope.grad_enabled
+            and uses_direct_flash_replay()
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+            and not (moe_in.is_cuda and is_cuda_stream_capturing())
+        )
+    )
     if (
-        scope is not None
-        and scope.is_reentrant
-        and scope.grad_enabled
-        and uses_direct_flash_replay()
+        runtime_ok
+        and scope is not None
         and getattr(experts, "ep_size", 1) > 1
         and getattr(experts, "_use_grouped_mm", False)
         and getattr(getattr(experts, "expert_lora_dropout", None), "p", 0.0) == 0.0
-        and not torch.compiler.is_compiling()
-        and not torch.is_inference_mode_enabled()
-        and not (moe_in.is_cuda and torch.cuda.is_current_stream_capturing())
     ):
         with grouped_mm_output_replay(
             scope.slot(layer, "gmm_replay"),
@@ -2669,8 +2719,71 @@ def _resolve_post_ffn_fusion_eps(
     return eps1, eps2, eps3
 
 
-@takes_legacy_cache_names
-def _gemma4_decoder_layer_forward(
+def _stash_triple_replay_slot(
+    layer,
+    scope,
+    residual: torch.Tensor,
+    mlp_in: torch.Tensor,
+    moe_in: torch.Tensor,
+    router_scaled: torch.Tensor,
+    rstd_triple: torch.Tensor,
+    triple_sig: tuple,
+) -> None:
+    """Reserve and stash Pass-1 triple-RMSNorm rstd (and optional Tier-2 outputs) for Pass-2 replay."""
+    t_slot = scope.slot(layer, "gemma4_triple_replay")
+    prev_t = t_slot.pop("triple", None)
+    if prev_t is not None:
+        for lg in prev_t[-1]:
+            if lg is not None:
+                lg.release()
+    lease_rstd = reserve_recompute_replay_bytes(residual.device, rstd_triple.nbytes, reserve_margin_bytes=0)
+    if lease_rstd is None:
+        return
+    leases = [lease_rstd]
+    stashed_y1 = stashed_y2 = stashed_y3 = None
+    mlp_gate = getattr(layer.mlp, "gate_proj", None)
+    mlp_up = getattr(layer.mlp, "up_proj", None)
+    w_mlp_trainable = (
+        type(mlp_gate) is not nn.Linear
+        or type(mlp_up) is not nn.Linear
+        or mlp_gate.weight.requires_grad
+        or mlp_up.weight.requires_grad
+    )
+    w_router_trainable = (
+        getattr(layer.router.proj, "weight", None) is not None and layer.router.proj.weight.requires_grad
+    )
+    is_ep_gt1 = hasattr(layer.experts, "dispatcher") and not getattr(layer.experts.dispatcher, "_noop", True)
+    want_t2_y1 = w_mlp_trainable
+    want_t2_y2 = not is_ep_gt1
+    want_t2_y3 = w_router_trainable
+    t2_bytes = (
+        (mlp_in.nbytes if want_t2_y1 else 0)
+        + (moe_in.nbytes if want_t2_y2 else 0)
+        + (router_scaled.nbytes if want_t2_y3 else 0)
+    )
+    if t2_bytes > 0:
+        lease_t2 = reserve_recompute_replay_bytes(
+            residual.device, t2_bytes, reserve_margin_bytes=_GEMMA4_MOE_DOWN_REPLAY_MARGIN_BYTES
+        )
+        if lease_t2 is not None:
+            leases.append(lease_t2)
+            if want_t2_y1:
+                stashed_y1 = mlp_in.detach()
+            if want_t2_y2:
+                stashed_y2 = moe_in.detach()
+            if want_t2_y3:
+                stashed_y3 = router_scaled.detach()
+    t_slot["triple"] = (
+        rstd_triple.detach(),
+        stashed_y1,
+        stashed_y2,
+        stashed_y3,
+        triple_sig,
+        tuple(leases),
+    )
+
+
+def _gemma4_decoder_layer_forward_impl(
     self,
     hidden_states: torch.Tensor,
     per_layer_input: torch.Tensor | None = None,
@@ -2703,7 +2816,7 @@ def _gemma4_decoder_layer_forward(
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
         and not torch.is_anomaly_enabled()
-        and not (hidden_states.is_cuda and torch.cuda.is_current_stream_capturing())
+        and not (hidden_states.is_cuda and is_cuda_stream_capturing())
     )
     layer_chaining_safe = has_only_chaining_safe_hooks(self) if can_replay_runtime else False
     can_replay_in_norm = (
@@ -2769,8 +2882,6 @@ def _gemma4_decoder_layer_forward(
         and not kwargs.get("use_cache")
         and layer_chaining_safe
         and not _has_module_hooks(self.self_attn)
-        and not _has_module_hooks(post_attn_norm)
-        and "forward" not in vars(post_attn_norm)
         and not (torch.is_autocast_enabled("cuda") and residual.dtype != torch.get_autocast_dtype("cuda"))
     )
     post_pass1 = can_replay_post_attn and not scope.is_recompute and not torch.is_grad_enabled()
@@ -2792,7 +2903,10 @@ def _gemma4_decoder_layer_forward(
                 post_attn_eps,
             )
             o_proj_mod = getattr(self.self_attn, "o_proj", None)
-            o_proj_trainable = o_proj_mod is not None and any(p.requires_grad for p in o_proj_mod.parameters())
+            if type(o_proj_mod) is nn.Linear and o_proj_mod.bias is None:
+                o_proj_trainable = o_proj_mod.weight.requires_grad
+            else:
+                o_proj_trainable = o_proj_mod is not None and any(p.requires_grad for p in o_proj_mod.parameters())
             if (
                 saved_post_sig == live_post_sig
                 and saved_o.shape == residual.shape
@@ -2808,12 +2922,7 @@ def _gemma4_decoder_layer_forward(
 
     prev_post_ctx = getattr(_post_attn_tls, "ctx", None)
     if can_replay_post_attn:
-        _post_attn_tls.ctx = {
-            "attn": self.self_attn,
-            "post_eligible": True,
-            "post_pass1": post_pass1,
-            "post_pass2": post_pass2,
-        }
+        _post_attn_tls.ctx = (self.self_attn, True, post_pass1, post_pass2, can_replay_runtime)
     try:
         hidden_states, _ = self.self_attn(
             hidden_states=hidden_states,
@@ -2828,7 +2937,76 @@ def _gemma4_decoder_layer_forward(
         if can_replay_post_attn:
             _post_attn_tls.ctx = prev_post_ctx
 
-    if post_pass1 and hidden_states.dtype == post_attn_w.dtype and hidden_states.shape == residual.shape:
+    triple_min_rows = TRIPLE_NORM_REPLAY_MIN_ROWS if can_replay_runtime else None
+    fused_pass1_triple = (
+        post_pass1
+        and hidden_states.dtype == post_attn_w.dtype
+        and hidden_states.shape == residual.shape
+        and _can_fuse_triple_rmsnorm(self, residual, fused_layer=fused_layer, min_rows=triple_min_rows)
+    )
+    fused_mlp_in = fused_moe_in = fused_router_scaled = None
+    if fused_pass1_triple:
+        w_pre1 = self.pre_feedforward_layernorm.weight
+        w_pre2 = self.pre_feedforward_layernorm_2.weight
+        r_scale = self.router.scale
+        r_root = self.router.scalar_root_size
+        r_eps = self.router.eps
+        r_mid, fused_mlp_in, fused_moe_in, fused_router_scaled, rstd_post, rstd_triple = (
+            fused_post_attn_triple_rmsnorm_with_rstd(
+                hidden_states,
+                residual,
+                post_attn_w,
+                post_attn_eps,
+                w_pre1,
+                w_pre2,
+                r_eps,
+                router_scale=r_scale,
+                router_root_size=r_root,
+            )
+        )
+        post_slot = scope.slot(self, "gemma4_post_attn_replay")
+        prev_p = post_slot.pop("post_attn", None)
+        if prev_p is not None and prev_p[-1] is not None:
+            prev_p[-1].release()
+        post_bytes = hidden_states.nbytes + r_mid.nbytes + rstd_post.nbytes
+        post_lease = reserve_recompute_replay_bytes(residual.device, post_bytes, reserve_margin_bytes=0)
+        if post_lease is not None:
+            post_sig = (
+                residual.shape,
+                residual.dtype,
+                residual.device,
+                post_attn_w.shape,
+                post_attn_w.dtype,
+                post_attn_w._version,
+                post_attn_eps,
+            )
+            post_slot["post_attn"] = (
+                hidden_states.detach(),
+                r_mid.detach(),
+                rstd_post.detach(),
+                post_sig,
+                post_lease,
+            )
+        else:
+            o_slot = _peek_scope_slot(scope, self.self_attn, "gemma4_o_proj_replay", last=True)
+            if o_slot is not None:
+                stale_o = o_slot.pop("lora", None)
+                if stale_o is not None and stale_o[-1] is not None:
+                    stale_o[-1].release()
+        triple_sig = (
+            r_mid.shape,
+            r_mid.dtype,
+            r_mid.device,
+            w_pre1._version,
+            w_pre2._version,
+            r_scale._version,
+            r_eps,
+        )
+        _stash_triple_replay_slot(
+            self, scope, r_mid, fused_mlp_in, fused_moe_in, fused_router_scaled, rstd_triple, triple_sig
+        )
+        hidden_states = r_mid
+    elif post_pass1 and hidden_states.dtype == post_attn_w.dtype and hidden_states.shape == residual.shape:
         r_mid, rstd_post = post_attn_norm_res_add_with_rstd(hidden_states, residual, post_attn_w, post_attn_eps)
         post_slot = scope.slot(self, "gemma4_post_attn_replay")
         prev_p = post_slot.pop("post_attn", None)
@@ -2895,184 +3073,153 @@ def _gemma4_decoder_layer_forward(
             and not getattr(getattr(self, "config", None), "output_router_logits", False)
             and not torch.compiler.is_compiling()
             and not torch.is_anomaly_enabled()
-            and has_only_chaining_safe_hooks(self)
+            and (layer_chaining_safe if can_replay_runtime else has_only_chaining_safe_hooks(self))
         )
     can_triple_replay = can_replay_runtime
     post_ffn_min_rows = POST_FFN_REPLAY_MIN_ROWS if can_triple_replay else None
     post_ffn_eps = _resolve_post_ffn_fusion_eps(self, residual, fused_layer=fused_layer, min_rows=post_ffn_min_rows)
-    triple_min_rows = TRIPLE_NORM_REPLAY_MIN_ROWS if can_triple_replay else None
-    if _can_fuse_triple_rmsnorm(self, residual, fused_layer=fused_layer, min_rows=triple_min_rows):
-        w_pre1 = self.pre_feedforward_layernorm.weight
-        w_pre2 = self.pre_feedforward_layernorm_2.weight
-        r_scale = self.router.scale
-        r_root = self.router.scalar_root_size
-        r_eps = self.router.eps
-        triple_sig = (
-            residual.shape,
-            residual.dtype,
-            residual.device,
-            w_pre1._version,
-            w_pre2._version,
-            r_scale._version,
-            r_eps,
-        )
-        if can_triple_replay and not scope.is_recompute and not torch.is_grad_enabled():
-            mlp_in, moe_in, router_scaled, rstd_triple = triple_rmsnorm_with_rstd(
-                residual,
-                w_pre1,
-                w_pre2,
+    if fused_pass1_triple or _can_fuse_triple_rmsnorm(
+        self, residual, fused_layer=fused_layer, min_rows=triple_min_rows
+    ):
+        if fused_pass1_triple:
+            assert fused_mlp_in is not None and fused_moe_in is not None and fused_router_scaled is not None
+            mlp_in, moe_in, router_scaled = fused_mlp_in, fused_moe_in, fused_router_scaled
+        else:
+            w_pre1 = self.pre_feedforward_layernorm.weight
+            w_pre2 = self.pre_feedforward_layernorm_2.weight
+            r_scale = self.router.scale
+            r_root = self.router.scalar_root_size
+            r_eps = self.router.eps
+            triple_sig = (
+                residual.shape,
+                residual.dtype,
+                residual.device,
+                w_pre1._version,
+                w_pre2._version,
+                r_scale._version,
                 r_eps,
-                router_scale=r_scale,
-                router_root_size=r_root,
             )
-            t_slot = scope.slot(self, "gemma4_triple_replay")
-            prev_t = t_slot.pop("triple", None)
-            if prev_t is not None:
-                for lg in prev_t[-1]:
-                    if lg is not None:
-                        lg.release()
-            lease_rstd = reserve_recompute_replay_bytes(residual.device, rstd_triple.nbytes, reserve_margin_bytes=0)
-            if lease_rstd is not None:
-                leases = [lease_rstd]
-                stashed_y1 = stashed_y2 = stashed_y3 = None
-                mlp_gate = getattr(self.mlp, "gate_proj", None)
-                mlp_up = getattr(self.mlp, "up_proj", None)
-                w_mlp_trainable = (
-                    type(mlp_gate) is not nn.Linear
-                    or type(mlp_up) is not nn.Linear
-                    or mlp_gate.weight.requires_grad
-                    or mlp_up.weight.requires_grad
+            if can_triple_replay and not scope.is_recompute and not torch.is_grad_enabled():
+                mlp_in, moe_in, router_scaled, rstd_triple = triple_rmsnorm_with_rstd(
+                    residual,
+                    w_pre1,
+                    w_pre2,
+                    r_eps,
+                    router_scale=r_scale,
+                    router_root_size=r_root,
                 )
-                w_router_trainable = (
-                    getattr(self.router.proj, "weight", None) is not None and self.router.proj.weight.requires_grad
+                _stash_triple_replay_slot(
+                    self, scope, residual, mlp_in, moe_in, router_scaled, rstd_triple, triple_sig
                 )
-                is_ep_gt1 = hasattr(self.experts, "dispatcher") and not getattr(self.experts.dispatcher, "_noop", True)
-                want_t2_y1 = w_mlp_trainable
-                want_t2_y2 = not is_ep_gt1
-                want_t2_y3 = w_router_trainable
-                t2_bytes = (
-                    (mlp_in.nbytes if want_t2_y1 else 0)
-                    + (moe_in.nbytes if want_t2_y2 else 0)
-                    + (router_scaled.nbytes if want_t2_y3 else 0)
-                )
-                if t2_bytes > 0:
-                    lease_t2 = reserve_recompute_replay_bytes(
-                        residual.device, t2_bytes, reserve_margin_bytes=_GEMMA4_MOE_DOWN_REPLAY_MARGIN_BYTES
-                    )
-                    if lease_t2 is not None:
-                        leases.append(lease_t2)
-                        if want_t2_y1:
-                            stashed_y1 = mlp_in.detach()
-                        if want_t2_y2:
-                            stashed_y2 = moe_in.detach()
-                        if want_t2_y3:
-                            stashed_y3 = router_scaled.detach()
-                t_slot["triple"] = (
-                    rstd_triple.detach(),
-                    stashed_y1,
-                    stashed_y2,
-                    stashed_y3,
-                    triple_sig,
-                    tuple(leases),
-                )
-        elif can_triple_replay and scope.is_recompute and torch.is_grad_enabled():
-            t_slot = scope.slot(self, "gemma4_triple_replay")
-            t_entry = t_slot.pop("triple", None)
-            replayed_triple = False
-            if t_entry is not None:
-                saved_rstd_t, sy1, sy2, sy3, saved_t_sig, t_leases = t_entry
-                for lg in t_leases:
-                    if lg is not None:
-                        lg.release()
-                if (
-                    saved_t_sig == triple_sig
-                    and saved_rstd_t.device == residual.device
-                    and saved_rstd_t.dtype == torch.float32
-                    and (
-                        residual.requires_grad or w_pre1.requires_grad or w_pre2.requires_grad or r_scale.requires_grad
-                    )
-                ):
-                    mlp_gate = getattr(self.mlp, "gate_proj", None)
-                    mlp_up = getattr(self.mlp, "up_proj", None)
-                    w_mlp_trainable = (
-                        type(mlp_gate) is not nn.Linear
-                        or type(mlp_up) is not nn.Linear
-                        or mlp_gate.weight.requires_grad
-                        or mlp_up.weight.requires_grad
-                    )
-                    mlp_gu_slot = _peek_scope_slot(scope, self.mlp, "gemma4_mlp_gu_replay")
-                    mlp_dual_slot = _peek_scope_slot(scope, self.mlp, "gemma4_mlp_dual_replay")
-                    gu_entry = mlp_gu_slot.get("out") if mlp_gu_slot is not None else None
-                    dual_entry = mlp_dual_slot.get("gu") if mlp_dual_slot is not None else None
-                    has_mlp_replay = not w_mlp_trainable and (
-                        (
-                            gu_entry is not None
-                            and gu_entry[0].shape
-                            == (*residual.shape[:-1], mlp_gate.weight.shape[0] + mlp_up.weight.shape[0])
-                            and gu_entry[0].dtype == residual.dtype
-                            and gu_entry[0].device == residual.device
+            elif can_triple_replay and scope.is_recompute and torch.is_grad_enabled():
+                t_slot = scope.slot(self, "gemma4_triple_replay")
+                t_entry = t_slot.pop("triple", None)
+                replayed_triple = False
+                if t_entry is not None:
+                    saved_rstd_t, sy1, sy2, sy3, saved_t_sig, t_leases = t_entry
+                    for lg in t_leases:
+                        if lg is not None:
+                            lg.release()
+                    if (
+                        saved_t_sig == triple_sig
+                        and saved_rstd_t.device == residual.device
+                        and saved_rstd_t.dtype == torch.float32
+                        and (
+                            residual.requires_grad
+                            or w_pre1.requires_grad
+                            or w_pre2.requires_grad
+                            or r_scale.requires_grad
                         )
-                        or (
-                            dual_entry is not None
-                            and dual_entry[0].shape == (*residual.shape[:-1], mlp_gate.weight.shape[0])
-                            and dual_entry[1].shape == (*residual.shape[:-1], mlp_up.weight.shape[0])
-                            and dual_entry[0].dtype == residual.dtype
-                            and dual_entry[0].device == residual.device
+                    ):
+                        mlp_gate = getattr(self.mlp, "gate_proj", None)
+                        mlp_up = getattr(self.mlp, "up_proj", None)
+                        w_mlp_trainable = (
+                            type(mlp_gate) is not nn.Linear
+                            or type(mlp_up) is not nn.Linear
+                            or mlp_gate.weight.requires_grad
+                            or mlp_up.weight.requires_grad
                         )
-                    )
-                    need_y1 = not has_mlp_replay
-
-                    disp_slot = _peek_scope_slot(scope, self.experts, "dispatch")
-                    is_ep_replay = (
-                        hasattr(self.experts, "dispatcher")
-                        and not getattr(self.experts.dispatcher, "_noop", True)
-                        and disp_slot is not None
-                        and "recv_x" in disp_slot
-                    )
-                    need_y2 = not is_ep_replay
-
-                    router_slot = _peek_scope_slot(scope, self.router, "gemma4_router_replay")
-                    router_entry = router_slot.get("router") if router_slot is not None else None
-                    flat_shape = (residual.numel() // residual.shape[-1], residual.shape[-1])
-                    per_scale_r = self.router.per_expert_scale
-                    top_k_r = self.router.config.top_k_experts
-                    has_router_replay = (
-                        router_entry is not None
-                        and is_plain_replay_linear(self.router.proj, residual)
-                        and not self.router.proj.weight.requires_grad
-                        and router_entry[3]
-                        == (
-                            flat_shape,
-                            residual.dtype,
-                            residual.device,
-                            self.router.proj.weight.shape,
-                            self.router.proj.weight.dtype,
-                            self.router.proj.weight._version,
-                            per_scale_r.shape,
-                            per_scale_r.dtype,
-                            per_scale_r._version,
-                            top_k_r,
+                        mlp_gu_slot = _peek_scope_slot(scope, self.mlp, "gemma4_mlp_gu_replay")
+                        mlp_dual_slot = _peek_scope_slot(scope, self.mlp, "gemma4_mlp_dual_replay")
+                        gu_entry = mlp_gu_slot.get("out") if mlp_gu_slot is not None else None
+                        dual_entry = mlp_dual_slot.get("gu") if mlp_dual_slot is not None else None
+                        has_mlp_replay = not w_mlp_trainable and (
+                            (
+                                gu_entry is not None
+                                and gu_entry[0].shape
+                                == (*residual.shape[:-1], mlp_gate.weight.shape[0] + mlp_up.weight.shape[0])
+                                and gu_entry[0].dtype == residual.dtype
+                                and gu_entry[0].device == residual.device
+                            )
+                            or (
+                                dual_entry is not None
+                                and dual_entry[0].shape == (*residual.shape[:-1], mlp_gate.weight.shape[0])
+                                and dual_entry[1].shape == (*residual.shape[:-1], mlp_up.weight.shape[0])
+                                and dual_entry[0].dtype == residual.dtype
+                                and dual_entry[0].device == residual.device
+                            )
                         )
-                    )
-                    need_y3 = not has_router_replay
+                        need_y1 = not has_mlp_replay
 
-                    mlp_in, moe_in, router_scaled, residual = replay_triple_rmsnorm(
+                        disp_slot = _peek_scope_slot(scope, self.experts, "dispatch")
+                        is_ep_replay = (
+                            hasattr(self.experts, "dispatcher")
+                            and not getattr(self.experts.dispatcher, "_noop", True)
+                            and disp_slot is not None
+                            and "recv_x" in disp_slot
+                        )
+                        need_y2 = not is_ep_replay
+
+                        router_proj = self.router.proj
+                        has_router_replay = False
+                        if type(router_proj) is nn.Linear and not router_proj.weight.requires_grad:
+                            router_slot = _peek_scope_slot(scope, self.router, "gemma4_router_replay")
+                            router_entry = router_slot.get("router") if router_slot is not None else None
+                            if router_entry is not None and is_plain_replay_linear(router_proj, residual):
+                                flat_shape = (residual.numel() // residual.shape[-1], residual.shape[-1])
+                                per_scale_r = self.router.per_expert_scale
+                                top_k_r = self.router.config.top_k_experts
+                                has_router_replay = router_entry[3] == (
+                                    flat_shape,
+                                    residual.dtype,
+                                    residual.device,
+                                    router_proj.weight.shape,
+                                    router_proj.weight.dtype,
+                                    router_proj.weight._version,
+                                    per_scale_r.shape,
+                                    per_scale_r.dtype,
+                                    per_scale_r._version,
+                                    top_k_r,
+                                )
+                        need_y3 = not has_router_replay
+
+                        mlp_in, moe_in, router_scaled, residual = replay_triple_rmsnorm(
+                            residual,
+                            w_pre1,
+                            w_pre2,
+                            saved_rstd_t,
+                            router_scale=r_scale,
+                            router_root_size=r_root,
+                            saved_y1=sy1,
+                            saved_y2=sy2,
+                            saved_y3=sy3,
+                            need_y1=need_y1,
+                            need_y2=need_y2,
+                            need_y3=need_y3,
+                            return_residual=True,
+                        )
+                        replayed_triple = True
+                if not replayed_triple:
+                    mlp_in, moe_in, router_scaled, residual = triple_rmsnorm(
                         residual,
                         w_pre1,
                         w_pre2,
-                        saved_rstd_t,
+                        r_eps,
                         router_scale=r_scale,
                         router_root_size=r_root,
-                        saved_y1=sy1,
-                        saved_y2=sy2,
-                        saved_y3=sy3,
-                        need_y1=need_y1,
-                        need_y2=need_y2,
-                        need_y3=need_y3,
                         return_residual=True,
                     )
-                    replayed_triple = True
-            if not replayed_triple:
+            else:
                 mlp_in, moe_in, router_scaled, residual = triple_rmsnorm(
                     residual,
                     w_pre1,
@@ -3082,40 +3229,62 @@ def _gemma4_decoder_layer_forward(
                     router_root_size=r_root,
                     return_residual=True,
                 )
-        else:
-            mlp_in, moe_in, router_scaled, residual = triple_rmsnorm(
-                residual,
-                w_pre1,
-                w_pre2,
-                r_eps,
-                router_scale=r_scale,
-                router_root_size=r_root,
-                return_residual=True,
-            )
-        mlp_out = _run_gemma4_mlp(self.mlp, mlp_in, fused_layer=fused_layer)
+        mlp_out = _run_gemma4_mlp(
+            self.mlp,
+            mlp_in,
+            fused_layer=fused_layer,
+            scope=scope,
+            scope_resolved=True,
+            can_replay=can_replay_runtime,
+        )
         _, top_k_weights, top_k_index = _router_project_and_select(
-            self.router, router_scaled.reshape(-1, router_scaled.shape[-1]), fused_layer=fused_layer, scope=scope
+            self.router,
+            router_scaled.reshape(-1, router_scaled.shape[-1]),
+            fused_layer=fused_layer,
+            scope=scope,
+            can_replay_runtime=can_replay_runtime,
         )
-        moe_out = _run_gemma4_experts(self, moe_in.reshape(-1, moe_in.shape[-1]), top_k_index, top_k_weights).reshape(
-            residual.shape
-        )
-        if post_ffn_eps is not None and supports_fused_post_ffn_norm_res_scale(
-            mlp_out,
-            moe_out,
-            residual,
-            self.post_feedforward_layernorm_1.weight,
-            self.post_feedforward_layernorm_2.weight,
-            self.post_feedforward_layernorm.weight,
-            self.layer_scalar,
-            min_rows=post_ffn_min_rows,
+        moe_out = _run_gemma4_experts(
+            self,
+            moe_in.reshape(-1, moe_in.shape[-1]),
+            top_k_index,
+            top_k_weights,
+            scope=scope,
+            scope_resolved=True,
+            can_replay_runtime=can_replay_runtime,
+        ).reshape(residual.shape)
+        if (
+            post_ffn_eps is not None
+            and type(mlp_out) is torch.Tensor
+            and type(moe_out) is torch.Tensor
+            and mlp_out.shape == residual.shape
+            and moe_out.shape == residual.shape
+            and mlp_out.dtype == residual.dtype
+            and moe_out.dtype == residual.dtype
+            and mlp_out.device == residual.device
+            and moe_out.device == residual.device
         ):
             return _run_post_ffn_norm_res_scale_with_replay(
-                self, mlp_out, moe_out, residual, post_ffn_eps, scope=scope, skip_terminal=skip_terminal
+                self,
+                mlp_out,
+                moe_out,
+                residual,
+                post_ffn_eps,
+                scope=scope,
+                skip_terminal=skip_terminal,
+                can_replay_runtime=can_replay_runtime,
             )
         hidden_states = self.post_feedforward_layernorm_1(mlp_out) + self.post_feedforward_layernorm_2(moe_out)
     else:
         hidden_states = self.pre_feedforward_layernorm(hidden_states)
-        hidden_states = _run_gemma4_mlp(self.mlp, hidden_states, fused_layer=fused_layer)
+        hidden_states = _run_gemma4_mlp(
+            self.mlp,
+            hidden_states,
+            fused_layer=fused_layer,
+            scope=scope,
+            scope_resolved=True,
+            can_replay=can_replay_runtime,
+        )
 
         if self.enable_moe_block:
             mlp_out = hidden_states
@@ -3131,24 +3300,44 @@ def _gemma4_decoder_layer_forward(
                     hidden_states_flat, self.router.scale, self.router.scalar_root_size, self.router.eps
                 )
                 _, top_k_weights, top_k_index = _router_project_and_select(
-                    self.router, router_scaled, fused_layer=fused_layer, scope=scope
+                    self.router,
+                    router_scaled,
+                    fused_layer=fused_layer,
+                    scope=scope,
+                    can_replay_runtime=can_replay_runtime,
                 )
             else:
                 _, top_k_weights, top_k_index = self.router(hidden_states_flat)
             hidden_states_2 = self.pre_feedforward_layernorm_2(hidden_states_flat)
-            moe_out = _run_gemma4_experts(self, hidden_states_2, top_k_index, top_k_weights).reshape(residual.shape)
-            if post_ffn_eps is not None and supports_fused_post_ffn_norm_res_scale(
-                mlp_out,
-                moe_out,
-                residual,
-                self.post_feedforward_layernorm_1.weight,
-                self.post_feedforward_layernorm_2.weight,
-                self.post_feedforward_layernorm.weight,
-                self.layer_scalar,
-                min_rows=post_ffn_min_rows,
+            moe_out = _run_gemma4_experts(
+                self,
+                hidden_states_2,
+                top_k_index,
+                top_k_weights,
+                scope=scope,
+                scope_resolved=True,
+                can_replay_runtime=can_replay_runtime,
+            ).reshape(residual.shape)
+            if (
+                post_ffn_eps is not None
+                and type(mlp_out) is torch.Tensor
+                and type(moe_out) is torch.Tensor
+                and mlp_out.shape == residual.shape
+                and moe_out.shape == residual.shape
+                and mlp_out.dtype == residual.dtype
+                and moe_out.dtype == residual.dtype
+                and mlp_out.device == residual.device
+                and moe_out.device == residual.device
             ):
                 return _run_post_ffn_norm_res_scale_with_replay(
-                    self, mlp_out, moe_out, residual, post_ffn_eps, scope=scope, skip_terminal=skip_terminal
+                    self,
+                    mlp_out,
+                    moe_out,
+                    residual,
+                    post_ffn_eps,
+                    scope=scope,
+                    skip_terminal=skip_terminal,
+                    can_replay_runtime=can_replay_runtime,
                 )
             hidden_states = self.post_feedforward_layernorm_1(mlp_out) + self.post_feedforward_layernorm_2(moe_out)
 
@@ -3162,6 +3351,36 @@ def _gemma4_decoder_layer_forward(
         hidden_states = self.per_layer_projection(hidden_states)
         hidden_states = self.post_per_layer_input_norm(hidden_states)
     return fused_residual_add_scale(residual, hidden_states, self.layer_scalar, skip_terminal=skip_terminal)
+
+
+@takes_legacy_cache_names
+def _gemma4_decoder_layer_forward(
+    self,
+    hidden_states: torch.Tensor,
+    per_layer_input: torch.Tensor | None = None,
+    shared_kv_states=None,
+    position_embeddings: torch.Tensor | None = None,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    cache=None,
+    **kwargs,
+) -> torch.Tensor:
+    """Upstream ``Gemma4TextDecoderLayer.forward`` with per-layer CUDA capture snapshot and fused Pass-1/Pass-2 paths."""
+    cap_owned = begin_cuda_capture_scope(hidden_states.is_cuda)
+    try:
+        return _gemma4_decoder_layer_forward_impl(
+            self,
+            hidden_states,
+            per_layer_input=per_layer_input,
+            shared_kv_states=shared_kv_states,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            **kwargs,
+        )
+    finally:
+        end_cuda_capture_scope(cap_owned)
 
 
 def _rotary_inv_specs(
@@ -3198,7 +3417,7 @@ def _lookup_cached_synthesized_rotary(
     ):
         return None
     device = inputs_embeds.device
-    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+    if device.type == "cuda" and is_cuda_stream_capturing():
         return None
     layer_types = tuple(sorted(text_model.unique_layer_types))
     specs = _rotary_inv_specs(rotary_emb, layer_types)
@@ -3250,7 +3469,7 @@ def _resolve_synthesized_rotary(
         and not _has_module_hooks(rotary_emb)
         and not _has_global_hooks()
         and not torch.compiler.is_compiling()
-        and (device.type != "cuda" or not torch.cuda.is_current_stream_capturing())
+        and (device.type != "cuda" or not is_cuda_stream_capturing())
         and not position_ids.is_inference()
     )
     if can_cache:

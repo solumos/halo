@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.hardware import is_cuda_stream_capturing
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 MAX_FUSED_ROUTING_EXPERTS = 512
@@ -26,7 +27,7 @@ _aux_loss_offs_lock = threading.Lock()
 
 def _stage_layer_offs(offsets: list[int], device: torch.device) -> torch.Tensor:
     """Async H2D upload of per-layer pointer offsets via a bounded pinned-host ring (no pageable-copy stall)."""
-    if device.type != "cuda" or torch.cuda.is_current_stream_capturing():
+    if device.type != "cuda" or is_cuda_stream_capturing():
         return torch.tensor(offsets, dtype=torch.int64, device=device)
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     num_layers = len(offsets)

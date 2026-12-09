@@ -12,7 +12,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-from halo.hardware import read_cuda_memory_watermarks
+from halo.hardware import is_cuda_stream_capturing, read_cuda_memory_watermarks
 from halo.kernels.fp32_matmul import bmm_fp32, gemm_dtype, to_autocast_dtype, wide_dtype
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
@@ -23,7 +23,7 @@ TILE_SCORE_ELEMENTS = _DEFAULT_TILE_SCORE_ELEMENTS
 _LARGE_VRAM_TILE_SCORE_ELEMENTS = 1 << 28
 _LARGE_VRAM_THRESHOLD_BYTES = 200 * 1024**3
 _LARGE_VRAM_MIN_FREE_BYTES = 16 * 1024**3
-_SAVE_PROBS_MIN_ELEMS = 64_000_000
+_SAVE_PROBS_MIN_ELEMS = 8_000_000
 _SAVE_PROBS_MAX_BYTES = 4608 * 1024 * 1024
 _SAVE_PROBS_MIN_HEADROOM_BYTES = 16 * 1024**3
 _MIN_TILE_Q = 128
@@ -44,7 +44,7 @@ def _device_total_memory(device_index: int) -> int:
 def _has_cuda_headroom(device: torch.device, needed_bytes: int) -> bool:
     if (
         device.type != "cuda"
-        or torch.cuda.is_current_stream_capturing()
+        or is_cuda_stream_capturing()
         or torch.compiler.is_compiling()
         or torch.cuda.get_sync_debug_mode() != 0
     ):
@@ -129,7 +129,7 @@ def _plan_query_tiles(batch: int, heads: int, seq: int, *, budget: int | None = 
     """Adaptive lower-triangular query tiles that stay within ``budget`` without host syncs."""
     # Finer Q tiles on 1k..8k shrink upper-triangle causal waste (25% fewer FLOPs at 2048x5, 37.5% at 1024x8)
     # while keeping every batched GEMM Tensor-Core saturated and the score/prob planes L2-friendly.
-    if seq <= 1024 or (seq <= 2048 and batch >= 2):
+    if batch >= 2 and seq <= 2048:
         max_tile_q = min(_MAX_TILE_Q, 256)
     elif seq <= 8192:
         max_tile_q = min(_MAX_TILE_Q, 512)

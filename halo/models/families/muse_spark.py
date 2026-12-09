@@ -21,7 +21,12 @@ from transformers.modeling_outputs import MoeModelOutputWithPast
 from transformers.models.muse_spark import modeling_muse_spark
 
 from halo.env import env_flag, uses_direct_flash_replay
-from halo.hardware import supports_flash_attention
+from halo.hardware import (
+    begin_cuda_capture_scope,
+    end_cuda_capture_scope,
+    is_cuda_stream_capturing,
+    supports_flash_attention,
+)
 from halo.kernels.grouped_mm import grouped_mm_output_replay
 from halo.kernels.lowp.frozen_bank import (
     clear_prefetched_frozen_bank,
@@ -1217,7 +1222,7 @@ def _extract_fusable_lora_proj(
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, float] | None:
     """Return ``(base_w, base_b, lora_a_w, lora_b_w, scaling)`` when ``proj`` is a plain single-adapter frozen-base
     LoRA linear with Identity dropout, else ``None``."""
-    if getattr(proj, "disable_adapters", False) or getattr(proj, "merged", False):
+    if type(proj) is nn.Linear or getattr(proj, "disable_adapters", False) or getattr(proj, "merged", False):
         return None
     active = getattr(proj, "active_adapters", None)
     if not isinstance(active, (list, tuple)) or len(active) != 1:
@@ -1314,7 +1319,7 @@ def _extract_attn_qkv_gate_lora_args(module: nn.Module, hidden_states: torch.Ten
 def _extract_attn_qkv_gate_plain_weights(
     module: nn.Module, hidden_states: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    if torch.compiler.is_compiling() or (hidden_states.is_cuda and torch.cuda.is_current_stream_capturing()):
+    if torch.compiler.is_compiling():
         return None
     projs = (module.q_proj, module.k_proj, module.v_proj, module.gate_proj)
     if all(is_plain_replay_linear(p, hidden_states) and p.weight.dtype in _SUPPORTED_DTYPES for p in projs):
@@ -1428,7 +1433,7 @@ def _latent_replay_linear_forward(self: nn.Linear, x: torch.Tensor) -> torch.Ten
         or x.dtype not in _SUPPORTED_DTYPES
         or torch.is_autocast_enabled("cuda")
         or torch.compiler.is_compiling()
-        or torch.cuda.is_current_stream_capturing()
+        or is_cuda_stream_capturing()
     ):
         return nn.Linear.forward(self, x)
     slot = state["slot"]
@@ -1622,7 +1627,6 @@ def _project_o_norm_gate_lora(
         replay_slot is not None
         and attn_output.shape[0] * attn_output.shape[1] >= _MIN_PLAIN_ATTN_REPLAY_TOKENS
         and not torch.compiler.is_compiling()
-        and not (attn_output.is_cuda and torch.cuda.is_current_stream_capturing())
         and is_plain_replay_linear(o_proj, attn_output)
         and o_proj.weight.dtype in _SUPPORTED_DTYPES
     ):
@@ -1740,7 +1744,7 @@ def _rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
                 and weight.shape[0] <= MAX_SINGLE_PASS_NORM
                 and not torch.compiler.is_compiling()
                 and not torch.is_anomaly_enabled()
-                and not torch.cuda.is_current_stream_capturing()
+                and not is_cuda_stream_capturing()
             ):
                 if not state["is_recompute"] and not torch.is_grad_enabled():
                     rstd_box: dict[str, torch.Tensor] = {}
@@ -1838,8 +1842,7 @@ def _can_replay_mlp_frozen_banks(mlp: nn.Module) -> bool:
     )
 
 
-@takes_legacy_cache_names
-def _decoder_layer_forward(
+def _decoder_layer_forward_impl(
     self,
     hidden_states: torch.Tensor,
     position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -1955,7 +1958,7 @@ def _decoder_layer_forward(
                 and cache is None
                 and not torch.compiler.is_compiling()
                 and not torch.is_inference_mode_enabled()
-                and not (hidden_states.is_cuda and torch.cuda.is_current_stream_capturing())
+                and not (hidden_states.is_cuda and is_cuda_stream_capturing())
             )
             in_slot = scope.slot(self, "input_ln_replay") if can_in_replay else None
             in_sig = (in_2d.shape, in_2d.dtype, in_2d.device, in_w.shape, in_w.dtype, in_w._version, in_eps)
@@ -2052,7 +2055,7 @@ def _decoder_layer_forward(
                 and cache is None
                 and not torch.compiler.is_compiling()
                 and not torch.is_inference_mode_enabled()
-                and not (x_2d.is_cuda and torch.cuda.is_current_stream_capturing())
+                and not (x_2d.is_cuda and is_cuda_stream_capturing())
             )
             ar_slot = scope.slot(self, "attn_res_pre_ffn_replay") if can_attn_res_replay else None
             ar_sig = (
@@ -2176,7 +2179,7 @@ def _decoder_layer_forward(
             and cache is None
             and not torch.compiler.is_compiling()
             and not torch.is_inference_mode_enabled()
-            and not torch.cuda.is_current_stream_capturing()
+            and not is_cuda_stream_capturing()
         ):
             pre_proj = getattr(self.mlp, "pre_expert_proj", None)
             post_proj = getattr(self.mlp, "post_expert_proj", None)
@@ -2240,7 +2243,7 @@ def _decoder_layer_forward(
                 and getattr(getattr(self.mlp, "expert_lora_dropout", None), "p", 0.0) == 0.0
                 and not torch.compiler.is_compiling()
                 and not torch.is_inference_mode_enabled()
-                and not torch.cuda.is_current_stream_capturing()
+                and not is_cuda_stream_capturing()
             ):
                 gate_up_extra = (2 << 30) if tier3_base_margin > 0 else 0
 
@@ -2292,7 +2295,7 @@ def _decoder_layer_forward(
             and not torch.compiler.is_compiling()
             and not torch.is_anomaly_enabled()
             and not torch.is_inference_mode_enabled()
-            and (not residual.is_cuda or not torch.cuda.is_current_stream_capturing())
+            and (not residual.is_cuda or not is_cuda_stream_capturing())
         )
         if (
             can_replay
@@ -2346,6 +2349,31 @@ def _decoder_layer_forward(
 
 
 @takes_legacy_cache_names
+def _decoder_layer_forward(
+    self,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    cache=None,
+    **kwargs,
+) -> torch.Tensor:
+    cap_owned = begin_cuda_capture_scope(hidden_states.is_cuda)
+    try:
+        return _decoder_layer_forward_impl(
+            self,
+            hidden_states=hidden_states,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            **kwargs,
+        )
+    finally:
+        end_cuda_capture_scope(cap_owned)
+
+
+@takes_legacy_cache_names
 def _attention_forward(
     self,
     hidden_states: torch.Tensor,
@@ -2380,7 +2408,7 @@ def _attention_forward(
         and not (self.training and getattr(self, "attention_dropout", 0.0) != 0.0)
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
-        and not torch.cuda.is_current_stream_capturing()
+        and not is_cuda_stream_capturing()
     ):
         attn_replay_slot = scope.slot(self, "attn_proj_replay")
 
@@ -2801,7 +2829,7 @@ def _resolve_synthesized_rotary(
         and isinstance(inv_freq, torch.Tensor)
         and not inv_freq.requires_grad
         and not inv_freq.is_inference()
-        and (device.type != "cuda" or not torch.cuda.is_current_stream_capturing())
+        and (device.type != "cuda" or not is_cuda_stream_capturing())
     )
     key = None
     if can_cache:
@@ -2931,7 +2959,7 @@ def _build_model_forward(original):
             and (has_pending_async_unpad_stats(attention_mask) or not is_memoized_all_ones_mask(attention_mask))
             and "cu_seq_lens_q" not in kwargs
             and "cu_seq_lens_k" not in kwargs
-            and not torch.cuda.is_current_stream_capturing()
+            and not is_cuda_stream_capturing()
             and n_layers > 0
             and isinstance(self.embed_tokens, nn.Embedding)
             and getattr(self.embed_tokens, "weight", None) is not None
@@ -3040,7 +3068,7 @@ def _build_model_forward(original):
                 and attention_mask.shape == (orig_bsz, orig_seq)
                 and "cu_seq_lens_q" not in kwargs
                 and "cu_seq_lens_k" not in kwargs
-                and not torch.cuda.is_current_stream_capturing()
+                and not is_cuda_stream_capturing()
                 and n_layers > 0
                 and isinstance(self.norm, (_UPSTREAM_RMS_NORM_CLS, modeling_muse_spark.MuseSparkRMSNorm, nn.Identity))
                 and (hooks_preverified or not _has_non_fsdp_hooks(self.norm))

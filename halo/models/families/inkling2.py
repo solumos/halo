@@ -23,7 +23,12 @@ from torch.autograd.function import once_differentiable
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import uses_direct_flash_replay
-from halo.hardware import supports_flash_attention
+from halo.hardware import (
+    begin_cuda_capture_scope,
+    end_cuda_capture_scope,
+    is_cuda_stream_capturing,
+    supports_flash_attention,
+)
 from halo.kernels.inkling2_attention import (
     FactorizedRelativeBias,
     should_factorize_relative_bias,
@@ -246,7 +251,7 @@ _zero_scalars: dict[tuple[str, int, torch.dtype], torch.Tensor] = {}
 
 
 def _get_zero_scalar(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+    if device.type == "cuda" and is_cuda_stream_capturing():
         return torch.zeros((), device=device, dtype=dtype)
     dev = -1 if device.type != "cuda" else (device.index if device.index is not None else torch.cuda.current_device())
     key = (device.type, dev, dtype)
@@ -767,7 +772,7 @@ def _extract_fused_lora_params(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, torch.dtype] | None:
     """Return ``(base_w, lora_a_w, lora_b_w, scaling, compute_dtype)`` for a plain frozen-base PEFT LoRA linear on
     CUDA without hooks, bias, dropout, or DoRA/variants; else None."""
-    if not x.is_cuda or x.dtype not in _FUSED_DTYPES or x.ndim < 2 or x.numel() == 0:
+    if type(linear) is nn.Linear or not x.is_cuda or x.dtype not in _FUSED_DTYPES or x.ndim < 2 or x.numel() == 0:
         return None
     if (
         type(linear).__name__ != "Linear"
@@ -1434,7 +1439,7 @@ def _inkling2_proj_replay_scope(attn_mod: nn.Module, *, is_cuda: bool = False, n
         or (is_cuda and n_tokens < _MIN_REPLAY_TOKENS)
         or torch.compiler.is_compiling()
         or torch.is_inference_mode_enabled()
-        or (is_cuda and torch.cuda.is_current_stream_capturing())
+        or (is_cuda and is_cuda_stream_capturing())
     ):
         yield None, False
         return
@@ -2038,9 +2043,7 @@ def _get_stacked_norm_weights(residual_mod: nn.Module, norm_weights: tuple[torch
     """Stack multi-query norm weights, caching the stacked tensor when all weights are frozen and unchanged."""
     if len(norm_weights) == 1:
         return norm_weights[0].unsqueeze(0)
-    if not any(w.requires_grad for w in norm_weights) and not (
-        norm_weights[0].is_cuda and torch.cuda.is_current_stream_capturing()
-    ):
+    if not any(w.requires_grad for w in norm_weights) and not (norm_weights[0].is_cuda and is_cuda_stream_capturing()):
         key = tuple((id(w), w.data_ptr(), w._version, w.device, w.dtype, w.shape, w.stride()) for w in norm_weights)
         cached = getattr(residual_mod, "_inkling2_stacked_norm_w", None)
         if cached is not None and cached[0] == key:
@@ -2519,6 +2522,31 @@ def _can_use_cross_layer_dx_accum(model: nn.Module, inputs_embeds: torch.Tensor,
     return 1 <= blocks_before <= MAX_DIRECT_BLOCKS
 
 
+def _has_subtree_hooks(root: nn.Module) -> bool:
+    """True when ``root`` or any descendant submodule has forward/backward hooks, without ``named_modules()`` allocs."""
+    if _has_module_hooks(root):
+        return True
+    children = root._modules
+    if not children:
+        return False
+    seen = {id(root)}
+    stack = list(children.values())
+    while stack:
+        mod = stack.pop()
+        if mod is None:
+            continue
+        mod_id = id(mod)
+        if mod_id in seen:
+            continue
+        seen.add(mod_id)
+        if _has_module_hooks(mod):
+            return True
+        sub = mod._modules
+        if sub:
+            stack.extend(sub.values())
+    return False
+
+
 def _decoder_layer_blocks_forward(
     self,
     hidden_states: torch.Tensor,
@@ -2647,7 +2675,7 @@ def _decoder_layer_blocks_forward(
         and uses_direct_flash_replay()
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
-        and not (hidden_states.is_cuda and torch.cuda.is_current_stream_capturing())
+        and not (hidden_states.is_cuda and is_cuda_stream_capturing())
     ):
         res_replay_slot = scope.slot(self, "res_norm_replay")
         res_is_recompute = scope.is_recompute
@@ -3006,7 +3034,7 @@ def _decoder_layer_blocks_forward(
                     getattr(self.mlp, "_expert_adapters_enabled", False)
                     and "down_proj" in getattr(self.mlp, "_expert_lora_attrs", ())
                 )
-                and not any(_has_module_hooks(sub) for sub in self.mlp.modules())
+                and not _has_subtree_hooks(self.mlp)
             )
             with frozen_bank_output_replay(
                 replay_slot, is_recompute=scope.is_recompute, reserve_margin_fn=reserve_margin_fn
@@ -3143,11 +3171,15 @@ def _decoder_layer_forward(upstream):
             and not any(_has_module_hooks(c) for c in convolutions)
         ):
             prev_positions = getattr(_doc_positions_tls, "positions", None)
+            cap_owned = begin_cuda_capture_scope(args[0].is_cuda)
             _doc_positions_tls.positions = positions
             try:
                 return _decoder_layer_blocks_forward(self, args[0], blocks_pos, kwargs, extra_pos)
             finally:
                 _doc_positions_tls.positions = prev_positions
+                end_cuda_capture_scope(cap_owned)
+        first_tensor = args[0] if (args and isinstance(args[0], torch.Tensor)) else kwargs.get("hidden_states")
+        cap_owned = begin_cuda_capture_scope(isinstance(first_tensor, torch.Tensor) and first_tensor.is_cuda)
         for convolution in convolutions:
             convolution.document_positions = positions
         try:
@@ -3157,6 +3189,7 @@ def _decoder_layer_forward(upstream):
         finally:
             for convolution in convolutions:
                 convolution.document_positions = None
+            end_cuda_capture_scope(cap_owned)
 
     return forward
 
@@ -3207,8 +3240,7 @@ def _text_model_forward(upstream):
         causal_mask_mapping = attention_mask if isinstance(attention_mask, dict) else None
         batch_size = input_ids.shape[0] if input_ids is not None else inputs_embeds.shape[0]
         can_probe_cuda = not torch.compiler.is_compiling() and not (
-            torch.cuda.is_available()
-            and (torch.cuda.is_current_stream_capturing() or torch.cuda.get_sync_debug_mode() != 0)
+            torch.cuda.is_available() and (is_cuda_stream_capturing() or torch.cuda.get_sync_debug_mode() != 0)
         )
         need_pos_restart_probe = (
             position_ids is not None
@@ -3476,8 +3508,7 @@ def _prepare_loop_text_model_inputs(
     causal_mask_mapping = attention_mask if isinstance(attention_mask, dict) else None
     batch_size = input_ids.shape[0] if input_ids is not None else inputs_embeds.shape[0]
     can_probe_cuda = not torch.compiler.is_compiling() and not (
-        torch.cuda.is_available()
-        and (torch.cuda.is_current_stream_capturing() or torch.cuda.get_sync_debug_mode() != 0)
+        torch.cuda.is_available() and (is_cuda_stream_capturing() or torch.cuda.get_sync_debug_mode() != 0)
     )
     need_pos_restart_probe = (
         position_ids is not None

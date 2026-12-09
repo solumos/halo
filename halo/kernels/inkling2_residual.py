@@ -11,6 +11,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh
 
+from halo.hardware import is_cuda_stream_capturing
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 # Maximum block count supported by the single-CTA direct-pointer kernels (Inkling-2-Small has 8 blocks).
@@ -35,7 +36,7 @@ _dummy_tensors: dict[tuple[str, int, torch.dtype], torch.Tensor] = {}
 
 
 def _get_dummy_tensor(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+    if device.type == "cuda" and is_cuda_stream_capturing():
         return torch.empty((1,), device=device, dtype=dtype)
     dev = -1 if device.type != "cuda" else (device.index if device.index is not None else torch.cuda.current_device())
     key = (device.type, dev, dtype)

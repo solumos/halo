@@ -22,6 +22,7 @@ from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations.flash_attention import flash_attention_forward
 
 from halo.env import uses_direct_flash_replay, uses_mamba2_replay
+from halo.hardware import begin_cuda_capture_scope, end_cuda_capture_scope, is_cuda_stream_capturing
 from halo.kernels.causal_conv1d import (
     causal_conv1d,
     causal_conv1d_bwd,
@@ -1065,7 +1066,7 @@ def _scaled_mm(a: torch.Tensor, b: torch.Tensor, alpha: float) -> torch.Tensor:
         return torch.mm(a, b)
     zero = (
         torch.zeros(1, device=a.device, dtype=a.dtype)
-        if (a.is_cuda and torch.cuda.is_current_stream_capturing())
+        if (a.is_cuda and is_cuda_stream_capturing())
         else _cached_zero_1(a.device, a.dtype)
     )
     return torch.addmm(zero, a, b, beta=0.0, alpha=alpha)
@@ -2803,7 +2804,7 @@ def _latent_skip_linear_forward(self: nn.Linear, x: torch.Tensor) -> torch.Tenso
         or not (x.requires_grad or w.requires_grad)
         or torch.compiler.is_compiling()
         or torch.is_anomaly_enabled()
-        or torch.cuda.is_current_stream_capturing()
+        or is_cuda_stream_capturing()
     ):
         return nn.Linear.forward(self, x)
     if is_fc1:
@@ -2833,9 +2834,7 @@ def _patch_block_and_model() -> None:
     if not getattr(block_cls.forward, _FUSED_FORWARD_ATTR, False):
         orig_block_forward = block_cls.forward
 
-        @takes_legacy_cache_names
-        @functools.wraps(orig_block_forward)
-        def block_forward(
+        def _block_forward_impl(
             self,
             hidden_states,
             cache=None,
@@ -2863,7 +2862,7 @@ def _patch_block_and_model() -> None:
                         and not torch.compiler.is_compiling()
                         and not torch.is_inference_mode_enabled()
                         and not torch.is_anomaly_enabled()
-                        and not (hidden_states.is_cuda and torch.cuda.is_current_stream_capturing())
+                        and not (hidden_states.is_cuda and is_cuda_stream_capturing())
                     )
                     norm_slot = scope.slot(self, "nemotron_norm_replay") if can_norm_replay else None
                     replayed_norm = False
@@ -2952,7 +2951,7 @@ def _patch_block_and_model() -> None:
                     and not torch.compiler.is_compiling()
                     and not torch.is_inference_mode_enabled()
                     and not torch.is_anomaly_enabled()
-                    and not (norm_in.is_cuda and torch.cuda.is_current_stream_capturing())
+                    and not (norm_in.is_cuda and is_cuda_stream_capturing())
                 )
                 u_slot = scope.slot(self, "nemotron_unchained_norm_replay") if can_unchained_replay else None
                 replayed_u = False
@@ -3021,7 +3020,7 @@ def _patch_block_and_model() -> None:
                         and not torch.compiler.is_compiling()
                         and not torch.is_anomaly_enabled()
                         and not torch.is_inference_mode_enabled()
-                        and (not hidden_states.is_cuda or not torch.cuda.is_current_stream_capturing())
+                        and (not hidden_states.is_cuda or not is_cuda_stream_capturing())
                         and has_only_chaining_safe_hooks(self)
                         and has_only_chaining_safe_hooks(self.mixer)
                     ):
@@ -3059,7 +3058,7 @@ def _patch_block_and_model() -> None:
                             and getattr(getattr(self.mixer, "expert_lora_dropout", None), "p", 0.0) == 0.0
                             and not torch.compiler.is_compiling()
                             and not torch.is_inference_mode_enabled()
-                            and (not hidden_states.is_cuda or not torch.cuda.is_current_stream_capturing())
+                            and (not hidden_states.is_cuda or not is_cuda_stream_capturing())
                         )
                         else None
                     )
@@ -3105,6 +3104,33 @@ def _patch_block_and_model() -> None:
             if return_residual_pair:
                 return residual, hidden_states
             return add_or_skip_recompute(residual, hidden_states, skip_terminal=skip_terminal)
+
+        @takes_legacy_cache_names
+        @functools.wraps(orig_block_forward)
+        def block_forward(
+            self,
+            hidden_states,
+            cache=None,
+            attention_mask=None,
+            position_ids=None,
+            use_cache=False,
+            prev_mixer_out=None,
+            **kwargs,
+        ):
+            cap_owned = begin_cuda_capture_scope(isinstance(hidden_states, torch.Tensor) and hidden_states.is_cuda)
+            try:
+                return _block_forward_impl(
+                    self,
+                    hidden_states,
+                    cache=cache,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    use_cache=use_cache,
+                    prev_mixer_out=prev_mixer_out,
+                    **kwargs,
+                )
+            finally:
+                end_cuda_capture_scope(cap_owned)
 
         setattr(block_forward, _FUSED_FORWARD_ATTR, True)
         patch_layer_forward(block_cls, block_forward)

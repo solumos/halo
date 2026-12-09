@@ -13,8 +13,12 @@ import torch.utils.checkpoint as torch_checkpoint
 from torch import nn
 from torch.autograd.function import once_differentiable
 
+from halo.hardware import is_cuda_stream_capturing
+
 NO_RNG_CKPT_ATTR = "_halo_no_rng_ckpt"
 _SAFE_HOOKS_CACHE_ATTR = "_halo_chaining_safe_hooks_cache"
+_NN_MODULE = nn.modules.module
+_PLAIN_REPLAY_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 # Per-thread target id of the terminal nn.Linear skipping its forward GEMM in reentrant checkpoint recompute.
 _skip_terminal_tls = threading.local()
@@ -570,7 +574,37 @@ class ReplayTripleLinear(torch.autograd.Function):
 
 def is_plain_replay_linear(linear: nn.Module, x: torch.Tensor) -> bool:
     """True when ``linear`` is a hook-free, bias-free plain CUDA ``nn.Linear`` eligible for Pass-2 weight replay."""
-    return type(linear) is nn.Linear and linear.bias is None and is_plain_replay_biased_linear(linear, x)
+    if (
+        type(linear) is not nn.Linear
+        or linear.bias is not None
+        or type(x) is not torch.Tensor
+        or "forward" in linear.__dict__
+        or linear._forward_hooks
+        or linear._forward_pre_hooks
+        or linear._backward_hooks
+        or linear._backward_pre_hooks
+        or _NN_MODULE._global_forward_hooks
+        or _NN_MODULE._global_forward_pre_hooks
+        or _NN_MODULE._global_backward_hooks
+        or _NN_MODULE._global_backward_pre_hooks
+    ):
+        return False
+    w = linear.weight
+    w_type = type(w)
+    if (
+        (w_type is not nn.Parameter and w_type is not torch.Tensor)
+        or hasattr(w, "_local_tensor")
+        or type(w.data) is not torch.Tensor
+        or not w.is_cuda
+        or not x.is_cuda
+        or w.device != x.device
+        or w.dtype != x.dtype
+        or w.dtype not in _PLAIN_REPLAY_DTYPES
+        or not w.is_contiguous()
+        or is_cuda_stream_capturing()
+    ):
+        return False
+    return not (torch.is_autocast_enabled("cuda") and w.dtype != torch.get_autocast_dtype("cuda"))
 
 
 def is_plain_replay_biased_linear(linear: nn.Module, x: torch.Tensor) -> bool:
@@ -579,20 +613,21 @@ def is_plain_replay_biased_linear(linear: nn.Module, x: torch.Tensor) -> bool:
     if (
         type(linear) is not nn.Linear
         or type(x) is not torch.Tensor
-        or "forward" in vars(linear)
+        or "forward" in linear.__dict__
         or linear._forward_hooks
         or linear._forward_pre_hooks
         or linear._backward_hooks
         or linear._backward_pre_hooks
-        or nn.modules.module._global_forward_hooks
-        or nn.modules.module._global_forward_pre_hooks
-        or nn.modules.module._global_backward_hooks
-        or nn.modules.module._global_backward_pre_hooks
+        or _NN_MODULE._global_forward_hooks
+        or _NN_MODULE._global_forward_pre_hooks
+        or _NN_MODULE._global_backward_hooks
+        or _NN_MODULE._global_backward_pre_hooks
     ):
         return False
     w = linear.weight
+    w_type = type(w)
     if (
-        type(w) not in (torch.Tensor, nn.Parameter)
+        (w_type is not nn.Parameter and w_type is not torch.Tensor)
         or hasattr(w, "_local_tensor")
         or type(w.data) is not torch.Tensor
         or not w.is_cuda
@@ -600,20 +635,22 @@ def is_plain_replay_biased_linear(linear: nn.Module, x: torch.Tensor) -> bool:
         or w.device != x.device
         or not w.is_contiguous()
         or w.dtype != x.dtype
-        or w.dtype not in (torch.bfloat16, torch.float16, torch.float32)
-        or torch.cuda.is_current_stream_capturing()
+        or w.dtype not in _PLAIN_REPLAY_DTYPES
+        or is_cuda_stream_capturing()
     ):
         return False
     b = linear.bias
-    if b is not None and (
-        type(b) not in (torch.Tensor, nn.Parameter)
-        or hasattr(b, "_local_tensor")
-        or type(b.data) is not torch.Tensor
-        or not b.is_cuda
-        or b.device != x.device
-        or b.dtype not in (torch.bfloat16, torch.float16, torch.float32)
-    ):
-        return False
+    if b is not None:
+        b_type = type(b)
+        if (
+            (b_type is not nn.Parameter and b_type is not torch.Tensor)
+            or hasattr(b, "_local_tensor")
+            or type(b.data) is not torch.Tensor
+            or not b.is_cuda
+            or b.device != x.device
+            or b.dtype not in _PLAIN_REPLAY_DTYPES
+        ):
+            return False
     return not (torch.is_autocast_enabled("cuda") and w.dtype != torch.get_autocast_dtype("cuda"))
 
 
@@ -645,13 +682,23 @@ def is_non_chaining_hook(hook) -> bool:
     )
 
 
+def _hooks_match(hook_map: dict, cached_pairs: tuple[tuple[int, int], ...]) -> bool:
+    if len(hook_map) != len(cached_pairs):
+        return False
+    for k, vid in cached_pairs:
+        val = hook_map.get(k)
+        if val is None or id(val) != vid:
+            return False
+    return True
+
+
 def has_only_chaining_safe_hooks(module: nn.Module) -> bool:
     """Memoized per-module check that no global hooks or non-FSDP/non-capturing module hooks are installed."""
     if (
-        nn.modules.module._global_forward_pre_hooks
-        or nn.modules.module._global_forward_hooks
-        or nn.modules.module._global_backward_pre_hooks
-        or nn.modules.module._global_backward_hooks
+        _NN_MODULE._global_forward_pre_hooks
+        or _NN_MODULE._global_forward_hooks
+        or _NN_MODULE._global_backward_pre_hooks
+        or _NN_MODULE._global_backward_hooks
     ):
         return False
     fwd = module._forward_hooks
@@ -660,17 +707,22 @@ def has_only_chaining_safe_hooks(module: nn.Module) -> bool:
     bpre = module._backward_pre_hooks
     if not (fwd or fpre or bwd or bpre):
         return True
-    key = (
-        tuple((k, id(v)) for k, v in fwd.items()) if fwd else (),
-        tuple((k, id(v)) for k, v in fpre.items()) if fpre else (),
-        tuple((k, id(v)) for k, v in bwd.items()) if bwd else (),
-        tuple((k, id(v)) for k, v in bpre.items()) if bpre else (),
-    )
-    cached = getattr(module, _SAFE_HOOKS_CACHE_ATTR, None)
-    if cached is not None and cached[0] == key:
-        return cached[1]
+    cached = module.__dict__.get(_SAFE_HOOKS_CACHE_ATTR)
+    if cached is not None:
+        c_fwd, c_fpre, c_bwd, c_bpre, safe = cached
+        if (
+            _hooks_match(fwd, c_fwd)
+            and _hooks_match(fpre, c_fpre)
+            and _hooks_match(bwd, c_bwd)
+            and _hooks_match(bpre, c_bpre)
+        ):
+            return safe
+    c_fwd = tuple((k, id(v)) for k, v in fwd.items()) if fwd else ()
+    c_fpre = tuple((k, id(v)) for k, v in fpre.items()) if fpre else ()
+    c_bwd = tuple((k, id(v)) for k, v in bwd.items()) if bwd else ()
+    c_bpre = tuple((k, id(v)) for k, v in bpre.items()) if bpre else ()
     safe = all(not is_non_chaining_hook(hook) for hook_map in (fwd, fpre, bwd, bpre) for hook in hook_map.values())
-    setattr(module, _SAFE_HOOKS_CACHE_ATTR, (key, safe))
+    setattr(module, _SAFE_HOOKS_CACHE_ATTR, (c_fwd, c_fpre, c_bwd, c_bpre, safe))
     return safe
 
 
@@ -696,10 +748,10 @@ def _is_plain_skip_linear(proj: nn.Module, x: torch.Tensor) -> bool:
             or proj._forward_pre_hooks
             or proj._backward_hooks
             or proj._backward_pre_hooks
-            or nn.modules.module._global_forward_hooks
-            or nn.modules.module._global_forward_pre_hooks
-            or nn.modules.module._global_backward_hooks
-            or nn.modules.module._global_backward_pre_hooks
+            or _NN_MODULE._global_forward_hooks
+            or _NN_MODULE._global_forward_pre_hooks
+            or _NN_MODULE._global_backward_hooks
+            or _NN_MODULE._global_backward_pre_hooks
         )
         and type(x) is torch.Tensor
         and type(proj.weight) in (torch.Tensor, nn.Parameter)

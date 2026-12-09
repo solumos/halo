@@ -8,18 +8,23 @@ import torch
 from transformers import Gemma4Config, Gemma4ForCausalLM, Gemma4ForConditionalGeneration, Gemma4TextConfig
 from transformers.models.gemma4 import modeling_gemma4
 
+import halo.hardware as hw
+from halo.hardware import begin_cuda_capture_scope, end_cuda_capture_scope, is_cuda_stream_capturing
 from halo.kernels.gemma4_norms import (
     fused_geglu,
     fused_geglu_packed,
     fused_kv_packed_rmsnorm,
     fused_kv_shared_rmsnorm_bhsd,
+    fused_post_attn_triple_rmsnorm_with_rstd,
     fused_qk_shared_rmsnorm_rotary,
     fused_qkv_rmsnorm_rotary,
     fused_residual_add_scale,
     fused_router_norm_scale,
     fused_router_renorm_scale,
+    post_attn_norm_res_add_with_rstd,
     supports_triple_rmsnorm,
     triple_rmsnorm,
+    triple_rmsnorm_with_rstd,
 )
 from halo.models.families.gemma4 import (
     _ROTARY_CACHE_ATTR,
@@ -35,6 +40,7 @@ from halo.models.families.gemma4 import (
     _try_bypass_gemma4_masks,
     apply_gemma4_patches,
 )
+from halo.models.recompute_terminal import has_only_chaining_safe_hooks
 
 
 def test_triple_rmsnorm_cpu_fallback_matches_three_native_norms():
@@ -476,6 +482,82 @@ def test_fused_qkv_and_qk_shared_rmsnorm_rotary_cpu_fallback_parity(layout: str,
     assert torch.equal(packed.grad, packed_ref.grad)
     assert torch.equal(wq.grad, wq_ref.grad)
     assert torch.equal(wk.grad, wk_ref.grad)
+
+
+def test_cuda_capture_scope_snapshot_nesting_and_monkeypatch(monkeypatch):
+    """Per-layer capture scope snapshots once, nests safely, restores on exit, and yields to monkeypatches."""
+    calls = 0
+
+    def _fake_orig():
+        nonlocal calls
+        calls += 1
+        return False
+
+    monkeypatch.setattr(hw, "_ORIG_CUDA_IS_CAPTURING", _fake_orig)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", _fake_orig)
+
+    owned = begin_cuda_capture_scope(True)
+    assert owned is True and calls == 1
+    try:
+        assert is_cuda_stream_capturing() is False
+        assert is_cuda_stream_capturing() is False
+        assert calls == 1
+        # Nested call does not own or re-query.
+        inner = begin_cuda_capture_scope(True)
+        assert inner is False and calls == 1
+        end_cuda_capture_scope(inner)
+        assert is_cuda_stream_capturing() is False and calls == 1
+        # Mid-scope monkeypatch must bypass the snapshot immediately.
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        assert is_cuda_stream_capturing() is True
+    finally:
+        end_cuda_capture_scope(owned)
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", _fake_orig)
+    assert is_cuda_stream_capturing() is False and calls == 2
+
+
+def test_has_only_chaining_safe_hooks_dynamic_invalidation():
+    """Zero-alloc hook cache hits cleanly and invalidates when non-chaining hooks are added or removed."""
+    mod = torch.nn.Linear(8, 8)
+    assert has_only_chaining_safe_hooks(mod) is True
+
+    def _user_hook(_m, _inp, _out):
+        return None
+
+    h = mod.register_forward_hook(_user_hook)
+    try:
+        assert has_only_chaining_safe_hooks(mod) is False
+        assert has_only_chaining_safe_hooks(mod) is False
+    finally:
+        h.remove()
+    assert has_only_chaining_safe_hooks(mod) is True
+
+
+def test_fused_post_attn_triple_rmsnorm_cpu_fallback_parity():
+    """Pass-1 fused post-attn + triple-RMSNorm matches sequential post_attn + triple_rmsnorm bit-for-bit on CPU."""
+    torch.manual_seed(17)
+    o = torch.randn(2, 5, 64, dtype=torch.bfloat16)
+    res = torch.randn(2, 5, 64, dtype=torch.bfloat16)
+    w_post = torch.randn(64, dtype=torch.bfloat16)
+    w_pre1 = torch.randn(64, dtype=torch.bfloat16)
+    w_pre2 = torch.randn(64, dtype=torch.bfloat16)
+    r_scale = torch.randn(64, dtype=torch.bfloat16)
+    r_root = torch.tensor([64**-0.5], dtype=torch.bfloat16)
+
+    r_mid, y1, y2, y3, rstd_p, rstd_t = fused_post_attn_triple_rmsnorm_with_rstd(
+        o, res, w_post, 1e-6, w_pre1, w_pre2, 1e-6, router_scale=r_scale, router_root_size=r_root
+    )
+    r_mid_ref, rstd_p_ref = post_attn_norm_res_add_with_rstd(o, res, w_post, 1e-6)
+    y1_ref, y2_ref, y3_ref, rstd_t_ref = triple_rmsnorm_with_rstd(
+        r_mid_ref, w_pre1, w_pre2, 1e-6, router_scale=r_scale, router_root_size=r_root
+    )
+    assert torch.equal(r_mid, r_mid_ref)
+    assert torch.equal(y1, y1_ref)
+    assert torch.equal(y2, y2_ref)
+    assert torch.equal(y3, y3_ref)
+    assert torch.equal(rstd_p, rstd_p_ref)
+    assert torch.equal(rstd_t, rstd_t_ref)
 
 
 if __name__ == "__main__":

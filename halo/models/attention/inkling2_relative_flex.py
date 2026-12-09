@@ -21,7 +21,7 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask,
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import uses_direct_flash_replay
-from halo.hardware import read_cuda_memory_watermarks
+from halo.hardware import is_cuda_stream_capturing, read_cuda_memory_watermarks
 from halo.kernels.inkling2_attention import (
     FactorizedRelativeBias,
     fused_inkling2_attention,
@@ -203,7 +203,7 @@ def _triton_attention_schedule(
 
     valid = None if padding_mask is None else padding_mask.bool().to(torch.int8).contiguous()
     no_restarts = getattr(position_ids, POSITION_RESTARTS_ATTR, None) is False
-    capturing = position_ids.is_cuda and torch.cuda.is_current_stream_capturing()
+    capturing = position_ids.is_cuda and is_cuda_stream_capturing()
     if no_restarts and not capturing:
         static_key = (position_ids.device, window, batch, length, block_n)
         with _static_triton_schedules_lock:

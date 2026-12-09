@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass
 
 import torch
@@ -175,6 +176,8 @@ _ORIG_CUDA_MEMORY_ALLOCATED = torch.cuda.memory_allocated
 _ORIG_CUDA_MEMORY_RESERVED = torch.cuda.memory_reserved
 _ORIG_CUDA_MAX_MEMORY_ALLOCATED = torch.cuda.max_memory_allocated
 _ORIG_CUDA_MAX_MEMORY_RESERVED = torch.cuda.max_memory_reserved
+_ORIG_CUDA_IS_CAPTURING = torch.cuda.is_current_stream_capturing
+_capture_scope_tls = threading.local()
 
 
 def _name_tokens(name_upper: str) -> tuple[str, ...]:
@@ -432,3 +435,33 @@ def read_cuda_memory_watermarks(
         torch.cuda.max_memory_allocated(device) if need_peak_alloc else 0,
         torch.cuda.max_memory_reserved(device) if need_peak_reserved else 0,
     )
+
+
+def is_cuda_stream_capturing() -> bool:
+    """True when the current CUDA stream is capturing, reusing the active per-layer thread-local snapshot when
+    ``torch.cuda.is_current_stream_capturing`` is unpatched."""
+    cur_fn = torch.cuda.is_current_stream_capturing
+    if cur_fn is _ORIG_CUDA_IS_CAPTURING and not torch.compiler.is_compiling():
+        cached = getattr(_capture_scope_tls, "capturing", None)
+        if cached is not None:
+            return cached
+    return cur_fn()
+
+
+def begin_cuda_capture_scope(is_cuda: bool) -> bool:
+    """Snapshot ``torch.cuda.is_current_stream_capturing()`` once per decoder layer pass. Returns True iff this call
+    owns the snapshot and must pass True to :func:`end_cuda_capture_scope`."""
+    if not is_cuda or torch.compiler.is_compiling():
+        return False
+    if torch.cuda.is_current_stream_capturing is not _ORIG_CUDA_IS_CAPTURING:
+        return False
+    if getattr(_capture_scope_tls, "capturing", None) is not None:
+        return False
+    _capture_scope_tls.capturing = _ORIG_CUDA_IS_CAPTURING()
+    return True
+
+
+def end_cuda_capture_scope(owned: bool) -> None:
+    """Release the thread-local capture snapshot owned by :func:`begin_cuda_capture_scope`."""
+    if owned:
+        _capture_scope_tls.capturing = None
