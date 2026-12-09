@@ -40,6 +40,8 @@ from halo.kernels.muse_glimmer import (
     centered_rms_norm_residual_add_centered_rms_norm,
     replay_centered_rms_norm_residual_add,
     replay_centered_rms_norm_residual_add_centered_rms_norm,
+    sigmoid_gate_mul_bwd_lora,
+    sigmoid_gate_mul_lora_a_fwd,
     silu_mul_bwd_lora,
     silu_mul_lora_a_fwd,
 )
@@ -1322,20 +1324,28 @@ class _FusedSwiGLUDownProjLoRA(torch.autograd.Function):
             dh = (
                 torch.mm(go_lora, b_c) if scale == 1.0 else torch.addmm(zero_1, go_lora, b_c, beta=0.0, alpha=scale)
             ).contiguous()
-            dact_base = None
+            dact = None
             if need_g or need_u:
                 go_c = go_2d if go_2d.dtype == w_base.dtype else go_2d.to(w_base.dtype)
-                dact_base = torch.mm(go_c, w_base).contiguous()
+                if go_c.shape[0] >= _LORA_FIRST_MIN_ROWS and compute_dtype == w_base.dtype:
+                    dact = torch.mm(dh, a_c)
+                    dact.addmm_(go_c, w_base)
+                else:
+                    dact = torch.mm(go_c, w_base)
+                    if compute_dtype == dact.dtype:
+                        dact.addmm_(dh, a_c)
+                    else:
+                        dact = dact + torch.mm(dh, a_c).to(dact.dtype)
             dg_2d, du_2d, d_a = silu_mul_bwd_lora(
                 g_2d,
                 u_2d,
-                dact_base,
+                dact,
                 dh,
-                a_c,
                 write_gate=need_g,
                 write_up=need_u,
                 write_a=need_a,
                 a_param_dtype=a_param_dtype,
+                rank=a_c.shape[0],
             )
             if dg_2d is not None:
                 dg = dg_2d.view(ctx.g_shape)
@@ -1344,6 +1354,162 @@ class _FusedSwiGLUDownProjLoRA(torch.autograd.Function):
         if n_args == 6:
             return dg, du, None, d_a, d_b, None
         return dg, du, None, d_a, d_b, None, None
+
+
+class _FusedSigmoidGateProjLoRA(torch.autograd.Function):
+    """Unified ``o_proj(attn_out * sigmoid(gate_logits))`` with single-adapter frozen-base LoRA: fuses
+    ``sigmoid_gate_mul + lora_A`` in forward, supports Pass-1->2 replay, drops saving both ``sig`` and ``gated``
+    (``-64 MiB/layer`` at 4k), computes ``d_gated`` via cuBLAS, and fuses ``(dx, dgate, dA)`` in one Triton pass."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        gate: torch.Tensor,
+        w_base: torch.Tensor,
+        w_a: torch.Tensor,
+        w_b: torch.Tensor,
+        scale: float,
+    ) -> torch.Tensor:
+        replay_spec = _pop_proj_replay_spec()
+        x_shape = x.shape
+        cols = x_shape[-1]
+        a_param_dtype = w_a.dtype
+        compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
+        if x.dtype != compute_dtype or gate.dtype != compute_dtype:
+            raise ValueError(
+                f"_FusedSigmoidGateProjLoRA requires x/gate dtype ({x.dtype}/{gate.dtype}) to match resolved "
+                f"LoRA compute_dtype ({compute_dtype})"
+            )
+        x_2d = x.reshape(-1, cols).contiguous()
+        g_2d = gate.reshape(-1, cols).contiguous()
+        a_c = (w_a if w_a.dtype == compute_dtype else w_a.to(compute_dtype)).contiguous()
+        b_c = w_b if w_b.dtype == compute_dtype else w_b.to(compute_dtype)
+        ctx.x_shape = x_shape
+        ctx.a_param_dtype = a_param_dtype
+        ctx.compute_dtype = compute_dtype
+        ctx.scale = scale
+        if (
+            replay_spec is not None
+            and replay_spec[0] == "replay"
+            and replay_spec[1].get("kind") == "sigmoid_gate_lora"
+        ):
+            stash = replay_spec[1]
+            saved_h = stash.get("h")
+            saved_out = stash.get("out")
+            expected_out_shape = (*x_shape[:-1], w_base.shape[0])
+            if (
+                saved_h is not None
+                and saved_out is not None
+                and saved_h.shape == (x_2d.shape[0], a_c.shape[0])
+                and saved_h.dtype == compute_dtype
+                and saved_h.device == x_2d.device
+                and saved_out.shape == expected_out_shape
+                and saved_out.dtype == x.dtype
+                and saved_out.device == x.device
+            ):
+                stash["used"] = True
+                out_view = _detach_replay_view(saved_out)
+                if x_2d.is_cuda:
+                    saved_h.record_stream(torch.cuda.current_stream(x_2d.device))
+                ctx.save_for_backward(x_2d, g_2d, saved_h, a_c, w_base, b_c)
+                return out_view
+        if x_2d.shape[0] >= _SWIGLU_LORA_FWD_MIN_ROWS:
+            gated, h = sigmoid_gate_mul_lora_a_fwd(x_2d, g_2d, a_c, write_gated=True)
+        else:
+            gated = x_2d * torch.sigmoid(g_2d)
+            h = F.linear(gated, a_c)
+            if h.dtype != compute_dtype:
+                h = h.to(compute_dtype)
+        if x_2d.shape[0] >= _LORA_FIRST_MIN_ROWS and b_c.dtype == gated.dtype == w_base.dtype:
+            zero_1 = _cached_zero_1(gated.device, gated.dtype)
+            out = torch.mm(h, b_c.t()) if scale == 1.0 else torch.addmm(zero_1, h, b_c.t(), beta=0.0, alpha=scale)
+            out.addmm_(gated, w_base.t())
+        else:
+            out = F.linear(gated, w_base)
+            if b_c.dtype == out.dtype:
+                out.addmm_(h, b_c.t(), beta=1.0, alpha=scale)
+            else:
+                out = out + (F.linear(h, b_c) * scale).to(out.dtype)
+        out_view = out.view(*x_shape[:-1], w_base.shape[0])
+        if replay_spec is not None and replay_spec[0] == "stash":
+            stash = replay_spec[1]
+            stash["kind"] = "sigmoid_gate_lora"
+            stash["h"] = h.detach()
+            stash["out"] = out_view.detach()
+        ctx.save_for_backward(x_2d, g_2d, h, a_c, w_base, b_c)
+        return out_view
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        x_2d, g_2d, h, a_c, w_base, b_c = ctx.saved_tensors
+        compute_dtype = ctx.compute_dtype
+        a_param_dtype = ctx.a_param_dtype
+        scale = ctx.scale
+        need_x, need_g, _, need_a, need_b = ctx.needs_input_grad[:5]
+        if not (need_x or need_g or need_a or need_b):
+            return None, None, None, None, None, None
+
+        go_2d = grad_out.reshape(-1, w_base.shape[0])
+        if 0 in go_2d.stride():
+            go_2d = go_2d.contiguous()
+        go_lora = go_2d if go_2d.dtype == compute_dtype else go_2d.to(compute_dtype)
+
+        fp32_out = _supports_fp32_out_mm(x_2d.device, compute_dtype, a_param_dtype)
+        zero_1 = _cached_zero_1(x_2d.device, compute_dtype) if scale != 1.0 else None
+        zero_fp32 = _cached_zero_1(x_2d.device, torch.float32) if (scale != 1.0 and fp32_out) else None
+
+        d_b = None
+        if need_b:
+            if fp32_out:
+                d_b = (
+                    torch.mm(go_lora.t(), h, out_dtype=torch.float32)
+                    if scale == 1.0
+                    else torch.addmm(zero_fp32, go_lora.t(), h, beta=0.0, alpha=scale, out_dtype=torch.float32)
+                )
+            else:
+                d_b = (
+                    torch.mm(go_lora.t(), h)
+                    if scale == 1.0
+                    else torch.addmm(zero_1, go_lora.t(), h, beta=0.0, alpha=scale)
+                )
+                if d_b.dtype != a_param_dtype:
+                    d_b = d_b.to(a_param_dtype)
+
+        dx = dg = d_a = None
+        if need_x or need_g or need_a:
+            dh = (
+                torch.mm(go_lora, b_c) if scale == 1.0 else torch.addmm(zero_1, go_lora, b_c, beta=0.0, alpha=scale)
+            ).contiguous()
+            dgated = None
+            if need_x or need_g:
+                go_c = go_2d if go_2d.dtype == w_base.dtype else go_2d.to(w_base.dtype)
+                if go_c.shape[0] >= _LORA_FIRST_MIN_ROWS and compute_dtype == w_base.dtype:
+                    dgated = torch.mm(dh, a_c)
+                    dgated.addmm_(go_c, w_base)
+                else:
+                    dgated = torch.mm(go_c, w_base)
+                    if compute_dtype == dgated.dtype:
+                        dgated.addmm_(dh, a_c)
+                    else:
+                        dgated = dgated + torch.mm(dh, a_c).to(dgated.dtype)
+            dx_2d, dg_2d, d_a = sigmoid_gate_mul_bwd_lora(
+                x_2d,
+                g_2d,
+                dgated,
+                dh,
+                write_x=need_x,
+                write_gate=need_g,
+                write_a=need_a,
+                a_param_dtype=a_param_dtype,
+                rank=a_c.shape[0],
+            )
+            if dx_2d is not None:
+                dx = dx_2d.view(ctx.x_shape)
+            if dg_2d is not None:
+                dg = dg_2d.view(ctx.x_shape)
+        return dx, dg, None, d_a, d_b, None
 
 
 def _can_use_glimmer_replay(
@@ -1657,6 +1823,103 @@ def _project_single_with_replay(
     return proj(x)
 
 
+def _can_fuse_gate_proj_lora(
+    proj: nn.Module, x: torch.Tensor, gate: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float] | None:
+    """Return ``(w_base, w_a, w_b, scale)`` when ``proj`` is a bias-free single-adapter frozen-base LoRA eligible
+    for :class:`_FusedSwiGLUDownProjLoRA` or :class:`_FusedSigmoidGateProjLoRA`."""
+    if (
+        not x.is_cuda
+        or x.numel() == 0
+        or x.shape != gate.shape
+        or x.dtype != gate.dtype
+        or torch.is_anomaly_enabled()
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    info = _extract_fusable_lora_proj(proj)
+    if info is None or info[1] is not None:
+        return None
+    w_base, _, w_a, w_b, scale = info
+    cols = x.shape[-1]
+    rank = w_a.shape[0]
+    if cols <= 0 or cols % SWIGLU_LORA_K_ALIGN != 0 or rank < 1 or rank > MAX_SWIGLU_LORA_RANK:
+        return None
+    if x.dtype != _resolve_lora_dtype(x, w_a.dtype):
+        return None
+    return w_base, w_a, w_b, scale
+
+
+def _project_sigmoid_gate_lora(
+    proj: nn.Module,
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    *,
+    scope,
+    slot: dict | None,
+    slot_key: str,
+    reserve_margin_bytes: int = 0,
+) -> torch.Tensor | None:
+    """Run :class:`_FusedSigmoidGateProjLoRA` with optional Pass-1->2 replay, returning ``None`` if ineligible."""
+    fused = _can_fuse_gate_proj_lora(proj, x, gate)
+    if fused is None:
+        return None
+    w_base, w_a, w_b, scale = fused
+    if not torch.is_grad_enabled():
+        x_shape = x.shape
+        cols = x_shape[-1]
+        x_2d = x.reshape(-1, cols).contiguous()
+        g_2d = gate.reshape(-1, cols).contiguous()
+        compute_dtype = x.dtype
+        a_c = (w_a if w_a.dtype == compute_dtype else w_a.to(compute_dtype)).contiguous()
+        b_c = w_b if w_b.dtype == compute_dtype else w_b.to(compute_dtype)
+        if x_2d.shape[0] >= _SWIGLU_LORA_FWD_MIN_ROWS:
+            gated, h = sigmoid_gate_mul_lora_a_fwd(x_2d, g_2d, a_c, write_gated=True)
+        else:
+            gated = x_2d * torch.sigmoid(g_2d)
+            h = F.linear(gated, a_c)
+        if x_2d.shape[0] >= _LORA_FIRST_MIN_ROWS and b_c.dtype == gated.dtype == w_base.dtype:
+            zero_1 = _cached_zero_1(gated.device, gated.dtype)
+            out = torch.mm(h, b_c.t()) if scale == 1.0 else torch.addmm(zero_1, h, b_c.t(), beta=0.0, alpha=scale)
+            out.addmm_(gated, w_base.t())
+        else:
+            out = F.linear(gated, w_base)
+            if b_c.dtype == out.dtype:
+                out.addmm_(h, b_c.t(), beta=1.0, alpha=scale)
+            else:
+                out = out + (F.linear(h, b_c) * scale).to(out.dtype)
+        out_view = out.view(*x_shape[:-1], w_base.shape[0])
+        if slot is not None and scope is not None and not scope.is_recompute and scope.is_reentrant:
+            _commit_stash_to_slot(
+                slot,
+                slot_key,
+                {"kind": "sigmoid_gate_lora", "h": h.detach(), "out": out_view.detach()},
+                x.device,
+                reserve_margin_bytes=reserve_margin_bytes,
+            )
+        return out_view
+    if slot is None or scope is None:
+        return _FusedSigmoidGateProjLoRA.apply(x, gate, w_base, w_a, w_b, scale)
+    if not scope.is_recompute:
+        can_stash = (
+            scope.is_reentrant or x.requires_grad or gate.requires_grad or w_a.requires_grad or w_b.requires_grad
+        )
+        stash: dict = {}
+        with _scoped_proj_replay(("stash", stash) if can_stash else None):
+            out = _FusedSigmoidGateProjLoRA.apply(x, gate, w_base, w_a, w_b, scale)
+        if can_stash:
+            _commit_stash_to_slot(slot, slot_key, stash, x.device, reserve_margin_bytes=reserve_margin_bytes)
+        return out
+    entry = slot.pop(slot_key, None)
+    stash = None
+    if entry is not None:
+        stash, lease = entry
+        lease.release()
+    spec = ("replay", stash) if stash is not None else None
+    with _scoped_proj_replay(spec):
+        return _FusedSigmoidGateProjLoRA.apply(x, gate, w_base, w_a, w_b, scale)
+
+
 def _apply_terminal_down_proj(proj: nn.Module, act: torch.Tensor) -> torch.Tensor:
     """Dispatch ``mlp.down_proj`` honoring any active chained terminal checkpoint-recompute skip (plain and TP)."""
     term = getattr(_terminal_mlp_tls, "state", None)
@@ -1936,6 +2199,15 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
             and (scope.is_reentrant or lora_outs[0].requires_grad or lora_outs[1].requires_grad)
         ):
             _commit_stash_to_slot(mlp_slot, "gate_up", gu_stash, x.device, reserve_margin_bytes=gate_up_margin)
+        # Under GC=false (relaxed layers) or chained down_proj (keeps identical 6-tensor arity across non-reentrant
+        # Pass 1 and Pass 2 while dropping act [T, 19968] = -156 MiB/layer at 4k), fuse SwiGLU + down_proj LoRA.
+        if torch.is_grad_enabled() and (scope is None or is_chained_down):
+            fused_down = _can_fuse_gate_proj_lora(self.down_proj, lora_outs[0], lora_outs[1])
+            if fused_down is not None:
+                w_base, w_a, w_b, scale = fused_down
+                return _FusedSwiGLUDownProjLoRA.apply(
+                    lora_outs[0], lora_outs[1], w_base, w_a, w_b, scale, skip_lora_fwd
+                )
         act = _SILU_MUL(lora_outs[0], lora_outs[1])
         if is_chained_down:
             return _project_single_lora(self.down_proj, act, skip_fwd=skip_lora_fwd)
@@ -2345,6 +2617,17 @@ def _attention_forward(
         )
 
     attn_output = attn_output.reshape(*input_shape, -1)
+    fused_o = _project_sigmoid_gate_lora(
+        self.o_proj,
+        attn_output,
+        gate_logits,
+        scope=scope,
+        slot=attn_slot,
+        slot_key="o_proj",
+        reserve_margin_bytes=o_proj_margin,
+    )
+    if fused_o is not None:
+        return fused_o, attn_weights
     # Measured on H200 at [4096, 4096]: eager PyTorch sigmoid*mul (0.208 ms) beats Triton fused_sigmoid_gate_mul
     # (0.258 ms, -24%) because the elementwise op is small enough that eager CUDA vectorization wins.
     attn_output = attn_output * torch.sigmoid(gate_logits)
@@ -3641,10 +3924,10 @@ def _collect_muse_glimmer_warmup_units(model: nn.Module) -> list[Callable[[], No
         or hints.needs_full_logits is not None
     )
     default_dev: torch.device | None = None
-    by_device: dict[tuple[torch.device, torch.dtype], tuple[set, set, set, set, list[bool], set]] = {}
+    by_device: dict[tuple[torch.device, torch.dtype], tuple[set, set, set, set, list[bool], set, set]] = {}
 
     def _bucket(device: torch.device, dtype: torch.dtype):
-        return by_device.setdefault((device, dtype), (set(), set(), set(), set(), [False, False], set()))
+        return by_device.setdefault((device, dtype), (set(), set(), set(), set(), [False, False], set(), set()))
 
     def _target_dev(tensor: torch.Tensor) -> torch.device | None:
         nonlocal default_dev
@@ -3724,6 +4007,20 @@ def _collect_muse_glimmer_warmup_units(model: nn.Module) -> list[Callable[[], No
                     n_k = k_w.shape[0] // (attn_mod.head_dim * tp_size)
                     if n_q > 0 and n_k > 0:
                         _bucket(dev, q_w.dtype)[3].add((n_q, n_k, attn_mod.head_dim, float(attn_mod.qk_norm.eps)))
+            o_mod = getattr(attn_mod, "o_proj", None)
+            if o_mod is not None:
+                o_info = _extract_fusable_lora_proj(o_mod)
+                if (
+                    o_info is not None
+                    and o_info[1] is None
+                    and o_info[0].dtype in _SUPPORTED_DTYPES
+                    and (dev := _target_dev(o_info[0])) is not None
+                ):
+                    w_base, _, w_a, _, _ = o_info
+                    cols = w_base.shape[1]
+                    rank = w_a.shape[0]
+                    if cols > 0 and cols % SWIGLU_LORA_K_ALIGN == 0 and 1 <= rank <= MAX_SWIGLU_LORA_RANK:
+                        _bucket(dev, w_base.dtype)[6].add((cols, rank, w_a.dtype))
             mlp_mod = getattr(module, "mlp", None)
             down_mod = getattr(mlp_mod, "down_proj", None)
             if down_mod is not None:
@@ -3745,7 +4042,7 @@ def _collect_muse_glimmer_warmup_units(model: nn.Module) -> list[Callable[[], No
     # duplicate compile here while keeping standalone warm_muse_glimmer calls self-contained.
     warm_softcap = hints.needs_full_logits is None
     units = []
-    for (device, dtype), (sandwich, post_res, centered, attn_heads, flags, swiglu_lora) in sorted(
+    for (device, dtype), (sandwich, post_res, centered, attn_heads, flags, swiglu_lora, sig_gate_lora) in sorted(
         by_device.items(), key=str
     ):
         if hints.use_peft is True:
@@ -3769,6 +4066,7 @@ def _collect_muse_glimmer_warmup_units(model: nn.Module) -> list[Callable[[], No
                 warm_softcap=warm_softcap,
                 warm_no_grad=warm_no_grad,
                 swiglu_lora_layouts=swiglu_lora,
+                sigmoid_gate_lora_layouts=sig_gate_lora,
             )
         )
         centered_single_pass = {(h, e) for (h, e) in centered if h <= MAX_SINGLE_PASS_NORM}
