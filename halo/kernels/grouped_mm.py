@@ -34,9 +34,12 @@ _SLICE_MM_FEW_EXPERTS_MIN_WIDTH = 1024
 _HYBRID_SLICE_MM_MIN_EXPERTS = 9
 _HYBRID_SLICE_MM_MAX_ROWS = 131072
 _SLICE_MM_WIDE_EXPERT_MIN_DIM = 1536
-# Extra-wide experts (min(K, N) >= 2048, e.g. Mistral Small 4 4096x2048) win cuBLASLt slice GEMM at >=2048 rows/expert.
+# Extra-wide experts (min(K, N) >= 2048, e.g. Mistral Small 4 4096x2048, GPT-OSS 2880x2880) win cuBLASLt slice GEMM
+# at >=2048 rows/expert (and >=1024 rows/expert for E<=16 async dW, e.g. EP8 4k).
 _SLICE_MM_EXTRA_WIDE_DIM = 2048
 _SLICE_MM_EXTRA_WIDE_ROWS_PER_EXPERT = 2048
+_ASYNC_DW_EXTRA_WIDE_LOW_E_MAX = 16
+_ASYNC_DW_EXTRA_WIDE_LOW_E_ROWS_PER_EXPERT = 1024
 _ASYNC_DW_MIN_ROWS = 1024
 _ASYNC_DW_SLICE_MAX_EXPERTS = 8
 _ASYNC_DW_SLICE_MIN_ROWS = 8192
@@ -210,79 +213,88 @@ def _launch_async_dw_item(
     mat_a.record_stream(overlap_stream)
     grad_output.record_stream(overlap_stream)
     offs.record_stream(overlap_stream)
-    use_slice_dw = (
+    valid_counts = (
         counts is not None
+        and len(counts) == target_param.shape[0]
+        and len(counts) <= _SLICE_MM_MAX_EXPERTS
+        and sum(counts) == mat_a.shape[0]
+    )
+    n_counts = len(counts) if valid_counts and counts is not None else 0
+    extra_wide_dw = (
+        valid_counts
+        and min(mat_a.shape[1], grad_output.shape[1]) >= _SLICE_MM_EXTRA_WIDE_DIM
+        and mat_a.shape[0]
+        >= (
+            _ASYNC_DW_EXTRA_WIDE_LOW_E_ROWS_PER_EXPERT
+            if n_counts <= _ASYNC_DW_EXTRA_WIDE_LOW_E_MAX
+            else _SLICE_MM_EXTRA_WIDE_ROWS_PER_EXPERT
+        )
+        * n_counts
+    )
+    use_slice_dw = (
+        valid_counts
         and target_param.dtype == mat_a.dtype
-        and len(counts) <= _ASYNC_DW_SLICE_MAX_EXPERTS
-        and mat_a.shape[0] >= _ASYNC_DW_SLICE_MIN_ROWS
+        and ((n_counts <= _ASYNC_DW_SLICE_MAX_EXPERTS and mat_a.shape[0] >= _ASYNC_DW_SLICE_MIN_ROWS) or extra_wide_dw)
     )
     use_fp32_slice_dw = (
         not use_slice_dw
-        and counts is not None
+        and extra_wide_dw
         and target_param.dtype == torch.float32
         and mat_a.dtype in (torch.bfloat16, torch.float16)
-        and len(counts) <= _SLICE_MM_MAX_EXPERTS
-        and min(mat_a.shape[1], grad_output.shape[1]) >= _SLICE_MM_EXTRA_WIDE_DIM
-        and mat_a.shape[0] >= _SLICE_MM_EXTRA_WIDE_ROWS_PER_EXPERT * len(counts)
     )
     with torch.cuda.stream(overlap_stream):
-        if use_slice_dw:
+        if use_slice_dw or use_fp32_slice_dw:
             assert counts is not None
-            with torch.amp.autocast("cuda", enabled=False):
-                if target_param.grad is None:
-                    dw = torch.empty(target_param.shape, dtype=mat_a.dtype, device=dev)
-                    start = 0
-                    for expert_idx, count in enumerate(counts):
-                        if count > 0:
-                            end = start + count
-                            torch.mm(mat_a[start:end].t(), grad_output[start:end], out=dw[expert_idx])
-                            start = end
-                        else:
-                            dw[expert_idx].zero_()
-                    target_param.grad = dw
-                    dw.record_stream(default_stream)
+            # Sort non-empty slices by descending row count so skewed hot experts launch split-K GEMMs first.
+            non_empty: list[tuple[int, int, int, int]] = []
+            empty_experts: list[int] = []
+            start = 0
+            for expert_idx, count in enumerate(counts):
+                if count > 0:
+                    end = start + count
+                    non_empty.append((count, expert_idx, start, end))
+                    start = end
                 else:
-                    target_param.grad.record_stream(overlap_stream)
-                    start = 0
-                    for expert_idx, count in enumerate(counts):
-                        if count > 0:
-                            end = start + count
-                            target_param.grad[expert_idx].addmm_(mat_a[start:end].t(), grad_output[start:end])
-                            start = end
-        elif use_fp32_slice_dw:
-            assert counts is not None
+                    empty_experts.append(expert_idx)
+            non_empty.sort(reverse=True)
             with torch.amp.autocast("cuda", enabled=False):
-                if target_param.grad is None:
-                    grad_fp32 = torch.empty(target_param.shape, dtype=torch.float32, device=dev)
-                    start = 0
-                    for expert_idx, count in enumerate(counts):
-                        if count > 0:
-                            end = start + count
+                if use_slice_dw:
+                    if target_param.grad is None:
+                        dw = torch.empty(target_param.shape, dtype=mat_a.dtype, device=dev)
+                        for _count, expert_idx, s_i, e_i in non_empty:
+                            torch.mm(mat_a[s_i:e_i].t(), grad_output[s_i:e_i], out=dw[expert_idx])
+                        for expert_idx in empty_experts:
+                            dw[expert_idx].zero_()
+                        target_param.grad = dw
+                        dw.record_stream(default_stream)
+                    else:
+                        target_param.grad.record_stream(overlap_stream)
+                        for _count, expert_idx, s_i, e_i in non_empty:
+                            target_param.grad[expert_idx].addmm_(mat_a[s_i:e_i].t(), grad_output[s_i:e_i])
+                else:
+                    if target_param.grad is None:
+                        grad_fp32 = torch.empty(target_param.shape, dtype=torch.float32, device=dev)
+                        for _count, expert_idx, s_i, e_i in non_empty:
                             torch.mm(
-                                mat_a[start:end].t(),
-                                grad_output[start:end],
+                                mat_a[s_i:e_i].t(),
+                                grad_output[s_i:e_i],
                                 out_dtype=torch.float32,
                                 out=grad_fp32[expert_idx],
                             )
-                            start = end
-                        else:
+                        for expert_idx in empty_experts:
                             grad_fp32[expert_idx].zero_()
-                    target_param.grad = grad_fp32
-                    grad_fp32.record_stream(default_stream)
-                else:
-                    target_param.grad.record_stream(overlap_stream)
-                    start = 0
-                    for expert_idx, count in enumerate(counts):
-                        if count > 0:
-                            end = start + count
+                        target_param.grad = grad_fp32
+                        grad_fp32.record_stream(default_stream)
+                    else:
+                        target_param.grad.record_stream(overlap_stream)
+                        for _count, expert_idx, s_i, e_i in non_empty:
                             torch.addmm(
                                 target_param.grad[expert_idx],
-                                mat_a[start:end].t(),
-                                grad_output[start:end],
+                                mat_a[s_i:e_i].t(),
+                                grad_output[s_i:e_i],
                                 out_dtype=torch.float32,
                                 out=target_param.grad[expert_idx],
                             )
-                            start = end
         else:
             dw = F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs)
             if target_param.dtype == torch.float32:
@@ -532,7 +544,14 @@ class _GroupedMMFunction(Function):
     inside the expert compute's ``autocast`` scope, and ``backward`` hands ``grad_output`` on uncast."""
 
     @staticmethod
-    def forward(ctx, mat_a, mat_b, offs, allow_async_dw: bool = False):
+    def forward(
+        ctx,
+        mat_a,
+        mat_b,
+        offs,
+        allow_async_dw: bool = False,
+        counts: tuple[int, ...] | None = None,
+    ):
         if offs is not None and offs.dtype != torch.int32:
             offs = offs.to(torch.int32)
         ctx.save_for_backward(
@@ -541,6 +560,7 @@ class _GroupedMMFunction(Function):
             offs,
         )
         ctx.allow_async_dw = allow_async_dw
+        ctx.counts = counts
         return F.grouped_mm(mat_a, mat_b, offs=offs)
 
     @staticmethod
@@ -555,12 +575,12 @@ class _GroupedMMFunction(Function):
         if async_target is not None:
             go_m = _materialize_broadcast_grad(grad_output)
             grad_a = F.grouped_mm(go_m, mat_b.transpose(-2, -1), offs=offs) if needs_a else None
-            _enqueue_async_grouped_mm_dw(mat_a, async_target, go_m, offs, defer_first=needs_a)
-            return grad_a, None, None, None
+            _enqueue_async_grouped_mm_dw(mat_a, async_target, go_m, offs, counts=ctx.counts, defer_first=needs_a)
+            return grad_a, None, None, None, None
         if needs_b:
             _sync_if_async_dw_pending(mat_b)
         grad_mat_a, grad_mat_b = grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a, needs_b)
-        return grad_mat_a, grad_mat_b, None, None
+        return grad_mat_a, grad_mat_b, None, None, None
 
 
 def _can_use_slice_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, recv_counts: tuple[int, ...] | None) -> bool:
@@ -661,6 +681,7 @@ class _ReplayGroupedMMFunction(Function):
         offs,
         saved_out: torch.Tensor,
         allow_async_dw: bool = False,
+        counts: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         if offs is not None and offs.dtype != torch.int32:
             offs = offs.to(torch.int32)
@@ -670,6 +691,7 @@ class _ReplayGroupedMMFunction(Function):
             offs,
         )
         ctx.allow_async_dw = allow_async_dw
+        ctx.counts = counts
         out = saved_out.detach()
         if out.device.type == "cuda":
             out.record_stream(torch.cuda.current_stream(out.device))
@@ -687,12 +709,12 @@ class _ReplayGroupedMMFunction(Function):
         if async_target is not None:
             go_m = _materialize_broadcast_grad(grad_output)
             grad_a = F.grouped_mm(go_m, mat_b.transpose(-2, -1), offs=offs) if needs_a else None
-            _enqueue_async_grouped_mm_dw(mat_a, async_target, go_m, offs, defer_first=needs_a)
-            return grad_a, None, None, None, None
+            _enqueue_async_grouped_mm_dw(mat_a, async_target, go_m, offs, counts=ctx.counts, defer_first=needs_a)
+            return grad_a, None, None, None, None, None
         if needs_b:
             _sync_if_async_dw_pending(mat_b)
         grad_mat_a, grad_mat_b = grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a, needs_b)
-        return grad_mat_a, grad_mat_b, None, None, None
+        return grad_mat_a, grad_mat_b, None, None, None, None
 
 
 def _release_replay_entries(entries: Any) -> None:
@@ -756,7 +778,7 @@ def _run_grouped_mm_eager(mat_a, mat_b, *, offs=None, recv_counts: tuple[int, ..
         if offs is not None and offs.dtype != torch.int32:
             offs = offs.to(torch.int32)
         return F.grouped_mm(mat_a, mat_b, offs=offs)
-    return _GroupedMMFunction.apply(mat_a, mat_b, offs, allow_async_dw)
+    return _GroupedMMFunction.apply(mat_a, mat_b, offs, allow_async_dw, recv_counts)
 
 
 def grouped_mm(mat_a, mat_b, *, offs=None, recv_counts: tuple[int, ...] | None = None):
@@ -789,7 +811,9 @@ def grouped_mm(mat_a, mat_b, *, offs=None, recv_counts: tuple[int, ...] | None =
                             return _ReplaySliceGroupedMMFunction.apply(
                                 mat_a, mat_b, saved_out, recv_counts, offs, True
                             )
-                        return _ReplayGroupedMMFunction.apply(mat_a, mat_b, offs, saved_out, recv_counts is not None)
+                        return _ReplayGroupedMMFunction.apply(
+                            mat_a, mat_b, offs, saved_out, recv_counts is not None, recv_counts
+                        )
         elif not torch.is_grad_enabled():
             out = _run_grouped_mm_eager(mat_a, mat_b, offs=offs, recv_counts=recv_counts)
             call_reserve_fn = replay_state.get("call_reserve_fn")

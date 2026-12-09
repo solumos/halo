@@ -3432,6 +3432,169 @@ def _geglu_bwd_kernel(
     tl.store(dup_ptr + rows[:, None] * dup_stride + cols[None, :], dy * act, mask=mask)
 
 
+@triton.jit(
+    do_not_specialize=[
+        "n_rows",
+        "width",
+        "gate_stride",
+        "up_stride",
+        "dout_stride",
+        "dgate_stride",
+        "dup_stride",
+        "act_stride",
+    ]
+)
+def _geglu_bwd_with_act_kernel(
+    gate_ptr,
+    up_ptr,
+    dout_ptr,
+    dgate_ptr,
+    dup_ptr,
+    act_ptr,
+    n_rows,
+    width,
+    gate_stride,
+    up_stride,
+    dout_stride,
+    dgate_stride,
+    dup_stride,
+    act_stride,
+    BLOCK_M: tl.constexpr,
+    ROWS: tl.constexpr,
+    EVEN_W: tl.constexpr,
+    WRITE_DGU: tl.constexpr,
+    WRITE_ACT: tl.constexpr,
+):
+    """Bit-exact tanh-GELU GLU backward that optionally emits ``act = gelu(gate) * up`` in the same pass."""
+    r0 = tl.program_id(0).to(tl.int64) * ROWS
+    c0 = tl.program_id(1) * BLOCK_M
+    rows = r0 + tl.arange(0, ROWS)
+    cols = c0 + tl.arange(0, BLOCK_M)
+    r_mask = rows < n_rows
+    mask = r_mask[:, None] if EVEN_W else (r_mask[:, None] & (cols[None, :] < width))
+    g = tl.load(
+        gate_ptr + rows[:, None] * gate_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
+    ).to(tl.float32)
+    u = tl.load(
+        up_ptr + rows[:, None] * up_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
+    ).to(tl.float32)
+    t = _libdevice_tanh(_GELU_SQRT_2_OVER_PI * (g + _GELU_TANH_COEFF * g * g * g))
+    act = 0.5 * g * (1.0 + t)
+    if WRITE_ACT:
+        tl.store(act_ptr + rows[:, None] * act_stride + cols[None, :], act * u, mask=mask)
+    if WRITE_DGU:
+        dy = tl.load(
+            dout_ptr + rows[:, None] * dout_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
+        ).to(tl.float32)
+        inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (g * g))
+        dact = 0.5 * (1.0 + t) + 0.5 * g * (1.0 - t * t) * inner_grad
+        tl.store(dgate_ptr + rows[:, None] * dgate_stride + cols[None, :], dy * u * dact, mask=mask)
+        tl.store(dup_ptr + rows[:, None] * dup_stride + cols[None, :], dy * act, mask=mask)
+
+
+def geglu_packed_fwd(gate_up: torch.Tensor) -> torch.Tensor:
+    """No-grad tanh-GELU GLU forward over packed ``[N, 2*M]`` (0-ULP identical to ``fused_geglu_packed``)."""
+    gu_c = gate_up.contiguous()
+    width = gu_c.shape[-1] // 2
+    n_rows = gu_c.numel() // (2 * width) if width > 0 else 0
+    out = torch.empty((*gu_c.shape[:-1], width), dtype=gu_c.dtype, device=gu_c.device)
+    if n_rows > 0 and width > 0:
+        gu_2d = gu_c.view(n_rows, 2 * width)
+        gate_v = gu_2d[:, :width]
+        up_v = gu_2d[:, width:]
+        block_m, rows, even_w = _geglu_launch_shape(n_rows, width)
+        gx = triton.cdiv(n_rows, rows)
+        gy = triton.cdiv(width, block_m)
+        dev_idx = gu_c.device.index if gu_c.is_cuda and gu_c.device.index is not None else -1
+        cache_key = ("g4_geglu_fwd", dev_idx, gu_c.dtype, gu_c.dtype, block_m, even_w, rows)
+        ptr_align = (gate_v.data_ptr() | up_v.data_ptr() | out.data_ptr()) & 15
+        runtime_args = (gate_v, up_v, out, n_rows, width, 2 * width, 2 * width, width)
+        if not try_direct_launch(_geglu_fwd_kernel, gx, gy, 1, cache_key, dev_idx, ptr_align, runtime_args):
+            launch_triton_kernel(
+                _geglu_fwd_kernel,
+                (gx, gy),
+                cache_key,
+                dev_idx,
+                ptr_align,
+                runtime_args,
+                {"BLOCK_M": block_m, "ROWS": rows, "EVEN_W": even_w, "num_warps": _GEGLU_WARPS},
+            )
+    return out
+
+
+def geglu_packed_bwd_with_act(
+    gate_up_2d: torch.Tensor,
+    dout_2d: torch.Tensor | None,
+    *,
+    write_dgu: bool = True,
+    write_act: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Compute ``(dgate_up, act)`` over packed ``[N, 2*M]`` in a single Triton pass for activation-dropping GeGLU+down."""
+    if not (write_dgu or write_act):
+        return None, None
+    if write_dgu and dout_2d is None:
+        raise ValueError("geglu_packed_bwd_with_act requires dout_2d when write_dgu=True")
+    gu_c = gate_up_2d.contiguous()
+    n_rows = gu_c.shape[0]
+    width = gu_c.shape[1] // 2
+    dgu = torch.empty_like(gu_c) if write_dgu else None
+    act = torch.empty((n_rows, width), dtype=gu_c.dtype, device=gu_c.device) if write_act else None
+    if n_rows > 0 and width > 0:
+        gate_v = gu_c[:, :width]
+        up_v = gu_c[:, width:]
+        dout_c = dout_2d.to(gu_c.dtype).contiguous() if (write_dgu and dout_2d is not None) else gate_v
+        dgate_v = dgu[:, :width] if dgu is not None else gate_v
+        dup_v = dgu[:, width:] if dgu is not None else up_v
+        act_v = act if act is not None else gate_v
+        block_m, rows, even_w = _geglu_launch_shape(n_rows, width)
+        gx = triton.cdiv(n_rows, rows)
+        gy = triton.cdiv(width, block_m)
+        dev_idx = gu_c.device.index if gu_c.is_cuda and gu_c.device.index is not None else -1
+        cache_key = ("g4_geglu_bwd_act", dev_idx, gu_c.dtype, block_m, even_w, rows, write_dgu, write_act)
+        ptr_align = (
+            gate_v.data_ptr()
+            | up_v.data_ptr()
+            | dout_c.data_ptr()
+            | dgate_v.data_ptr()
+            | dup_v.data_ptr()
+            | act_v.data_ptr()
+        ) & 15
+        runtime_args = (
+            gate_v,
+            up_v,
+            dout_c,
+            dgate_v,
+            dup_v,
+            act_v,
+            n_rows,
+            width,
+            2 * width,
+            2 * width,
+            width,
+            2 * width,
+            2 * width,
+            width,
+        )
+        if not try_direct_launch(_geglu_bwd_with_act_kernel, gx, gy, 1, cache_key, dev_idx, ptr_align, runtime_args):
+            launch_triton_kernel(
+                _geglu_bwd_with_act_kernel,
+                (gx, gy),
+                cache_key,
+                dev_idx,
+                ptr_align,
+                runtime_args,
+                {
+                    "BLOCK_M": block_m,
+                    "ROWS": rows,
+                    "EVEN_W": even_w,
+                    "WRITE_DGU": write_dgu,
+                    "WRITE_ACT": write_act,
+                    "num_warps": _GEGLU_WARPS,
+                },
+            )
+    return dgu, act
+
+
 def _geglu_launch_shape(n_rows: int, width: int) -> tuple[int, int, bool]:
     """Choose ``(block_m, rows, even_w)``: exact 64x16 mask-free tiles for widths like Gemma 4 ``M=2112`` (33x64)."""
     if width % _GEGLU_BLOCK_M != 0 and width % 64 == 0 and n_rows >= 64:
@@ -6155,6 +6318,9 @@ class _FusedQKVNormRotary(torch.autograd.Function):
         head_dim: int,
         layout: str,
         shared_kv: bool,
+        q_in_off: int = 0,
+        k_in_off: int | None = None,
+        v_in_off: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         qkv_c = qkv_packed.contiguous()
         wq_c = w_q.contiguous()
@@ -6162,9 +6328,13 @@ class _FusedQKVNormRotary(torch.autograd.Function):
         batch, seq_len = qkv_c.shape[0], qkv_c.shape[1]
         total_heads = (q_heads + kv_heads) if shared_kv else (q_heads + 2 * kv_heads)
         row_st = total_heads * head_dim
+        q_off = int(q_in_off)
+        k_off = (q_heads * head_dim) if k_in_off is None else int(k_in_off)
+        v_off = ((q_heads + kv_heads) * head_dim) if v_in_off is None else int(v_in_off)
+        q_view = qkv_c[:, :, q_off:] if q_off > 0 else qkv_c
         save_rstd = bool(ctx.needs_input_grad[0] or ctx.needs_input_grad[1] or ctx.needs_input_grad[2])
         q_out, k_out, v_out, rstd_1d, is_gh = _launch_qkv_norm_rotary_fwd(
-            qkv_c,
+            q_view,
             qkv_c,
             qkv_c,
             wq_c,
@@ -6183,12 +6353,12 @@ class _FusedQKVNormRotary(torch.autograd.Function):
             q_in_st=row_st,
             k_in_st=row_st,
             v_in_st=row_st,
-            k_in_off=q_heads * head_dim,
-            v_in_off=(q_heads + kv_heads) * head_dim,
+            k_in_off=k_off,
+            v_in_off=v_off,
         )
         if save_rstd:
             ctx.save_for_backward(qkv_c, rstd_1d, wq_c, wk_c, cos, sin)
-            ctx.meta = (batch, seq_len, q_heads, kv_heads, head_dim, is_gh, shared_kv)
+            ctx.meta = (batch, seq_len, q_heads, kv_heads, head_dim, is_gh, shared_kv, q_off, k_off, v_off)
         return q_out, k_out, v_out
 
     @staticmethod
@@ -6196,7 +6366,7 @@ class _FusedQKVNormRotary(torch.autograd.Function):
     def backward(ctx, dq_in: torch.Tensor | None, dk_in: torch.Tensor | None, dv_in: torch.Tensor | None):
         needs_dqkv, needs_dwq, needs_dwk = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
         qkv_c, rstd_1d, wq_c, wk_c, cos, sin = ctx.saved_tensors
-        batch, seq_len, q_heads, kv_heads, head_dim, is_gh, shared_kv = ctx.meta
+        batch, seq_len, q_heads, kv_heads, head_dim, is_gh, shared_kv, q_off, k_off, v_off = ctx.meta
         n_tokens = batch * seq_len
         has_dq, has_dk, has_dv = dq_in is not None, dk_in is not None, dv_in is not None
         if (
@@ -6216,15 +6386,20 @@ class _FusedQKVNormRotary(torch.autograd.Function):
                 None,
                 None,
                 None,
+                None,
+                None,
+                None,
             )
         total_heads = (q_heads + kv_heads) if shared_kv else (q_heads + 2 * kv_heads)
         row_st = total_heads * head_dim
         dqkv_out = torch.empty_like(qkv_c) if needs_dqkv else qkv_c
+        q_view = qkv_c[:, :, q_off:] if q_off > 0 else qkv_c
+        dq_view = dqkv_out[:, :, q_off:] if q_off > 0 else dqkv_out
         dwq_out, dwk_out = _launch_qkv_norm_rotary_bwd(
+            q_view,
             qkv_c,
             qkv_c,
-            qkv_c,
-            dqkv_out,
+            dq_view,
             dqkv_out,
             dqkv_out,
             rstd_1d,
@@ -6250,11 +6425,158 @@ class _FusedQKVNormRotary(torch.autograd.Function):
             q_in_st=row_st,
             k_in_st=row_st,
             v_in_st=row_st,
-            k_in_off=q_heads * head_dim,
-            v_in_off=(q_heads + kv_heads) * head_dim,
+            k_in_off=k_off,
+            v_in_off=v_off,
         )
         return (
             dqkv_out if needs_dqkv else None,
+            dwq_out,
+            dwk_out,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+class _FusedQKVNormRotaryQAndKV(torch.autograd.Function):
+    """Fused Q/K/V RMSNorm + RoPE over separate ``q_raw`` and stacked ``kv_packed`` (``[K;V]`` or ``[V;K]``),
+    sharing the exact same Triton kernel binary as :class:`_FusedQKVNormRotary`."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        q_raw: torch.Tensor,
+        kv_packed: torch.Tensor,
+        w_q: torch.Tensor,
+        w_k: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        eps: float,
+        q_heads: int,
+        kv_heads: int,
+        head_dim: int,
+        layout: str,
+        v_first: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        q_c = q_raw.contiguous()
+        kv_c = kv_packed.contiguous()
+        wq_c = w_q.contiguous()
+        wk_c = w_k.contiguous()
+        batch, seq_len = q_c.shape[0], q_c.shape[1]
+        q_st = q_heads * head_dim
+        kv_dim = kv_heads * head_dim
+        kv_st = 2 * kv_dim
+        k_off = kv_dim if v_first else 0
+        v_off = 0 if v_first else kv_dim
+        save_rstd = bool(
+            ctx.needs_input_grad[0] or ctx.needs_input_grad[1] or ctx.needs_input_grad[2] or ctx.needs_input_grad[3]
+        )
+        q_out, k_out, v_out, rstd_1d, is_gh = _launch_qkv_norm_rotary_fwd(
+            q_c,
+            kv_c,
+            kv_c,
+            wq_c,
+            wk_c,
+            cos,
+            sin,
+            eps,
+            batch,
+            seq_len,
+            q_heads,
+            kv_heads,
+            head_dim,
+            layout,
+            shared_kv=False,
+            save_rstd=save_rstd,
+            q_in_st=q_st,
+            k_in_st=kv_st,
+            v_in_st=kv_st,
+            k_in_off=k_off,
+            v_in_off=v_off,
+        )
+        if save_rstd:
+            ctx.save_for_backward(q_c, kv_c, rstd_1d, wq_c, wk_c, cos, sin)
+            ctx.meta = (batch, seq_len, q_heads, kv_heads, head_dim, is_gh, k_off, v_off)
+        return q_out, k_out, v_out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dq_in: torch.Tensor | None, dk_in: torch.Tensor | None, dv_in: torch.Tensor | None):
+        needs_dq, needs_dkv, needs_dwq, needs_dwk = (
+            ctx.needs_input_grad[0],
+            ctx.needs_input_grad[1],
+            ctx.needs_input_grad[2],
+            ctx.needs_input_grad[3],
+        )
+        q_c, kv_c, rstd_1d, wq_c, wk_c, cos, sin = ctx.saved_tensors
+        batch, seq_len, q_heads, kv_heads, head_dim, is_gh, k_off, v_off = ctx.meta
+        n_tokens = batch * seq_len
+        has_dq, has_dk, has_dv = dq_in is not None, dk_in is not None, dv_in is not None
+        if (
+            n_tokens == 0
+            or not (has_dq or has_dk or has_dv)
+            or not (needs_dq or needs_dkv or (needs_dwq and has_dq) or (needs_dwk and has_dk))
+        ):
+            return (
+                torch.zeros_like(q_c) if needs_dq else None,
+                torch.zeros_like(kv_c) if needs_dkv else None,
+                torch.zeros_like(wq_c) if needs_dwq else None,
+                torch.zeros_like(wk_c) if needs_dwk else None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        dq_out = torch.empty_like(q_c) if needs_dq else q_c
+        dkv_out = torch.empty_like(kv_c) if needs_dkv else kv_c
+        dwq_out, dwk_out = _launch_qkv_norm_rotary_bwd(
+            q_c,
+            kv_c,
+            kv_c,
+            dq_out,
+            dkv_out,
+            dkv_out,
+            rstd_1d,
+            wq_c,
+            wk_c,
+            cos,
+            sin,
+            dq_in,
+            dk_in,
+            dv_in,
+            batch=batch,
+            seq_len=seq_len,
+            q_heads=q_heads,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            is_gh=is_gh,
+            shared_kv=False,
+            needs_dq=needs_dq,
+            needs_dk=needs_dkv,
+            needs_dv=needs_dkv,
+            needs_dwq=needs_dwq,
+            needs_dwk=needs_dwk,
+            q_in_st=q_heads * head_dim,
+            k_in_st=2 * kv_heads * head_dim,
+            v_in_st=2 * kv_heads * head_dim,
+            k_in_off=k_off,
+            v_in_off=v_off,
+        )
+        return (
+            dq_out if needs_dq else None,
+            dkv_out if needs_dkv else None,
             dwq_out,
             dwk_out,
             None,
@@ -6592,15 +6914,98 @@ def fused_qkv_rmsnorm_rotary(
     head_dim: int,
     *,
     layout: str = "bhsd",
+    q_in_off: int = 0,
+    k_in_off: int | None = None,
+    v_in_off: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused single-pass Q/K/V RMSNorm + exact RoPE + attention-layout store over stacked ``[B, S, (H_q+2*H_kv)*D]``."""
-    if _supports_qkv_norm_rotary(qkv_packed, w_q, w_k, cos, sin, q_heads, kv_heads, head_dim, layout, shared_kv=False):
+    q_w, kv_w = q_heads * head_dim, kv_heads * head_dim
+    k_off = q_w if k_in_off is None else k_in_off
+    v_off = (q_w + kv_w) if v_in_off is None else v_in_off
+    row_dim = qkv_packed.shape[-1] if qkv_packed.ndim >= 1 else 0
+    valid_offs = (
+        q_in_off >= 0
+        and k_off >= 0
+        and v_off >= 0
+        and q_in_off + q_w <= row_dim
+        and k_off + kv_w <= row_dim
+        and v_off + kv_w <= row_dim
+    )
+    if valid_offs and _supports_qkv_norm_rotary(
+        qkv_packed, w_q, w_k, cos, sin, q_heads, kv_heads, head_dim, layout, shared_kv=False
+    ):
         return _FusedQKVNormRotary.apply(
-            qkv_packed, w_q, w_k, cos, sin, eps, q_heads, kv_heads, head_dim, layout, False
+            qkv_packed, w_q, w_k, cos, sin, eps, q_heads, kv_heads, head_dim, layout, False, q_in_off, k_off, v_off
         )
     batch, seq_len = qkv_packed.shape[0], qkv_packed.shape[1]
-    q_w, kv_w = q_heads * head_dim, kv_heads * head_dim
-    q_raw, k_raw, v_raw = qkv_packed.split((q_w, kv_w, kv_w), dim=-1)
+    q_raw = qkv_packed.narrow(-1, q_in_off, q_w)
+    k_raw = qkv_packed.narrow(-1, k_off, kv_w)
+    v_raw = qkv_packed.narrow(-1, v_off, kv_w)
+    q_view = q_raw.reshape(batch, seq_len, q_heads, head_dim)
+    k_view = k_raw.reshape(batch, seq_len, kv_heads, head_dim)
+    v_view = v_raw.reshape(batch, seq_len, kv_heads, head_dim)
+    if q_view.dtype == w_q.dtype:
+        q_bshd = torch.nn.functional.rms_norm(q_view, (head_dim,), w_q, eps)
+    else:
+        q_bshd = torch.nn.functional.rms_norm(q_view.float(), (head_dim,), w_q.float(), eps).type_as(q_view)
+    if k_view.dtype == w_k.dtype:
+        k_bshd = torch.nn.functional.rms_norm(k_view, (head_dim,), w_k, eps)
+    else:
+        k_bshd = torch.nn.functional.rms_norm(k_view.float(), (head_dim,), w_k.float(), eps).type_as(k_view)
+    v_bshd = torch.nn.functional.rms_norm(v_view, (head_dim,), None, eps)
+    return _format_qkv_layout(
+        _rotary_eager_bshd(q_bshd, cos, sin), _rotary_eager_bshd(k_bshd, cos, sin), v_bshd, layout
+    )
+
+
+def fused_qkv_rmsnorm_rotary_q_and_kv(
+    q_raw: torch.Tensor,
+    kv_packed: torch.Tensor,
+    w_q: torch.Tensor,
+    w_k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    *,
+    layout: str = "bhsd",
+    v_first: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused Q/K/V RMSNorm + RoPE over separate ``q_raw`` and stacked ``kv_packed`` (``[K;V]`` or ``[V;K]``)."""
+    kv_w = kv_heads * head_dim
+    if (
+        type(kv_packed) is torch.Tensor
+        and kv_packed.ndim == 3
+        and kv_packed.shape[-1] == 2 * kv_w
+        and _supports_qkv_norm_rotary_sep(
+            q_raw,
+            kv_packed.narrow(-1, 0, kv_w),
+            kv_packed.narrow(-1, kv_w, kv_w),
+            w_q,
+            w_k,
+            cos,
+            sin,
+            q_heads,
+            kv_heads,
+            head_dim,
+            layout,
+            shared_kv=False,
+        )
+    ):
+        return _FusedQKVNormRotaryQAndKV.apply(
+            q_raw, kv_packed, w_q, w_k, cos, sin, eps, q_heads, kv_heads, head_dim, layout, v_first
+        )
+    batch, seq_len = q_raw.shape[0], q_raw.shape[1]
+    k_raw, v_raw = (
+        (kv_packed.narrow(-1, kv_w, kv_w), kv_packed.narrow(-1, 0, kv_w))
+        if v_first
+        else (
+            kv_packed.narrow(-1, 0, kv_w),
+            kv_packed.narrow(-1, kv_w, kv_w),
+        )
+    )
     q_view = q_raw.reshape(batch, seq_len, q_heads, head_dim)
     k_view = k_raw.reshape(batch, seq_len, kv_heads, head_dim)
     v_view = v_raw.reshape(batch, seq_len, kv_heads, head_dim)
@@ -6630,13 +7035,23 @@ def fused_qk_shared_rmsnorm_rotary(
     head_dim: int,
     *,
     layout: str = "bhsd",
+    q_in_off: int = 0,
+    k_in_off: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused single-pass Q/K/V-shared RMSNorm + exact RoPE + layout store over stacked ``[B, S, (H_q+H_kv)*D]``."""
-    if _supports_qkv_norm_rotary(qk_packed, w_q, w_k, cos, sin, q_heads, kv_heads, head_dim, layout, shared_kv=True):
-        return _FusedQKVNormRotary.apply(qk_packed, w_q, w_k, cos, sin, eps, q_heads, kv_heads, head_dim, layout, True)
-    batch, seq_len = qk_packed.shape[0], qk_packed.shape[1]
     q_w, kv_w = q_heads * head_dim, kv_heads * head_dim
-    q_raw, k_raw = qk_packed.split((q_w, kv_w), dim=-1)
+    k_off = q_w if k_in_off is None else k_in_off
+    row_dim = qk_packed.shape[-1] if qk_packed.ndim >= 1 else 0
+    valid_offs = q_in_off >= 0 and k_off >= 0 and q_in_off + q_w <= row_dim and k_off + kv_w <= row_dim
+    if valid_offs and _supports_qkv_norm_rotary(
+        qk_packed, w_q, w_k, cos, sin, q_heads, kv_heads, head_dim, layout, shared_kv=True
+    ):
+        return _FusedQKVNormRotary.apply(
+            qk_packed, w_q, w_k, cos, sin, eps, q_heads, kv_heads, head_dim, layout, True, q_in_off, k_off, k_off
+        )
+    batch, seq_len = qk_packed.shape[0], qk_packed.shape[1]
+    q_raw = qk_packed.narrow(-1, q_in_off, q_w)
+    k_raw = qk_packed.narrow(-1, k_off, kv_w)
     q_view = q_raw.reshape(batch, seq_len, q_heads, head_dim)
     k_view = k_raw.reshape(batch, seq_len, kv_heads, head_dim)
     if q_view.dtype == w_q.dtype:

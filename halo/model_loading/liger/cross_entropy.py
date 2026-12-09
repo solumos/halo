@@ -2137,10 +2137,8 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             else None
         )
         sm_major = _cuda_major(device_idx) if device.type == "cuda" else 0
-        is_single_chunk = active_rows <= chunk_size
         can_segmented_bf16_dw = (
             want_grad_weight
-            and is_single_chunk
             and 0 < active_rows <= (1 << 30)
             and weight.dtype == torch.bfloat16
             and h_mm.dtype == torch.bfloat16

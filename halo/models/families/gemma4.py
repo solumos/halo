@@ -52,6 +52,7 @@ from halo.kernels.gemma4_norms import (
     fused_qk_shared_rmsnorm_rotary,
     fused_qk_shared_rmsnorm_rotary_sep,
     fused_qkv_rmsnorm_rotary,
+    fused_qkv_rmsnorm_rotary_q_and_kv,
     fused_qkv_rmsnorm_rotary_sep,
     fused_qkv_rmsnorm_rotary_sep_with_rstd,
     fused_qkv_rmsnorm_rotary_with_rstd,
@@ -60,6 +61,8 @@ from halo.kernels.gemma4_norms import (
     fused_router_post_proj,
     fused_router_post_proj_with_raw,
     fused_router_renorm_scale,
+    geglu_packed_bwd_with_act,
+    geglu_packed_fwd,
     post_attn_norm_res_add_with_rstd,
     replay_fused_post_ffn_norm_res_scale,
     replay_fused_qkv_rmsnorm_rotary,
@@ -106,6 +109,7 @@ from halo.models.recompute_terminal import (
     has_only_chaining_safe_hooks,
     install_rng_free_ckpt,
     is_plain_replay_linear,
+    is_recompute_skip_target,
 )
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
@@ -548,6 +552,108 @@ class _FusedMultiProjLinear(torch.autograd.Function):
             for g2d, needs_w in zip(g2ds, needs_ws, strict=True)
         )
         return (dx, *d_weights)
+
+
+# Chunked GeGLU+down backward activates at >=32k rows so peak temporary act+dact stays bounded at 16k rows.
+_GEGLU_FULL_BWD_CHUNK_ROWS = 16384
+
+
+def _find_contiguous_weight_order(*weights: torch.Tensor) -> tuple[int, ...] | None:
+    """Return permutation indices sorting ``weights`` into one contiguous dim-0 storage block, or ``None``."""
+    indexed = sorted(enumerate(weights), key=lambda item: item[1].data_ptr())
+    ordered = tuple(w for _, w in indexed)
+    if _can_alias_cat_dim0(*ordered):
+        return tuple(idx for idx, _ in indexed)
+    return None
+
+
+def _supports_fp32_out_mm(device: torch.device, act_dtype: torch.dtype, w_dtype: torch.dtype) -> bool:
+    return (
+        device.type == "cuda"
+        and act_dtype in (torch.bfloat16, torch.float16)
+        and w_dtype == torch.float32
+        and torch.cuda.get_device_capability(device)[0] >= 8
+    )
+
+
+class _FusedGeGLUDownProjFull(torch.autograd.Function):
+    """Activation-dropping ``down_proj(geglu(gate_up))`` for Gemma 4 dense MLP: avoids saving ``act`` across
+    uncheckpointed layers and skips both GeGLU forward and ``down_proj`` GEMM during Pass-2 terminal skip."""
+
+    @staticmethod
+    def forward(ctx, gate_up: torch.Tensor, w_down: torch.Tensor, skip_fwd: bool = False) -> torch.Tensor:
+        gu_shape = gate_up.shape
+        cols = gu_shape[-1] // 2
+        gu_2d = gate_up.reshape(-1, 2 * cols).contiguous()
+        ctx.save_for_backward(gu_2d, w_down)
+        ctx.gu_shape = gu_shape
+        ctx.w_dtype = w_down.dtype
+        out_shape = (*gu_shape[:-1], w_down.shape[0])
+        if skip_fwd:
+            return torch.empty(out_shape, dtype=gu_2d.dtype, device=gu_2d.device)
+        with torch.no_grad(), torch.amp.autocast(gu_2d.device.type, enabled=False):
+            act = geglu_packed_fwd(gu_2d)
+            w_c = w_down if w_down.dtype == act.dtype else w_down.to(act.dtype)
+            out = torch.mm(act, w_c.t()).view(out_shape)
+            del act
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        gu_2d, w_down = ctx.saved_tensors
+        need_gu, need_w = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        if not (need_gu or need_w):
+            return None, None, None
+        n_rows = gu_2d.shape[0]
+        go_2d = grad_out.reshape(-1, w_down.shape[0])
+        if 0 in go_2d.stride():
+            go_2d = go_2d.contiguous()
+        w_c = w_down if w_down.dtype == gu_2d.dtype else w_down.to(gu_2d.dtype)
+        go_c = go_2d if go_2d.dtype == gu_2d.dtype else go_2d.to(gu_2d.dtype)
+        fp32_out = _supports_fp32_out_mm(gu_2d.device, gu_2d.dtype, ctx.w_dtype)
+
+        if n_rows >= 2 * _GEGLU_FULL_BWD_CHUNK_ROWS:
+            dgu_2d = torch.empty_like(gu_2d) if need_gu else None
+            dw = torch.zeros(w_down.shape, device=gu_2d.device, dtype=ctx.w_dtype) if need_w else None
+            with torch.amp.autocast(gu_2d.device.type, enabled=False):
+                for r0 in range(0, n_rows, _GEGLU_FULL_BWD_CHUNK_ROWS):
+                    r1 = min(r0 + _GEGLU_FULL_BWD_CHUNK_ROWS, n_rows)
+                    go_sl = go_c[r0:r1]
+                    dact_sl = torch.mm(go_sl, w_c) if need_gu else None
+                    dgu_sl, act_sl = geglu_packed_bwd_with_act(
+                        gu_2d[r0:r1], dact_sl, write_dgu=need_gu, write_act=need_w
+                    )
+                    del dact_sl
+                    if need_gu and dgu_sl is not None and dgu_2d is not None:
+                        dgu_2d[r0:r1].copy_(dgu_sl)
+                    del dgu_sl
+                    if need_w and act_sl is not None and dw is not None:
+                        if fp32_out:
+                            torch.addmm(dw, go_sl.t(), act_sl, out_dtype=torch.float32, out=dw)
+                        elif dw.dtype == act_sl.dtype:
+                            dw.addmm_(go_sl.t(), act_sl)
+                        else:
+                            dw.add_(torch.mm(go_sl.t(), act_sl).to(dw.dtype))
+                    del act_sl
+            dgu = dgu_2d.view(ctx.gu_shape) if dgu_2d is not None else None
+            return dgu, dw, None
+
+        with torch.amp.autocast(gu_2d.device.type, enabled=False):
+            dact = torch.mm(go_c, w_c) if need_gu else None
+            dgu_2d, act_tmp = geglu_packed_bwd_with_act(gu_2d, dact, write_dgu=need_gu, write_act=need_w)
+            del dact
+            dw = None
+            if need_w and act_tmp is not None:
+                if fp32_out:
+                    dw = torch.mm(go_c.t(), act_tmp, out_dtype=torch.float32)
+                else:
+                    dw = torch.mm(go_c.t(), act_tmp)
+                    if dw.dtype != ctx.w_dtype:
+                        dw = dw.to(ctx.w_dtype)
+            del act_tmp
+        dgu = dgu_2d.view(ctx.gu_shape) if dgu_2d is not None else None
+        return dgu, dw, None
 
 
 class _FusedQAndStackedKVLinear(torch.autograd.Function):
@@ -1905,14 +2011,21 @@ def _gemma4_attention_forward(
         ):
             q_out = self.q_proj.weight.shape[0]
             k_out, v_out = self.k_proj.weight.shape[0], self.v_proj.weight.shape[0]
-            can_alias_qkv = _can_alias_cat_dim0(self.q_proj.weight, self.k_proj.weight, self.v_proj.weight)
+            qkv_ws = (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight)
+            qkv_order = _find_contiguous_weight_order(*qkv_ws)
+            kv_order = (
+                _find_contiguous_weight_order(self.k_proj.weight, self.v_proj.weight) if qkv_order is None else None
+            )
+            attn_scope = active_recompute_scope()
+            can_alias_qkv = qkv_order == (0, 1, 2)
+            can_unckpt_permuted = attn_scope is None and (qkv_order is not None or kv_order is not None)
             qkv_norm_spec = (
                 _can_use_fused_qkv_norm_rotary(self, hidden_states, cos, sin)
                 if (
                     k_out == v_out
                     and q_out % self.head_dim == 0
                     and k_out % self.head_dim == 0
-                    and (can_alias_qkv or uses_gemma4_fused_qkv_sep())
+                    and (can_alias_qkv or can_unckpt_permuted or uses_gemma4_fused_qkv_sep())
                 )
                 else None
             )
@@ -1932,13 +2045,12 @@ def _gemma4_attention_forward(
                     dropout,
                     kwargs,
                 )
-                attn_scope = active_recompute_scope()
                 if can_alias_qkv:
                     qkv_packed = _stacked_linear_with_replay(
                         self,
                         "gemma4_qkv_replay",
                         hidden_states,
-                        (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight),
+                        qkv_ws,
                         scope=attn_scope,
                         margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
                     )
@@ -1959,12 +2071,58 @@ def _gemma4_attention_forward(
                         scope=attn_scope,
                         margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
                     )
+                elif qkv_order is not None and attn_scope is None:
+                    dims_by_id = (q_out, k_out, v_out)
+                    offs = [0, 0, 0]
+                    cur_off = 0
+                    for idx_p in qkv_order:
+                        offs[idx_p] = cur_off
+                        cur_off += dims_by_id[idx_p]
+                    ordered_ws = tuple(qkv_ws[idx_p] for idx_p in qkv_order)
+                    qkv_packed = _FusedStackedLinear.apply(hidden_states, *ordered_ws)
+                    query_states, key_states, value_states = fused_qkv_rmsnorm_rotary(
+                        qkv_packed,
+                        q_weight,
+                        k_weight,
+                        cos,
+                        sin,
+                        q_eps,
+                        q_heads,
+                        kv_heads,
+                        self.head_dim,
+                        layout=target_layout,
+                        q_in_off=offs[0],
+                        k_in_off=offs[1],
+                        v_in_off=offs[2],
+                    )
+                elif kv_order is not None and attn_scope is None:
+                    v_first = kv_order == (1, 0)
+                    w_kv0, w_kv1 = (
+                        (self.v_proj.weight, self.k_proj.weight)
+                        if v_first
+                        else (self.k_proj.weight, self.v_proj.weight)
+                    )
+                    q_raw, kv_packed = _FusedQAndStackedKVLinear.apply(hidden_states, self.q_proj.weight, w_kv0, w_kv1)
+                    query_states, key_states, value_states = fused_qkv_rmsnorm_rotary_q_and_kv(
+                        q_raw,
+                        kv_packed,
+                        q_weight,
+                        k_weight,
+                        cos,
+                        sin,
+                        q_eps,
+                        q_heads,
+                        kv_heads,
+                        self.head_dim,
+                        layout=target_layout,
+                        v_first=v_first,
+                    )
                 else:
                     q_raw, k_raw, v_raw = _multi_proj_with_replay(
                         self,
                         "gemma4_qkv_replay",
                         hidden_states,
-                        (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight),
+                        qkv_ws,
                         scope=attn_scope,
                         margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
                     )
@@ -2173,7 +2331,8 @@ def _gemma4_attention_forward(
                     value_states = self.v_norm(key_states).transpose(1, 2)
         else:
             qk_norm_spec = None
-            can_alias_qk = False
+            qk_order = None
+            attn_scope = active_recompute_scope()
             if (
                 self.v_proj is None
                 and fused_layer
@@ -2181,8 +2340,8 @@ def _gemma4_attention_forward(
                 and self.q_proj.weight.shape[0] % self.head_dim == 0
                 and self.k_proj.weight.shape[0] % self.head_dim == 0
             ):
-                can_alias_qk = _can_alias_cat_dim0(self.q_proj.weight, self.k_proj.weight)
-                if can_alias_qk or uses_gemma4_fused_qkv_sep():
+                qk_order = _find_contiguous_weight_order(self.q_proj.weight, self.k_proj.weight)
+                if qk_order == (0, 1) or (qk_order == (1, 0) and attn_scope is None) or uses_gemma4_fused_qkv_sep():
                     qk_norm_spec = _can_use_fused_qkv_norm_rotary(self, hidden_states, cos, sin)
             if qk_norm_spec is not None:
                 q_weight, k_weight, q_eps = qk_norm_spec
@@ -2201,8 +2360,7 @@ def _gemma4_attention_forward(
                     dropout,
                     kwargs,
                 )
-                attn_scope = active_recompute_scope()
-                if can_alias_qk:
+                if qk_order == (0, 1):
                     qk_packed = _stacked_linear_with_replay(
                         self,
                         "gemma4_qk_replay",
@@ -2227,6 +2385,22 @@ def _gemma4_attention_forward(
                         shared_kv=True,
                         scope=attn_scope,
                         margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
+                    )
+                elif qk_order == (1, 0) and attn_scope is None:
+                    qk_packed = _FusedStackedLinear.apply(hidden_states, self.k_proj.weight, self.q_proj.weight)
+                    query_states, key_states, value_states = fused_qk_shared_rmsnorm_rotary(
+                        qk_packed,
+                        q_weight,
+                        k_weight,
+                        cos,
+                        sin,
+                        q_eps,
+                        q_heads,
+                        kv_heads,
+                        self.head_dim,
+                        layout=target_layout,
+                        q_in_off=kv_heads * self.head_dim,
+                        k_in_off=0,
                     )
                 else:
                     q_raw, k_raw = _multi_proj_with_replay(
@@ -2408,6 +2582,16 @@ def _run_gemma4_mlp(
                     scope=scope,
                     margin_bytes=_GEMMA4_TIER2_REPLAY_MARGIN_BYTES,
                 )
+                skip_down = is_recompute_skip_target(mlp.down_proj)
+                if (
+                    torch.is_grad_enabled()
+                    and (scope is None or skip_down)
+                    and not torch.compiler.is_compiling()
+                    and not torch.is_anomaly_enabled()
+                    and is_plain_replay_linear(mlp.down_proj, x)
+                    and mlp.down_proj.weight.shape[1] == gate.weight.shape[0]
+                ):
+                    return _FusedGeGLUDownProjFull.apply(gu_packed, mlp.down_proj.weight, skip_down)
                 act = fused_geglu_packed(gu_packed)
                 return _plain_linear_with_replay(
                     mlp,
@@ -3340,7 +3524,7 @@ def _gemma4_decoder_layer_forward_impl(
                 and not hasattr(p, "_local_tensor")
                 and not p._backward_hooks
                 and not getattr(p, "_post_accumulate_grad_hooks", None)
-                and (not torch.is_grad_enabled() or p.grad is None)
+                and (p.grad is None or type(p.grad) is torch.Tensor)
                 for p in self.mlp.parameters()
             )
         )
@@ -3349,6 +3533,9 @@ def _gemma4_decoder_layer_forward_impl(
             current = torch.cuda.current_stream(mlp_in.device)
             side.wait_stream(current)
             mlp_in.record_stream(side)
+            for p in self.mlp.parameters():
+                if p.grad is not None:
+                    p.grad.record_stream(side)
             # Launch dense MLP on its dedicated overlap stream BEFORE router+experts so it overlaps DeepEP host sync
             # and NVLink dispatch/combine in forward, and DeepEPCombineBackward + Attention backward in backward
             # without ever stalling grouped_mm's ep_overlap_stream mid-layer.

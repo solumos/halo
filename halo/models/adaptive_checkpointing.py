@@ -79,7 +79,11 @@ def resolve_adaptive_budget_bytes(step: StepMemory, total_device_bytes: int, ep_
     device_share = max(int(total_device_bytes * EP_BUDGET_FRACTION), usable_cap) - step.non_torch_bytes
     if device_share <= 0:
         return base
-    adaptive = device_share * step.peak // max(step.reserved_peak, step.peak)
+    # Deduct observed allocator cached overhead additively rather than scaling static_base by peak/reserved,
+    # applying a 15% fragmentation cushion only to newly added relaxation headroom.
+    cached_overhead = max(0, step.reserved_peak - step.peak)
+    available = device_share - cached_overhead
+    adaptive = max(0, available) if available <= step.peak else step.peak + int((available - step.peak) / 1.15)
     return max(base, adaptive)
 
 

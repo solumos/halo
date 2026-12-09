@@ -21,7 +21,7 @@ from torch.autograd.function import once_differentiable
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations.flash_attention import flash_attention_forward
 
-from halo.env import env_flag, uses_direct_flash_replay, uses_mamba2_replay
+from halo.env import uses_direct_flash_replay, uses_mamba2_replay
 from halo.hardware import begin_cuda_capture_scope, end_cuda_capture_scope, is_cuda_stream_capturing
 from halo.kernels.causal_conv1d import (
     causal_conv1d,
@@ -3582,10 +3582,8 @@ def _patch_block_and_model() -> None:
                         and scope.is_reentrant
                         and torch.is_grad_enabled()
                     )
-                    is_prelaunch_fwd = (
-                        can_overlap_shared
-                        and (scope is None or (scope.is_reentrant and not scope.is_recompute))
-                        and not env_flag("HALO_EP_SHARED_OVERLAP")
+                    is_prelaunch_fwd = can_overlap_shared and (
+                        scope is None or (scope.is_reentrant and not scope.is_recompute)
                     )
                     sync_t = (
                         layer_in if layer_in.requires_grad else (residual if residual.requires_grad else hidden_states)

@@ -1669,11 +1669,7 @@ def _build_decoder_forward(original):
             and scope.is_reentrant
             and torch.is_grad_enabled()
         )
-        is_prelaunch_fwd = (
-            can_overlap_shared
-            and (scope is None or (scope.is_reentrant and not scope.is_recompute))
-            and not env_flag("HALO_EP_SHARED_OVERLAP")
-        )
+        is_prelaunch_fwd = can_overlap_shared and (scope is None or (scope.is_reentrant and not scope.is_recompute))
         sync_t = layer_in if layer_in.requires_grad else (residual if residual.requires_grad else hidden_states)
         try:
             with (

@@ -1954,7 +1954,7 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                                     self.head_dim,
                                     lease,
                                 )
-                    if scope is None:
+                    if scope is None or (self.sliding_window is not None and self.sliding_window <= 256):
                         attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
                         if isinstance(attn_output, tuple):
                             attn_output = attn_output[0]
@@ -2053,7 +2053,7 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                                 self.head_dim,
                                 lease,
                             )
-                if scope is None:
+                if scope is None or (self.sliding_window is not None and self.sliding_window <= 256):
                     attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
                     if isinstance(attn_output, tuple):
                         attn_output = attn_output[0]
@@ -2235,7 +2235,7 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                     )
                     query_states = query_states.transpose(1, 2)
                     key_states = key_states.transpose(1, 2)
-                if scope is None:
+                if scope is None or (self.sliding_window is not None and self.sliding_window <= 256):
                     attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
                     if isinstance(attn_output, tuple):
                         attn_output = attn_output[0]
