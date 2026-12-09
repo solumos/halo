@@ -406,11 +406,11 @@ def test_activation_aware_ep_budget_and_lockstep_frozen_pricing():
     # Lockstep FSDP2 frozen pricing must read ``_lockstep_frozen_tracker`` (matching fsdp.py).
     model = _TinyModel(num_layers=2, dim=8)
     for layer in model.model.layers:
-        layer.proj.weight.requires_grad_(False)
-        layer.proj._get_fsdp_state = lambda: object()
+        layer.fc1.weight.requires_grad_(False)
+        layer.fc1._get_fsdp_state = lambda: object()
     assert layer_fsdp_frozen_unsharded_bytes(model) == (0, 0)
     model._lockstep_frozen_tracker = object()
-    expected = model.model.layers[0].proj.weight.numel() * model.model.layers[0].proj.weight.element_size()
+    expected = model.model.layers[0].fc1.weight.numel() * model.model.layers[0].fc1.weight.element_size()
     assert layer_fsdp_frozen_unsharded_bytes(model) == (expected, expected)
 
     # Process-wide adaptive_probe_active refcount cleans up on exit and exception.
