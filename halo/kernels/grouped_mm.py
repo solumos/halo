@@ -35,6 +35,8 @@ _HYBRID_SLICE_MM_MIN_EXPERTS = 9
 _HYBRID_SLICE_MM_MAX_ROWS = 131072
 _SLICE_MM_WIDE_EXPERT_MIN_DIM = 1536
 _ASYNC_DW_MIN_ROWS = 1024
+_ASYNC_DW_SLICE_MAX_EXPERTS = 8
+_ASYNC_DW_SLICE_MIN_ROWS = 8192
 _ASYNC_DW_RING_SIZE = 2
 _grouped_mm_replay_tls = threading.local()
 _overlap_stream_lock = threading.Lock()
@@ -43,6 +45,7 @@ _dw_ring_events: dict[int, list[torch.cuda.Event]] = {}
 _dw_ring_cursors: dict[int, int] = {}
 _dw_sync_queued_tasks: set[tuple[int, int]] = set()
 _async_dw_pending_params: dict[int, set[int]] = {}
+_deferred_dw: dict[int, tuple] = {}
 
 
 def get_ep_overlap_stream(device: torch.device) -> torch.cuda.Stream:
@@ -77,36 +80,86 @@ def sync_ep_overlap_stream_on_backward_exit(device: torch.device) -> None:
         with _overlap_stream_lock:
             _dw_sync_queued_tasks.discard(key)
             _async_dw_pending_params.pop(dev_idx, None)
+            deferred = _deferred_dw.pop(dev_idx, None)
+            stream = _overlap_streams.get(dev_idx)
+        cur = torch.cuda.current_stream(dev_idx)
+        if deferred is not None and deferred[0] == task_id:
+            _launch_async_dw_item(*deferred[1:], default_stream=cur)
             stream = _overlap_streams.get(dev_idx)
         if stream is not None:
-            torch.cuda.current_stream(dev_idx).wait_stream(stream)
+            cur.wait_stream(stream)
 
     torch.autograd.Variable._execution_engine.queue_callback(_sync_cb)
+
+
+def _resolve_async_dw_target(mat_b: torch.Tensor | None) -> nn.Parameter | None:
+    """Return the leaf expert weight ``nn.Parameter`` (bf16 direct or fp32 via ``ToCopyBackward0``), else ``None``."""
+    if mat_b is None or not mat_b.requires_grad:
+        return None
+    if mat_b.is_leaf:
+        if (
+            type(mat_b) is nn.Parameter
+            and not hasattr(mat_b, "_local_tensor")
+            and not mat_b._backward_hooks
+            and not getattr(mat_b, "_post_accumulate_grad_hooks", None)
+        ):
+            return mat_b
+        return None
+    if mat_b.retains_grad or mat_b._backward_hooks or getattr(mat_b, "_post_accumulate_grad_hooks", None):
+        return None
+    gfn = mat_b.grad_fn
+    if gfn is None or type(gfn).__name__ != "ToCopyBackward0":
+        return None
+    nxt = gfn.next_functions
+    if len(nxt) != 1 or nxt[0][0] is None or type(nxt[0][0]).__name__ != "AccumulateGrad":
+        return None
+    target = getattr(nxt[0][0], "variable", None)
+    if (
+        type(target) is nn.Parameter
+        and target.is_leaf
+        and target.requires_grad
+        and target.dtype == torch.float32
+        and target.shape == mat_b.shape
+        and target.device == mat_b.device
+        and not hasattr(target, "_local_tensor")
+        and not target._backward_hooks
+        and not getattr(target, "_post_accumulate_grad_hooks", None)
+    ):
+        return target
+    return None
 
 
 def _sync_if_async_dw_pending(mat_b: torch.Tensor | None) -> None:
     if not _async_dw_pending_params or mat_b is None or not mat_b.is_cuda:
         return
+    target = _resolve_async_dw_target(mat_b)
+    key_id = id(target) if target is not None else id(mat_b)
     dev_idx = mat_b.device.index if mat_b.device.index is not None else torch.cuda.current_device()
+    cur_task_id = torch._C._current_graph_task_id()
     with _overlap_stream_lock:
         pending = _async_dw_pending_params.get(dev_idx)
-        if not pending or id(mat_b) not in pending:
+        if not pending or key_id not in pending:
             return
-        pending.discard(id(mat_b))
+        pending.discard(key_id)
+        deferred = _deferred_dw.pop(dev_idx, None)
+        stream = _overlap_streams.get(dev_idx)
+    cur = torch.cuda.current_stream(dev_idx)
+    if deferred is not None and deferred[0] == cur_task_id and cur_task_id != -1:
+        _launch_async_dw_item(*deferred[1:], default_stream=cur)
         stream = _overlap_streams.get(dev_idx)
     if stream is not None:
-        torch.cuda.current_stream(dev_idx).wait_stream(stream)
+        cur.wait_stream(stream)
 
 
-def _can_async_grouped_mm_dw(
+def _resolve_async_grouped_mm_dw_target(
     mat_b: torch.Tensor | None,
     mat_a: torch.Tensor | None,
     grad_output: torch.Tensor,
     offs: torch.Tensor | None,
     *,
     allow_async_dw: bool,
-) -> bool:
-    return (
+) -> nn.Parameter | None:
+    if not (
         allow_async_dw
         and offs is not None
         and mat_a is not None
@@ -115,58 +168,126 @@ def _can_async_grouped_mm_dw(
         and mat_a.shape[0] >= _ASYNC_DW_MIN_ROWS
         and mat_b.ndim == 3
         and mat_b.shape[0] >= 2
-        and mat_b.is_leaf
-        and type(mat_b) is nn.Parameter
-        and mat_b.requires_grad
         and mat_b.dtype == mat_a.dtype == grad_output.dtype
-        and not hasattr(mat_b, "_local_tensor")
-        and not mat_b._backward_hooks
-        and not getattr(mat_b, "_post_accumulate_grad_hooks", None)
         and uses_ep_async_dw()
         and not torch.compiler.is_compiling()
         and not is_cuda_stream_capturing()
         and not torch.are_deterministic_algorithms_enabled()
         and not torch.is_anomaly_enabled()
         and torch._C._current_graph_task_id() != -1
-    )
+    ):
+        return None
+    return _resolve_async_dw_target(mat_b)
 
 
-def _enqueue_async_grouped_mm_dw(
+def _launch_async_dw_item(
+    target_param: nn.Parameter,
     mat_a: torch.Tensor,
-    mat_b: torch.Tensor,
     grad_output: torch.Tensor,
     offs: torch.Tensor,
+    counts: tuple[int, ...] | None,
+    ready_ev: torch.cuda.Event | None,
+    *,
+    default_stream: torch.cuda.Stream,
 ) -> None:
-    """Launch ``dW = F.grouped_mm(mat_a.T, grad_output, offs)`` on the shared overlap stream and accumulate into
-    ``mat_b.grad`` (caller returns ``None`` for ``grad_b`` so autograd skips ``AccumulateGrad`` on default stream)."""
     dev = mat_a.device
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     overlap_stream = get_ep_overlap_stream(dev)
-    default_stream = torch.cuda.current_stream(dev)
-    sync_ep_overlap_stream_on_backward_exit(dev)
-
     with _overlap_stream_lock:
         ring = _dw_ring_events[dev_idx]
         cursor = _dw_ring_cursors[dev_idx]
         ev = ring[cursor]
         _dw_ring_cursors[dev_idx] = (cursor + 1) % _ASYNC_DW_RING_SIZE
-        _async_dw_pending_params.setdefault(dev_idx, set()).add(id(mat_b))
 
-    # Bound live (mat_a, grad_output) memory across layers to at most _ASYNC_DW_RING_SIZE in-flight dW GEMMs.
     default_stream.wait_event(ev)
-    overlap_stream.wait_stream(default_stream)
+    if ready_ev is not None:
+        overlap_stream.wait_event(ready_ev)
+    else:
+        overlap_stream.wait_stream(default_stream)
     mat_a.record_stream(overlap_stream)
     grad_output.record_stream(overlap_stream)
     offs.record_stream(overlap_stream)
+    use_slice_dw = (
+        counts is not None
+        and target_param.dtype == mat_a.dtype
+        and len(counts) <= _ASYNC_DW_SLICE_MAX_EXPERTS
+        and mat_a.shape[0] >= _ASYNC_DW_SLICE_MIN_ROWS
+    )
     with torch.cuda.stream(overlap_stream):
-        dw = F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs)
-        if mat_b.grad is None:
-            mat_b.grad = dw
+        if use_slice_dw:
+            assert counts is not None
+            with torch.amp.autocast("cuda", enabled=False):
+                if target_param.grad is None:
+                    dw = torch.empty(target_param.shape, dtype=mat_a.dtype, device=dev)
+                    start = 0
+                    for expert_idx, count in enumerate(counts):
+                        if count > 0:
+                            end = start + count
+                            torch.mm(mat_a[start:end].t(), grad_output[start:end], out=dw[expert_idx])
+                            start = end
+                        else:
+                            dw[expert_idx].zero_()
+                    target_param.grad = dw
+                    dw.record_stream(default_stream)
+                else:
+                    target_param.grad.record_stream(overlap_stream)
+                    start = 0
+                    for expert_idx, count in enumerate(counts):
+                        if count > 0:
+                            end = start + count
+                            target_param.grad[expert_idx].addmm_(mat_a[start:end].t(), grad_output[start:end])
+                            start = end
         else:
-            mat_b.grad.record_stream(overlap_stream)
-            mat_b.grad.add_(dw)
-        dw.record_stream(default_stream)
+            dw = F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs)
+            if target_param.dtype == torch.float32:
+                if target_param.grad is None:
+                    grad_fp32 = dw.to(torch.float32)
+                    target_param.grad = grad_fp32
+                    grad_fp32.record_stream(default_stream)
+                else:
+                    target_param.grad.record_stream(overlap_stream)
+                    target_param.grad.add_(dw)
+            else:
+                if target_param.grad is None:
+                    target_param.grad = dw
+                else:
+                    target_param.grad.record_stream(overlap_stream)
+                    target_param.grad.add_(dw)
+                dw.record_stream(default_stream)
         ev.record(overlap_stream)
+
+
+def _enqueue_async_grouped_mm_dw(
+    mat_a: torch.Tensor,
+    target_param: nn.Parameter,
+    grad_output: torch.Tensor,
+    offs: torch.Tensor,
+    *,
+    counts: tuple[int, ...] | None = None,
+    defer_first: bool = False,
+) -> None:
+    """Schedule expert ``dW`` on ``overlap_stream``; defers a layer's first GEMM (``dW_down``) by one op so
+    ``dX_gate_up`` gets 100% of SMs before ``DeepEP DispatchBwd``, then flushes both back-to-back."""
+    dev = mat_a.device
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    default_stream = torch.cuda.current_stream(dev)
+    sync_ep_overlap_stream_on_backward_exit(dev)
+
+    task_id = torch._C._current_graph_task_id()
+    with _overlap_stream_lock:
+        _async_dw_pending_params.setdefault(dev_idx, set()).add(id(target_param))
+        prev_deferred = _deferred_dw.pop(dev_idx, None)
+        if prev_deferred is not None and prev_deferred[0] != task_id:
+            prev_deferred = None
+        if prev_deferred is None and defer_first:
+            ready_ev = torch.cuda.Event()
+            ready_ev.record(default_stream)
+            _deferred_dw[dev_idx] = (task_id, target_param, mat_a, grad_output, offs, counts, ready_ev)
+            return
+
+    if prev_deferred is not None:
+        _launch_async_dw_item(*prev_deferred[1:], default_stream=default_stream)
+    _launch_async_dw_item(target_param, mat_a, grad_output, offs, counts, None, default_stream=default_stream)
 
 
 def _materialize_broadcast_grad(grad_output: torch.Tensor) -> torch.Tensor:
@@ -254,9 +375,13 @@ def _slice_grouped_mm_backward(
                         grad_b[expert_idx].zero_()
         if use_grouped_dw:
             assert mat_a is not None and offs is not None
-            if _can_async_grouped_mm_dw(mat_b, mat_a, grad_output, offs, allow_async_dw=allow_async_dw):
-                assert mat_b is not None
-                _enqueue_async_grouped_mm_dw(mat_a, mat_b, grad_output, offs)
+            async_target = _resolve_async_grouped_mm_dw_target(
+                mat_b, mat_a, grad_output, offs, allow_async_dw=allow_async_dw
+            )
+            if async_target is not None:
+                _enqueue_async_grouped_mm_dw(
+                    mat_a, async_target, grad_output, offs, counts=counts, defer_first=needs_a
+                )
                 grad_b = None
             else:
                 _sync_if_async_dw_pending(mat_b)
@@ -376,10 +501,15 @@ class _GroupedMMFunction(Function):
     def backward(ctx, grad_output):
         mat_a, mat_b, offs = ctx.saved_tensors
         needs_a, needs_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
-        if needs_b and _can_async_grouped_mm_dw(mat_b, mat_a, grad_output, offs, allow_async_dw=ctx.allow_async_dw):
+        async_target = (
+            _resolve_async_grouped_mm_dw_target(mat_b, mat_a, grad_output, offs, allow_async_dw=ctx.allow_async_dw)
+            if needs_b
+            else None
+        )
+        if async_target is not None:
             go_m = _materialize_broadcast_grad(grad_output)
             grad_a = F.grouped_mm(go_m, mat_b.transpose(-2, -1), offs=offs) if needs_a else None
-            _enqueue_async_grouped_mm_dw(mat_a, mat_b, go_m, offs)
+            _enqueue_async_grouped_mm_dw(mat_a, async_target, go_m, offs, defer_first=needs_a)
             return grad_a, None, None, None
         if needs_b:
             _sync_if_async_dw_pending(mat_b)
@@ -501,10 +631,15 @@ class _ReplayGroupedMMFunction(Function):
     def backward(ctx, grad_output: torch.Tensor):
         mat_a, mat_b, offs = ctx.saved_tensors
         needs_a, needs_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
-        if needs_b and _can_async_grouped_mm_dw(mat_b, mat_a, grad_output, offs, allow_async_dw=ctx.allow_async_dw):
+        async_target = (
+            _resolve_async_grouped_mm_dw_target(mat_b, mat_a, grad_output, offs, allow_async_dw=ctx.allow_async_dw)
+            if needs_b
+            else None
+        )
+        if async_target is not None:
             go_m = _materialize_broadcast_grad(grad_output)
             grad_a = F.grouped_mm(go_m, mat_b.transpose(-2, -1), offs=offs) if needs_a else None
-            _enqueue_async_grouped_mm_dw(mat_a, mat_b, go_m, offs)
+            _enqueue_async_grouped_mm_dw(mat_a, async_target, go_m, offs, defer_first=needs_a)
             return grad_a, None, None, None, None
         if needs_b:
             _sync_if_async_dw_pending(mat_b)

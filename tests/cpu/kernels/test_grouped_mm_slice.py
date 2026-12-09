@@ -19,9 +19,9 @@ from halo.kernels.grouped_mm import (
     _SLICE_MM_MIN_ROWS,
     _SLICE_MM_MIN_ROWS_PER_EXPERT,
     _SLICE_MM_WIDE_EXPERT_MIN_DIM,
-    _can_async_grouped_mm_dw,
     _can_use_slice_mm,
     _ReplaySliceGroupedMMFunction,
+    _resolve_async_grouped_mm_dw_target,
     _slice_grouped_mm_forward,
     _SliceGroupedMMFunction,
     _uses_hybrid_slice_mm,
@@ -347,6 +347,8 @@ class TestSliceGroupedMM(unittest.TestCase):
         mat_a = torch.empty((_ASYNC_DW_MIN_ROWS, 16), dtype=torch.bfloat16)
         grad_out = torch.empty((_ASYNC_DW_MIN_ROWS, 16), dtype=torch.bfloat16)
         mat_b = torch.nn.Parameter(torch.empty((4, 16, 16), dtype=torch.bfloat16))
+        mat_b_fp32 = torch.nn.Parameter(torch.empty((4, 16, 16), dtype=torch.float32))
+        mat_b_cast = mat_b_fp32.to(torch.bfloat16)
         offs = torch.tensor([256, 512, 768, 1024], dtype=torch.int32)
         with (
             patch.object(torch.Tensor, "is_cuda", property(lambda _self: True)),
@@ -355,21 +357,51 @@ class TestSliceGroupedMM(unittest.TestCase):
             env_pinned("HALO_EP_ASYNC_DW", "1"),
         ):
             # Explicit EP>1 opt-in required: ep1 (fsdp_shard_ep1_experts) & _warm_expert_gemm pass allow_async_dw=False.
-            self.assertFalse(_can_async_grouped_mm_dw(mat_b, mat_a, grad_out, offs, allow_async_dw=False))
-            self.assertTrue(_can_async_grouped_mm_dw(mat_b, mat_a, grad_out, offs, allow_async_dw=True))
+            self.assertIsNone(_resolve_async_grouped_mm_dw_target(mat_b, mat_a, grad_out, offs, allow_async_dw=False))
+            self.assertIs(
+                _resolve_async_grouped_mm_dw_target(mat_b, mat_a, grad_out, offs, allow_async_dw=True), mat_b
+            )
+            # fp32_experts (ToCopyBackward0 -> AccumulateGrad) resolves directly to the leaf fp32 nn.Parameter.
+            self.assertIs(
+                _resolve_async_grouped_mm_dw_target(mat_b_cast, mat_a, grad_out, offs, allow_async_dw=True),
+                mat_b_fp32,
+            )
+            # retain_grad() on the non-leaf bf16 cast view must be rejected.
+            mat_b_cast_retain = mat_b_fp32.to(torch.bfloat16)
+            mat_b_cast_retain.retain_grad()
+            self.assertIsNone(
+                _resolve_async_grouped_mm_dw_target(mat_b_cast_retain, mat_a, grad_out, offs, allow_async_dw=True)
+            )
             # Plain Tensor (non-Parameter) or non-leaf or single-expert or short-M must be rejected.
-            self.assertFalse(_can_async_grouped_mm_dw(mat_b.detach(), mat_a, grad_out, offs, allow_async_dw=True))
-            self.assertFalse(_can_async_grouped_mm_dw(mat_b * 1.0, mat_a, grad_out, offs, allow_async_dw=True))
-            self.assertFalse(_can_async_grouped_mm_dw(mat_b, mat_a[:512], grad_out[:512], offs, allow_async_dw=True))
-            self.assertFalse(_can_async_grouped_mm_dw(mat_b, mat_a, grad_out, None, allow_async_dw=True))
-            # Parameter with hook must be rejected.
+            self.assertIsNone(
+                _resolve_async_grouped_mm_dw_target(mat_b.detach(), mat_a, grad_out, offs, allow_async_dw=True)
+            )
+            self.assertIsNone(
+                _resolve_async_grouped_mm_dw_target(mat_b * 1.0, mat_a, grad_out, offs, allow_async_dw=True)
+            )
+            self.assertIsNone(
+                _resolve_async_grouped_mm_dw_target(mat_b, mat_a[:512], grad_out[:512], offs, allow_async_dw=True)
+            )
+            self.assertIsNone(_resolve_async_grouped_mm_dw_target(mat_b, mat_a, grad_out, None, allow_async_dw=True))
+            # Parameter with hook (direct or fp32 target) must be rejected.
             h = mat_b.register_hook(lambda g: g)
             try:
-                self.assertFalse(_can_async_grouped_mm_dw(mat_b, mat_a, grad_out, offs, allow_async_dw=True))
+                self.assertIsNone(
+                    _resolve_async_grouped_mm_dw_target(mat_b, mat_a, grad_out, offs, allow_async_dw=True)
+                )
             finally:
                 h.remove()
+            h_fp32 = mat_b_fp32.register_hook(lambda g: g)
+            try:
+                self.assertIsNone(
+                    _resolve_async_grouped_mm_dw_target(mat_b_cast, mat_a, grad_out, offs, allow_async_dw=True)
+                )
+            finally:
+                h_fp32.remove()
             with env_pinned("HALO_EP_ASYNC_DW", "0"):
-                self.assertFalse(_can_async_grouped_mm_dw(mat_b, mat_a, grad_out, offs, allow_async_dw=True))
+                self.assertIsNone(
+                    _resolve_async_grouped_mm_dw_target(mat_b, mat_a, grad_out, offs, allow_async_dw=True)
+                )
 
 
 if __name__ == "__main__":
