@@ -19,10 +19,10 @@ GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
 # weight gradient, the weight's input width) or the output width is at most this, else a large one: two per layout.
 GROUPED_MM_SMALL_TILE_DIM = 128
 # Contiguous per-expert ``torch.mm`` beats CUTLASS grouped GEMM when local experts each receive large slices
-# (e.g. wide EP8 E=4 at >=4k sorted rows, EP4 E=8 at >=24k, wide EP8 E=16 at >=32k hybrid, wide EP4 E=32 at >=65k
-# hybrid / >=131k full), where cuBLASLt picks faster tiles. For 8 < E <= 32 below 131072 rows, F.grouped_mm wins
-# forward while slice torch.mm wins backward, provided expert GEMMs are wide enough (min(K, N) >= 1536, e.g.
-# Nemotron-H M=1856); narrow experts (e.g. Gemma 4 M=704) regress under sequential launches vs F.grouped_mm.
+# (e.g. wide EP8 E=4 at >=4k sorted rows, EP4 E=8 at >=24k, wide EP8 E=16 at >=49k, wide EP4 E=32 at >=98k), where
+# cuBLASLt picks faster tiles. For 8 < E <= 32 below 131072 rows, F.grouped_mm wins forward while slice torch.mm wins
+# backward, provided expert GEMMs are wide enough (min(K, N) >= 1536, e.g. Nemotron-H M=1856); narrow experts (e.g.
+# Gemma 4 M=704) regress under sequential launches vs F.grouped_mm.
 _SLICE_MM_MAX_EXPERTS = 32
 _SLICE_MM_MIN_ROWS = 16384
 _SLICE_MM_MIN_ROWS_PER_EXPERT = 3072
@@ -30,7 +30,6 @@ _SLICE_MM_FEW_EXPERTS_MAX = 4
 _SLICE_MM_FEW_EXPERTS_MIN_ROWS = 4096
 _SLICE_MM_FEW_EXPERTS_MIN_WIDTH = 1024
 _HYBRID_SLICE_MM_MIN_EXPERTS = 9
-_HYBRID_SLICE_MM_MIN_ROWS_PER_EXPERT = 2048
 _HYBRID_SLICE_MM_MAX_ROWS = 131072
 _SLICE_MM_WIDE_EXPERT_MIN_DIM = 1536
 _grouped_mm_replay_tls = threading.local()
@@ -221,8 +220,6 @@ def _can_use_slice_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, recv_counts: tup
         return False
     if n_experts <= _SLICE_MM_FEW_EXPERTS_MAX and mat_b.shape[-1] >= _SLICE_MM_FEW_EXPERTS_MIN_WIDTH:
         min_rows = _SLICE_MM_FEW_EXPERTS_MIN_ROWS
-    elif n_experts >= _HYBRID_SLICE_MM_MIN_EXPERTS:
-        min_rows = max(_SLICE_MM_MIN_ROWS, _HYBRID_SLICE_MM_MIN_ROWS_PER_EXPERT * n_experts)
     else:
         min_rows = max(_SLICE_MM_MIN_ROWS, _SLICE_MM_MIN_ROWS_PER_EXPERT * n_experts)
     return (

@@ -321,7 +321,7 @@ def _chunk_state_fwd_kernel(
         dA_cs_last = tl.load(dA_cs_ptr + dt_base + last_q)
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
-        for start_k in tl.static_range(0, CHUNK_SIZE, BLOCK_K):
+        for start_k in range(0, CHUNK_SIZE, BLOCK_K):
             offs_k = start_k + tl.arange(0, BLOCK_K)
             tok_k = pid_b * seqlen + chunk_start + offs_k
             mask_k = offs_k < chunk_len
@@ -525,7 +525,6 @@ def _chunk_scan_fwd_kernel(
     HAS_SEQ_IDX: tl.constexpr,
     IS_FP32: tl.constexpr,
     H_TILE: tl.constexpr = 1,
-    SINGLE_DSTATE: tl.constexpr = False,
 ):
     """Stage 5: fused intra-chunk + off-diagonal + skip output [B, L, H, P]."""
     pid_mn = tl.program_id(0)
@@ -567,8 +566,8 @@ def _chunk_scan_fwd_kernel(
         # 1. Off-diagonal: (C @ prev_states^T) * exp(dA_cs_m)
         acc_off = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         st_base = ((pid_b * nchunks + pid_c) * nheads + pid_h) * headdim * dstate
-        if SINGLE_DSTATE:
-            offs_d = tl.arange(0, BLOCK_DSTATE)
+        for start_d in range(0, dstate, BLOCK_DSTATE):
+            offs_d = start_d + tl.arange(0, BLOCK_DSTATE)
             mask_d = offs_d < dstate
             C_tile = tl.load(
                 C_ptr + tok_m[:, None] * stride_C_l + pid_g * dstate + offs_d[None, :],
@@ -584,24 +583,6 @@ def _chunk_scan_fwd_kernel(
             )
             st_t = tl.trans(st_tile if IS_FP32 else st_tile.to(x_dtype))
             acc_off = _dot_pair(C_tile if IS_FP32 else C_tile.to(x_dtype), st_t, acc_off, IS_FP32)
-        else:
-            for start_d in range(0, dstate, BLOCK_DSTATE):
-                offs_d = start_d + tl.arange(0, BLOCK_DSTATE)
-                mask_d = offs_d < dstate
-                C_tile = tl.load(
-                    C_ptr + tok_m[:, None] * stride_C_l + pid_g * dstate + offs_d[None, :],
-                    mask=mask_m[:, None] & mask_d[None, :],
-                    other=0.0,
-                    eviction_policy="evict_last",
-                )
-                st_tile = tl.load(
-                    prev_states_ptr + st_base + offs_n[:, None] * dstate + offs_d[None, :],
-                    mask=mask_n[:, None] & mask_d[None, :],
-                    other=0.0,
-                    eviction_policy="evict_first",
-                )
-                st_t = tl.trans(st_tile if IS_FP32 else st_tile.to(x_dtype))
-                acc_off = _dot_pair(C_tile if IS_FP32 else C_tile.to(x_dtype), st_t, acc_off, IS_FP32)
 
         scale_m = tl.where(valid_start, _fast_exp(tl.where(valid_start, dA_cs_m.to(tl.float32), 0.0), IS_FP32), 0.0)
         acc = acc_off * scale_m[:, None]
@@ -609,104 +590,49 @@ def _chunk_scan_fwd_kernel(
         # 2. Diagonal (intra-chunk): sum_{k <= m, same_doc} CB[m, k] * exp(dA_m - dA_k) * dt_k * x[k]
         if HAS_D:
             D_val = tl.load(D_ptr + pid_h).to(tl.float32)
-        if BLOCK_M == BLOCK_K:
-            # Strictly lower-triangular off-diagonal tiles (offs_m > offs_k always holds; skipped for pid_m == 0).
-            diag_start = pid_m * BLOCK_M
-            for start_k in range(0, diag_start, BLOCK_K):
-                offs_k = start_k + tl.arange(0, BLOCK_K)
-                tok_k = pid_b * seqlen + chunk_start + offs_k
-                mask_k = offs_k < chunk_len
-                valid_mk = mask_m[:, None] & mask_k[None, :]
-                if HAS_SEQ_IDX:
-                    seq_k = tl.load(seq_idx_ptr + tok_k, mask=mask_k, other=-1)
-                    valid_mk = valid_mk & (seq_m[:, None] == seq_k[None, :])
-                cb_tile = tl.load(
-                    CB_ptr + cb_base + offs_m[:, None] * CHUNK_SIZE + offs_k[None, :],
-                    mask=valid_mk,
-                    other=0.0,
-                    eviction_policy="evict_last",
-                ).to(tl.float32)
-                dA_cs_k = tl.load(dA_cs_ptr + dt_base + offs_k, mask=mask_k, other=0.0)
-                dt_k = tl.load(dt_ptr + dt_base + offs_k, mask=mask_k, other=0.0)
-                diff_mk = (dA_cs_m[:, None] - dA_cs_k[None, :]).to(tl.float32)
-                decay = _fast_exp(tl.where(valid_mk, diff_mk, 0.0), IS_FP32)
-                scores = tl.where(valid_mk, cb_tile * decay * dt_k[None, :], 0.0)
-                x_tile = tl.load(
-                    x_ptr + tok_k[:, None] * stride_x_l + pid_h * headdim + offs_n[None, :],
-                    mask=mask_k[:, None] & mask_n[None, :],
-                    other=0.0,
-                    eviction_policy="evict_first",
-                )
-                acc = _dot_pair(
-                    scores if IS_FP32 else scores.to(x_dtype), x_tile if IS_FP32 else x_tile.to(x_dtype), acc, IS_FP32
-                )
-            # Peeled diagonal tile (start_k == diag_start): reuses x_m for both diagonal MMA and skip D*x_m.
-            valid_diag = mask_m[:, None] & mask_m[None, :] & (offs_m[:, None] >= offs_m[None, :])
+        for start_k in range(0, k_limit, BLOCK_K):
+            offs_k = start_k + tl.arange(0, BLOCK_K)
+            tok_k = pid_b * seqlen + chunk_start + offs_k
+            mask_k = offs_k < chunk_len
+
+            valid_mk = mask_m[:, None] & mask_k[None, :] & (offs_m[:, None] >= offs_k[None, :])
             if HAS_SEQ_IDX:
-                valid_diag = valid_diag & (seq_m[:, None] == seq_m[None, :])
-            cb_diag = tl.load(
-                CB_ptr + cb_base + offs_m[:, None] * CHUNK_SIZE + offs_m[None, :],
-                mask=valid_diag,
+                seq_k = tl.load(seq_idx_ptr + tok_k, mask=mask_k, other=-1)
+                valid_mk = valid_mk & (seq_m[:, None] == seq_k[None, :])
+            cb_tile = tl.load(
+                CB_ptr + cb_base + offs_m[:, None] * CHUNK_SIZE + offs_k[None, :],
+                mask=valid_mk,
                 other=0.0,
                 eviction_policy="evict_last",
             ).to(tl.float32)
-            dt_m = tl.load(dt_ptr + dt_base + offs_m, mask=mask_m, other=0.0)
-            diff_diag = (dA_cs_m[:, None] - dA_cs_m[None, :]).to(tl.float32)
-            decay_diag = _fast_exp(tl.where(valid_diag, diff_diag, 0.0), IS_FP32)
-            scores_diag = tl.where(valid_diag, cb_diag * decay_diag * dt_m[None, :], 0.0)
+            dA_cs_k = tl.load(dA_cs_ptr + dt_base + offs_k, mask=mask_k, other=0.0)
+            dt_k = tl.load(dt_ptr + dt_base + offs_k, mask=mask_k, other=0.0)
+
+            diff_mk = (dA_cs_m[:, None] - dA_cs_k[None, :]).to(tl.float32)
+            decay = _fast_exp(tl.where(valid_mk, diff_mk, 0.0), IS_FP32)
+            scores = tl.where(valid_mk, cb_tile * decay * dt_k[None, :], 0.0)
+            x_tile = tl.load(
+                x_ptr + tok_k[:, None] * stride_x_l + pid_h * headdim + offs_n[None, :],
+                mask=mask_k[:, None] & mask_n[None, :],
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            acc = _dot_pair(
+                scores if IS_FP32 else scores.to(x_dtype), x_tile if IS_FP32 else x_tile.to(x_dtype), acc, IS_FP32
+            )
+            # When BLOCK_M == BLOCK_K, the final iteration's x_tile is bit-identical to x_m; reuse it to skip HBM reload.
+            if HAS_D and BLOCK_M == BLOCK_K:  # noqa: SIM102
+                if start_k == pid_m * BLOCK_M:
+                    acc += x_tile.to(tl.float32) * D_val
+
+        if HAS_D and BLOCK_M != BLOCK_K:
             x_m = tl.load(
                 x_ptr + tok_m[:, None] * stride_x_l + pid_h * headdim + offs_n[None, :],
                 mask=mask_m[:, None] & mask_n[None, :],
                 other=0.0,
                 eviction_policy="evict_first",
-            )
-            acc = _dot_pair(
-                scores_diag if IS_FP32 else scores_diag.to(x_dtype),
-                x_m if IS_FP32 else x_m.to(x_dtype),
-                acc,
-                IS_FP32,
-            )
-            if HAS_D:
-                acc += x_m.to(tl.float32) * D_val
-        else:
-            for start_k in range(0, k_limit, BLOCK_K):
-                offs_k = start_k + tl.arange(0, BLOCK_K)
-                tok_k = pid_b * seqlen + chunk_start + offs_k
-                mask_k = offs_k < chunk_len
-
-                valid_mk = mask_m[:, None] & mask_k[None, :] & (offs_m[:, None] >= offs_k[None, :])
-                if HAS_SEQ_IDX:
-                    seq_k = tl.load(seq_idx_ptr + tok_k, mask=mask_k, other=-1)
-                    valid_mk = valid_mk & (seq_m[:, None] == seq_k[None, :])
-                cb_tile = tl.load(
-                    CB_ptr + cb_base + offs_m[:, None] * CHUNK_SIZE + offs_k[None, :],
-                    mask=valid_mk,
-                    other=0.0,
-                    eviction_policy="evict_last",
-                ).to(tl.float32)
-                dA_cs_k = tl.load(dA_cs_ptr + dt_base + offs_k, mask=mask_k, other=0.0)
-                dt_k = tl.load(dt_ptr + dt_base + offs_k, mask=mask_k, other=0.0)
-
-                diff_mk = (dA_cs_m[:, None] - dA_cs_k[None, :]).to(tl.float32)
-                decay = _fast_exp(tl.where(valid_mk, diff_mk, 0.0), IS_FP32)
-                scores = tl.where(valid_mk, cb_tile * decay * dt_k[None, :], 0.0)
-                x_tile = tl.load(
-                    x_ptr + tok_k[:, None] * stride_x_l + pid_h * headdim + offs_n[None, :],
-                    mask=mask_k[:, None] & mask_n[None, :],
-                    other=0.0,
-                    eviction_policy="evict_first",
-                )
-                acc = _dot_pair(
-                    scores if IS_FP32 else scores.to(x_dtype), x_tile if IS_FP32 else x_tile.to(x_dtype), acc, IS_FP32
-                )
-            if HAS_D:
-                x_m = tl.load(
-                    x_ptr + tok_m[:, None] * stride_x_l + pid_h * headdim + offs_n[None, :],
-                    mask=mask_m[:, None] & mask_n[None, :],
-                    other=0.0,
-                    eviction_policy="evict_first",
-                ).to(tl.float32)
-                acc += x_m * D_val
+            ).to(tl.float32)
+            acc += x_m * D_val
 
         out_ptrs = (tok_m[:, None] * nheads + pid_h) * headdim + offs_n[None, :]
         tl.store(out_ptr + out_ptrs, acc.to(out_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_n[None, :])
@@ -762,7 +688,7 @@ def _chunk_scan_bwd_dstates_kernel(
         dt_base = ((pid_b * nheads + pid_h) * nchunks + pid_c) * CHUNK_SIZE
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
-        for start_k in tl.static_range(0, CHUNK_SIZE, BLOCK_K):
+        for start_k in range(0, CHUNK_SIZE, BLOCK_K):
             offs_k = start_k + tl.arange(0, BLOCK_K)
             tok_k = pid_b * seqlen + chunk_start + offs_k
             mask_k = offs_k < chunk_len
@@ -786,9 +712,13 @@ def _chunk_scan_bwd_dstates_kernel(
                 other=0.0,
                 eviction_policy="evict_last",
             )
-            dout_s = dout_tile * scale[:, None]
-            dout_scaled = tl.trans(dout_s if IS_FP32 else dout_s.to(x_dtype))
-            acc = _dot_pair(dout_scaled, C_tile if IS_FP32 else C_tile.to(x_dtype), acc, IS_FP32)
+            dout_scaled = tl.trans(dout_tile * scale[:, None])
+            acc = _dot_pair(
+                dout_scaled if IS_FP32 else dout_scaled.to(x_dtype),
+                C_tile if IS_FP32 else C_tile.to(x_dtype),
+                acc,
+                IS_FP32,
+            )
 
         st_ptrs = (((pid_b * nchunks + pid_c) * nheads + pid_h) * headdim + offs_m[:, None]) * dstate + offs_n[None, :]
         tl.store(dprev_states_ptr + st_ptrs, acc, mask=mask_m[:, None] & mask_n[None, :])
@@ -1031,11 +961,7 @@ def _chunk_scan_bwd_dcb_kernel(
                 ddA_s.to(ddA_cs_parts_ptr.dtype.element_ty),
                 mask=mask_n_chunk,
             )
-        tl.store(
-            ddt_parts_ptr + dt_pbase + pid_m * CHUNK_SIZE + offs_n,
-            ddt_n,
-            mask=mask_n_chunk,
-        )
+        tl.store(ddt_parts_ptr + dt_pbase + pid_m * CHUNK_SIZE + offs_n, ddt_n, mask=mask_n_chunk)
 
     tl.store(
         dCB_ptr + cb_ptrs,
@@ -1389,11 +1315,7 @@ def _chunk_state_bwd_db_kernel(
         da_base = ((pid_b * nheads + h) * nchunks + pid_c) * K_DA * CHUNK_SIZE
         dt_pbase = ((pid_b * nheads + h) * nchunks + pid_c) * K_DT * CHUNK_SIZE
         last_base = ((pid_b * nheads + h) * nchunks + pid_c) * K_LAST
-        tl.store(
-            ddt_parts_ptr + dt_pbase + (K_OFF_DT_ST + pid_n) * CHUNK_SIZE + offs_m,
-            w_m,
-            mask=offs_m < CHUNK_SIZE,
-        )
+        tl.store(ddt_parts_ptr + dt_pbase + (K_OFF_DT_ST + pid_n) * CHUNK_SIZE + offs_m, w_m, mask=offs_m < CHUNK_SIZE)
         tl.store(
             ddA_cs_parts_ptr + da_base + (K_OFF_ST + pid_n) * CHUNK_SIZE + offs_m,
             (-ddA_m).to(ddA_cs_parts_ptr.dtype.element_ty),
@@ -1458,7 +1380,6 @@ def _chunk_scan_bwd_dx_kernel(
     HAS_SEQ_IDX: tl.constexpr,
     IS_FP32: tl.constexpr,
     H_TILE: tl.constexpr = 1,
-    SINGLE_DSTATE: tl.constexpr = False,
 ):
     """B5: dx [B, L, H, P] (diagonal + chunk-state + skip) and partial dD [B, C, n_bm, n_bn, H]."""
     pid_mn = tl.program_id(0)
@@ -1508,8 +1429,8 @@ def _chunk_scan_bwd_dx_kernel(
         # 1. Chunk-state term first so only one (BLOCK_M, BLOCK_N) accumulator stays live.
         acc_st = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         dc_base = ((pid_b * nchunks + pid_c) * nheads + pid_h) * headdim * dstate
-        if SINGLE_DSTATE:
-            offs_d = tl.arange(0, BLOCK_DSTATE)
+        for start_d in range(0, dstate, BLOCK_DSTATE):
+            offs_d = start_d + tl.arange(0, BLOCK_DSTATE)
             mask_d = offs_d < dstate
             B_tile = tl.load(
                 B_ptr + tok_m[:, None] * stride_B_l + pid_g * dstate + offs_d[None, :],
@@ -1525,24 +1446,6 @@ def _chunk_scan_bwd_dx_kernel(
             )
             dc_t = tl.trans(dc_tile if IS_FP32 else dc_tile.to(x_dtype))
             acc_st = _dot_pair(B_tile if IS_FP32 else B_tile.to(x_dtype), dc_t, acc_st, IS_FP32)
-        else:
-            for start_d in range(0, dstate, BLOCK_DSTATE):
-                offs_d = start_d + tl.arange(0, BLOCK_DSTATE)
-                mask_d = offs_d < dstate
-                B_tile = tl.load(
-                    B_ptr + tok_m[:, None] * stride_B_l + pid_g * dstate + offs_d[None, :],
-                    mask=mask_m[:, None] & mask_d[None, :],
-                    other=0.0,
-                    eviction_policy="evict_last",
-                )
-                dc_tile = tl.load(
-                    dchunk_states_ptr + dc_base + offs_n[:, None] * dstate + offs_d[None, :],
-                    mask=mask_n[:, None] & mask_d[None, :],
-                    other=0.0,
-                    eviction_policy="evict_first",
-                )
-                dc_t = tl.trans(dc_tile if IS_FP32 else dc_tile.to(x_dtype))
-                acc_st = _dot_pair(B_tile if IS_FP32 else B_tile.to(x_dtype), dc_t, acc_st, IS_FP32)
 
         diff_last = (dA_cs_last - dA_cs_m).to(tl.float32)
         decay_last = tl.where(valid_last, _fast_exp(tl.where(valid_last, diff_last, 0.0), IS_FP32), 0.0)
@@ -1622,7 +1525,7 @@ def _chunk_scan_bwd_dx_kernel(
                 offs_k = start_k + tl.arange(0, BLOCK_K)
                 tok_k = pid_b * seqlen + chunk_start + offs_k
                 mask_k = offs_k < chunk_len
-                valid_km = mask_k[:, None] & mask_m[None, :] & (offs_k[:, None] >= offs_m[None, :])
+                valid_km = mask_k[:, None] & mask_m[None, :]
                 if HAS_SEQ_IDX:
                     seq_k = tl.load(seq_idx_ptr + tok_k, mask=mask_k, other=-1)
                     valid_km = valid_km & (seq_k[:, None] == seq_m[None, :])
@@ -2149,8 +2052,7 @@ def mamba2_ssd_forward(
     # Stage 5: fused intra-chunk + off-diagonal + skip scan output (BLOCK_M=64 skips upper-triangular half).
     out = torch.empty((batch, seqlen, nheads, headdim), device=device, dtype=x.dtype)
     bm5, bn5 = _tile_dim(chunk_size, 64), _tile_dim(headdim)
-    bk5, bds5 = _tile_dim(chunk_size), _tile_dim(dstate, dstate_cap)
-    single_dstate5 = dstate <= bds5
+    bk5, bds5 = _tile_dim(chunk_size), _tile_dim(dstate)
     has_D = D_c is not None
     s5_stages = 2
     g5 = (triton.cdiv(chunk_size, bm5) * triton.cdiv(headdim, bn5), batch * (nheads // ht), nchunks)
@@ -2176,7 +2078,6 @@ def mamba2_ssd_forward(
         is_fp32,
         s5_stages,
         ht,
-        single_dstate5,
     )
     a5 = (
         CB.data_ptr()
@@ -2227,7 +2128,6 @@ def mamba2_ssd_forward(
                 "HAS_SEQ_IDX": has_seq,
                 "IS_FP32": is_fp32,
                 "H_TILE": ht,
-                "SINGLE_DSTATE": single_dstate5,
                 "num_warps": 4,
                 "num_stages": s5_stages,
             },
@@ -2309,7 +2209,7 @@ def mamba2_ssd_backward(
     bm3, bn3, bk3 = _tile_dim(chunk_size), _tile_dim(chunk_size), _tile_dim(headdim)
     n_bm3 = triton.cdiv(chunk_size, bm3)
     n_tri3 = n_bm3 * (n_bm3 + 1) // 2
-    # Cap BLOCK_N=64 (4 warps, 1 stage) to keep B4a/B4b register-resident on Hopper without occupancy drops.
+    # Cap BLOCK_N=64 (4 warps, 1 stage) to keep B4a/B4b register-resident on Hopper without spills.
     bm4, bn4 = _tile_dim(chunk_size), _tile_dim(dstate, 64)
     bk4, bp4 = _tile_dim(chunk_size), _tile_dim(headdim)
     n_bm4, n_bn4 = triton.cdiv(chunk_size, bm4), triton.cdiv(dstate, bn4)
@@ -2771,8 +2671,7 @@ def mamba2_ssd_backward(
 
     # Backward stage 5: compute input gradient dx and optional skip gradient dD (BLOCK_M=64 skips lower-triangular half).
     bm5, bn5 = _tile_dim(chunk_size, 64), _tile_dim(headdim)
-    bk5, bds5 = _tile_dim(chunk_size), _tile_dim(dstate, dstate_cap)
-    single_dstate_b5 = dstate <= bds5
+    bk5, bds5 = _tile_dim(chunk_size), _tile_dim(dstate)
     n_bm5, n_bn5 = triton.cdiv(chunk_size, bm5), triton.cdiv(headdim, bn5)
     n_d_tiles = n_bm5 * n_bn5
     has_d_fold = want_dD and n_d_tiles > 1
@@ -2813,7 +2712,6 @@ def mamba2_ssd_backward(
         is_fp32,
         b5_warps,
         ht,
-        single_dstate_b5,
     )
     ab5 = (
         CB.data_ptr()
@@ -2870,7 +2768,6 @@ def mamba2_ssd_backward(
                 "HAS_SEQ_IDX": has_seq,
                 "IS_FP32": is_fp32,
                 "H_TILE": ht,
-                "SINGLE_DSTATE": single_dstate_b5,
                 "num_warps": b5_warps,
                 "num_stages": 2,
             },

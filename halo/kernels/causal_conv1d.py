@@ -26,9 +26,7 @@ _SUPPORTED_ACTIVATIONS = (None, "silu", "swish")
 
 
 def _resolve_block_d_warps(dim: int) -> tuple[int, int]:
-    """Use ``BLOCK_D=512, 2w`` (128-bit I/O per thread) when ``dim >= 512`` and ``BLOCK_D=256, 4w`` for narrow dims."""
-    if dim >= _BLOCK_D:
-        return _BLOCK_D, 2
+    """Use ``BLOCK_D=256, 4w`` (46+ warps/SM on Hopper without bwd spills) across all widths."""
     return _BLOCK_D_SMALL, 4
 
 

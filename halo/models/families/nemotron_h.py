@@ -60,6 +60,7 @@ from halo.kernels.rms_norm import (
     residual_add_rms_norm_with_rstd,
     supports_fused_rms_norm,
     supports_residual_add_rms_norm,
+    uses_fused_rms_norm,
 )
 from halo.models.attention.backend_setup import (
     is_memoized_all_ones_mask,
@@ -2947,6 +2948,7 @@ def _patch_block_and_model() -> None:
                     and not _has_module_hooks(self.norm)
                     and self.norm.weight.shape == (norm_in.shape[-1],)
                     and supports_fused_rms_norm(norm_in, self.norm.weight)
+                    and uses_fused_rms_norm(norm_in, self.norm.weight, casting_mode="gemma")
                     and not torch.compiler.is_compiling()
                     and not torch.is_inference_mode_enabled()
                     and not torch.is_anomaly_enabled()
