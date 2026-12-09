@@ -3,18 +3,84 @@ uncheckpoint from one fully checkpointed step's per-layer activation and recompu
 
 from __future__ import annotations
 
+import contextlib
 import math
+import threading
 from dataclasses import dataclass
 
 import torch
 
-from halo.models.gradient_checkpointing_plan import PlanContext, StepMemory, plan_layers
+from halo.models.gradient_checkpointing_plan import (
+    EP_BUDGET_FRACTION,
+    PlanContext,
+    StepMemory,
+    plan_budget_bytes,
+    plan_layers,
+)
 from halo.models.introspection.unwrapping import base_transformers_model
 
 # Safety multiplier applied on top of linear max_tokens / measured_tokens scaling for unpacked variable-length batches.
 _UNPACKED_MILD_SAFETY = 1.15
 _UNPACKED_WIDE_SAFETY = 1.25
 _UNPACKED_MILD_RATIO_LIMIT = 1.35
+# Activation-aware EP budget reserves a fixed fraction/floor for CUDA runtime + DeepEP buffers plus a dynamic margin
+# over the measured per-step activation/recompute swing, rather than penalizing static frozen weights by 25%.
+_EP_ADAPTIVE_RESERVE_FRACTION = 0.08
+_EP_ADAPTIVE_MIN_RESERVE_BYTES = 10 * (1 << 30)
+_EP_ADAPTIVE_DYNAMIC_MARGIN = 0.35
+
+_adaptive_probe_lock = threading.Lock()
+_adaptive_probe_depth = 0
+
+
+def is_adaptive_probe_active() -> bool:
+    """Process-wide flag: True while :class:`AdaptiveStepProbe` is measuring a fully checkpointed step."""
+    return _adaptive_probe_depth > 0
+
+
+@contextlib.contextmanager
+def adaptive_probe_active():
+    """Mark an :class:`AdaptiveStepProbe` measurement step across main and autograd-engine threads."""
+    global _adaptive_probe_depth
+    with _adaptive_probe_lock:
+        _adaptive_probe_depth += 1
+    try:
+        yield
+    finally:
+        with _adaptive_probe_lock:
+            _adaptive_probe_depth -= 1
+
+
+def resolve_adaptive_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: int) -> int:
+    """Usable allocated-peak budget for per-layer adaptive relaxation.
+
+    For ``ep_group_size <= 1``, delegates to :func:`plan_budget_bytes`. For EP runs (where static weights/banks can
+    occupy >75% of HBM while dynamic activations remain modest), exempts ``static_base`` from the 25% EP haircut while
+    keeping both a fixed runtime reserve and the 25% EP margin on the remaining dynamic headroom.
+    """
+    if step.peak <= 0 or total_device_bytes <= 0:
+        return 0
+    base = plan_budget_bytes(step, total_device_bytes, ep_group_size)
+    if ep_group_size <= 1:
+        return base
+    dynamic_swing = max(
+        step.layer_recompute_bytes,
+        abs(step.backward_peak - step.head_phase_peak),
+        max(0, step.peak - step.head_phase_peak),
+    )
+    reserve = max(_EP_ADAPTIVE_MIN_RESERVE_BYTES, int(total_device_bytes * _EP_ADAPTIVE_RESERVE_FRACTION)) + int(
+        math.ceil(dynamic_swing * _EP_ADAPTIVE_DYNAMIC_MARGIN)
+    )
+    static_base = min(total_device_bytes, max(0, step.peak - dynamic_swing))
+    usable_cap = min(
+        total_device_bytes - reserve,
+        static_base + int((total_device_bytes - static_base) * EP_BUDGET_FRACTION),
+    )
+    device_share = max(int(total_device_bytes * EP_BUDGET_FRACTION), usable_cap) - step.non_torch_bytes
+    if device_share <= 0:
+        return base
+    adaptive = device_share * step.peak // max(step.reserved_peak, step.peak)
+    return max(base, adaptive)
 
 
 @dataclass(frozen=True)
@@ -48,11 +114,11 @@ def can_adapt_checkpointing(ctx: PlanContext, *, max_tokens: int | None) -> bool
 
 def layer_fsdp_frozen_unsharded_bytes(model: torch.nn.Module) -> tuple[int, ...]:
     """Unsharded frozen base-layer bytes per decoder layer pinned through backward under lockstep FSDP2 frozen
-    sharding (``_halo_lockstep_frozen_tracker``), or all zeros when that tracker is absent."""
+    sharding (``_lockstep_frozen_tracker``), or all zeros when that tracker is absent."""
     layers = plan_layers(model)
     if (
-        getattr(model, "_halo_lockstep_frozen_tracker", None) is None
-        and getattr(base_transformers_model(model), "_halo_lockstep_frozen_tracker", None) is None
+        getattr(model, "_lockstep_frozen_tracker", None) is None
+        and getattr(base_transformers_model(model), "_lockstep_frozen_tracker", None) is None
     ):
         return (0,) * len(layers)
     totals: list[int] = []

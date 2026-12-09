@@ -19,9 +19,13 @@ from halo.callbacks.adaptive_checkpointing import (
 from halo.callbacks.gradient_checkpointing_plan import MEASURE_STEP, MemoryReader
 from halo.models.adaptive_checkpointing import (
     AdaptiveLayerMemory,
+    adaptive_probe_active,
     apply_relaxed_layers,
     can_adapt_checkpointing,
+    is_adaptive_probe_active,
+    layer_fsdp_frozen_unsharded_bytes,
     predict_adaptive_peak,
+    resolve_adaptive_budget_bytes,
     resolve_relaxed_layers,
     restore_checkpointing_flags,
 )
@@ -352,6 +356,73 @@ def test_probe_measures_tokens_from_keyword_hidden_states():
     assert reading is not None
     assert reading.measured_tokens == 32
     assert reading.step.layer_input_bytes == x.untyped_storage().nbytes()
+
+
+def test_activation_aware_ep_budget_and_lockstep_frozen_pricing():
+    # Inkling-2-Small EP4 on 141 GiB H200: 111.8 GiB static peak, 118 GiB reserved, 0.4 GiB recompute swing.
+    inkling_step = StepMemory(
+        peak=int(111.8 * GIB),
+        head_phase_peak=int(111.4 * GIB),
+        backward_peak=int(111.8 * GIB),
+        layer_recompute_bytes=int(0.4 * GIB),
+        layer_input_bytes=18 << 20,
+        reserved_peak=118 * GIB,
+        non_torch_bytes=2 * GIB,
+    )
+    budget = resolve_adaptive_budget_bytes(inkling_step, 141 * GIB, ep_group_size=4)
+    assert budget > int(119.0 * GIB), f"Expected >119 GiB usable budget, got {budget / GIB:.2f} GiB"
+    assert budget < int(124.0 * GIB)
+
+    # Tight Nemotron 8192x6 on 141 GiB H200: 107.8 GiB peak, 135.2 GiB reserved -> must stay below peak (0 relaxed).
+    tight_step = StepMemory(
+        peak=int(107.8 * GIB),
+        head_phase_peak=int(100.0 * GIB),
+        backward_peak=int(107.8 * GIB),
+        layer_recompute_bytes=int(1.2 * GIB),
+        layer_input_bytes=256 << 20,
+        reserved_peak=int(135.2 * GIB),
+        non_torch_bytes=3 * GIB,
+    )
+    tight_budget = resolve_adaptive_budget_bytes(tight_step, 141 * GIB, ep_group_size=4)
+    assert tight_budget < tight_step.peak
+
+    # Small-static EP8 on 288 GiB B300 must keep 25% EP margin on remaining dynamic capacity (never exceeding 85% cap).
+    small_static_step = StepMemory(
+        peak=42 * GIB,
+        head_phase_peak=35 * GIB,
+        backward_peak=42 * GIB,
+        layer_recompute_bytes=2 * GIB,
+        layer_input_bytes=64 << 20,
+        reserved_peak=46 * GIB,
+        non_torch_bytes=4 * GIB,
+    )
+    small_budget = resolve_adaptive_budget_bytes(small_static_step, 288 * GIB, ep_group_size=8)
+    assert small_budget < int(215 * GIB)
+
+    # Zero peak/reserved must not raise ZeroDivisionError.
+    zero_step = StepMemory(0, 0, 0, 0, 0, 0, 0)
+    assert resolve_adaptive_budget_bytes(zero_step, 141 * GIB, ep_group_size=4) == 0
+
+    # Lockstep FSDP2 frozen pricing must read ``_lockstep_frozen_tracker`` (matching fsdp.py).
+    model = _TinyModel(num_layers=2, dim=8)
+    for layer in model.model.layers:
+        layer.proj.weight.requires_grad_(False)
+        layer.proj._get_fsdp_state = lambda: object()
+    assert layer_fsdp_frozen_unsharded_bytes(model) == (0, 0)
+    model._lockstep_frozen_tracker = object()
+    expected = model.model.layers[0].proj.weight.numel() * model.model.layers[0].proj.weight.element_size()
+    assert layer_fsdp_frozen_unsharded_bytes(model) == (expected, expected)
+
+    # Process-wide adaptive_probe_active refcount cleans up on exit and exception.
+    assert not is_adaptive_probe_active()
+    with adaptive_probe_active():
+        assert is_adaptive_probe_active()
+    assert not is_adaptive_probe_active()
+    with pytest.raises(RuntimeError):
+        with adaptive_probe_active():
+            assert is_adaptive_probe_active()
+            raise RuntimeError("boom")
+    assert not is_adaptive_probe_active()
 
 
 if __name__ == "__main__":

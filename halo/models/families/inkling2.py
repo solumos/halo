@@ -80,6 +80,7 @@ from halo.kernels.lowp.frozen_bank import (
     uses_frozen_bank_output_replay,
 )
 from halo.kernels.rms_norm import fused_rms_norm, supports_fused_rms_norm
+from halo.models.adaptive_checkpointing import is_adaptive_probe_active
 from halo.models.attention.backend_setup import reserve_recompute_replay_bytes
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
@@ -187,10 +188,16 @@ _DECODER_RESERVED_KWARGS = frozenset(
 )
 _attn_rem_layers_tls = threading.local()
 # Per-layer topology populated by _text_model_forward:
-# decoder_layer -> (layer_idx, num_layers, prev_mlp_ref, next_mlp_ref); self_attn -> remaining_layers.
+# decoder_layer -> (layer_idx, num_layers, prev_mlp_ref, next_mlp_ref, prev_layer_ref); self_attn -> remaining_layers.
 _layer_topology: weakref.WeakKeyDictionary[
     nn.Module,
-    tuple[int, int, weakref.ReferenceType[nn.Module] | None, weakref.ReferenceType[nn.Module] | None],
+    tuple[
+        int,
+        int,
+        weakref.ReferenceType[nn.Module] | None,
+        weakref.ReferenceType[nn.Module] | None,
+        weakref.ReferenceType[nn.Module] | None,
+    ],
 ] = weakref.WeakKeyDictionary()
 _attn_remaining_layers: weakref.WeakKeyDictionary[nn.Module, int] = weakref.WeakKeyDictionary()
 # Per-MLP LIFO stack of whether Pass-1 stashed gate_up_proj (bools only — zero tensor refs, 1F1B-safe).
@@ -1961,6 +1968,10 @@ def _relative_position_bias_from_states(
             reserve_margin_bytes=reserve_margin_bytes,
             evict_shared_slot=evict_shared_slot,
         )
+        # Under uncheckpointed layers (active_recompute_scope() is None) or during AdaptiveStepProbe measurement,
+        # factorize the relative bias unconditionally so ctx saves only [B, H, L, d_rel] (32x smaller than dense
+        # [B, H, L, 1024]), roughly halving per-layer uncheckpointed activation memory across 48 layers.
+        force_factorized = torch.is_grad_enabled() and (active_recompute_scope() is None or is_adaptive_probe_active())
         if (
             getattr(rel_mod, "emits_factorized_logits", False)
             and normed.is_cuda
@@ -1968,13 +1979,16 @@ def _relative_position_bias_from_states(
             and normed.dtype == rel_mod.proj.dtype
             and not hasattr(rel_mod.proj, "_local_tensor")
             and (uses_fused_inkling2_attention() if triton_attn_ok is None else triton_attn_ok)
-            and should_factorize_relative_bias(
-                normed.shape[0],
-                normed.shape[1],
-                normed.shape[2],
-                rel_mod.proj.shape[1],
-                normed.element_size(),
-                device=normed.device,
+            and (
+                force_factorized
+                or should_factorize_relative_bias(
+                    normed.shape[0],
+                    normed.shape[1],
+                    normed.shape[2],
+                    rel_mod.proj.shape[1],
+                    normed.element_size(),
+                    device=normed.device,
+                )
             )
         ):
             return FactorizedRelativeBias(normed, rel_mod.proj)
@@ -2658,11 +2672,13 @@ def _decoder_layer_blocks_forward(
         rem_layers = loop_spec.rem_calls
         prev_mlp_ref = loop_spec.prev_mlp_ref
         next_mlp_ref = loop_spec.next_mlp_ref
+        prev_layer_ref = None
     else:
         topo = _layer_topology.get(self)
         rem_layers = max(0, topo[1] - 1 - topo[0]) if topo is not None else 0
         prev_mlp_ref = topo[2] if topo is not None else None
         next_mlp_ref = topo[3] if topo is not None else None
+        prev_layer_ref = topo[4] if topo is not None else None
     keep_prefetch_for_bwd = False
     prefetched_next = False
     res_replay_slot: dict | None = None
@@ -2946,39 +2962,50 @@ def _decoder_layer_blocks_forward(
                 reserve_margin_bytes=res_replay_margin,
             )
         mlp_in_needs_grad = mlp_in.requires_grad
+        is_reentrant_recompute = scope is not None and scope.is_recompute and scope.is_reentrant
+        is_uncheckpointed_bwd_prefetch = scope is None and not is_adaptive_probe_active()
         if (
             cache is None
             and replay_tokens_ok
-            and scope is not None
-            and scope.is_recompute
-            and scope.is_reentrant
+            and (is_reentrant_recompute or is_uncheckpointed_bwd_prefetch)
             and grad_enabled
             and mlp_in_needs_grad
             and prev_mlp_ref is not None
         ):
-            # Register backward prefetch cleanup once in the outer backward graph task (T_outer) rather than inside
-            # the hook (which runs in T_inner_i and would clear prev_mlp's prefetch before prev_layer starts).
-            register_backward_prefetch_cleanup(prefetch_device)
+            if is_reentrant_recompute:
+                # Register backward prefetch cleanup once in the outer backward graph task (T_outer) rather than inside
+                # the hook (which runs in T_inner_i and would clear prev_mlp's prefetch before prev_layer starts).
+                register_backward_prefetch_cleanup(prefetch_device)
             _prev_ref = prev_mlp_ref
+            _prev_layer_ref = prev_layer_ref
             _prev_dtype = dtype
             _prev_tokens = n_tokens
             _prev_extra = dispatch_headroom + early_attn_headroom
             _prev_dual = dispatch_headroom
+            _prefetch_dev = prefetch_device
+            _register_cleanup_in_hook = is_uncheckpointed_bwd_prefetch
             _fired = [False]
 
             def _prefetch_prev_mlp_bwd_hook(_grad: torch.Tensor) -> None:
                 if _fired[0]:
                     return
                 _fired[0] = True
+                if _register_cleanup_in_hook:
+                    # For uncheckpointed layers this hook runs directly in T_outer, so register cleanup now.
+                    register_backward_prefetch_cleanup(_prefetch_dev)
                 prev_mlp_mod = _prev_ref()
                 if prev_mlp_mod is None:
                     return
                 prev_banks = _cached_mlp_frozen_banks(prev_mlp_mod)
                 if not prev_banks:
                     return
+                prev_layer_mod = _prev_layer_ref() if _prev_layer_ref is not None else None
+                prev_uncheckpointed = prev_layer_mod is not None and not getattr(
+                    prev_layer_mod, "gradient_checkpointing", False
+                )
                 flags = _active_mlp_gu_replayed.get(prev_mlp_mod)
                 prev_gu_replayed = bool(flags and flags[-1])
-                target_banks = tuple(reversed(prev_banks)) if prev_gu_replayed else prev_banks
+                target_banks = tuple(reversed(prev_banks)) if (prev_uncheckpointed or prev_gu_replayed) else prev_banks
                 _maybe_prefetch_mlp_frozen_banks(
                     prev_mlp_mod,
                     _prev_dtype,
@@ -3069,8 +3096,7 @@ def _decoder_layer_blocks_forward(
             )
         if (
             cache is None
-            and scope is not None
-            and not grad_enabled
+            and ((scope is not None and not grad_enabled) or (scope is None and not is_adaptive_probe_active()))
             and not keep_prefetch_for_bwd
             and next_mlp_ref is not None
         ):
@@ -3389,13 +3415,15 @@ def _text_model_forward(upstream):
             first_topo = _layer_topology.get(self.layers[0])
             if first_topo is None or first_topo[1] != num_layers:
                 for idx, dec in enumerate(self.layers):
-                    prev_m = getattr(self.layers[idx - 1], "mlp", None) if idx > 0 else None
+                    prev_layer = self.layers[idx - 1] if idx > 0 else None
+                    prev_m = getattr(prev_layer, "mlp", None) if prev_layer is not None else None
                     next_m = getattr(self.layers[idx + 1], "mlp", None) if idx + 1 < num_layers else None
                     _layer_topology[dec] = (
                         idx,
                         num_layers,
                         None if prev_m is None else weakref.ref(prev_m),
                         None if next_m is None else weakref.ref(next_m),
+                        None if prev_layer is None else weakref.ref(prev_layer),
                     )
                     attn_m = getattr(dec, "self_attn", None)
                     if attn_m is not None:

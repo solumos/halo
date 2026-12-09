@@ -21,7 +21,7 @@ from torch.autograd.function import once_differentiable
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations.flash_attention import flash_attention_forward
 
-from halo.env import env_flag, uses_direct_flash_replay, uses_ep_async_dw, uses_mamba2_replay
+from halo.env import uses_direct_flash_replay, uses_mamba2_replay
 from halo.hardware import begin_cuda_capture_scope, end_cuda_capture_scope, is_cuda_stream_capturing
 from halo.kernels.causal_conv1d import (
     causal_conv1d,
@@ -39,11 +39,7 @@ from halo.kernels.grouped_gated_rmsnorm import (
     uses_grouped_gated_rmsnorm_kernel,
     warm_grouped_gated_rmsnorm_kernels,
 )
-from halo.kernels.grouped_mm import (
-    get_ep_overlap_stream,
-    grouped_mm_output_replay,
-    sync_ep_overlap_stream_on_backward_exit,
-)
+from halo.kernels.grouped_mm import grouped_mm_output_replay
 from halo.kernels.mamba2_ssd import (
     is_mamba2_ssd_packed_supported,
     is_mamba2_ssd_supported,
@@ -116,12 +112,10 @@ _NEMOTRON_LINEAR_REPLAY_MIN_TOKENS = 1024
 _NEMOTRON_GMM_REPLAY_MIN_TOKENS = 1024
 _NEMOTRON_REPLAY_CAP_RATIO = (3, 8)
 _MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES = 4 * 1024**3
-_NEMOTRON_MIN_RES_NORM_BYTES = 4 * 1024 * 1024
 _NEMOTRON_SUFFIX_COUNTS_ATTR = "_halo_nemotron_suffix_counts"
 _LATENT_SKIP_FWD_ATTR = "_halo_nemotron_latent_skip_fwd"
 _nemotron_replay_tls = threading.local()
 _nemotron_latent_skip_tls = threading.local()
-_nemotron_shared_overlap_tls = threading.local()
 _WARM_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _INERT_DIRECT_FLASH_KWARGS = frozenset(
@@ -1296,15 +1290,9 @@ class _ReplayLoRALinear(torch.autograd.Function):
             base_c = (base_w if base_w.dtype == compute_dtype else base_w.to(compute_dtype)) if need_x else None
             a_c = (a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)) if need_x else None
             b_c = (b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)) if (need_x or need_a) else None
-        saved_h_det = saved_h.detach() if need_b else None
-        out_view = saved_out.detach()
-        if out_view.is_cuda:
-            cur = torch.cuda.current_stream(out_view.device)
-            out_view.record_stream(cur)
-            if saved_h_det is not None and saved_h_det.is_cuda:
-                saved_h_det.record_stream(cur)
-        ctx.save_for_backward(x_2d, saved_h_det, base_c, a_c, b_c)
+        ctx.save_for_backward(x_2d, saved_h.detach() if need_b else None, base_c, a_c, b_c)
         ctx.meta = (x.shape, x.dtype, a_w.dtype, b_w.dtype, scaling, compute_dtype)
+        out_view = saved_out.detach()
         return out_view.view_as(out_view)
 
     @staticmethod
@@ -1847,22 +1835,6 @@ def _patch_mlp_relu2() -> None:
 
     @functools.wraps(original_forward)
     def forward(self, x):
-        ov_entry = getattr(_nemotron_shared_overlap_tls, "entry", None)
-        if ov_entry is not None and ov_entry[0] is self and ov_entry[1] is x:
-            _nemotron_shared_overlap_tls.entry = None
-            shared_out, side, ev = ov_entry[2], ov_entry[3], ov_entry[4]
-            dev = x.device
-            cur = torch.cuda.current_stream(dev)
-            cur.wait_event(ev)
-            shared_out.record_stream(cur)
-            if torch.is_grad_enabled() and x.requires_grad:
-
-                def _sync_shared_bwd(_grad: torch.Tensor) -> None:
-                    torch.cuda.current_stream(dev).wait_stream(side)
-                    sync_ep_overlap_stream_on_backward_exit(dev)
-
-                x.register_hook(_sync_shared_bwd)
-            return shared_out
         use_relu2 = getattr(self, _IS_RELU2_ATTR, None)
         if use_relu2 is None:
             use_relu2 = is_relu2_activation(getattr(self, "act_fn", None))
@@ -2823,9 +2795,7 @@ def _can_fuse_residual_norm(norm: nn.Module, residual: torch.Tensor, delta: torc
         or residual.shape != delta.shape
     ):
         return False
-    return supports_residual_add_rms_norm(
-        residual, weight, casting_mode="gemma", min_bytes=_NEMOTRON_MIN_RES_NORM_BYTES
-    )
+    return supports_residual_add_rms_norm(residual, weight, casting_mode="gemma")
 
 
 def _can_chain_inter_layer_residuals(layers: nn.ModuleList, hidden_states: torch.Tensor) -> bool:
@@ -3267,56 +3237,7 @@ def _patch_block_and_model() -> None:
                             ):
                                 hidden_states = self.mixer(hidden_states)
                         else:
-                            shared_mod = getattr(self.mixer, "shared_experts", None)
-                            can_overlap_shared = (
-                                isinstance(shared_mod, nemotron_modeling.NemotronHMLP)
-                                and hidden_states.is_cuda
-                                and getattr(self.mixer, "ep_size", 1) > 1
-                                and uses_ep_async_dw()
-                                and not env_flag("HALO_EP_SHARED_OVERLAP")
-                                and not (scope is not None and (scope.is_recompute or not scope.is_reentrant))
-                                and not torch.compiler.is_compiling()
-                                and not is_cuda_stream_capturing()
-                                and not torch.are_deterministic_algorithms_enabled()
-                                and not torch.is_anomaly_enabled()
-                                and not _has_module_hooks(self.mixer)
-                                and not any(_has_module_hooks(m) for m in shared_mod.modules())
-                                and not nn.modules.module._global_forward_pre_hooks
-                                and not nn.modules.module._global_forward_hooks
-                                and not nn.modules.module._global_backward_pre_hooks
-                                and not nn.modules.module._global_backward_hooks
-                                and (not torch.is_grad_enabled() or hidden_states.requires_grad)
-                                and all(
-                                    p.dtype == hidden_states.dtype
-                                    and type(p.data) is torch.Tensor
-                                    and not hasattr(p, "_local_tensor")
-                                    and not p._backward_hooks
-                                    and not getattr(p, "_post_accumulate_grad_hooks", None)
-                                    and (not torch.is_grad_enabled() or p.grad is None)
-                                    for p in shared_mod.parameters()
-                                )
-                            )
-                            if can_overlap_shared:
-                                dev = hidden_states.device
-                                side = get_ep_overlap_stream(dev)
-                                cur = torch.cuda.current_stream(dev)
-                                side.wait_stream(cur)
-                                hidden_states.record_stream(side)
-                                with torch.cuda.stream(side):
-                                    shared_out = shared_mod(hidden_states)
-                                ev = torch.cuda.Event()
-                                ev.record(side)
-                                prev_ov = getattr(_nemotron_shared_overlap_tls, "entry", None)
-                                ov_entry = (shared_mod, hidden_states, shared_out, side, ev)
-                                _nemotron_shared_overlap_tls.entry = ov_entry
-                                try:
-                                    hidden_states = self.mixer(hidden_states)
-                                finally:
-                                    if getattr(_nemotron_shared_overlap_tls, "entry", None) is ov_entry:
-                                        cur.wait_event(ev)
-                                    _nemotron_shared_overlap_tls.entry = prev_ov
-                            else:
-                                hidden_states = self.mixer(hidden_states)
+                            hidden_states = self.mixer(hidden_states)
                     finally:
                         if latent_skip_state is not None:
                             _nemotron_latent_skip_tls.state = prev_latent_skip
@@ -3454,9 +3375,7 @@ def _patch_block_and_model() -> None:
                 and norm_probe is not None
                 and isinstance(layers[1].norm, nemotron_modeling.NemotronHRMSNorm)
                 and not _has_module_hooks(layers[1].norm)
-                and supports_residual_add_rms_norm(
-                    hidden_states, norm_probe, casting_mode="gemma", min_bytes=_NEMOTRON_MIN_RES_NORM_BYTES
-                )
+                and supports_residual_add_rms_norm(hidden_states, norm_probe, casting_mode="gemma")
                 and _can_chain_inter_layer_residuals(layers, hidden_states)
             )
             chain_final = can_chain and _can_fuse_residual_norm(self.norm_f, hidden_states, hidden_states)
@@ -3724,20 +3643,17 @@ def _warm_nemotron_h_kernels(model: nn.Module) -> None:
             out_u, res_u = replay_fused_rms_norm_with_residual(x, w, rstd_u, casting_mode="gemma")
             torch.autograd.grad(out_u.sum() + res_u.sum(), (x, w))
             if x_dtype == w_dtype:
-                for warm_rows in (32, 4096):
-                    r = torch.zeros((warm_rows, hidden), device=dev, dtype=x_dtype, requires_grad=True)
-                    d = torch.zeros((warm_rows, hidden), device=dev, dtype=x_dtype, requires_grad=True)
-                    with torch.no_grad():
-                        residual_add_rms_norm(r, d, w, eps, casting_mode="gemma")
-                        if warm_rows == 32:
-                            res_s, _, rstd_s = residual_add_rms_norm_with_rstd(r, d, w, eps, casting_mode="gemma")
-                    res_out, norm_out = residual_add_rms_norm(r, d, w, eps, casting_mode="gemma")
-                    torch.autograd.grad(res_out.sum() + norm_out.sum(), (r, d, w))
-                    if warm_rows == 32:
-                        res_r, norm_r = replay_residual_add_rms_norm(r, d, w, res_s, rstd_s, casting_mode="gemma")
-                        torch.autograd.grad(res_r.sum() + norm_r.sum(), (r, d, w))
-                    _, norm_only = residual_add_rms_norm(r, d, w, eps, casting_mode="gemma")
-                    torch.autograd.grad(norm_only.sum(), (r, d, w))
+                r = torch.zeros((32, hidden), device=dev, dtype=x_dtype, requires_grad=True)
+                d = torch.zeros((32, hidden), device=dev, dtype=x_dtype, requires_grad=True)
+                with torch.no_grad():
+                    residual_add_rms_norm(r, d, w, eps, casting_mode="gemma")
+                    res_s, _, rstd_s = residual_add_rms_norm_with_rstd(r, d, w, eps, casting_mode="gemma")
+                res_out, norm_out = residual_add_rms_norm(r, d, w, eps, casting_mode="gemma")
+                torch.autograd.grad(res_out.sum() + norm_out.sum(), (r, d, w))
+                res_r, norm_r = replay_residual_add_rms_norm(r, d, w, res_s, rstd_s, casting_mode="gemma")
+                torch.autograd.grad(res_r.sum() + norm_r.sum(), (r, d, w))
+                _, norm_only = residual_add_rms_norm(r, d, w, eps, casting_mode="gemma")
+                torch.autograd.grad(norm_only.sum(), (r, d, w))
     for device, dtype in sorted(relu2_layouts, key=str):
         warm_relu2_kernels(device, dtype)
 

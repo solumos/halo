@@ -36,15 +36,17 @@ from halo.kernels.lowp.frozen_bank import (
 )
 from halo.models.adaptive_checkpointing import (
     AdaptiveLayerMemory,
+    adaptive_probe_active,
     apply_relaxed_layers,
     can_adapt_checkpointing,
     layer_fsdp_frozen_unsharded_bytes,
+    resolve_adaptive_budget_bytes,
     resolve_relaxed_layers,
     restore_checkpointing_flags,
 )
 from halo.models.attention.backend_setup import reset_recompute_replay_watermark
 from halo.models.gradient_checkpointing import in_backward_pass
-from halo.models.gradient_checkpointing_plan import PlanContext, StepMemory, plan_budget_bytes, plan_layers
+from halo.models.gradient_checkpointing_plan import PlanContext, StepMemory, plan_layers
 from halo.runtime.consensus import rank_max, rank_min, reject_divergent_settings
 from halo.runtime.ranks import is_global_main_process
 
@@ -90,6 +92,7 @@ class AdaptiveStepProbe:
         self._checkpoint_funcs: dict[int, Callable] = {}
         self._replay_pause = None
         self._bank_pause = None
+        self._probe_scope = None
         self._early_stop = None
         try:
             for idx, layer in enumerate(self._layers):
@@ -101,6 +104,8 @@ class AdaptiveStepProbe:
             self._replay_pause.__enter__()
             self._bank_pause = pause_frozen_bank_caches()
             self._bank_pause.__enter__()
+            self._probe_scope = adaptive_probe_active()
+            self._probe_scope.__enter__()
             self._early_stop = torch.utils.checkpoint.set_checkpoint_early_stop(False)
             self._early_stop.__enter__()
             reader.reset_peak()
@@ -138,13 +143,18 @@ class AdaptiveStepProbe:
                     self._early_stop = None
             finally:
                 try:
-                    if self._bank_pause is not None:
-                        self._bank_pause.__exit__(None, None, None)
-                        self._bank_pause = None
+                    if self._probe_scope is not None:
+                        self._probe_scope.__exit__(None, None, None)
+                        self._probe_scope = None
                 finally:
-                    if self._replay_pause is not None:
-                        self._replay_pause.__exit__(None, None, None)
-                        self._replay_pause = None
+                    try:
+                        if self._bank_pause is not None:
+                            self._bank_pause.__exit__(None, None, None)
+                            self._bank_pause = None
+                    finally:
+                        if self._replay_pause is not None:
+                            self._replay_pause.__exit__(None, None, None)
+                            self._replay_pause = None
 
         self._flush_microstep()
         if not collect or not self._any_recompute:
@@ -341,7 +351,7 @@ class AdaptiveCheckpointingCallback(TrainerCallback):
                 )
             return
         world = adaptive_memory_across_ranks(reading)
-        budget = plan_budget_bytes(world.step, self.total_device_bytes, self.context.ep_group_size)
+        budget = resolve_adaptive_budget_bytes(world.step, self.total_device_bytes, self.context.ep_group_size)
         relaxed, predicted = resolve_relaxed_layers(world, budget)
         reject_divergent_settings(
             {"relaxed": sorted(relaxed)},
