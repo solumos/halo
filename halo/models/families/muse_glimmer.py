@@ -98,8 +98,8 @@ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _SILU_MUL = GluCombine.silu()
 _MAX_QK_HALF_DIM = 1024
 _LORA_FIRST_MIN_ROWS = 4096
-# MLP gate+up weights are 532 MiB combined at H=6656, M=19968; stacking only pays off once activation traffic dominates.
-_FUSED_MLP_STACK_MIN_ROWS = 16384
+# Strided-out avoids copying gate+up weights (532 MiB at H=6656, M=19968), unlocking packed SwiGLU + 1-GEMM dW from 2k.
+_FUSED_MLP_STACK_MIN_ROWS = 2048
 _SWIGLU_LORA_FWD_MIN_ROWS = 2048
 # At >= 1024 tokens (official 1024x1 SFT/GRPO and up), Pass-2 GEMM savings outweigh replay bookkeeping overhead;
 # TP rowwise projections skip a full-hidden AllReduce in addition to the GEMM, matching the same 1024-token floor.
@@ -405,9 +405,34 @@ class _FusedStackedLinear(torch.autograd.Function):
                 return _detach_replay_view(saved_out)
         w_cat = _try_alias_cat_dim0_no_grad(*weights)
         if w_cat is None:
-            w_cat = torch.cat(weights, dim=0)
-        out = F.linear(x, w_cat)
-        del w_cat
+            weights_bytes = sum(w.nbytes for w in weights)
+            use_strided = (
+                x.is_cuda
+                and x.numel() > 0
+                and not (
+                    torch.is_autocast_enabled(x.device.type) and x.dtype != torch.get_autocast_dtype(x.device.type)
+                )
+                and x.nbytes < weights_bytes
+                and all(w.dtype == x.dtype and w.is_contiguous() and (w.shape[0] % 8) == 0 for w in weights)
+            )
+            if use_strided:
+                x_2d = x.reshape(-1, x.shape[-1])
+                if 0 in x_2d.stride():
+                    x_2d = x_2d.contiguous()
+                out_2d = x.new_empty((x_2d.shape[0], sum(ctx.out_sizes)))
+                col = 0
+                with torch.amp.autocast(x.device.type, enabled=False):
+                    for w, size in zip(weights, ctx.out_sizes, strict=True):
+                        torch.mm(x_2d, w.t(), out=out_2d[:, col : col + size])
+                        col += size
+                out = out_2d.view(*x.shape[:-1], sum(ctx.out_sizes))
+            else:
+                w_cat = torch.cat(weights, dim=0)
+                out = F.linear(x, w_cat)
+                del w_cat
+        else:
+            out = F.linear(x, w_cat)
+            del w_cat
         if spec is not None and spec[0] == "stash":
             stash = spec[1]
             stash["kind"] = "stacked"

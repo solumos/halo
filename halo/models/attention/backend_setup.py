@@ -952,6 +952,13 @@ _FA_REPLAY_MIN_FREE_BYTES = 16 * 1024**3
 _FA_REPLAY_DEFAULT_MIN_SEQ_LEN = 1024
 _REPLAY_BUDGET_MIN_FREE_BYTES = 20 * 1024**3
 _REPLAY_STEP2_MARGIN_BYTES = 20 * 1024**3
+_REPLAY_SNAPSHOT_REFRESH_INTERVAL = 16
+_REPLAY_SNAPSHOT_SAFE_HEADROOM_BYTES = 4 * 1024**3
+_REPLAY_SNAPSHOT_MAX_LEASE_DELTA_BYTES = 2 * 1024**3
+_REPLAY_SNAPSHOT_CAP_MARGIN_BYTES = 1 * 1024**3
+_ORIG_CUDA_MEMORY_ALLOCATED = torch.cuda.memory_allocated
+_ORIG_CUDA_MEMORY_RESERVED = torch.cuda.memory_reserved
+_ORIG_CUDA_MAX_MEMORY_ALLOCATED = torch.cuda.max_memory_allocated
 _FA_REPLAY_ALLOWED_KWARGS = frozenset(
     {"causal", "softmax_scale", "deterministic", "dropout_p", "window_size", "s_aux", "learnable_sink"}
 )
@@ -964,6 +971,35 @@ _replay_current_peak_bytes: dict[int, int] = {}
 _replay_completed_peak_bytes: dict[int, int] = {}
 _replay_completed_steps: dict[int, int] = {}
 _replay_optimizer_steps: dict[int, int] = {}
+# Cached (allocated, reserved, peak_alloc, live_at_snap, hits) per CUDA device to avoid ~1,000 stats dicts/step.
+_replay_mem_snapshot: dict[int, tuple[int, int, int, int, int]] = {}
+
+
+def _is_cuda_memory_stats_monkeypatched() -> bool:
+    return (
+        torch.cuda.memory_allocated is not _ORIG_CUDA_MEMORY_ALLOCATED
+        or torch.cuda.memory_reserved is not _ORIG_CUDA_MEMORY_RESERVED
+        or torch.cuda.max_memory_allocated is not _ORIG_CUDA_MAX_MEMORY_ALLOCATED
+    )
+
+
+def _read_cuda_memory_watermarks(dev_idx: int, *, monkeypatched: bool) -> tuple[int, int, int]:
+    """Read ``(allocated, reserved, peak_allocated)`` in one C++ allocator query when unpatched."""
+    if not monkeypatched and torch.cuda.is_initialized():
+        raw_stats_fn = getattr(torch._C, "_cuda_memoryStats", None)
+        if raw_stats_fn is not None:
+            try:
+                stats = raw_stats_fn(dev_idx)
+                alloc_all = stats["allocated_bytes"]["all"]
+                res_all = stats["reserved_bytes"]["all"]
+                return int(alloc_all["current"]), int(res_all["current"]), int(alloc_all["peak"])
+            except (KeyError, TypeError):
+                pass
+    return (
+        torch.cuda.memory_allocated(dev_idx),
+        torch.cuda.memory_reserved(dev_idx),
+        torch.cuda.max_memory_allocated(dev_idx),
+    )
 
 
 def record_replay_optimizer_step(device: torch.device | int) -> None:
@@ -976,6 +1012,7 @@ def record_replay_optimizer_step(device: torch.device | int) -> None:
         dev_idx = device
     with _replay_budget_lock:
         _replay_optimizer_steps[dev_idx] = _replay_optimizer_steps.get(dev_idx, 0) + 1
+        _replay_mem_snapshot.pop(dev_idx, None)
 
 
 class _ReplayByteLease:
@@ -1001,6 +1038,7 @@ class _ReplayByteLease:
             cur = _replay_live_bytes.get(dev_idx, 0) - nbytes
             if cur <= 0:
                 _replay_live_bytes[dev_idx] = 0
+                _replay_mem_snapshot.pop(dev_idx, None)
                 cur_peak = _replay_current_peak_bytes.pop(dev_idx, 0)
                 if cur_peak > 0:
                     _replay_completed_peak_bytes[dev_idx] = cur_peak
@@ -1022,12 +1060,67 @@ def has_attention_replay_headroom(device: torch.device, extra_bytes: int) -> boo
     if extra_bytes <= 0 or device.type != "cuda":
         return False
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    monkeypatched = _is_cuda_memory_stats_monkeypatched()
     try:
         total_mem = _device_total_memory(dev_idx)
-        allocated = torch.cuda.memory_allocated(dev_idx)
+        if not monkeypatched:
+            with _replay_budget_lock:
+                snap = _replay_mem_snapshot.get(dev_idx)
+                live = _replay_live_bytes.get(dev_idx, 0)
+                completed_steps = _replay_completed_steps.get(dev_idx, 0)
+                if (
+                    snap is not None
+                    and live > 0
+                    and completed_steps >= 2
+                    and snap[4] < _REPLAY_SNAPSHOT_REFRESH_INTERVAL
+                    and (live - snap[3]) < _REPLAY_SNAPSHOT_MAX_LEASE_DELTA_BYTES
+                ):
+                    est_alloc = snap[0] + max(0, live - snap[3])
+                    if (total_mem - est_alloc - _FA_REPLAY_MIN_FREE_BYTES - extra_bytes) >= (
+                        _REPLAY_SNAPSHOT_SAFE_HEADROOM_BYTES
+                    ):
+                        next_alloc = snap[0] + extra_bytes
+                        _replay_mem_snapshot[dev_idx] = (
+                            next_alloc,
+                            snap[1],
+                            max(snap[2], next_alloc),
+                            snap[3],
+                            snap[4] + 1,
+                        )
+                        return True
+        allocated, _, _ = _read_cuda_memory_watermarks(dev_idx, monkeypatched=monkeypatched)
     except RuntimeError:
         return False
     return (total_mem - allocated - _FA_REPLAY_MIN_FREE_BYTES) >= extra_bytes
+
+
+def _resolve_replay_cap(
+    total_mem: int,
+    max_cap: int,
+    extra_bytes: int,
+    reserved: int,
+    peak_alloc: int,
+    completed_steps: int,
+    completed_peak: int,
+    opt_steps: int,
+    eff_step2_margin: int,
+) -> int | None:
+    if completed_steps < 2:
+        if extra_bytes > total_mem // 128:
+            return None
+        return total_mem // 16
+    effective_used = max(reserved, peak_alloc)
+    if opt_steps >= 2 or reserved >= (total_mem * 3) // 5:
+        unreserved_budget = completed_peak + (total_mem - effective_used) - eff_step2_margin
+        return min(max_cap, max(0, unreserved_budget))
+    # Before the first optimizer step (or with plain PyTorch AdamW on low-VRAM runs), keep an extra
+    # ``effective_used`` buffer for lazy AdamW states while still unlocking replay when >60% VRAM is idle.
+    safe_unopt_budget = completed_peak + total_mem - 2 * effective_used - eff_step2_margin
+    if safe_unopt_budget > total_mem // 16:
+        return min(max_cap, safe_unopt_budget)
+    if extra_bytes > total_mem // 128:
+        return None
+    return total_mem // 16
 
 
 def reserve_recompute_replay_bytes(
@@ -1047,41 +1140,78 @@ def reserve_recompute_replay_bytes(
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     try:
         total_mem = _device_total_memory(dev_idx)
-        allocated = torch.cuda.memory_allocated(dev_idx)
-        reserved = torch.cuda.memory_reserved(dev_idx)
-        peak_alloc = torch.cuda.max_memory_allocated(dev_idx)
     except RuntimeError:
         return None
     eff_min_free = _REPLAY_BUDGET_MIN_FREE_BYTES if min_free_bytes is None else min_free_bytes
     eff_step2_margin = _REPLAY_STEP2_MARGIN_BYTES if min_free_bytes is None else min_free_bytes
-    if (total_mem - allocated - eff_min_free) < extra_bytes:
-        return None
     max_cap = (total_mem * max_cap_ratio[0]) // max_cap_ratio[1]
+    monkeypatched = _is_cuda_memory_stats_monkeypatched()
     with _replay_budget_lock:
         live = _replay_live_bytes.get(dev_idx, 0)
         completed_steps = _replay_completed_steps.get(dev_idx, 0)
         completed_peak = _replay_completed_peak_bytes.get(dev_idx, 0)
         opt_steps = _replay_optimizer_steps.get(dev_idx, 0)
-        if completed_steps < 2:
-            if extra_bytes > total_mem // 128:
+        used_snapshot = False
+        if not monkeypatched and live > 0 and completed_steps >= 2:
+            snap = _replay_mem_snapshot.get(dev_idx)
+            if (
+                snap is not None
+                and snap[4] < _REPLAY_SNAPSHOT_REFRESH_INTERVAL
+                and (live - snap[3]) < _REPLAY_SNAPSHOT_MAX_LEASE_DELTA_BYTES
+            ):
+                s_alloc, s_res, s_peak, s_live, s_hits = snap
+                est_alloc = s_alloc + max(0, live - s_live)
+                if (total_mem - est_alloc - eff_min_free - extra_bytes) >= _REPLAY_SNAPSHOT_SAFE_HEADROOM_BYTES:
+                    allocated = est_alloc
+                    reserved = s_res
+                    peak_alloc = max(s_peak, est_alloc + extra_bytes)
+                    used_snapshot = True
+                    _replay_mem_snapshot[dev_idx] = (s_alloc, s_res, s_peak, s_live, s_hits + 1)
+        if not used_snapshot:
+            try:
+                allocated, reserved, peak_alloc = _read_cuda_memory_watermarks(dev_idx, monkeypatched=monkeypatched)
+            except RuntimeError:
                 return None
-            cap = total_mem // 16
-        else:
-            effective_used = max(reserved, peak_alloc)
-            if opt_steps >= 2 or reserved >= (total_mem * 3) // 5:
-                unreserved_budget = completed_peak + (total_mem - effective_used) - eff_step2_margin
-                cap = min(max_cap, max(0, unreserved_budget))
-            else:
-                # Before the first optimizer step (or with plain PyTorch AdamW on low-VRAM runs), keep an extra
-                # ``effective_used`` buffer for lazy AdamW states while still unlocking replay when >60% VRAM is idle.
-                safe_unopt_budget = completed_peak + total_mem - 2 * effective_used - eff_step2_margin
-                if safe_unopt_budget > total_mem // 16:
-                    cap = min(max_cap, safe_unopt_budget)
-                else:
-                    if extra_bytes > total_mem // 128:
-                        return None
-                    cap = total_mem // 16
-        if live + extra_bytes + reserve_margin_bytes > cap:
+            if not monkeypatched and completed_steps >= 2:
+                _replay_mem_snapshot[dev_idx] = (allocated, reserved, peak_alloc, live, 0)
+        if (total_mem - allocated - eff_min_free) < extra_bytes:
+            return None
+        cap = _resolve_replay_cap(
+            total_mem,
+            max_cap,
+            extra_bytes,
+            reserved,
+            peak_alloc,
+            completed_steps,
+            completed_peak,
+            opt_steps,
+            eff_step2_margin,
+        )
+        if cap is None:
+            return None
+        need_total = live + extra_bytes + reserve_margin_bytes
+        if used_snapshot and (cap - need_total) < _REPLAY_SNAPSHOT_CAP_MARGIN_BYTES:
+            try:
+                allocated, reserved, peak_alloc = _read_cuda_memory_watermarks(dev_idx, monkeypatched=False)
+            except RuntimeError:
+                return None
+            _replay_mem_snapshot[dev_idx] = (allocated, reserved, peak_alloc, live, 0)
+            if (total_mem - allocated - eff_min_free) < extra_bytes:
+                return None
+            cap = _resolve_replay_cap(
+                total_mem,
+                max_cap,
+                extra_bytes,
+                reserved,
+                peak_alloc,
+                completed_steps,
+                completed_peak,
+                opt_steps,
+                eff_step2_margin,
+            )
+            if cap is None:
+                return None
+        if need_total > cap:
             return None
         new_live = live + extra_bytes
         _replay_live_bytes[dev_idx] = new_live

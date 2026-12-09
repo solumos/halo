@@ -20,9 +20,9 @@ _SPLIT_BLOCK_1 = 1024
 _SPLIT_MAX_HIDDEN = _SPLIT_BLOCK_0 + _SPLIT_BLOCK_1
 _FWD_MULTI_ROW_MIN_ROWS = 2048
 _FWD_ROWS_PER_CTA = 4
-# Split-tile 2048+1024 triple_rmsnorm avoids 31% dead lanes on H=2816 and beats 3 separate ATen norms from >=1k rows.
-_TRIPLE_NORM_MIN_ROWS = 1024
-TRIPLE_NORM_REPLAY_MIN_ROWS = 1024
+# Split-tile 2048+1024 triple_rmsnorm avoids 31% dead lanes on H=2816 and beats 3 separate ATen norms from >=2k rows.
+_TRIPLE_NORM_MIN_ROWS = 2048
+TRIPLE_NORM_REPLAY_MIN_ROWS = 2048
 
 
 def _uses_split_tile(hidden: int) -> bool:
@@ -30,10 +30,11 @@ def _uses_split_tile(hidden: int) -> bool:
     return _SPLIT_BLOCK_0 < hidden <= _SPLIT_MAX_HIDDEN
 
 
-# Fused 5-op post-FFN tail beats ATen from >=2k tokens with split-tile 2048+1024; below 2k ATen eager wins on 1k.
-_POST_FFN_MIN_ROWS = 2048
-POST_FFN_REPLAY_MIN_ROWS = 2048
+# Fused 5-op post-FFN tail beats ATen from >=4k tokens (below 4k, 16-warp split bwd + partials exceed ATen eager).
+_POST_FFN_MIN_ROWS = 4096
+POST_FFN_REPLAY_MIN_ROWS = 4096
 _REDUCE_BLOCK_H = 128
+_REDUCE_QKV_BLOCK_C = 32
 # Vectorized residual-add-scale beats ATen from >=8k tokens (8192: 1.04x, 10240: 1.26x on H200) with 0-ULP parity.
 _RES_SCALE_MIN_ROWS = 8192
 _RES_SCALE_BLOCK = 4096
@@ -1060,7 +1061,7 @@ def _reduce_qkv_dw(
 ) -> None:
     if not (needs_dwq or needs_dwk):
         return
-    red_gx = triton.cdiv(hidden, _REDUCE_BLOCK_H)
+    red_gx = triton.cdiv(hidden, _REDUCE_QKV_BLOCK_C)
     red_key = (
         "g4_reduce_qkv_dw",
         dev_idx,
@@ -1071,6 +1072,7 @@ def _reduce_qkv_dw(
         q_splits,
         needs_dwq,
         needs_dwk,
+        _REDUCE_QKV_BLOCK_C,
     )
     red_align = (dwq_part.data_ptr() | dwk_part.data_ptr() | dwq_out.data_ptr() | dwk_out.data_ptr()) & 15
     red_args = (dwq_part, dwk_part, dwq_out, dwk_out, n_ctas, hidden)
@@ -1086,8 +1088,8 @@ def _reduce_qkv_dw(
                 "Q_SPLITS": q_splits,
                 "NEEDS_DWQ": needs_dwq,
                 "NEEDS_DWK": needs_dwk,
-                "BLOCK_C": _REDUCE_BLOCK_H,
-                "num_warps": 4,
+                "BLOCK_C": _REDUCE_QKV_BLOCK_C,
+                "num_warps": 1,
             },
         )
 
@@ -4764,7 +4766,10 @@ def _launch_qkv_norm_rotary_bwd(
         sm_count = 1
     q_splits = 4 if (q_heads >= 16 and kv_heads <= 4) else (2 if q_heads >= 8 else 1)
     q_heads_per_split = triton.cdiv(q_heads, q_splits)
-    max_ctas = max(1, min(sm_count * 2, triton.cdiv(n_tokens, 4)))
+    if n_tokens <= 4096:
+        max_ctas = max(1, min(sm_count, triton.cdiv(n_tokens, 8)))
+    else:
+        max_ctas = max(1, min(sm_count * 4, triton.cdiv(n_tokens, 4)))
     toks_per_cta = triton.cdiv(n_tokens, max_ctas)
     n_ctas = triton.cdiv(n_tokens, toks_per_cta)
     dwq_part = (

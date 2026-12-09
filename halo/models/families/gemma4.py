@@ -118,6 +118,10 @@ _GEMMA4_TIER3_REPLAY_MARGIN_BYTES = 4 << 30
 _GEMMA4_MOE_DOWN_REPLAY_MARGIN_BYTES = 8 << 30
 # QKV norm+rotary Pass-2 replay wins at >=8k tokens (2.028x @8k in job-1970) while adding launch/stash overhead <=4k.
 _GEMMA4_QKV_NR_REPLAY_MIN_TOKENS = 8192
+# Below 8k, ATen F.rms_norm beats Triton's 2-kernel split backward on H=2816 (48 MiB crossover in rms_norm.py).
+_GEMMA4_INPUT_LN_REPLAY_MIN_TOKENS = 8192
+# At 1k, router.proj + fused post-proj takes ~11us/layer; replay bookkeeping only pays off from >=2k tokens.
+_GEMMA4_ROUTER_REPLAY_MIN_TOKENS = 2048
 
 
 def _reserve_gemma4_gmm_replay_call(call_idx: int, device: torch.device, nbytes: int):
@@ -263,7 +267,7 @@ class _FusedStackedLinear(torch.autograd.Function):
                 and not (
                     torch.is_autocast_enabled(x.device.type) and x.dtype != torch.get_autocast_dtype(x.device.type)
                 )
-                and x.nbytes <= 2 * weights_bytes
+                and x.nbytes < weights_bytes
                 and all(w.dtype == x.dtype and w.is_contiguous() and (w.shape[0] % 8) == 0 for w in weights)
             )
             if use_strided:
@@ -642,6 +646,8 @@ def _extract_fusable_lora_proj(
     proj: nn.Module, x: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, float] | None:
     """Return ``(base_w, base_b, a_w, b_w, scale)`` for a hook-free frozen-base PEFT LoRA projection, else ``None``."""
+    if type(proj) is nn.Linear or type(proj).__name__ != "Linear":
+        return None
     if (
         not x.is_cuda
         or x.numel() == 0
@@ -653,8 +659,7 @@ def _extract_fusable_lora_proj(
     ):
         return None
     if (
-        type(proj).__name__ != "Linear"
-        or getattr(proj, "disable_adapters", True)
+        getattr(proj, "disable_adapters", True)
         or getattr(proj, "merged", True)
         or getattr(proj, "fan_in_fan_out", False)
         or "forward" in vars(proj)
@@ -2418,8 +2423,14 @@ def _router_project_and_select(
     Pass-1->Pass-2 zero-alloc ``router.proj`` replay under reentrant gradient checkpointing."""
     top_k = router.config.top_k_experts
     per_scale = router.per_expert_scale
+    n_tok_r = (
+        scaled_hidden.numel() // scaled_hidden.shape[-1]
+        if scaled_hidden.ndim >= 2 and scaled_hidden.shape[-1] > 0
+        else 0
+    )
     can_replay = (
         fused_layer
+        and n_tok_r >= _GEMMA4_ROUTER_REPLAY_MIN_TOKENS
         and scope is not None
         and scope.is_reentrant
         and scope.grad_enabled
@@ -2694,24 +2705,29 @@ def _gemma4_decoder_layer_forward(
         if hidden_states.ndim >= 2 and hidden_states.shape[-1] > 0
         else 0
     )
+    can_replay_runtime = (
+        scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and uses_direct_flash_replay()
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and not torch.is_anomaly_enabled()
+        and not (hidden_states.is_cuda and torch.cuda.is_current_stream_capturing())
+    )
+    layer_chaining_safe = has_only_chaining_safe_hooks(self) if can_replay_runtime else False
     can_replay_in_norm = (
         fused_layer
+        and can_replay_runtime
+        and n_tok_in >= _GEMMA4_INPUT_LN_REPLAY_MIN_TOKENS
         and in_eps is not None
         and in_w is not None
         and in_w.shape == (hidden_states.shape[-1],)
         and hidden_states.dtype == in_w.dtype
         and supports_fused_rms_norm(hidden_states, in_w)
-        and scope is not None
-        and scope.is_reentrant
-        and scope.grad_enabled
-        and uses_direct_flash_replay()
         and cache is None
         and not kwargs.get("use_cache")
-        and has_only_chaining_safe_hooks(self)
-        and not torch.compiler.is_compiling()
-        and not torch.is_inference_mode_enabled()
-        and not torch.is_anomaly_enabled()
-        and not (hidden_states.is_cuda and torch.cuda.is_current_stream_capturing())
+        and layer_chaining_safe
     )
     in_slot = scope.slot(self, "gemma4_input_ln_replay") if (can_replay_in_norm and scope is not None) else None
     replayed_in = False
@@ -2750,6 +2766,7 @@ def _gemma4_decoder_layer_forward(
     post_attn_w = getattr(post_attn_norm, "weight", None)
     can_replay_post_attn = (
         fused_layer
+        and can_replay_runtime
         and post_attn_eps is not None
         and post_attn_w is not None
         and residual.is_cuda
@@ -2759,20 +2776,12 @@ def _gemma4_decoder_layer_forward(
         and _is_plain_tensor(post_attn_w)
         and post_attn_w.shape == (residual.shape[-1],)
         and 0 < residual.shape[-1] <= 8192
-        and scope is not None
-        and scope.is_reentrant
-        and scope.grad_enabled
-        and uses_direct_flash_replay()
         and cache is None
         and not kwargs.get("use_cache")
-        and has_only_chaining_safe_hooks(self)
+        and layer_chaining_safe
         and not _has_module_hooks(self.self_attn)
         and not _has_module_hooks(post_attn_norm)
         and "forward" not in vars(post_attn_norm)
-        and not torch.compiler.is_compiling()
-        and not torch.is_inference_mode_enabled()
-        and not torch.is_anomaly_enabled()
-        and not torch.cuda.is_current_stream_capturing()
         and not (torch.is_autocast_enabled("cuda") and residual.dtype != torch.get_autocast_dtype("cuda"))
     )
     post_pass1 = can_replay_post_attn and not scope.is_recompute and not torch.is_grad_enabled()
@@ -2899,16 +2908,7 @@ def _gemma4_decoder_layer_forward(
             and not torch.is_anomaly_enabled()
             and has_only_chaining_safe_hooks(self)
         )
-    can_triple_replay = (
-        scope is not None
-        and scope.is_reentrant
-        and scope.grad_enabled
-        and uses_direct_flash_replay()
-        and not torch.compiler.is_compiling()
-        and not torch.is_inference_mode_enabled()
-        and not torch.is_anomaly_enabled()
-        and not (residual.is_cuda and torch.cuda.is_current_stream_capturing())
-    )
+    can_triple_replay = can_replay_runtime
     post_ffn_min_rows = POST_FFN_REPLAY_MIN_ROWS if can_triple_replay else None
     post_ffn_eps = _resolve_post_ffn_fusion_eps(self, residual, fused_layer=fused_layer, min_rows=post_ffn_min_rows)
     triple_min_rows = TRIPLE_NORM_REPLAY_MIN_ROWS if can_triple_replay else None
