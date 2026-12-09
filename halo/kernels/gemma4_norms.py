@@ -31,10 +31,9 @@ def _uses_split_tile(hidden: int) -> bool:
     return _SPLIT_BLOCK_0 < hidden <= _SPLIT_MAX_HIDDEN
 
 
-# Fused 5-op post-FFN tail beats ATen from >=2k tokens with split-tile 2048+1024; with reentrant Pass-2 replay
-# (0 kernels in Pass 2 + fused split-tile backward), wins from >=1k tokens.
+# Fused 5-op post-FFN tail beats ATen from >=2k tokens with split-tile 2048+1024; below 2k ATen eager wins on 1k.
 _POST_FFN_MIN_ROWS = 2048
-POST_FFN_REPLAY_MIN_ROWS = 1024
+POST_FFN_REPLAY_MIN_ROWS = 2048
 _REDUCE_BLOCK_H = 128
 # Vectorized residual-add-scale beats ATen from >=8k tokens (8192: 1.04x, 10240: 1.26x on H200) with 0-ULP parity.
 _RES_SCALE_MIN_ROWS = 8192

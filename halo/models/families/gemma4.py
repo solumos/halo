@@ -116,6 +116,8 @@ _FUSED_GATE_UP_MIN_ROWS = 4096
 _GEMMA4_TIER2_REPLAY_MARGIN_BYTES = (3 << 30) // 2
 _GEMMA4_TIER3_REPLAY_MARGIN_BYTES = 4 << 30
 _GEMMA4_MOE_DOWN_REPLAY_MARGIN_BYTES = 8 << 30
+# QKV norm+rotary Pass-2 replay wins at >=8k tokens (2.028x @8k in job-1970) while adding launch/stash overhead <=4k.
+_GEMMA4_QKV_NR_REPLAY_MIN_TOKENS = 8192
 
 
 def _reserve_gemma4_gmm_replay_call(call_idx: int, device: torch.device, nbytes: int):
@@ -1536,6 +1538,7 @@ def _qkv_norm_rotary_packed_with_replay(
         and scope.is_reentrant
         and scope.grad_enabled
         and uses_direct_flash_replay()
+        and qkv_packed.shape[0] * qkv_packed.shape[1] >= _GEMMA4_QKV_NR_REPLAY_MIN_TOKENS
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
         and not torch.is_anomaly_enabled()
@@ -1648,6 +1651,7 @@ def _qkv_norm_rotary_sep_with_replay(
         and scope.is_reentrant
         and scope.grad_enabled
         and uses_direct_flash_replay()
+        and q_raw.shape[0] * q_raw.shape[1] >= _GEMMA4_QKV_NR_REPLAY_MIN_TOKENS
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
         and not torch.is_anomaly_enabled()
