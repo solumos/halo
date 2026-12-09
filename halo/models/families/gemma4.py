@@ -4056,7 +4056,8 @@ def _gemma4_decoder_layer_forward_impl(
             r_scale_src = self.router.scale
             r_root_src = self.router.scalar_root_size
             if (
-                r_scale_src is not None
+                residual.dtype != torch.float16
+                and r_scale_src is not None
                 and r_root_src is not None
                 and (not isinstance(r_root_src, torch.Tensor) or r_root_src.numel() == 1)
                 and r_scale_src.is_contiguous()

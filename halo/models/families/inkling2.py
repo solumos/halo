@@ -61,6 +61,7 @@ from halo.kernels.inkling2_residual import (
     fused_attention_residual_blocks,
     fused_attention_residual_blocks_rms_norm,
     fused_dual_norm_cat,
+    fused_rank64_tanh_gate_blend_rms_norm,
     fused_tanh_gate_blend,
     fused_tanh_gate_blend_rms_norm,
     replay_attention_residual_blocks_rms_norm,
@@ -429,18 +430,46 @@ def _apply_message_gate_rms_norm_cast(
     ):
         down_dtype = down_w.dtype
         gate_hidden = gate.down_proj(fused_dual_norm_cat(hidden_states, message, gate_eps, down_dtype))
+        norm_eps = getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-6))
+        f_proj = gate.forget_gate_proj
+        m_proj = gate.message_gate_proj
+        f_bias = getattr(f_proj, "bias", None)
+        m_bias = getattr(m_proj, "bias", None)
+        if (
+            type(gate_hidden) is torch.Tensor
+            and type(f_proj) is nn.Linear
+            and type(m_proj) is nn.Linear
+            and type(forget_w) in (torch.Tensor, nn.Parameter)
+            and type(msg_w) in (torch.Tensor, nn.Parameter)
+            and "forward" not in f_proj.__dict__
+            and "forward" not in m_proj.__dict__
+            and not _has_module_hooks(f_proj)
+            and not _has_module_hooks(m_proj)
+            and forget_w.dtype == msg_w.dtype
+            and forget_w.shape == msg_w.shape == (hidden_states.shape[-1], gate_hidden.shape[-1])
+            and not hasattr(forget_w, "_local_tensor")
+            and not hasattr(msg_w, "_local_tensor")
+            and type(forget_w.data) is torch.Tensor
+            and type(msg_w.data) is torch.Tensor
+            and (f_bias is None or (type(f_bias.data) is torch.Tensor and not hasattr(f_bias, "_local_tensor")))
+            and (m_bias is None or (type(m_bias.data) is torch.Tensor and not hasattr(m_bias, "_local_tensor")))
+            and not torch.compiler.is_compiling()
+            and not torch.is_anomaly_enabled()
+        ):
+            return fused_rank64_tanh_gate_blend_rms_norm(
+                hidden_states, message, gate_hidden, forget_w, f_bias, msg_w, m_bias, norm_w, norm_eps, out_dtype
+            )
         forget_in = gate_hidden if gate_hidden.dtype == forget_w.dtype else gate_hidden.to(forget_w.dtype)
         msg_in = (
             forget_in
             if msg_w.dtype == forget_w.dtype
             else (gate_hidden if gate_hidden.dtype == msg_w.dtype else gate_hidden.to(msg_w.dtype))
         )
-        norm_eps = getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-6))
         return fused_tanh_gate_blend_rms_norm(
             hidden_states,
             message,
-            gate.forget_gate_proj(forget_in),
-            gate.message_gate_proj(msg_in),
+            f_proj(forget_in),
+            m_proj(msg_in),
             norm_w,
             norm_eps,
             out_dtype,

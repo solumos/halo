@@ -208,8 +208,8 @@ def _matches_post_norm_src(
 
 
 class _NormSourceLinear(torch.autograd.Function):
-    """Linear projection dropping ``flat`` (post-attention norm output) and recomputing it from ``(res_x, w, rstd)``
-    only when ``weight.requires_grad``."""
+    """Linear projection dropping ``flat`` (post-attention norm output) and computing ``dW`` from ``(res_x, w, rstd)``
+    by folding ``rstd`` into ``go_2d`` (avoiding a ``[T, H]`` temp allocation on bf16/fp32)."""
 
     @staticmethod
     def forward(
@@ -255,14 +255,26 @@ class _NormSourceLinear(torch.autograd.Function):
                 db = db.to(ctx.bias_dtype)
         dw = None
         if need_w:
-            x_bf16 = rms_norm_scale_with_rstd(res_x, norm_w, norm_rstd, casting_mode="gemma").reshape(
-                -1, res_x.shape[-1]
-            )
-            x_use = x_bf16 if x_bf16.dtype == mm_dtype else x_bf16.to(mm_dtype)
-            dw = torch.mm(go_2d.t(), x_use)
-            if dw.dtype != weight.dtype:
-                dw = dw.to(weight.dtype)
-            del x_bf16, x_use
+            if res_x.dtype != torch.float16 and (mm_dtype == res_x.dtype or res_x.is_cuda):
+                with torch.amp.autocast(weight.device.type, enabled=False):
+                    res_2d = res_x.reshape(-1, res_x.shape[-1])
+                    if 0 in res_2d.stride():
+                        res_2d = res_2d.contiguous()
+                    go_scaled = (go_2d.float() * norm_rstd.reshape(-1, 1)).to(res_2d.dtype)
+                    if res_2d.is_cuda and res_2d.dtype == torch.bfloat16 and weight.dtype == torch.float32:
+                        dw_raw = torch.mm(go_scaled.t(), res_2d, out_dtype=torch.float32)
+                    else:
+                        dw_raw = torch.mm(go_scaled.t(), res_2d)
+                    dw = (dw_raw.float() * norm_w.float()[None, :]).to(weight.dtype)
+            else:
+                x_bf16 = rms_norm_scale_with_rstd(res_x, norm_w, norm_rstd, casting_mode="gemma").reshape(
+                    -1, res_x.shape[-1]
+                )
+                x_use = x_bf16 if x_bf16.dtype == mm_dtype else x_bf16.to(mm_dtype)
+                dw = torch.mm(go_2d.t(), x_use)
+                if dw.dtype != weight.dtype:
+                    dw = dw.to(weight.dtype)
+                del x_bf16, x_use
         return dx, dw, db, None, None, None
 
 
