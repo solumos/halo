@@ -197,6 +197,7 @@ def _grouped_gated_rmsnorm_bwd_single_kernel(
     ALIGNED: tl.constexpr,
     NEEDS_DW: tl.constexpr,
     EMIT_NORM_OUT: tl.constexpr,
+    EMIT_NORM_INPLACE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Single-tile path for ``group_size <= BLOCK``: computes ``dx``, ``dgate`` and partial ``dw`` in one pass."""
@@ -245,7 +246,13 @@ def _grouped_gated_rmsnorm_bwd_single_kernel(
             u = x
 
         u_norm = u * rstd
-        if EMIT_NORM_OUT:
+        if EMIT_NORM_INPLACE:
+            y_val = (u_norm * w).to(dy_ptr.dtype.element_ty)
+            if EVEN_G:
+                tl.store(dy_ptr + base + cols, y_val)
+            else:
+                tl.store(dy_ptr + base + cols, y_val, mask=mask)
+        elif EMIT_NORM_OUT:
             y_val = (u_norm * w).to(norm_out_ptr.dtype.element_ty)
             if EVEN_G:
                 tl.store(norm_out_ptr + base + cols, y_val)
@@ -482,8 +489,8 @@ def grouped_gated_rmsnorm_bwd(
         dgate_stride_row = hidden
     dw: torch.Tensor | None = None
 
-    emit_norm_out = norm_out_buf is not None
-    if emit_norm_out:
+    emit_norm_req = norm_out_buf is not None
+    if emit_norm_req:
         if (
             not norm_out_buf.is_contiguous()
             or norm_out_buf.numel() != n_rows * hidden
@@ -494,7 +501,17 @@ def grouped_gated_rmsnorm_bwd(
                 f"got shape={tuple(norm_out_buf.shape)} device={norm_out_buf.device}"
             )
         norm_out_2d = norm_out_buf.view(n_rows, hidden)
+        if norm_out_2d.data_ptr() == dy_2d.data_ptr() and norm_out_2d.dtype != dy_2d.dtype:
+            raise ValueError(
+                f"norm_out_buf aliasing grad_out must share its dtype, got {norm_out_2d.dtype} vs {dy_2d.dtype}"
+            )
+        emit_norm_inplace = norm_out_2d.data_ptr() == dy_2d.data_ptr()
+        emit_norm_out = not emit_norm_inplace
+        if emit_norm_inplace:
+            norm_out_2d = dx
     else:
+        emit_norm_inplace = False
+        emit_norm_out = False
         norm_out_2d = dx
 
     if n_rows == 0:
@@ -548,6 +565,7 @@ def grouped_gated_rmsnorm_bwd(
             aligned_g,
             needs_dw,
             emit_norm_out,
+            emit_norm_inplace,
             block,
             bwd_warps,
         )
@@ -584,6 +602,7 @@ def grouped_gated_rmsnorm_bwd(
                     "ALIGNED": aligned_g,
                     "NEEDS_DW": needs_dw,
                     "EMIT_NORM_OUT": emit_norm_out,
+                    "EMIT_NORM_INPLACE": emit_norm_inplace,
                     "BLOCK": block,
                     "num_warps": bwd_warps,
                 },
@@ -639,10 +658,11 @@ def grouped_gated_rmsnorm_bwd(
                 args,
                 {"HAS_GATE": has_gate, "BLOCK": block, "num_warps": 4},
             )
-        if needs_dw or emit_norm_out:
+        if needs_dw or emit_norm_req:
             gate_flat = gate_strided.reshape(n_rows, hidden) if has_gate else None
             dw_acc = torch.zeros(hidden, device=x_2d.device, dtype=torch.float32) if needs_dw else None
-            w_f32 = weight_c.float() if emit_norm_out else None
+            w_f32 = weight_c.float() if emit_norm_req else None
+            out_target = norm_out_buf.view(n_rows, hidden) if emit_norm_req else None
             for start in range(0, n_rows, 4096):
                 stop = start + 4096
                 u = x_2d[start:stop].float()
@@ -651,8 +671,8 @@ def grouped_gated_rmsnorm_bwd(
                 u_norm = (u.view(-1, n_groups, group_size) * rstd[start:stop, :, None]).view(-1, hidden)
                 if dw_acc is not None:
                     dw_acc += (dy_2d[start:stop].float() * u_norm).sum(dim=0)
-                if emit_norm_out:
-                    norm_out_2d[start:stop].copy_((u_norm * w_f32).to(norm_out_2d.dtype))
+                if out_target is not None:
+                    out_target[start:stop].copy_((u_norm * w_f32).to(out_target.dtype))
             if dw_acc is not None:
                 dw = dw_acc.to(weight_c.dtype)
 
@@ -758,3 +778,6 @@ def warm_grouped_gated_rmsnorm_kernels(
         out = grouped_gated_rmsnorm(x, gate, weight, group_size, eps)
         inputs = (x, gate, weight) if weight_grad else (x, gate)
         torch.autograd.grad(out, inputs, torch.ones_like(out))
+        _, x_2d, g_s, w_c, rstd = grouped_gated_rmsnorm_fwd(x, gate, weight, group_size, eps, save_rstd=True)
+        dy_buf = torch.ones_like(x_2d)
+        grouped_gated_rmsnorm_bwd(dy_buf, x_2d, g_s, w_c, rstd, group_size, needs_dw=weight_grad, norm_out_buf=dy_buf)

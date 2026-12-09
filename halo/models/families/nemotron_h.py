@@ -51,15 +51,25 @@ from halo.kernels.mamba2_ssd import (
     uses_mamba2_ssd_kernel,
     warm_mamba2_ssd_kernels,
 )
-from halo.kernels.relu2 import fused_relu2, is_relu2_activation, uses_fused_relu2_kernel, warm_relu2_kernels
+from halo.kernels.relu2 import (
+    fused_relu2,
+    fused_relu2_down_proj,
+    is_relu2_activation,
+    uses_fused_relu2_kernel,
+    warm_relu2_kernels,
+)
 from halo.kernels.rms_norm import (
+    fused_residual_add_rms_norm_stacked_linear,
     fused_rms_norm,
+    fused_rms_norm_stacked_linear,
+    fused_rms_norm_with_residual,
     fused_rms_norm_with_rstd,
     replay_fused_rms_norm_with_residual,
     replay_residual_add_rms_norm,
     replay_residual_add_rms_norm_full,
     residual_add_rms_norm,
     residual_add_rms_norm_with_rstd,
+    rms_norm_scale_with_rstd,
     supports_fused_rms_norm,
     supports_residual_add_rms_norm,
     uses_fused_rms_norm,
@@ -120,6 +130,8 @@ _NEMOTRON_SUFFIX_COUNTS_ATTR = "_halo_nemotron_suffix_counts"
 _LATENT_SKIP_FWD_ATTR = "_halo_nemotron_latent_skip_fwd"
 _nemotron_replay_tls = threading.local()
 _nemotron_latent_skip_tls = threading.local()
+_nemotron_precomp_tls = threading.local()
+_nemotron_norm_src_tls = threading.local()
 _WARM_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _INERT_DIRECT_FLASH_KWARGS = frozenset(
@@ -810,11 +822,7 @@ class _CausalConv1dMamba2CoreLeanOutProj(torch.autograd.Function):
         ddt_view = d_proj[:, :, gate_dim + conv_dim :]
 
         need_norm_out = need_out_w or need_lora_a
-        norm_out_buf = (
-            torch.empty((batch * seqlen, gate_dim), device=scan_out_2d.device, dtype=out_dtype)
-            if need_norm_out
-            else None
-        )
+        norm_out_buf = dnorm_2d if need_norm_out else None
         dscan_flat, _, dnorm_w = grouped_gated_rmsnorm_bwd(
             dnorm_out,
             scan_out_2d,
@@ -826,7 +834,7 @@ class _CausalConv1dMamba2CoreLeanOutProj(torch.autograd.Function):
             dgate_out=dgate_view,
             norm_out_buf=norm_out_buf,
         )
-        del dnorm_out, dnorm_2d
+        del dnorm_out
         if norm_out_buf is not None:
             with torch.autocast("cuda", enabled=False):
                 if need_out_w:
@@ -834,7 +842,7 @@ class _CausalConv1dMamba2CoreLeanOutProj(torch.autograd.Function):
                 elif need_lora_a and dh is not None:
                     grad_lora_a = _mm_out_dtype(dh.t(), norm_out_buf, lora_a.dtype)
             del norm_out_buf
-        del dy_2d, dh
+        del dnorm_2d, dy_2d, dh
 
         conv_w2d = conv_weight.squeeze(1)
         xbc_post = causal_conv1d_fwd(xbc_in, conv_w2d, conv_bias, seq_c, activation=ctx.activation)
@@ -1106,6 +1114,111 @@ class _CausalConv1dMamba2CoreLeanReplay(torch.autograd.Function):
         )
 
 
+class _CausalConv1dMamba2CoreLeanReplaySkipOutProj(torch.autograd.Function):
+    """Zero-kernel Pass-2 Mamba-2 lean replay fused with skipped plain ``out_proj``: reuses Pass-1
+    ``(dt_out, dA_cs, prev_states, scan_out_2d, rstd)`` and delegates backward to
+    :class:`_CausalConv1dMamba2CoreLeanOutProj` (in-place ``norm_out`` emission, zero Pass-2 forward work)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        projected_states: torch.Tensor,
+        conv_weight: torch.Tensor,
+        conv_bias: torch.Tensor | None,
+        A_log: torch.Tensor,
+        D: torch.Tensor | None,
+        dt_bias: torch.Tensor | None,
+        norm_weight: torch.Tensor,
+        out_w: torch.Tensor,
+        seq_idx: torch.Tensor | None,
+        gate_dim: int,
+        conv_dim: int,
+        nheads: int,
+        headdim: int,
+        ngroups: int,
+        dstate: int,
+        chunk_size: int,
+        dt_limit: tuple[float, float],
+        group_size: int,
+        activation: str,
+        out_dtype: torch.dtype,
+        saved_dt_out: torch.Tensor,
+        saved_dA_cs: torch.Tensor,
+        saved_prev_states: torch.Tensor,
+        saved_scan_out_2d: torch.Tensor,
+        saved_rstd: torch.Tensor,
+    ) -> torch.Tensor:
+        if projected_states.stride(-1) != 1:
+            projected_states = projected_states.contiguous()
+        batch, seqlen, proj_dim = projected_states.shape
+        gate_s = projected_states[:, :, :gate_dim]
+        xbc_in = projected_states[:, :, gate_dim : gate_dim + conv_dim]
+        dt_in = projected_states[:, :, gate_dim + conv_dim :]
+        norm_w_c = norm_weight if norm_weight.is_contiguous() else norm_weight.contiguous()
+        A_c = A_log if A_log.is_contiguous() else A_log.contiguous()
+        D_c = (D if D.is_contiguous() else D.contiguous()) if D is not None else None
+        dt_bias_c = (dt_bias if dt_bias.is_contiguous() else dt_bias.contiguous()) if dt_bias is not None else None
+        seq_c = (
+            (
+                seq_idx
+                if (
+                    seq_idx.device == projected_states.device
+                    and seq_idx.dtype == torch.int32
+                    and seq_idx.is_contiguous()
+                )
+                else seq_idx.to(device=projected_states.device, dtype=torch.int32).contiguous()
+            )
+            if seq_idx is not None
+            else None
+        )
+        ctx.save_for_backward(
+            gate_s,
+            xbc_in,
+            saved_scan_out_2d.detach(),
+            saved_rstd.detach(),
+            conv_weight,
+            conv_bias,
+            norm_w_c,
+            dt_in,
+            A_c,
+            D_c,
+            dt_bias_c,
+            seq_c,
+            saved_dt_out.detach(),
+            saved_dA_cs.detach(),
+            saved_prev_states.detach(),
+            out_w,
+            None,
+            None,
+            None,
+        )
+        ctx.gate_dim = gate_dim
+        ctx.conv_dim = conv_dim
+        ctx.proj_dim = proj_dim
+        ctx.proj_dtype = projected_states.dtype
+        ctx.chunk_size = chunk_size
+        ctx.dt_limit = dt_limit
+        ctx.group_size = group_size
+        ctx.activation = activation
+        ctx.nheads = nheads
+        ctx.headdim = headdim
+        ctx.ngroups = ngroups
+        ctx.dstate = dstate
+        ctx.A_log_dtype = A_log.dtype
+        ctx.D_dtype = D.dtype if D is not None else None
+        ctx.dt_bias_dtype = dt_bias.dtype if dt_bias is not None else None
+        ctx.lora_scaling = 0.0
+        ctx.out_dtype = out_dtype
+        return projected_states.new_empty(1, dtype=out_dtype).expand(batch, seqlen, out_w.shape[0])
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        grads = _CausalConv1dMamba2CoreLeanOutProj.backward(ctx, grad_output)
+        # Map LeanOutProj's (d_proj..dnorm_w, grad_out_w, None, None, ...) onto our 25 inputs.
+        return (*grads[:8], *((None,) * 17))
+
+
 _MAMBA2_REPLAY_MIN_TOKENS = 1024
 
 
@@ -1125,14 +1238,17 @@ def _mamba2_core_lean_replay_bytes(
     headdim: int,
     dstate: int,
     chunk_size: int,
+    group_size: int,
     dtype: torch.dtype,
 ) -> int:
     elem = dtype.itemsize
     nchunks = (seqlen + chunk_size - 1) // chunk_size
+    n_groups_norm = (nheads * headdim) // group_size
     dt_da_b = 2 * batch * nheads * nchunks * chunk_size * (8 if dtype == torch.float32 else 4)
     prev_b = batch * nchunks * nheads * headdim * dstate * elem
     scan_b = batch * seqlen * (nheads * headdim) * elem
-    return dt_da_b + prev_b + scan_b
+    rstd_b = batch * seqlen * n_groups_norm * 4
+    return dt_da_b + prev_b + scan_b + rstd_b
 
 
 def _mamba2_core_replay_bytes(
@@ -1517,9 +1633,84 @@ class _SkipFwdLoRALinear(torch.autograd.Function):
         return grad_x, None, grad_a, grad_b, None, None
 
 
+def _pop_nemotron_norm_src(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Consume the pending uncheckpointed RMSNorm source ``(res_2d, norm_w, rstd)`` when it matches ``x``."""
+    src = getattr(_nemotron_norm_src_tls, "src", None)
+    if src is None:
+        return None
+    norm_ptr, norm_ver, res_2d, norm_w, rstd, norm_dtype = src
+    if (
+        x.data_ptr() == norm_ptr
+        and x._version == norm_ver
+        and x.is_contiguous()
+        and x.dtype == norm_dtype
+        and x.numel() == res_2d.numel()
+        and x.device == res_2d.device
+    ):
+        _nemotron_norm_src_tls.src = None
+        return res_2d, norm_w, rstd
+    return None
+
+
+class _NormSourceLinear(torch.autograd.Function):
+    """Plain bias-free linear dropping ``norm_out`` and recomputing it in backward from ``(res_2d, norm_w, rstd)``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        res_2d: torch.Tensor,
+        norm_w: torch.Tensor,
+        rstd: torch.Tensor,
+    ) -> torch.Tensor:
+        if x.is_cuda:
+            cur_stream = torch.cuda.current_stream(x.device)
+            res_2d.record_stream(cur_stream)
+            rstd.record_stream(cur_stream)
+        with torch.autocast("cuda", enabled=False):
+            x_2d = x.reshape(-1, x.shape[-1])
+            w_mm = weight if weight.dtype == x_2d.dtype else weight.to(x_2d.dtype)
+            out = torch.mm(x_2d, w_mm.t()).view(*x.shape[:-1], weight.shape[0])
+        ctx.save_for_backward(weight, res_2d, norm_w, rstd)
+        ctx.x_shape = x.shape
+        ctx.x_dtype = x.dtype
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        weight, res_2d, norm_w, rstd = ctx.saved_tensors
+        need_x, need_w = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        if not (need_x or need_w):
+            return None, None, None, None, None
+        with torch.autocast("cuda", enabled=False):
+            go_2d = grad_out.reshape(-1, grad_out.shape[-1])
+            if go_2d.dtype != ctx.x_dtype:
+                go_2d = go_2d.to(ctx.x_dtype)
+            elif 0 in go_2d.stride():
+                go_2d = go_2d.contiguous()
+            dx = None
+            if need_x:
+                w_mm = weight if weight.dtype == ctx.x_dtype else weight.to(ctx.x_dtype)
+                dx = torch.mm(go_2d, w_mm).view(ctx.x_shape)
+            dw = None
+            if need_w:
+                if res_2d.is_cuda:
+                    cur_stream = torch.cuda.current_stream(res_2d.device)
+                    res_2d.record_stream(cur_stream)
+                    rstd.record_stream(cur_stream)
+                x_2d = rms_norm_scale_with_rstd(res_2d, norm_w, rstd, casting_mode="gemma")
+                if x_2d.dtype != ctx.x_dtype:
+                    x_2d = x_2d.to(ctx.x_dtype)
+                dw = _mm_out_dtype(go_2d.t(), x_2d, weight.dtype)
+                del x_2d
+        return dx, dw, None, None, None
+
+
 class _FusedLoRALinear(torch.autograd.Function):
     """Fused bias-free frozen-base PEFT LoRA projection using in-place ``addmm_`` in forward and backward (eliminates
-    extra ``[T, out]`` output and ``[T, in]`` gradient buffers)."""
+    extra ``[T, out]`` output and ``[T, in]`` gradient buffers), optionally dropping ``norm_out`` via ``(res_2d, norm_w, rstd)``."""
 
     @staticmethod
     def forward(
@@ -1530,6 +1721,9 @@ class _FusedLoRALinear(torch.autograd.Function):
         b_w: torch.Tensor,
         scaling: float,
         compute_dtype: torch.dtype,
+        res_2d: torch.Tensor | None,
+        norm_w: torch.Tensor | None,
+        rstd: torch.Tensor | None,
     ) -> torch.Tensor:
         need_x = ctx.needs_input_grad[0]
         need_a = ctx.needs_input_grad[2]
@@ -1546,12 +1740,20 @@ class _FusedLoRALinear(torch.autograd.Function):
             else:
                 out_2d = torch.mm(x_2d, base_c.t())
                 out_2d.addmm_(h, b_c.t(), alpha=scaling)
+        use_norm_src = need_a and res_2d is not None and norm_w is not None and rstd is not None
+        if use_norm_src and x.is_cuda:
+            cur_stream = torch.cuda.current_stream(x.device)
+            res_2d.record_stream(cur_stream)
+            rstd.record_stream(cur_stream)
         ctx.save_for_backward(
-            x_2d if need_a else None,
+            None if (use_norm_src or not need_a) else x_2d,
             h if need_b else None,
             base_c if need_x else None,
             a_c if need_x else None,
             b_c if (need_x or need_a) else None,
+            res_2d if use_norm_src else None,
+            norm_w if use_norm_src else None,
+            rstd if use_norm_src else None,
         )
         ctx.meta = (x.shape, x.dtype, a_w.dtype, b_w.dtype, scaling, compute_dtype)
         return out_2d.view(*x.shape[:-1], base_w.shape[0])
@@ -1559,7 +1761,50 @@ class _FusedLoRALinear(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        return _SkipFwdLoRALinear.backward(ctx, grad_out)
+        x_2d, h, base_c, a_c, b_c, res_2d, norm_w, rstd = ctx.saved_tensors
+        x_shape, x_dtype, a_dtype, b_dtype, scaling, compute_dtype = ctx.meta
+        need_x = ctx.needs_input_grad[0]
+        need_a = ctx.needs_input_grad[2]
+        need_b = ctx.needs_input_grad[3]
+        if not (need_x or need_a or need_b):
+            return None, None, None, None, None, None, None, None, None
+        with torch.autocast("cuda", enabled=False):
+            dy = grad_out.reshape(-1, grad_out.shape[-1])
+            if dy.dtype != compute_dtype:
+                dy = dy.to(compute_dtype)
+            if not dy.is_contiguous():
+                dy = dy.contiguous()
+            grad_b = None
+            if need_b:
+                if scaling == 1.0:
+                    grad_b = _mm_out_dtype(dy.t(), h, b_dtype)
+                else:
+                    gb = _scaled_mm(dy.t(), h, scaling)
+                    grad_b = gb if gb.dtype == b_dtype else gb.to(b_dtype)
+            dh = None
+            if need_x or need_a:
+                dh = _scaled_mm(dy, b_c, scaling)
+            grad_a = None
+            if need_a:
+                if x_2d is None and res_2d is not None and norm_w is not None and rstd is not None:
+                    if res_2d.is_cuda:
+                        cur_stream = torch.cuda.current_stream(res_2d.device)
+                        res_2d.record_stream(cur_stream)
+                        rstd.record_stream(cur_stream)
+                    x_2d = rms_norm_scale_with_rstd(res_2d, norm_w, rstd, casting_mode="gemma")
+                    if x_2d.dtype != compute_dtype:
+                        x_2d = x_2d.to(compute_dtype)
+                grad_a = _mm_out_dtype(dh.t(), x_2d, a_dtype)
+            grad_x = None
+            if need_x:
+                if dy.shape[0] >= _LORA_FIRST_MIN_ROWS:
+                    gx = torch.mm(dh, a_c)
+                    gx.addmm_(dy, base_c)
+                else:
+                    gx = torch.mm(dy, base_c)
+                    gx.addmm_(dh, a_c)
+                grad_x = (gx if gx.dtype == x_dtype else gx.to(x_dtype)).view(x_shape)
+        return grad_x, None, grad_a, grad_b, None, None, None, None, None
 
 
 class _ReplayLoRALinear(torch.autograd.Function):
@@ -1619,7 +1864,7 @@ def _linear_or_skip_recompute_with_lora(proj: nn.Module, x: torch.Tensor) -> tor
                 return _run_fused_lora_linear_fwd(x, *lora_params)[0]
             base_w, a_w, b_w, scaling, compute_dtype = lora_params
             if not torch.is_anomaly_enabled() and (x.requires_grad or a_w.requires_grad or b_w.requires_grad):
-                return _FusedLoRALinear.apply(x, base_w, a_w, b_w, scaling, compute_dtype)
+                return _FusedLoRALinear.apply(x, base_w, a_w, b_w, scaling, compute_dtype, None, None, None)
     return linear_or_skip_recompute(proj, x)
 
 
@@ -1653,7 +1898,17 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
     )
     projected_states: torch.Tensor | None = None
     in_proj_lora_h: torch.Tensor | None = None
-    if in_proj_replay_slot is not None and scope is not None and scope.is_recompute and torch.is_grad_enabled():
+    precomp_in = getattr(_nemotron_precomp_tls, "in_proj", None)
+    if precomp_in is not None and precomp_in[0] == id(self):
+        _nemotron_precomp_tls.in_proj = None
+        projected_states = precomp_in[1]
+    if (
+        projected_states is None
+        and in_proj_replay_slot is not None
+        and scope is not None
+        and scope.is_recompute
+        and torch.is_grad_enabled()
+    ):
         if in_proj_plain:
             entry = in_proj_replay_slot.pop("out", None)
             if entry is not None:
@@ -1698,7 +1953,11 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
             elif not torch.is_anomaly_enabled() and (
                 hidden_states.requires_grad or in_proj_lora[1].requires_grad or in_proj_lora[2].requires_grad
             ):
-                projected_states = _FusedLoRALinear.apply(hidden_states, *in_proj_lora)
+                norm_src = _pop_nemotron_norm_src(hidden_states)
+                if norm_src is not None:
+                    projected_states = _FusedLoRALinear.apply(hidden_states, *in_proj_lora, *norm_src)
+                else:
+                    projected_states = _FusedLoRALinear.apply(hidden_states, *in_proj_lora, None, None, None)
             else:
                 projected_states = self.in_proj(hidden_states)
         else:
@@ -1714,10 +1973,10 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
         lean_out_proj_params: (
             tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, torch.dtype] | None
         ) = None
+        plain_skip_out_w: torch.Tensor | None = None
         if (
             torch.is_grad_enabled()
             and projected_states.is_cuda
-            and (scope is None or is_adaptive_probe_active())
             and not torch.is_anomaly_enabled()
             and not torch.compiler.is_compiling()
             and not torch.is_inference_mode_enabled()
@@ -1728,8 +1987,11 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
                 and self.out_proj.weight.shape[1] == gate_dim
                 and projected_states.dtype == dtype
             ):
-                lean_out_proj_params = (self.out_proj.weight, None, None, 0.0, dtype)
-            else:
+                if scope is None or is_adaptive_probe_active():
+                    lean_out_proj_params = (self.out_proj.weight, None, None, 0.0, dtype)
+                elif scope.is_recompute and is_recompute_skip_target(self.out_proj):
+                    plain_skip_out_w = self.out_proj.weight
+            elif scope is None or is_adaptive_probe_active():
                 out_lora = _extract_fusable_lora_linear(self.out_proj, gate_probe)
                 if out_lora is not None:
                     lean_out_proj_params = out_lora
@@ -1786,6 +2048,7 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
                         self.head_dim,
                         self.ssm_state_size,
                         self.chunk_size,
+                        self.norm.group_size,
                         projected_states.dtype,
                     )
                     for stale_key in ("core", "core_lean"):
@@ -1802,23 +2065,23 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
                     if replay_lease is None:
                         replay_lease = _reserve_nemotron_replay_bytes(projected_states.device, lean_b)
                         use_lean_replay = replay_lease is not None
-                stash_full = replay_lease is not None and not use_lean_replay
                 norm_out, scan_out_2d, _, _, rstd = grouped_gated_rmsnorm_fwd(
                     scan_out.view(batch_size, seq_len, gate_dim),
                     gate,
                     self.norm.weight,
                     self.norm.group_size,
                     self.norm.variance_epsilon,
-                    save_rstd=stash_full,
+                    save_rstd=replay_lease is not None,
                 )
                 if replay_lease is not None and replay_slot is not None:
                     dt_out_s, dA_cs_s, prev_states_s, CB_s = ssd_saved[8], ssd_saved[9], ssd_saved[10], ssd_saved[11]
-                    if use_lean_replay:
+                    if use_lean_replay and rstd is not None:
                         replay_slot["core_lean"] = (
                             dt_out_s.detach(),
                             dA_cs_s.detach(),
                             prev_states_s.detach(),
                             scan_out_2d.detach(),
+                            rstd.detach(),
                             seq_idx is not None,
                             replay_lease,
                         )
@@ -1924,7 +2187,7 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
                     else:
                         lean_entry = replay_slot.pop("core_lean", None)
                         if lean_entry is not None:
-                            s_dt_out, s_dA_cs, s_prev, s_scan_2d, s_has_seq, s_lease = lean_entry
+                            s_dt_out, s_dA_cs, s_prev, s_scan_2d, s_rstd, s_has_seq, s_lease = lean_entry
                             if s_lease is not None:
                                 s_lease.release()
                             if (
@@ -1933,6 +2196,39 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
                                 and s_scan_2d.dtype == projected_states.dtype
                                 and s_scan_2d.device == projected_states.device
                             ):
+                                if (
+                                    plain_skip_out_w is not None
+                                    and s_rstd.shape == (batch_size * seq_len, gate_dim // self.norm.group_size)
+                                    and s_rstd.dtype == torch.float32
+                                    and s_rstd.device == projected_states.device
+                                ):
+                                    return _CausalConv1dMamba2CoreLeanReplaySkipOutProj.apply(
+                                        projected_states,
+                                        self.conv1d.weight,
+                                        self.conv1d.bias,
+                                        self.A_log,
+                                        self.D,
+                                        self.dt_bias,
+                                        self.norm.weight,
+                                        plain_skip_out_w,
+                                        seq_idx,
+                                        gate_dim,
+                                        conv_dim,
+                                        self.num_heads,
+                                        self.head_dim,
+                                        self.n_groups,
+                                        self.ssm_state_size,
+                                        self.chunk_size,
+                                        self.time_step_limit,
+                                        self.norm.group_size,
+                                        self.activation,
+                                        dtype,
+                                        s_dt_out,
+                                        s_dA_cs,
+                                        s_prev,
+                                        s_scan_2d,
+                                        s_rstd,
+                                    )
                                 replayed_out = _CausalConv1dMamba2CoreLeanReplay.apply(
                                     projected_states,
                                     self.conv1d.weight,
@@ -2120,6 +2416,7 @@ def _patch_mamba_mixer() -> None:
         return original_forward(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
 
     mixer_cls.__init__ = __init__
+    setattr(forward, _FUSED_FORWARD_ATTR, True)
     patch_layer_forward(mixer_cls, forward)
 
 
@@ -2271,11 +2568,38 @@ def _patch_mlp_relu2() -> None:
                     elif not torch.is_anomaly_enabled() and (
                         x.requires_grad or up_lora[1].requires_grad or up_lora[2].requires_grad
                     ):
-                        up_out = _FusedLoRALinear.apply(x, *up_lora)
+                        norm_src = _pop_nemotron_norm_src(x)
+                        if norm_src is not None:
+                            up_out = _FusedLoRALinear.apply(x, *up_lora, *norm_src)
+                        else:
+                            up_out = _FusedLoRALinear.apply(x, *up_lora, None, None, None)
+                    else:
+                        up_out = self.up_proj(x)
+                elif (
+                    up_plain
+                    and torch.is_grad_enabled()
+                    and not torch.is_anomaly_enabled()
+                    and self.up_proj.weight.requires_grad
+                ):
+                    norm_src = _pop_nemotron_norm_src(x)
+                    if norm_src is not None:
+                        up_out = _NormSourceLinear.apply(x, self.up_proj.weight, *norm_src)
                     else:
                         up_out = self.up_proj(x)
                 else:
                     up_out = self.up_proj(x)
+            if (
+                is_plain_replay_linear(self.down_proj, up_out)
+                and uses_fused_relu2_kernel()
+                and torch.is_grad_enabled()
+                and not torch.is_anomaly_enabled()
+                and not torch.compiler.is_compiling()
+                and not torch.is_inference_mode_enabled()
+                and (up_out.requires_grad or self.down_proj.weight.requires_grad)
+            ):
+                return fused_relu2_down_proj(
+                    up_out, self.down_proj.weight, skip_fwd=is_recompute_skip_target(self.down_proj)
+                )
             return _linear_or_skip_recompute_with_lora(self.down_proj, fused_relu2(up_out))
         if is_recompute_skip_target(self.down_proj):
             return _linear_or_skip_recompute_with_lora(self.down_proj, self.act_fn(self.up_proj(x)))
@@ -2552,6 +2876,9 @@ class _FusedNoPEQKVLoRA(torch.autograd.Function):
         bv: torch.Tensor,
         sv: float,
         compute_dtype: torch.dtype,
+        res_2d: torch.Tensor | None,
+        norm_w: torch.Tensor | None,
+        rstd: torch.Tensor | None,
     ):
         with torch.autocast("cuda", enabled=False):
             x_2d = _as_contiguous_2d(x, compute_dtype)
@@ -2584,8 +2911,13 @@ class _FusedNoPEQKVLoRA(torch.autograd.Function):
                 v_2d.addmm_(hv, bv_c.t(), alpha=sv)
         need_x = ctx.needs_input_grad[0]
         need_a = ctx.needs_input_grad[2] or ctx.needs_input_grad[6] or ctx.needs_input_grad[10]
+        use_norm_src = need_a and res_2d is not None and norm_w is not None and rstd is not None
+        if use_norm_src and x.is_cuda:
+            cur_stream = torch.cuda.current_stream(x.device)
+            res_2d.record_stream(cur_stream)
+            rstd.record_stream(cur_stream)
         ctx.save_for_backward(
-            x_2d if need_a else None,
+            None if (use_norm_src or not need_a) else x_2d,
             hq if ctx.needs_input_grad[3] else None,
             hk if ctx.needs_input_grad[7] else None,
             hv if ctx.needs_input_grad[11] else None,
@@ -2596,6 +2928,9 @@ class _FusedNoPEQKVLoRA(torch.autograd.Function):
             bq_c if (need_x or ctx.needs_input_grad[2]) else None,
             bk_c if (need_x or ctx.needs_input_grad[6]) else None,
             bv_c if (need_x or ctx.needs_input_grad[10]) else None,
+            res_2d if use_norm_src else None,
+            norm_w if use_norm_src else None,
+            rstd if use_norm_src else None,
         )
         ctx.meta = (
             x.shape,
@@ -2618,7 +2953,7 @@ class _FusedNoPEQKVLoRA(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, dq: torch.Tensor, dk: torch.Tensor, dv: torch.Tensor):
-        x_2d, hq, hk, hv, wq_c, wk_c, wv_c, a_cat, bq_c, bk_c, bv_c = ctx.saved_tensors
+        x_2d, hq, hk, hv, wq_c, wk_c, wv_c, a_cat, bq_c, bk_c, bv_c, res_2d, norm_w, rstd = ctx.saved_tensors
         x_shape, x_dtype, aq_dt, bq_dt, sq, ak_dt, bk_dt, sk, av_dt, bv_dt, sv, compute_dtype, ranks = ctx.meta
         need_x = ctx.needs_input_grad[0]
         need_aq, need_bq = ctx.needs_input_grad[2], ctx.needs_input_grad[3]
@@ -2668,6 +3003,20 @@ class _FusedNoPEQKVLoRA(torch.autograd.Function):
                 if (dh_q is not None and dh_k is not None and dh_v is not None)
                 else None
             )
+            if (
+                (need_aq or need_ak or need_av)
+                and x_2d is None
+                and res_2d is not None
+                and norm_w is not None
+                and rstd is not None
+            ):
+                if res_2d.is_cuda:
+                    cur_stream = torch.cuda.current_stream(res_2d.device)
+                    res_2d.record_stream(cur_stream)
+                    rstd.record_stream(cur_stream)
+                x_2d = rms_norm_scale_with_rstd(res_2d, norm_w, rstd, casting_mode="gemma")
+                if x_2d.dtype != compute_dtype:
+                    x_2d = x_2d.to(compute_dtype)
             if dh_cat is not None and need_aq and need_ak and need_av and aq_dt == ak_dt == av_dt:
                 ga_all = _mm_out_dtype(dh_cat.t(), x_2d, aq_dt)
                 ga_q, ga_k, ga_v = (p.contiguous() for p in ga_all.split(ranks, dim=0))
@@ -2691,7 +3040,7 @@ class _FusedNoPEQKVLoRA(torch.autograd.Function):
                     if dh_cat is not None:
                         gx.addmm_(dh_cat, a_cat)
                 dx = (gx if gx.dtype == x_dtype else gx.to(x_dtype)).view(x_shape)
-        return dx, None, ga_q, gb_q, None, None, ga_k, gb_k, None, None, ga_v, gb_v, None, None
+        return dx, None, ga_q, gb_q, None, None, ga_k, gb_k, None, None, ga_v, gb_v, None, None, None, None, None
 
 
 class _ReplayNoPEQKVLoRA(torch.autograd.Function):
@@ -2757,6 +3106,9 @@ class _ReplayNoPEQKVLoRA(torch.autograd.Function):
             bq_c,
             bk_c,
             bv_c,
+            None,
+            None,
+            None,
         )
         ctx.meta = (
             x.shape,
@@ -2779,7 +3131,7 @@ class _ReplayNoPEQKVLoRA(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, dq: torch.Tensor, dk: torch.Tensor, dv: torch.Tensor):
-        return (*_FusedNoPEQKVLoRA.backward(ctx, dq, dk, dv), None)
+        return (*_FusedNoPEQKVLoRA.backward(ctx, dq, dk, dv)[:14], None)
 
 
 def _can_use_fused_qkv_linear(module, hidden_states: torch.Tensor) -> bool:
@@ -2824,7 +3176,15 @@ def _patch_attention_direct_flash() -> None:
             )
             if direct is not None:
                 input_shape = hidden_states.shape[:-1]
-                if _can_use_fused_qkv_linear(self, hidden_states):
+                precomp_qkv = getattr(_nemotron_precomp_tls, "qkv", None)
+                if precomp_qkv is not None and precomp_qkv[0] == id(self):
+                    _nemotron_precomp_tls.qkv = None
+                    qkv_packed = precomp_qkv[1]
+                    q_raw, k_raw, v_raw = qkv_packed.split(
+                        (self.q_proj.weight.shape[0], self.k_proj.weight.shape[0], self.v_proj.weight.shape[0]),
+                        dim=-1,
+                    )
+                elif _can_use_fused_qkv_linear(self, hidden_states):
                     w_q, w_k, w_v = self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
                     scope = active_recompute_scope()
                     n_tokens = hidden_states.numel() // hidden_states.shape[-1] if hidden_states.ndim >= 2 else 0
@@ -2991,9 +3351,31 @@ def _patch_attention_direct_flash() -> None:
                             if replayed_qkv is not None:
                                 q_raw, k_raw, v_raw = replayed_qkv
                             else:
-                                q_raw, k_raw, v_raw = _FusedNoPEQKVLoRA.apply(
-                                    hidden_states, wq, aq, bq, sq, wk, ak, bk, sk, wv, av, bv, sv, cdt
-                                )
+                                norm_src = _pop_nemotron_norm_src(hidden_states)
+                                if norm_src is not None:
+                                    q_raw, k_raw, v_raw = _FusedNoPEQKVLoRA.apply(
+                                        hidden_states, wq, aq, bq, sq, wk, ak, bk, sk, wv, av, bv, sv, cdt, *norm_src
+                                    )
+                                else:
+                                    q_raw, k_raw, v_raw = _FusedNoPEQKVLoRA.apply(
+                                        hidden_states,
+                                        wq,
+                                        aq,
+                                        bq,
+                                        sq,
+                                        wk,
+                                        ak,
+                                        bk,
+                                        sk,
+                                        wv,
+                                        av,
+                                        bv,
+                                        sv,
+                                        cdt,
+                                        None,
+                                        None,
+                                        None,
+                                    )
                     else:
                         q_raw, k_raw, v_raw = (
                             self.q_proj(hidden_states),
@@ -3292,6 +3674,82 @@ def _ensure_latent_skip_linear(linear: nn.Module | None, ref_tensor: torch.Tenso
     return True
 
 
+def _can_fuse_unchained_norm(norm: nn.Module, x: torch.Tensor) -> bool:
+    return (
+        isinstance(norm, nemotron_modeling.NemotronHRMSNorm)
+        and "forward" not in vars(norm)
+        and not _has_module_hooks(norm)
+        and x.dtype == norm.weight.dtype
+        and norm.weight.shape == (x.shape[-1],)
+        and supports_fused_rms_norm(x, norm.weight)
+        and uses_fused_rms_norm(x, norm.weight, casting_mode="gemma")
+    )
+
+
+def _can_fuse_norm_in_proj(block: nn.Module, hidden_states: torch.Tensor, attention_mask, cache, kwargs: dict) -> bool:
+    mixer = block.mixer
+    return (
+        block.block_type == "linear_attention"
+        and type(mixer) is nemotron_modeling.NemotronHMamba2Mixer
+        and "forward" not in vars(mixer)
+        and getattr(type(mixer).forward, _FUSED_FORWARD_ATTR, False)
+        and not _has_module_hooks(mixer)
+        and isinstance(mixer.conv1d, nn.Conv1d)
+        and not hasattr(mixer.conv1d, "_hf_hook")
+        and attention_mask is None
+        and cache is None
+        and "cache_params" not in kwargs
+        and nemotron_modeling.mamba2_chunk_scan is _document_chunk_scan
+        and nemotron_modeling.mamba2_split_conv1d_scan_combined is _no_fused_scan
+        and uses_mamba2_ssd_kernel()
+        and hidden_states.dtype in _WARM_DTYPES
+        and is_plain_replay_linear(mixer.in_proj, hidden_states)
+        and mixer.in_proj.weight.shape[1] == hidden_states.shape[-1]
+    )
+
+
+def _can_fuse_norm_qkv(
+    block: nn.Module,
+    hidden_states: torch.Tensor,
+    attention_mask,
+    cache,
+    position_ids,
+    use_cache: bool,
+    kwargs: dict,
+) -> bool:
+    mixer = block.mixer
+    if (
+        block.block_type != "full_attention"
+        or type(mixer) is not nemotron_modeling.NemotronHAttention
+        or "forward" in vars(mixer)
+        or not getattr(type(mixer).forward, _FUSED_FORWARD_ATTR, False)
+        or _has_module_hooks(mixer)
+        or cache is not None
+        or use_cache
+        or "past_key_values" in kwargs
+        or not _can_use_fused_qkv_linear(mixer, hidden_states)
+        or not (
+            is_plain_replay_linear(mixer.q_proj, hidden_states)
+            and is_plain_replay_linear(mixer.k_proj, hidden_states)
+            and is_plain_replay_linear(mixer.v_proj, hidden_states)
+        )
+    ):
+        return False
+    attn_kwargs = {**kwargs, "position_ids": position_ids, "use_cache": use_cache}
+    return (
+        _resolve_direct_flash(
+            mixer,
+            mixer.config._attn_implementation,
+            attention_mask,
+            hidden_states.shape[0],
+            hidden_states.shape[1],
+            hidden_states,
+            attn_kwargs,
+        )
+        is not None
+    )
+
+
 def _patch_block_and_model() -> None:
     """Fuse chained ``prev_res + prev_mixer_out`` with ``NemotronHBlock.norm`` and ``NemotronHModel.norm_f``,
     install ``preserve_rng_state=False`` on RNG-free checkpointed blocks, and skip redundant mask creation."""
@@ -3312,118 +3770,171 @@ def _patch_block_and_model() -> None:
             return_residual_pair = kwargs.pop("_return_residual_pair", False)
             layer_in = hidden_states
             scope = active_recompute_scope()
+            unckpt_norm_drop = (
+                (scope is None or is_adaptive_probe_active())
+                and torch.is_grad_enabled()
+                and hidden_states.is_cuda
+                and not torch.compiler.is_compiling()
+                and not torch.is_inference_mode_enabled()
+                and not torch.is_anomaly_enabled()
+            )
+            precomp_in_proj: torch.Tensor | None = None
+            precomp_qkv: torch.Tensor | None = None
+            norm_src_entry = None
             if prev_mixer_out is not None:
                 if _can_fuse_residual_norm(self.norm, hidden_states, prev_mixer_out):
-                    n_tokens_norm = (
-                        hidden_states.numel() // hidden_states.shape[-1]
-                        if hidden_states.ndim >= 2 and hidden_states.shape[-1] > 0
-                        else 0
-                    )
-                    can_norm_replay = (
-                        scope is not None
-                        and scope.is_reentrant
-                        and scope.grad_enabled
-                        and uses_mamba2_replay()
-                        and n_tokens_norm >= _NEMOTRON_LINEAR_REPLAY_MIN_TOKENS
-                        and not torch.compiler.is_compiling()
-                        and not torch.is_inference_mode_enabled()
-                        and not torch.is_anomaly_enabled()
-                        and not (hidden_states.is_cuda and is_cuda_stream_capturing())
-                    )
-                    norm_slot = scope.slot(self, "nemotron_norm_replay") if can_norm_replay else None
-                    replayed_norm = False
-                    if norm_slot is not None and scope.is_recompute and torch.is_grad_enabled():
-                        norm_entry = norm_slot.pop("chained_norm", None)
-                        if norm_entry is not None:
-                            saved_res, saved_norm_out, saved_rstd, norm_lease = norm_entry
-                            if norm_lease is not None:
-                                norm_lease.release()
-                            if (
-                                saved_res.shape == hidden_states.shape
-                                and saved_res.dtype == hidden_states.dtype
-                                and saved_res.device == hidden_states.device
-                                and saved_rstd.shape == (n_tokens_norm,)
-                                and saved_rstd.dtype == torch.float32
-                                and saved_rstd.device == hidden_states.device
-                                and (
-                                    hidden_states.requires_grad
-                                    or prev_mixer_out.requires_grad
-                                    or self.norm.weight.requires_grad
-                                )
-                            ):
-                                if (
-                                    saved_norm_out is not None
-                                    and saved_norm_out.shape == hidden_states.shape
-                                    and saved_norm_out.dtype == hidden_states.dtype
-                                    and saved_norm_out.device == hidden_states.device
-                                ):
-                                    residual, hidden_states = replay_residual_add_rms_norm_full(
-                                        hidden_states,
-                                        prev_mixer_out,
-                                        self.norm.weight,
-                                        saved_res,
-                                        saved_norm_out,
-                                        saved_rstd,
-                                        casting_mode="gemma",
-                                    )
-                                else:
-                                    residual, hidden_states = replay_residual_add_rms_norm(
-                                        hidden_states,
-                                        prev_mixer_out,
-                                        self.norm.weight,
-                                        saved_res,
-                                        saved_rstd,
-                                        casting_mode="gemma",
-                                    )
-                                replayed_norm = True
-                    if not replayed_norm:
-                        if norm_slot is not None and not scope.is_recompute and not torch.is_grad_enabled():
-                            prev_n = norm_slot.pop("chained_norm", None)
-                            if prev_n is not None and prev_n[-1] is not None:
-                                prev_n[-1].release()
-                            residual, hidden_states, norm_rstd = residual_add_rms_norm_with_rstd(
-                                hidden_states,
-                                prev_mixer_out,
+                    if unckpt_norm_drop and _can_fuse_norm_in_proj(self, hidden_states, attention_mask, cache, kwargs):
+                        residual, precomp_in_proj = fused_residual_add_rms_norm_stacked_linear(
+                            hidden_states,
+                            prev_mixer_out,
+                            self.norm.weight,
+                            self.norm.variance_epsilon,
+                            (self.mixer.in_proj.weight,),
+                            casting_mode="gemma",
+                        )
+                        hidden_states = residual
+                    elif unckpt_norm_drop and _can_fuse_norm_qkv(
+                        self, hidden_states, attention_mask, cache, position_ids, use_cache, kwargs
+                    ):
+                        residual, precomp_qkv = fused_residual_add_rms_norm_stacked_linear(
+                            hidden_states,
+                            prev_mixer_out,
+                            self.norm.weight,
+                            self.norm.variance_epsilon,
+                            (self.mixer.q_proj.weight, self.mixer.k_proj.weight, self.mixer.v_proj.weight),
+                            casting_mode="gemma",
+                        )
+                        hidden_states = residual
+                    elif unckpt_norm_drop:
+                        rstd_slot: dict[str, torch.Tensor] = {}
+                        residual, hidden_states = residual_add_rms_norm(
+                            hidden_states,
+                            prev_mixer_out,
+                            self.norm.weight,
+                            self.norm.variance_epsilon,
+                            casting_mode="gemma",
+                            rstd_slot=rstd_slot,
+                        )
+                        if "rstd" in rstd_slot and residual.is_contiguous():
+                            norm_src_entry = (
+                                hidden_states.data_ptr(),
+                                hidden_states._version,
+                                residual.detach().reshape(-1, residual.shape[-1]),
                                 self.norm.weight,
-                                self.norm.variance_epsilon,
-                                casting_mode="gemma",
+                                rstd_slot["rstd"],
+                                hidden_states.dtype,
                             )
-                            margins = getattr(_nemotron_replay_tls, "margins", None)
-                            full_norm_margin = margins["tier5"] if margins is not None else 0
-                            norm_lease = _reserve_nemotron_replay_bytes(
-                                residual.device,
-                                residual.nbytes + hidden_states.nbytes + norm_rstd.nbytes,
-                                reserve_margin_bytes=full_norm_margin,
-                            )
-                            if norm_lease is not None:
-                                norm_slot["chained_norm"] = (
-                                    residual.detach(),
-                                    hidden_states.detach(),
-                                    norm_rstd.detach(),
-                                    norm_lease,
+                    else:
+                        n_tokens_norm = (
+                            hidden_states.numel() // hidden_states.shape[-1]
+                            if hidden_states.ndim >= 2 and hidden_states.shape[-1] > 0
+                            else 0
+                        )
+                        can_norm_replay = (
+                            scope is not None
+                            and scope.is_reentrant
+                            and scope.grad_enabled
+                            and uses_mamba2_replay()
+                            and n_tokens_norm >= _NEMOTRON_LINEAR_REPLAY_MIN_TOKENS
+                            and not torch.compiler.is_compiling()
+                            and not torch.is_inference_mode_enabled()
+                            and not torch.is_anomaly_enabled()
+                            and not (hidden_states.is_cuda and is_cuda_stream_capturing())
+                        )
+                        norm_slot = scope.slot(self, "nemotron_norm_replay") if can_norm_replay else None
+                        replayed_norm = False
+                        if norm_slot is not None and scope.is_recompute and torch.is_grad_enabled():
+                            norm_entry = norm_slot.pop("chained_norm", None)
+                            if norm_entry is not None:
+                                saved_res, saved_norm_out, saved_rstd, norm_lease = norm_entry
+                                if norm_lease is not None:
+                                    norm_lease.release()
+                                if (
+                                    saved_res.shape == hidden_states.shape
+                                    and saved_res.dtype == hidden_states.dtype
+                                    and saved_res.device == hidden_states.device
+                                    and saved_rstd.shape == (n_tokens_norm,)
+                                    and saved_rstd.dtype == torch.float32
+                                    and saved_rstd.device == hidden_states.device
+                                    and (
+                                        hidden_states.requires_grad
+                                        or prev_mixer_out.requires_grad
+                                        or self.norm.weight.requires_grad
+                                    )
+                                ):
+                                    if (
+                                        saved_norm_out is not None
+                                        and saved_norm_out.shape == hidden_states.shape
+                                        and saved_norm_out.dtype == hidden_states.dtype
+                                        and saved_norm_out.device == hidden_states.device
+                                    ):
+                                        residual, hidden_states = replay_residual_add_rms_norm_full(
+                                            hidden_states,
+                                            prev_mixer_out,
+                                            self.norm.weight,
+                                            saved_res,
+                                            saved_norm_out,
+                                            saved_rstd,
+                                            casting_mode="gemma",
+                                        )
+                                    else:
+                                        residual, hidden_states = replay_residual_add_rms_norm(
+                                            hidden_states,
+                                            prev_mixer_out,
+                                            self.norm.weight,
+                                            saved_res,
+                                            saved_rstd,
+                                            casting_mode="gemma",
+                                        )
+                                    replayed_norm = True
+                        if not replayed_norm:
+                            if norm_slot is not None and not scope.is_recompute and not torch.is_grad_enabled():
+                                prev_n = norm_slot.pop("chained_norm", None)
+                                if prev_n is not None and prev_n[-1] is not None:
+                                    prev_n[-1].release()
+                                residual, hidden_states, norm_rstd = residual_add_rms_norm_with_rstd(
+                                    hidden_states,
+                                    prev_mixer_out,
+                                    self.norm.weight,
+                                    self.norm.variance_epsilon,
+                                    casting_mode="gemma",
                                 )
-                            else:
-                                norm_margin = margins["tier4"] if margins is not None else 0
+                                margins = getattr(_nemotron_replay_tls, "margins", None)
+                                full_norm_margin = margins["tier5"] if margins is not None else 0
                                 norm_lease = _reserve_nemotron_replay_bytes(
                                     residual.device,
-                                    residual.nbytes + norm_rstd.nbytes,
-                                    reserve_margin_bytes=norm_margin,
+                                    residual.nbytes + hidden_states.nbytes + norm_rstd.nbytes,
+                                    reserve_margin_bytes=full_norm_margin,
                                 )
                                 if norm_lease is not None:
                                     norm_slot["chained_norm"] = (
                                         residual.detach(),
-                                        None,
+                                        hidden_states.detach(),
                                         norm_rstd.detach(),
                                         norm_lease,
                                     )
-                        else:
-                            residual, hidden_states = residual_add_rms_norm(
-                                hidden_states,
-                                prev_mixer_out,
-                                self.norm.weight,
-                                self.norm.variance_epsilon,
-                                casting_mode="gemma",
-                            )
+                                else:
+                                    norm_margin = margins["tier4"] if margins is not None else 0
+                                    norm_lease = _reserve_nemotron_replay_bytes(
+                                        residual.device,
+                                        residual.nbytes + norm_rstd.nbytes,
+                                        reserve_margin_bytes=norm_margin,
+                                    )
+                                    if norm_lease is not None:
+                                        norm_slot["chained_norm"] = (
+                                            residual.detach(),
+                                            None,
+                                            norm_rstd.detach(),
+                                            norm_lease,
+                                        )
+                            else:
+                                residual, hidden_states = residual_add_rms_norm(
+                                    hidden_states,
+                                    prev_mixer_out,
+                                    self.norm.weight,
+                                    self.norm.variance_epsilon,
+                                    casting_mode="gemma",
+                                )
                 else:
                     residual = hidden_states + prev_mixer_out
                     norm_dtype = self.norm.weight.dtype
@@ -3433,66 +3944,112 @@ def _patch_block_and_model() -> None:
             else:
                 norm_dtype = self.norm.weight.dtype
                 norm_in = hidden_states if hidden_states.dtype == norm_dtype else hidden_states.to(dtype=norm_dtype)
-                n_tokens_norm = (
-                    norm_in.numel() // norm_in.shape[-1] if norm_in.ndim >= 2 and norm_in.shape[-1] > 0 else 0
-                )
-                can_unchained_replay = (
-                    scope is not None
-                    and scope.is_reentrant
-                    and scope.grad_enabled
-                    and uses_mamba2_replay()
-                    and n_tokens_norm >= _NEMOTRON_LINEAR_REPLAY_MIN_TOKENS
-                    and hidden_states.dtype == norm_dtype
-                    and isinstance(self.norm, nemotron_modeling.NemotronHRMSNorm)
-                    and "forward" not in vars(self.norm)
-                    and not _has_module_hooks(self.norm)
-                    and self.norm.weight.shape == (norm_in.shape[-1],)
-                    and supports_fused_rms_norm(norm_in, self.norm.weight)
-                    and uses_fused_rms_norm(norm_in, self.norm.weight, casting_mode="gemma")
-                    and not torch.compiler.is_compiling()
-                    and not torch.is_inference_mode_enabled()
-                    and not torch.is_anomaly_enabled()
-                    and not (norm_in.is_cuda and is_cuda_stream_capturing())
-                )
-                u_slot = scope.slot(self, "nemotron_unchained_norm_replay") if can_unchained_replay else None
-                replayed_u = False
-                if u_slot is not None and scope.is_recompute and torch.is_grad_enabled():
-                    u_entry = u_slot.pop("unchained_rstd", None)
-                    if u_entry is not None:
-                        saved_rstd, u_lease = u_entry
-                        if u_lease is not None:
-                            u_lease.release()
-                        if (
-                            saved_rstd.shape == (n_tokens_norm,)
-                            and saved_rstd.dtype == torch.float32
-                            and saved_rstd.device == norm_in.device
-                            and (norm_in.requires_grad or self.norm.weight.requires_grad)
-                        ):
-                            hidden_states, residual = replay_fused_rms_norm_with_residual(
-                                norm_in, self.norm.weight, saved_rstd, casting_mode="gemma"
-                            )
-                            replayed_u = True
-                if not replayed_u:
-                    if u_slot is not None and not scope.is_recompute and not torch.is_grad_enabled():
-                        prev_u = u_slot.pop("unchained_rstd", None)
-                        if prev_u is not None and prev_u[-1] is not None:
-                            prev_u[-1].release()
-                        residual = hidden_states
-                        hidden_states, u_rstd = fused_rms_norm_with_rstd(
-                            norm_in, self.norm.weight, self.norm.variance_epsilon, casting_mode="gemma"
+                if unckpt_norm_drop and _can_fuse_unchained_norm(self.norm, hidden_states):
+                    if _can_fuse_norm_in_proj(self, hidden_states, attention_mask, cache, kwargs):
+                        residual, precomp_in_proj = fused_rms_norm_stacked_linear(
+                            hidden_states,
+                            self.norm.weight,
+                            self.norm.variance_epsilon,
+                            (self.mixer.in_proj.weight,),
+                            casting_mode="gemma",
                         )
-                        u_lease = _reserve_nemotron_replay_bytes(norm_in.device, u_rstd.nbytes, reserve_margin_bytes=0)
-                        if u_lease is not None:
-                            u_slot["unchained_rstd"] = (u_rstd.detach(), u_lease)
+                        hidden_states = residual
+                    elif _can_fuse_norm_qkv(
+                        self, hidden_states, attention_mask, cache, position_ids, use_cache, kwargs
+                    ):
+                        residual, precomp_qkv = fused_rms_norm_stacked_linear(
+                            hidden_states,
+                            self.norm.weight,
+                            self.norm.variance_epsilon,
+                            (self.mixer.q_proj.weight, self.mixer.k_proj.weight, self.mixer.v_proj.weight),
+                            casting_mode="gemma",
+                        )
+                        hidden_states = residual
                     else:
-                        residual = hidden_states
-                        hidden_states = self.norm(norm_in)
+                        rstd_slot = {}
+                        hidden_states, residual = fused_rms_norm_with_residual(
+                            hidden_states,
+                            self.norm.weight,
+                            self.norm.variance_epsilon,
+                            casting_mode="gemma",
+                            rstd_slot=rstd_slot,
+                        )
+                        if "rstd" in rstd_slot and residual.is_contiguous():
+                            norm_src_entry = (
+                                hidden_states.data_ptr(),
+                                hidden_states._version,
+                                residual.detach().reshape(-1, residual.shape[-1]),
+                                self.norm.weight,
+                                rstd_slot["rstd"],
+                                hidden_states.dtype,
+                            )
+                else:
+                    n_tokens_norm = (
+                        norm_in.numel() // norm_in.shape[-1] if norm_in.ndim >= 2 and norm_in.shape[-1] > 0 else 0
+                    )
+                    can_unchained_replay = (
+                        scope is not None
+                        and scope.is_reentrant
+                        and scope.grad_enabled
+                        and uses_mamba2_replay()
+                        and n_tokens_norm >= _NEMOTRON_LINEAR_REPLAY_MIN_TOKENS
+                        and hidden_states.dtype == norm_dtype
+                        and _can_fuse_unchained_norm(self.norm, norm_in)
+                        and not torch.compiler.is_compiling()
+                        and not torch.is_inference_mode_enabled()
+                        and not torch.is_anomaly_enabled()
+                        and not (norm_in.is_cuda and is_cuda_stream_capturing())
+                    )
+                    u_slot = scope.slot(self, "nemotron_unchained_norm_replay") if can_unchained_replay else None
+                    replayed_u = False
+                    if u_slot is not None and scope.is_recompute and torch.is_grad_enabled():
+                        u_entry = u_slot.pop("unchained_rstd", None)
+                        if u_entry is not None:
+                            saved_rstd, u_lease = u_entry
+                            if u_lease is not None:
+                                u_lease.release()
+                            if (
+                                saved_rstd.shape == (n_tokens_norm,)
+                                and saved_rstd.dtype == torch.float32
+                                and saved_rstd.device == norm_in.device
+                                and (norm_in.requires_grad or self.norm.weight.requires_grad)
+                            ):
+                                hidden_states, residual = replay_fused_rms_norm_with_residual(
+                                    norm_in, self.norm.weight, saved_rstd, casting_mode="gemma"
+                                )
+                                replayed_u = True
+                    if not replayed_u:
+                        if u_slot is not None and not scope.is_recompute and not torch.is_grad_enabled():
+                            prev_u = u_slot.pop("unchained_rstd", None)
+                            if prev_u is not None and prev_u[-1] is not None:
+                                prev_u[-1].release()
+                            residual = hidden_states
+                            hidden_states, u_rstd = fused_rms_norm_with_rstd(
+                                norm_in, self.norm.weight, self.norm.variance_epsilon, casting_mode="gemma"
+                            )
+                            u_lease = _reserve_nemotron_replay_bytes(
+                                norm_in.device, u_rstd.nbytes, reserve_margin_bytes=0
+                            )
+                            if u_lease is not None:
+                                u_slot["unchained_rstd"] = (u_rstd.detach(), u_lease)
+                        else:
+                            residual = hidden_states
+                            hidden_states = self.norm(norm_in)
             skip_terminal, skip_linear_id = (
                 _can_skip_recompute_terminal(self, cache, use_cache, kwargs, scope=scope)
                 if (scope is not None and scope.is_recompute)
                 else (False, 0)
             )
             prev_skip_id = set_recompute_skip_target_id(skip_linear_id) if skip_linear_id else 0
+            prev_precomp_in = getattr(_nemotron_precomp_tls, "in_proj", None)
+            prev_precomp_qkv = getattr(_nemotron_precomp_tls, "qkv", None)
+            prev_norm_src = getattr(_nemotron_norm_src_tls, "src", None)
+            if precomp_in_proj is not None:
+                _nemotron_precomp_tls.in_proj = (id(self.mixer), precomp_in_proj)
+            if precomp_qkv is not None:
+                _nemotron_precomp_tls.qkv = (id(self.mixer), precomp_qkv)
+            if norm_src_entry is not None:
+                _nemotron_norm_src_tls.src = norm_src_entry
             try:
                 if self.block_type == "linear_attention":
                     hidden_states = self.mixer(
@@ -3628,6 +4185,12 @@ def _patch_block_and_model() -> None:
                         if latent_skip_state is not None:
                             _nemotron_latent_skip_tls.state = prev_latent_skip
             finally:
+                if precomp_in_proj is not None:
+                    _nemotron_precomp_tls.in_proj = prev_precomp_in
+                if precomp_qkv is not None:
+                    _nemotron_precomp_tls.qkv = prev_precomp_qkv
+                if norm_src_entry is not None:
+                    _nemotron_norm_src_tls.src = prev_norm_src
                 if skip_linear_id:
                     set_recompute_skip_target_id(prev_skip_id)
 
@@ -3832,6 +4395,7 @@ def _patch_block_and_model() -> None:
                         mamba_sample.head_dim,
                         mamba_sample.ssm_state_size,
                         mamba_sample.chunk_size,
+                        mamba_sample.norm.group_size,
                         hidden_states.dtype,
                     )
                     in_proj_mod = getattr(mamba_sample, "in_proj", None)
@@ -4044,6 +4608,15 @@ def _warm_nemotron_h_kernels(model: nn.Module) -> None:
                 torch.autograd.grad(res_r.sum() + norm_r.sum(), (r, d, w))
                 _, norm_only = residual_add_rms_norm(r, d, w, eps, casting_mode="gemma")
                 torch.autograd.grad(norm_only.sum(), (r, d, w))
+                lin_w = torch.ones((64, hidden), device=dev, dtype=x_dtype, requires_grad=True)
+                res_s1, out_s1 = fused_rms_norm_stacked_linear(x, w, eps, (lin_w,), casting_mode="gemma")
+                torch.autograd.grad(res_s1.sum() + out_s1.sum(), (x, w, lin_w))
+                res_s2, out_s2 = fused_residual_add_rms_norm_stacked_linear(
+                    r, d, w, eps, (lin_w,), casting_mode="gemma"
+                )
+                torch.autograd.grad(res_s2.sum() + out_s2.sum(), (r, d, w, lin_w))
+                with torch.no_grad():
+                    rms_norm_scale_with_rstd(x, w, rstd_u, casting_mode="gemma")
     for device, dtype in sorted(relu2_layouts, key=str):
         warm_relu2_kernels(device, dtype)
 
