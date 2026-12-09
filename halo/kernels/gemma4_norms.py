@@ -5395,7 +5395,7 @@ def _qkv_norm_rotary_fwd_kernel(
         q_tok_off = tok * q_in_st
         for h in range(h_start, h_end):
             row_id = tok * total_heads + h
-            raw_off = q_tok_off + h.to(tl.int64) * dim
+            raw_off = q_tok_off + tl.cast(h, tl.int64) * dim
             if ALIGNED:
                 raw_off = tl.multiple_of(raw_off, 8)
             r1 = tl.load(q_ptr + raw_off + cols, eviction_policy="evict_first").to(tl.float32)
@@ -5412,11 +5412,11 @@ def _qkv_norm_rotary_fwd_kernel(
             q2 = _mul_rn(x1, s2).to(out_ty)
             o2 = _add_rn(p2.to(tl.float32), q2.to(tl.float32)).to(out_ty)
             if IS_GH:
-                kv_h = (h // group).to(tl.int64)
-                g = (h - (h // group) * group).to(tl.int64)
+                kv_h = tl.cast(h // group, tl.int64)
+                g = tl.cast(h - (h // group) * group, tl.int64)
                 oq_off = oq_tok + kv_h * oq_skv + g * oq_sg
             else:
-                oq_off = oq_tok + h.to(tl.int64) * oq_sg
+                oq_off = oq_tok + tl.cast(h, tl.int64) * oq_sg
             if ALIGNED:
                 oq_off = tl.multiple_of(oq_off, 8)
             tl.store(oq_ptr + oq_off + cols, o1)
@@ -5438,7 +5438,7 @@ def _qkv_norm_rotary_fwd_kernel(
         k_tok_off = tok * k_in_st + k_in_off
         for h in range(h_start, h_end):
             row_id = tok * total_heads + q_heads + h
-            raw_off = k_tok_off + h.to(tl.int64) * dim
+            raw_off = k_tok_off + tl.cast(h, tl.int64) * dim
             if ALIGNED:
                 raw_off = tl.multiple_of(raw_off, 8)
             r1 = tl.load(k_ptr + raw_off + cols, eviction_policy="evict_first").to(tl.float32)
@@ -5449,7 +5449,7 @@ def _qkv_norm_rotary_fwd_kernel(
             kh1 = r1 * rstd
             kh2 = r2 * rstd
             if IS_SHARED_KV:
-                ov_off = ov_tok + h.to(tl.int64) * ov_sh
+                ov_off = ov_tok + tl.cast(h, tl.int64) * ov_sh
                 if ALIGNED:
                     ov_off = tl.multiple_of(ov_off, 8)
                 tl.store(ov_ptr + ov_off + cols, kh1.to(out_ty))
@@ -5462,7 +5462,7 @@ def _qkv_norm_rotary_fwd_kernel(
             p2 = _mul_rn(x2, c2).to(out_ty)
             q2 = _mul_rn(x1, s2).to(out_ty)
             o2 = _add_rn(p2.to(tl.float32), q2.to(tl.float32)).to(out_ty)
-            ok_off = ok_tok + h.to(tl.int64) * ok_sh
+            ok_off = ok_tok + tl.cast(h, tl.int64) * ok_sh
             if ALIGNED:
                 ok_off = tl.multiple_of(ok_off, 8)
             tl.store(ok_ptr + ok_off + cols, o1)
@@ -5474,7 +5474,7 @@ def _qkv_norm_rotary_fwd_kernel(
         v_tok_off = tok * v_in_st + v_in_off
         for h in range(h_start, h_end):
             row_id = tok * total_heads + q_heads + kv_heads + h
-            raw_off = v_tok_off + h.to(tl.int64) * dim
+            raw_off = v_tok_off + tl.cast(h, tl.int64) * dim
             if ALIGNED:
                 raw_off = tl.multiple_of(raw_off, 8)
             r1 = tl.load(v_ptr + raw_off + cols, eviction_policy="evict_first").to(tl.float32)
@@ -5482,7 +5482,7 @@ def _qkv_norm_rotary_fwd_kernel(
             rstd = tl.math.rsqrt((tl.sum(r1 * r1, axis=0) + tl.sum(r2 * r2, axis=0)) * inv_d + eps)
             if SAVE_RSTD:
                 tl.store(rstd_ptr + row_id, rstd)
-            ov_off = ov_tok + h.to(tl.int64) * ov_sh
+            ov_off = ov_tok + tl.cast(h, tl.int64) * ov_sh
             if ALIGNED:
                 ov_off = tl.multiple_of(ov_off, 8)
             tl.store(ov_ptr + ov_off + cols, (r1 * rstd).to(out_ty))
