@@ -16,7 +16,7 @@
 #include <unistd.h>
 #endif
 
-void *bpe_alloc_batch_ids(size_t nbytes) {
+static void *bpe_alloc_batch_ids(size_t nbytes) {
     if (nbytes == 0) nbytes = 64u;
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     if (nbytes >= (2u << 20)) {
@@ -85,7 +85,7 @@ int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32
     return 0;
 }
 
-BpeWorkerCache *bpe_cache_create_with_slot_mem(uint8_t *ext_slot_mem) {
+static BpeWorkerCache *bpe_cache_create_with_slot_mem(uint8_t *ext_slot_mem) {
     BpeWorkerCache *c = (BpeWorkerCache *)calloc(1, sizeof(BpeWorkerCache));
     if (!c) return NULL;
     size_t fast_bytes = FAST_CACHE_SLOTS * sizeof(FastWordSlot);
@@ -602,7 +602,6 @@ void bpe_batches_result_free(BpeBatchesResult *r) {
     free(r->fb_chunk_idx);
     free(r->fb_byte_start);
     free(r->fb_byte_end);
-    free(r->fb_text_buf);
     free(r);
 }
 
@@ -765,7 +764,7 @@ static int encode_row_range(
     return 0;
 }
 
-int bpe_finish_encoded_batch(
+static int bpe_finish_encoded_batch(
     BpeBatchesResult *res, BatchSlot *slot, IdVec *ids_p, int32_t *doc_offs,
     int32_t num_docs, FbVec *fb, int has_empty_doc, BfdScratch *bfd_sc, BpeWorkerSlab *slab
 ) {
@@ -1699,143 +1698,4 @@ static const BpeChatEncodeOps BPE_CHAT_ENCODE_OPS = {
 
 const BpeChatEncodeOps *bpe_get_chat_encode_ops(void) {
     return &BPE_CHAT_ENCODE_OPS;
-}
-
-void *bpe_ipc_ctx_create_from_bytes(
-    const BpeIpcStreamConfig *ipc_cfg, const int64_t *batch_bytes, int32_t num_batches
-) {
-#ifdef _WIN32
-    (void)ipc_cfg; (void)batch_bytes; (void)num_batches;
-    return NULL;
-#else
-    if (!ipc_cfg || ipc_cfg->num_files <= 0 || !ipc_cfg->schema_bytes || ipc_cfg->schema_len <= 0 ||
-        !ipc_cfg->file_paths || num_batches <= 0) {
-        return NULL;
-    }
-    ArrowIpcCtx *ipc = (ArrowIpcCtx *)calloc(1, sizeof(ArrowIpcCtx));
-    if (!ipc) return NULL;
-    ipc->num_files = ipc_cfg->num_files;
-    if (ipc->num_files > num_batches) ipc->num_files = num_batches;
-    ipc->schema_len = ipc_cfg->schema_len;
-    ipc->schema_bytes = (uint8_t *)malloc((size_t)ipc->schema_len);
-    ipc->shards = (ArrowIpcShard *)calloc((size_t)ipc->num_files, sizeof(ArrowIpcShard));
-    ipc->batch_to_shard = (int32_t *)malloc((size_t)num_batches * sizeof(int32_t));
-    ipc->shard_rank_to_id = (int32_t *)malloc((size_t)ipc->num_files * sizeof(int32_t));
-    BatchSizeOrder *shard_order = (BatchSizeOrder *)malloc((size_t)ipc->num_files * sizeof(BatchSizeOrder));
-    if (!ipc->schema_bytes || !ipc->shards || !ipc->batch_to_shard || !ipc->shard_rank_to_id || !shard_order) {
-        free(shard_order);
-        ipc_ctx_free(ipc);
-        return NULL;
-    }
-    memcpy(ipc->schema_bytes, ipc_cfg->schema_bytes, (size_t)ipc->schema_len);
-    for (int32_t f = 0; f < ipc->num_files; f++) ipc->shards[f].fd = -1;
-
-    int64_t total_bytes = 0;
-    for (int32_t b = 0; b < num_batches; b++) total_bytes += (batch_bytes[b] > 0) ? batch_bytes[b] : 1;
-    int64_t rem_bytes = total_bytes;
-    int32_t cursor = 0;
-    for (int32_t f = 0; f < ipc->num_files; f++) {
-        ArrowIpcShard *sh = &ipc->shards[f];
-        if (!ipc_cfg->file_paths[f] || pthread_mutex_init(&sh->mu, NULL) != 0) {
-            free(shard_order);
-            ipc_ctx_free(ipc);
-            return NULL;
-        }
-        sh->mu_init = 1;
-        size_t plen = strlen(ipc_cfg->file_paths[f]) + 1u;
-        sh->path = (char *)malloc(plen);
-        if (!sh->path) {
-            free(shard_order);
-            ipc_ctx_free(ipc);
-            return NULL;
-        }
-        memcpy(sh->path, ipc_cfg->file_paths[f], plen);
-
-        int32_t rem_files = ipc->num_files - f;
-        int32_t start = cursor;
-        int64_t acc = 0;
-        if (rem_files == 1) {
-            while (cursor < num_batches) {
-                int64_t bb = batch_bytes[cursor++];
-                acc += (bb > 0) ? bb : 1;
-            }
-        } else {
-            int64_t target = (rem_bytes + rem_files - 1) / rem_files;
-            while (cursor < num_batches - (rem_files - 1)) {
-                int64_t bb = batch_bytes[cursor++];
-                acc += (bb > 0) ? bb : 1;
-                if (acc >= target) break;
-            }
-        }
-        sh->b_start = start;
-        sh->b_end = cursor;
-        sh->claim_end = cursor;
-        sh->next_claim = start;
-        sh->next_b = start;
-        for (int32_t b = start; b < cursor; b++) ipc->batch_to_shard[b] = f;
-        rem_bytes = rem_bytes > acc ? (rem_bytes - acc) : 0;
-        shard_order[f].bytes = acc;
-        shard_order[f].idx = f;
-    }
-    if (ipc->num_files > 1) {
-        qsort(shard_order, (size_t)ipc->num_files, sizeof(BatchSizeOrder), cmp_batch_order_desc);
-    }
-    for (int32_t si = 0; si < ipc->num_files; si++) ipc->shard_rank_to_id[si] = shard_order[si].idx;
-    free(shard_order);
-    return ipc;
-#endif
-}
-
-int32_t bpe_ipc_num_files(const void *ipc_ctx) {
-#ifdef _WIN32
-    (void)ipc_ctx;
-    return 0;
-#else
-    return ipc_ctx ? ((const ArrowIpcCtx *)ipc_ctx)->num_files : 0;
-#endif
-}
-
-int32_t bpe_ipc_shard_for_rank(const void *ipc_ctx, int32_t rank_idx) {
-#ifdef _WIN32
-    (void)ipc_ctx; (void)rank_idx;
-    return 0;
-#else
-    return ((const ArrowIpcCtx *)ipc_ctx)->shard_rank_to_id[rank_idx];
-#endif
-}
-
-int32_t bpe_ipc_claim_from_shard(void *ipc_ctx, int32_t shard_id) {
-#ifdef _WIN32
-    (void)ipc_ctx; (void)shard_id;
-    return -1;
-#else
-    ArrowIpcShard *sh = &((ArrowIpcCtx *)ipc_ctx)->shards[shard_id];
-    int32_t b = __atomic_fetch_add(&sh->next_claim, 1, __ATOMIC_RELAXED);
-    return (b < sh->claim_end) ? b : -1;
-#endif
-}
-
-int32_t bpe_ipc_reserve_tail_batch(void *ipc_ctx, int32_t rank_idx) {
-#ifdef _WIN32
-    (void)ipc_ctx; (void)rank_idx;
-    return -1;
-#else
-    ArrowIpcCtx *ipc = (ArrowIpcCtx *)ipc_ctx;
-    ArrowIpcShard *sh = &ipc->shards[ipc->shard_rank_to_id[rank_idx]];
-    if (sh->b_end - sh->b_start < 2) return -1;
-    int32_t b = sh->b_end - 1;
-    sh->claim_end = b;
-    return b;
-#endif
-}
-
-int bpe_try_drain_ipc_shard(
-    void *ipc_ctx, BpeBatchesResult *res, int32_t just_finished_b, BpeWorkerSlab *own_slab
-) {
-#ifdef _WIN32
-    (void)ipc_ctx; (void)res; (void)just_finished_b; (void)own_slab;
-    return -1;
-#else
-    return try_drain_ipc_shard((ArrowIpcCtx *)ipc_ctx, res, just_finished_b, own_slab);
-#endif
 }

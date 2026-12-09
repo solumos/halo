@@ -7,6 +7,7 @@
 
 #define _DEFAULT_SOURCE
 #include "parquet_pages.h"
+#include "parquet_thrift.c"
 
 #include <fcntl.h>
 #include <limits.h>

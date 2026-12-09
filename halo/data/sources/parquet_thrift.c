@@ -1,5 +1,5 @@
 /*
- * Parquet Thrift Compact Protocol PageHeader parser shared by parquet_reader.c and bpe_parquet_stream.c.
+ * Parquet Thrift Compact Protocol PageHeader parser for parquet_reader.c.
  */
 #include "parquet_thrift.h"
 

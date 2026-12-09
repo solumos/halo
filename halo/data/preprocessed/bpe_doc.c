@@ -15,12 +15,13 @@ static inline int encode_segment(
     const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len, int has_nfc
 ) {
     int mode = m->regex_mode;
-#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
+    (void)mode;
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == BPE_REGEX_SP_REPLACE_SPACE
     if (mode == BPE_REGEX_SP_REPLACE_SPACE) {
         return bpe_encode_segment_sp(m, cache, s, start, end, out, stop_at_len);
     }
 #endif
-#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 1
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == BPE_REGEX_QWEN3 || BPE_ACTIVE_FAMILY == BPE_REGEX_LLAMA3
     if (mode == BPE_REGEX_QWEN3) {
         return bpe_encode_segment_qwen3_llama3(m, cache, s, start, end, out, stop_at_len, has_nfc, 1);
     }
@@ -28,12 +29,12 @@ static inline int encode_segment(
         return bpe_encode_segment_qwen3_llama3(m, cache, s, start, end, out, stop_at_len, has_nfc, 3);
     }
 #endif
-#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 3
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == BPE_REGEX_O200K
     if (mode == BPE_REGEX_O200K) {
         return bpe_encode_segment_o200k(m, cache, s, start, end, out, stop_at_len, has_nfc);
     }
 #endif
-#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 4
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == BPE_REGEX_TEKKEN
     if (mode == BPE_REGEX_TEKKEN) {
         return bpe_encode_segment_tekken(m, cache, s, start, end, out, stop_at_len, has_nfc);
     }

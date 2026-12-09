@@ -4,38 +4,6 @@
  */
 #include "bpe_utf8.h"
 
-static inline size_t next_pretoken_sp(const BpeModel *m, const uint8_t *s, size_t p, size_t end) {
-    uint8_t c0 = s[p];
-    size_t q = p + 1;
-    if (c0 == ' ' && q < end) {
-        uint8_t c1 = s[q];
-        if (is_ascii_letter(c1) && (m->sp_cross[' '][c1 >> 6] & (1ULL << (c1 & 63u)))) {
-            size_t q_alpha = scan_ascii_alpha(s, p + 2, end);
-            q = (q_alpha - p > 16u) ? (p + 16u) : q_alpha;
-            if (__builtin_expect(q >= end || (s[q] == ' ' && !m->sp_u_left_ok[s[q - 1]]), 1)) return q;
-        }
-    } else if (is_ascii_letter(c0)) {
-        size_t q_alpha = scan_ascii_alpha(s, p + 1, end);
-        q = (q_alpha - p > 16u) ? (p + 16u) : q_alpha;
-        if (__builtin_expect(q >= end || (s[q] == ' ' && !m->sp_u_left_ok[s[q - 1]]), 1)) return q;
-    }
-    uint8_t prev = s[q - 1];
-    while (q < end) {
-        uint8_t cur = s[q];
-        if (cur == ' ') {
-            if (!m->sp_u_left_ok[prev]) break;
-        } else if (cur < 0x80u && prev < 0x80u) {
-            if ((!is_ascii_letter(prev) || !is_ascii_letter(cur) || q - p >= 16u) &&
-                !(m->sp_cross[prev][cur >> 6] & (1ULL << (cur & 63u)))) {
-                break;
-            }
-        }
-        prev = cur;
-        q++;
-    }
-    return q;
-}
-
 static inline int encode_sp_fast_loop(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t end,
     IdVec *out, int32_t **wp_ptr, int64_t stop_at_len
@@ -63,7 +31,7 @@ static inline int encode_sp_fast_loop(
                             if (sp_u_left_no_alpha || !m->sp_u_left_ok[s[blk + q_off - 1u]]) {
                                 q = blk + (size_t)q_off;
                             } else {
-                                q = next_pretoken_sp(m, s, p, end);
+                                q = bpe_next_pretoken_sp(m, s, p, end);
                             }
                         } else {
                             uint8_t prev_c = s[blk + q_off - 1u];
@@ -71,14 +39,14 @@ static inline int encode_sp_fast_loop(
                             if (!(m->sp_cross[prev_c][cur_c >> 6] & (1ULL << (cur_c & 63u)))) {
                                 q = blk + (size_t)q_off;
                             } else {
-                                q = next_pretoken_sp(m, s, p, end);
+                                q = bpe_next_pretoken_sp(m, s, p, end);
                             }
                         }
                     } else {
                         break;
                     }
                 } else {
-                    q = next_pretoken_sp(m, s, p, end);
+                    q = bpe_next_pretoken_sp(m, s, p, end);
                 }
             } else if ((alpha_m >> off) & 1ULL) {
                 uint64_t shifted = alpha_m >> off;
@@ -90,7 +58,7 @@ static inline int encode_sp_fast_loop(
                         if (sp_u_left_no_alpha || !m->sp_u_left_ok[s[blk + q_off - 1u]]) {
                             q = blk + (size_t)q_off;
                         } else {
-                            q = next_pretoken_sp(m, s, p, end);
+                            q = bpe_next_pretoken_sp(m, s, p, end);
                         }
                     } else {
                         uint8_t prev_c = s[blk + q_off - 1u];
@@ -98,7 +66,7 @@ static inline int encode_sp_fast_loop(
                         if (!(m->sp_cross[prev_c][cur_c >> 6] & (1ULL << (cur_c & 63u)))) {
                             q = blk + (size_t)q_off;
                         } else {
-                            q = next_pretoken_sp(m, s, p, end);
+                            q = bpe_next_pretoken_sp(m, s, p, end);
                         }
                     }
                 } else {
@@ -112,10 +80,10 @@ static inline int encode_sp_fast_loop(
                         : !(m->sp_cross[prev_c][cur_c >> 6] & (1ULL << (cur_c & 63u)))) {
                     q = p + 1u;
                 } else {
-                    q = next_pretoken_sp(m, s, p, end);
+                    q = bpe_next_pretoken_sp(m, s, p, end);
                 }
             } else {
-                q = next_pretoken_sp(m, s, p, end);
+                q = bpe_next_pretoken_sp(m, s, p, end);
             }
             if (q - p == 1u) {
                 uint8_t c = s[p];
@@ -126,7 +94,7 @@ static inline int encode_sp_fast_loop(
             p = q;
         }
         if (p < blk + 64u && (int64_t)(wp - out->data) < stop_at_len) {
-            size_t q = next_pretoken_sp(m, s, p, end);
+            size_t q = bpe_next_pretoken_sp(m, s, p, end);
             if (q - p == 1u) {
                 uint8_t c = s[p];
                 *wp++ = (c < 0x80u) ? m->sp_ascii_to_id[c] : m->sp_byte_to_id[c];
@@ -138,7 +106,7 @@ static inline int encode_sp_fast_loop(
     }
 #endif
     while (p < end && (int64_t)(wp - out->data) < stop_at_len) {
-        size_t q = next_pretoken_sp(m, s, p, end);
+        size_t q = bpe_next_pretoken_sp(m, s, p, end);
         if (q - p == 1u) {
             uint8_t c = s[p];
             *wp++ = (c < 0x80u) ? m->sp_ascii_to_id[c] : m->sp_byte_to_id[c];
@@ -177,7 +145,7 @@ int bpe_encode_segment_sp(
     }
     while (p < end) {
         if (stop_at_len >= 0 && out->len >= stop_at_len) break;
-        size_t q = next_pretoken_sp(m, s, p, end);
+        size_t q = bpe_next_pretoken_sp(m, s, p, end);
         if (bpe_encode_word_slow(m, cache, s + p, q - p, end - p, out) != 0) return -1;
         p = q;
     }

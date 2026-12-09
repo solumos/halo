@@ -1,6 +1,7 @@
 """The offline preparation tool's run around the bake, behind ``scripts/before_training/prepare_dataset.py``:
 arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
+import atexit
 import contextlib
 import hashlib
 import json
@@ -223,19 +224,18 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
         if (
             is_default_auto_tok
             and not getattr(_bake_parquet_managed, "active", False)
-            and not (getattr(config, "mode", None) == "text" and not config.is_vlm)
             and not is_native_parquet_library_loaded()
             and available_cpu_count() >= 4
         ):
-            # Standalone callers (e.g. load_tokenizer followed by load_input_dataset) overlap Parquet's 3 C99 TUs with
-            # BPE's 12-13 TUs on the same 16-core compile wave; run on a daemon thread without blocking return when
-            # DirectTextTokenizer builds asynchronously (parquet_reader._native_lib_lock synchronizes on first use).
+            # Standalone callers (e.g. load_tokenizer followed by load_input_dataset) overlap Parquet's 4 C99 TUs with
+            # BPE's 13-14 TUs on the same 16-core compile wave; wait on exit if still running so temp files clean up.
             pq_thread = threading.Thread(
                 target=_warm_parquet_reader_quiet,
                 name="halo-parquet-warm",
                 daemon=True,
             )
             pq_thread.start()
+            atexit.register(pq_thread.join, 5.0)
         if (
             is_default_auto_tok
             and getattr(config, "mode", None) == "text"
@@ -504,10 +504,8 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
     is_raw_text = getattr(config, "mode", None) == "text" and not config.is_vlm
     is_raw_chat = getattr(config, "mode", None) == "chat" and not config.is_vlm
     warm_bpe = not args.dry_run and (is_raw_text or is_raw_chat) and getattr(config, "tokenizer_backend", "hf") == "hf"
-    # Raw-text bakes with native BPE stream directly from mmap'd Parquet inside the BPE runtime .so.
     warm_pq = (
         not args.dry_run
-        and not (is_raw_text and warm_bpe and args.test_size is None)
         and not is_native_parquet_library_loaded()
         and args.input.lower().endswith(".parquet")
         and os.path.isfile(args.input)

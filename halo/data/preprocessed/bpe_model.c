@@ -278,9 +278,19 @@ static void team_vocab_copy_fn(int32_t tid, int32_t nt, void *ctx) {
     }
 }
 
+typedef struct {
+    VocabInsertTask *tasks;
+    uint32_t         next_seg;
+} VocabInsertPhaseCtx;
+
 static void team_vocab_insert_fn(int32_t tid, int32_t nt, void *ctx) {
-    VocabInsertTask *tasks = (VocabInsertTask *)ctx;
-    for (uint32_t s = (uint32_t)tid; s < 16u; s += (uint32_t)nt) bpe_vocab_insert_worker(&tasks[s]);
+    (void)tid; (void)nt;
+    VocabInsertPhaseCtx *c = (VocabInsertPhaseCtx *)ctx;
+    for (;;) {
+        uint32_t s = __atomic_fetch_add(&c->next_seg, 1u, __ATOMIC_RELAXED);
+        if (s >= 16u) break;
+        bpe_vocab_insert_worker(&c->tasks[s]);
+    }
 }
 
 typedef struct {
@@ -293,9 +303,19 @@ static void team_merge_parse_fn(int32_t tid, int32_t nt, void *ctx) {
     for (int32_t t = tid; t < c->n; t += nt) bpe_merge_parse_worker(&c->tasks[t]);
 }
 
+typedef struct {
+    MergeInsertTask *tasks;
+    uint32_t         next_seg;
+} MergeInsertPhaseCtx;
+
 static void team_merge_insert_fn(int32_t tid, int32_t nt, void *ctx) {
-    MergeInsertTask *tasks = (MergeInsertTask *)ctx;
-    for (uint32_t s = (uint32_t)tid; s < 16u; s += (uint32_t)nt) bpe_merge_insert_worker(&tasks[s]);
+    (void)tid; (void)nt;
+    MergeInsertPhaseCtx *c = (MergeInsertPhaseCtx *)ctx;
+    for (;;) {
+        uint32_t s = __atomic_fetch_add(&c->next_seg, 1u, __ATOMIC_RELAXED);
+        if (s >= 16u) break;
+        bpe_merge_insert_worker(&c->tasks[s]);
+    }
 }
 
 typedef struct {
@@ -340,9 +360,19 @@ static void team_direct_copy_fn(int32_t tid, int32_t nt, void *ctx) {
     }
 }
 
+typedef struct {
+    DirectInsertTask *tasks;
+    uint32_t          next_seg;
+} DirectInsertPhaseCtx;
+
 static void team_direct_insert_fn(int32_t tid, int32_t nt, void *ctx) {
-    DirectInsertTask *tasks = (DirectInsertTask *)ctx;
-    for (uint32_t s = (uint32_t)tid; s < 16u; s += (uint32_t)nt) bpe_direct_insert_worker(&tasks[s]);
+    (void)tid; (void)nt;
+    DirectInsertPhaseCtx *c = (DirectInsertPhaseCtx *)ctx;
+    for (;;) {
+        uint32_t s = __atomic_fetch_add(&c->next_seg, 1u, __ATOMIC_RELAXED);
+        if (s >= 16u) break;
+        bpe_direct_insert_worker(&c->tasks[s]);
+    }
 }
 #endif /* !BPE_NO_DIRECT_VOCAB */
 
@@ -512,7 +542,8 @@ BpeModel *bpe_model_create(
             itasks[s].seg_id = s;
             itasks[s].unique_inserted = 0;
         }
-        bpe_team_run(&team, team_vocab_insert_fn, itasks);
+        VocabInsertPhaseCtx vi_ctx = {itasks, 0u};
+        bpe_team_run(&team, team_vocab_insert_fn, &vi_ctx);
         for (uint32_t s = 0; s < 16u; s++) v_unique_count += itasks[s].unique_inserted;
     } else {
         for (int32_t t = 0; t < v_nslices; t++) {
@@ -663,7 +694,8 @@ BpeModel *bpe_model_create(
             mitasks[s].num_slices = m_nslices;
             mitasks[s].seg_id = s;
         }
-        bpe_team_run(&team, team_merge_insert_fn, mitasks);
+        MergeInsertPhaseCtx mi_ctx = {mitasks, 0u};
+        bpe_team_run(&team, team_merge_insert_fn, &mi_ctx);
     } else {
         uint32_t m_slots_n = next_pow2_u32(m_count * 2u + 64u);
         m->merges = (MergeSlot *)malloc((size_t)m_slots_n * sizeof(MergeSlot));
@@ -771,7 +803,8 @@ BpeModel *bpe_model_create(
                     ditasks[s].num_slices = v_nslices;
                     ditasks[s].seg_id = s;
                 }
-                bpe_team_run(&team, team_direct_insert_fn, ditasks);
+                DirectInsertPhaseCtx di_ctx = {ditasks, 0u};
+                bpe_team_run(&team, team_direct_insert_fn, &di_ctx);
             } else {
                 uint32_t d_slots_n = next_pow2_u32(d_count * 2u + 64u);
                 m->direct_vocab = (DirectVocabSlot *)calloc(d_slots_n, sizeof(DirectVocabSlot));

@@ -27,11 +27,10 @@ _C_DIR = Path(__file__).parent
 _C_UNITS: tuple[tuple[str, str], ...] = (
     ("parquet_snappy.c", "-O2"),
     ("parquet_pages.c", "-O1"),
-    ("parquet_decode.c", "-O0"),
-    ("parquet_thrift.c", "-O0"),
+    ("parquet_decode.c", "-O1"),
     ("parquet_reader.c", "-O0"),
 )
-_H_FILES: tuple[str, ...] = ("parquet_thrift.h", "parquet_pages.h")
+_H_FILES: tuple[str, ...] = ("parquet_thrift.h", "parquet_pages.h", "parquet_thrift.c")
 _IS_LINUX_X86 = platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
 _ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()
 _LINUX_LINK_FLAGS: tuple[str, ...] = ("-Wl,-Bsymbolic",) if platform.system() == "Linux" else ()
@@ -219,8 +218,13 @@ def _load_native_library() -> ctypes.CDLL | None:
                     else None
                 )
                 if linker is not None:
+                    ld_flags = (
+                        (*_LINUX_X86_LD_FLAGS, "--threads=1")
+                        if os.path.basename(linker) == "ld.lld"
+                        else _LINUX_X86_LD_FLAGS
+                    )
                     ld_res = subprocess.run(
-                        [linker, *_LINUX_X86_LD_FLAGS, *obj_paths, "-o", tmp_path],
+                        [linker, *ld_flags, *obj_paths, "-o", tmp_path],
                         capture_output=True,
                         text=True,
                         check=False,
@@ -382,45 +386,6 @@ def _wrap_native_columns(
 def is_native_library_loaded() -> bool:
     """Whether the native Parquet reader library is already compiled and loaded (or unavailable)."""
     return _native_lib is not None
-
-
-def resolve_single_column_parquet_stream(
-    path: str,
-    parquet_file: pq.ParquetFile,
-    column_name: str,
-) -> tuple[ctypes.Array, int, int, int, bool] | None:
-    """Return ``(chunk_descs, num_chunks, total_rows, total_uncomp_bytes, stats_no_nulls)`` if ``column_name`` is
-    eligible for native C99 Snappy/uncompressed streaming, else ``None``."""
-    meta = parquet_file.metadata
-    arrow_schema = parquet_file.schema_arrow
-    if meta.num_row_groups == 0 or meta.num_rows == 0 or len(arrow_schema) != meta.num_columns:
-        return None
-    col_idx = arrow_schema.get_field_index(column_name)
-    if col_idx < 0:
-        return None
-    eligible, _is_large, max_def = _is_column_eligible(meta, arrow_schema, col_idx)
-    if not eligible:
-        return None
-    try:
-        file_size = os.path.getsize(path)
-    except OSError:
-        return None
-    chunk_arr, num_chunks = _build_chunk_descriptors(meta, file_size, [col_idx], [max_def])
-    if num_chunks == 0:
-        return None
-    total_uncomp = 0
-    stats_no_nulls = True
-    for rg_idx in range(meta.num_row_groups):
-        rg = meta.row_group(rg_idx)
-        if rg.num_rows == 0:
-            continue
-        cc = rg.column(col_idx)
-        total_uncomp += int(cc.total_uncompressed_size)
-        if max_def > 0:
-            stats = cc.statistics if cc.is_stats_set else None
-            if stats is None or not stats.has_null_count or stats.null_count != 0:
-                stats_no_nulls = False
-    return chunk_arr, num_chunks, int(meta.num_rows), total_uncomp, stats_no_nulls
 
 
 def warm_parallel_parquet_reader(path: str | None = None) -> None:

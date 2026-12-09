@@ -45,7 +45,6 @@ from halo.data.preprocessed.bpe_encoder import (
     wait_pending_native_bpe_runtime,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.sources.loading import extract_lazy_parquet_source
 from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy, resolve_tokenizer_backend
 from halo.model_loading.tokenizer_setup import reject_unrendered_reasoning_effort
 
@@ -632,62 +631,37 @@ def _run_text_pipeline(
             )
             owns_encoder = True
         try:
-            streamed: tuple[pa.Table, int] | None = None
-            lazy_pq = (
-                extract_lazy_parquet_source(dataset, config.text_field)
-                if (native_encoder is not None and packing_strategy is None)
-                else None
-            )
-            if lazy_pq is not None and native_encoder is not None:
-                pq_path, pq_file = lazy_pq
-                with unpadded_untruncated(backend):
-                    streamed = native_encoder.encode_parquet_mt(
-                        pq_path,
-                        pq_file,
-                        config.text_field,
-                        backend,
-                        eos_id=tokenizer.eos_token_id,
-                        append_eos=config.append_eos,
-                        truncate=not config.pack_sequences,
-                        max_length=config.max_length,
-                        include_attention_mask=include_attention_mask,
-                        num_threads=num_proc,
-                        ones_array_fn=get_shared_ones_array,
-                    )
-            if streamed is not None:
-                table, kept_rows = streamed
-            else:
-                valid_texts = _extract_valid_texts(dataset, config.text_field)
-                valid_count = len(valid_texts)
-                if valid_count == 0:
-                    raise ValueError(
-                        f"Every example in the '{split_name}' split was dropped during tokenization "
-                        f"({original_len} → 0). The usual cause is a wrong field name (check conversation_field / "
-                        f"text_field) or an assistant_message_template that does not match the rendered assistant "
-                        f"turn, not max_length={config.max_length}. Inspect one raw example against the config."
-                    )
-                chunk_size = PACK_BATCH_ROWS if packing_strategy is not None else _UNPACKED_BATCH_ROWS
-                num_chunks = (valid_count + chunk_size - 1) // chunk_size
-                state = _TextWorkState(
-                    text_column=valid_texts,
-                    chunk_size=chunk_size,
-                    num_chunks=num_chunks,
-                    tokenizer=tokenizer,
-                    backend=backend,
-                    native_encoder=native_encoder,
-                    eos_id=tokenizer.eos_token_id,
-                    append_eos=config.append_eos,
-                    truncate=not config.pack_sequences,
-                    max_length=config.max_length,
-                    include_attention_mask=include_attention_mask,
-                    packing_strategy=packing_strategy,
+            valid_texts = _extract_valid_texts(dataset, config.text_field)
+            valid_count = len(valid_texts)
+            if valid_count == 0:
+                raise ValueError(
+                    f"Every example in the '{split_name}' split was dropped during tokenization "
+                    f"({original_len} → 0). The usual cause is a wrong field name (check conversation_field / "
+                    f"text_field) or an assistant_message_template that does not match the rendered assistant "
+                    f"turn, not max_length={config.max_length}. Inspect one raw example against the config."
                 )
-                if _can_thread_native(state, num_proc):
-                    table, kept_rows = _run_threaded_workers(state, num_proc)
-                elif _can_fork(num_proc, valid_count, tokenizer):
-                    table, kept_rows = _run_fork_workers(state, num_proc)
-                else:
-                    table, kept_rows = _run_in_process(state)
+            chunk_size = PACK_BATCH_ROWS if packing_strategy is not None else _UNPACKED_BATCH_ROWS
+            num_chunks = (valid_count + chunk_size - 1) // chunk_size
+            state = _TextWorkState(
+                text_column=valid_texts,
+                chunk_size=chunk_size,
+                num_chunks=num_chunks,
+                tokenizer=tokenizer,
+                backend=backend,
+                native_encoder=native_encoder,
+                eos_id=tokenizer.eos_token_id,
+                append_eos=config.append_eos,
+                truncate=not config.pack_sequences,
+                max_length=config.max_length,
+                include_attention_mask=include_attention_mask,
+                packing_strategy=packing_strategy,
+            )
+            if _can_thread_native(state, num_proc):
+                table, kept_rows = _run_threaded_workers(state, num_proc)
+            elif _can_fork(num_proc, valid_count, tokenizer):
+                table, kept_rows = _run_fork_workers(state, num_proc)
+            else:
+                table, kept_rows = _run_in_process(state)
         finally:
             if owns_encoder and native_encoder is not None:
                 native_encoder.close()
@@ -792,54 +766,31 @@ def tokenize_and_pack_text_to_ipc(
 
     def _execute_paused() -> tuple[int, str] | None:
         schema_bytes, info_template = resolve_packed_text_ipc_schema()
-        ipc_res: tuple[list[str], int, int, int] | None = None
-        lazy_pq = extract_lazy_parquet_source(dataset, config.text_field)
-        if lazy_pq is not None:
-            pq_path, pq_file = lazy_pq
-            with unpadded_untruncated(backend):
-                ipc_res = native_encoder.encode_parquet_to_arrow_ipc(
-                    pq_path,
-                    pq_file,
-                    config.text_field,
-                    backend,
-                    split_dir=split_dir,
-                    schema_bytes=schema_bytes,
-                    batch_size=PACK_BATCH_ROWS,
-                    eos_id=tokenizer.eos_token_id,
-                    append_eos=config.append_eos,
-                    truncate=not config.pack_sequences,
-                    max_length=config.max_length,
-                    packing_strategy=packing_strategy,
-                    num_threads=num_proc,
-                    min_shard_bytes=FAST_IPC_MIN_SHARD_BYTES,
-                    max_files=FAST_IPC_MAX_SHARDS,
-                )
-        if ipc_res is None:
-            valid_texts = _extract_valid_texts(dataset, config.text_field)
-            valid_count = len(valid_texts)
-            if valid_count == 0:
-                raise ValueError(
-                    f"Every example in the '{split_name}' split was dropped during tokenization "
-                    f"({original_len} → 0). The usual cause is a wrong field name (check conversation_field / "
-                    f"text_field) or an assistant_message_template that does not match the rendered assistant turn, "
-                    f"not max_length={config.max_length}. Inspect one raw example against the config."
-                )
-            with unpadded_untruncated(backend):
-                ipc_res = native_encoder.encode_and_pack_to_arrow_ipc(
-                    valid_texts,
-                    backend,
-                    split_dir=split_dir,
-                    schema_bytes=schema_bytes,
-                    batch_size=PACK_BATCH_ROWS,
-                    eos_id=tokenizer.eos_token_id,
-                    append_eos=config.append_eos,
-                    truncate=not config.pack_sequences,
-                    max_length=config.max_length,
-                    packing_strategy=packing_strategy,
-                    num_threads=num_proc,
-                    min_shard_bytes=FAST_IPC_MIN_SHARD_BYTES,
-                    max_files=FAST_IPC_MAX_SHARDS,
-                )
+        valid_texts = _extract_valid_texts(dataset, config.text_field)
+        valid_count = len(valid_texts)
+        if valid_count == 0:
+            raise ValueError(
+                f"Every example in the '{split_name}' split was dropped during tokenization "
+                f"({original_len} → 0). The usual cause is a wrong field name (check conversation_field / "
+                f"text_field) or an assistant_message_template that does not match the rendered assistant turn, "
+                f"not max_length={config.max_length}. Inspect one raw example against the config."
+            )
+        with unpadded_untruncated(backend):
+            ipc_res = native_encoder.encode_and_pack_to_arrow_ipc(
+                valid_texts,
+                backend,
+                split_dir=split_dir,
+                schema_bytes=schema_bytes,
+                batch_size=PACK_BATCH_ROWS,
+                eos_id=tokenizer.eos_token_id,
+                append_eos=config.append_eos,
+                truncate=not config.pack_sequences,
+                max_length=config.max_length,
+                packing_strategy=packing_strategy,
+                num_threads=num_proc,
+                min_shard_bytes=FAST_IPC_MIN_SHARD_BYTES,
+                max_files=FAST_IPC_MAX_SHARDS,
+            )
         if ipc_res is None:
             return None
         filenames, kept_rows, total_packed_rows, total_arrow_bytes = ipc_res

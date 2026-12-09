@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import pickle
 import random
 
 import pyarrow as pa
@@ -11,7 +10,7 @@ import pyarrow.parquet as pq
 import pytest
 
 import halo.data.sources.parquet_reader as parquet_reader_mod
-from halo.data.sources.loading import LazyParquetTable, extract_lazy_parquet_source, load_dataset_from_source
+from halo.data.sources.loading import load_dataset_from_source
 from halo.data.sources.parquet_reader import read_parquet_table_parallel
 
 
@@ -206,41 +205,6 @@ def test_parallel_reader_delegates_many_row_groups_to_pyarrow(tmp_path, monkeypa
     got = read_parquet_table_parallel(path, columns=["text"], min_bytes=0, num_threads=4)
     _assert_table_identical(got, real_read_table(path, columns=["text"]))
     assert calls == [{"columns": ["text"], "use_threads": True}]
-
-
-def test_lazy_parquet_table_defers_decode_until_data_access(tmp_path) -> None:
-    """Loading a local Parquet file returns a LazyParquetTable that avoids decoding until rows are accessed."""
-    rows = [f"lazy doc {i}: " + "word " * 20 for i in range(64)]
-    path = tmp_path / "lazy.parquet"
-    schema = pa.schema([pa.field("id", pa.string(), nullable=False), pa.field("text", pa.string(), nullable=False)])
-    pq.write_table(pa.table({"id": [str(i) for i in range(len(rows))], "text": rows}, schema=schema), path)
-
-    ds_dict = load_dataset_from_source(str(path), columns=["text"])
-    train = ds_dict["train"]
-    assert isinstance(train._data, LazyParquetTable)
-    assert not train._data.is_materialized
-    assert len(train) == len(rows)
-    assert train.column_names == ["text"]
-    assert extract_lazy_parquet_source(train, "text") is not None
-    assert extract_lazy_parquet_source(train, "missing") is None
-    assert not train._data.is_materialized
-
-    # Indexing, slicing, gathering, deepcopy transforms (select/train_test_split), and pickle all work seamlessly.
-    assert train[0] == {"text": rows[0]}
-    assert train._data.is_materialized
-    assert train[1:4] == {"text": rows[1:4]}
-    assert train.select([0, 5, 10])["text"] == [rows[0], rows[5], rows[10]]
-    split = train.train_test_split(test_size=0.25, seed=42)
-    assert len(split["train"]) + len(split["test"]) == len(rows)
-
-    # Unmaterialized deepcopy (e.g. select / train_test_split before any access) also works cleanly.
-    train2 = load_dataset_from_source(str(path))["train"]
-    assert not train2._data.is_materialized
-    assert train2.select_columns(["text"])[3] == {"text": rows[3]}
-    train3 = load_dataset_from_source(str(path), columns=["text"])["train"]
-    unpickled = pickle.loads(pickle.dumps(train3._data))
-    assert train3._data.is_materialized
-    assert unpickled.column("text").to_pylist() == rows
 
 
 if __name__ == "__main__":

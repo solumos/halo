@@ -27,16 +27,14 @@ from typing import Any
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.parquet as pq
 from tokenizers import Tokenizer as RustTokenizer
 
-from halo.data.sources.parquet_reader import ParquetChunkDesc, resolve_single_column_parquet_stream
 from halo.hardware import available_cpu_count
 
 logger = logging.getLogger(__name__)
 
 _C_DIR = Path(__file__).parent
-_C_SHARED_STACK_UNIT: tuple[str, str] = ("bpe_stack_merge.c", "-O2")
+_C_SHARED_STACK_UNIT: tuple[str, str] = ("bpe_stack_merge.c", "-O1")
 # Builder TUs link into a small builder .so first so bpe_model_create overlaps runtime encoder compiles.
 _C_BUILDER_ONLY_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_direct.c", "-O1"),
@@ -47,14 +45,10 @@ _C_BUILDER_ONLY_UNITS: tuple[tuple[str, str], ...] = (
 )
 # Heaviest TUs launch first so cold-compile stragglers finish before tokenizer load returns.
 _C_RUNTIME_COMMON_UNITS: tuple[tuple[str, str], ...] = (
-    ("../sources/parquet_snappy.c", "-O2"),
-    ("bpe_parquet_stream.c", "-O1"),
     ("bpe_word.c", "-O1"),
     ("bpe_scan.c", "-O1"),
     ("bpe_doc.c", "-O1"),
     ("bpe_bfd_pack.c", "-O1"),
-    ("../sources/parquet_decode.c", "-O1"),
-    ("../sources/parquet_thrift.c", "-O1"),
     ("bpe_batches.c", "-O0"),
     ("bpe_pack.c", "-O0"),
 )
@@ -68,8 +62,6 @@ _RUNTIME_H_FILES: tuple[str, ...] = (
     "bpe_bfd.h",
     "bpe_unicode_table.h",
     "bpe_nfc_table.h",
-    "../sources/parquet_thrift.h",
-    "../sources/parquet_pages.h",
 )
 _CHAT_PACK_UNITS: tuple[tuple[str, str], ...] = (("bpe_pack_chat.c", "-O1"), ("bpe_chat_render.c", "-O1"))
 _CHAT_PACK_H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_bfd.h")
@@ -103,8 +95,6 @@ _BPE_FLAG_SKIP_NFC = 1
 _BPE_FLAG_SKIP_ADDED = 2
 _BPE_FLAG_NO_INLINE_ADDED = 4
 _BPE_FLAG_CHAT_PREENCODE = 8
-_BPE_PQ_ERR_HAS_EMPTY = -10
-_BPE_PQ_ERR_PARQUET = -11
 
 _MUSE_TURN_DELIMS = (b"<|start|>", b"<|message|>", b"<|eot|>")
 _MUSE_BOUNDARY_BAD_SUFFIXES = (
@@ -347,8 +337,6 @@ class _BpeBatchesResult(ctypes.Structure):
         ("fb_byte_end", ctypes.POINTER(ctypes.c_int64)),
         ("id_slabs", ctypes.c_void_p),
         ("ipc_ctx", ctypes.c_void_p),
-        ("fb_text_buf", ctypes.c_void_p),
-        ("fb_text_bytes", ctypes.c_int64),
     ]
 
 
@@ -669,36 +657,6 @@ def _configure_runtime_signatures(lib: ctypes.CDLL) -> None:
     lib.bpe_get_chat_encode_ops.argtypes = []
     lib.bpe_get_chat_encode_ops.restype = ctypes.c_void_p
 
-    lib.bpe_encode_parquet_mt.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_char_p,
-        ctypes.POINTER(ParquetChunkDesc),
-        ctypes.c_int32,
-        ctypes.c_int64,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-    ]
-    lib.bpe_encode_parquet_mt.restype = ctypes.POINTER(_BpeBatchesResult)
-
-    lib.bpe_encode_parquet_to_ipc_mt.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_char_p,
-        ctypes.POINTER(ParquetChunkDesc),
-        ctypes.c_int32,
-        ctypes.c_int64,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.POINTER(_BpeIpcStreamConfig),
-    ]
-    lib.bpe_encode_parquet_to_ipc_mt.restype = ctypes.POINTER(_BpeBatchesResult)
-
 
 def _configure_chat_pack_signatures(lib: ctypes.CDLL) -> None:
     c_i32_p = ctypes.POINTER(ctypes.c_int32)
@@ -934,9 +892,12 @@ def _link_and_load_so(
         else None
     )
     if linker is not None:
+        ld_flags = (
+            (*_LINUX_X86_LD_FLAGS, "--threads=1") if os.path.basename(linker) == "ld.lld" else _LINUX_X86_LD_FLAGS
+        )
         try:
             ld_res = subprocess.run(
-                [linker, *_LINUX_X86_LD_FLAGS, *obj_paths, "-o", tmp_path],
+                [linker, *ld_flags, *obj_paths, "-o", tmp_path],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1480,7 +1441,12 @@ def peek_bpe_hints_from_path(model_dir: str) -> tuple[int, bool, bool]:
         return 0, True, True
     try:
         with open(tok_json_path, "rb") as handle:
-            prefix = handle.read(1_048_576)
+            prefix = handle.read(65536)
+            model_pos = prefix.find(b'"model":')
+            if model_pos < 0:
+                model_pos = prefix.find(b'"model"')
+            if len(prefix) == 65536 and (model_pos < 0 or model_pos + 1024 > len(prefix)):
+                prefix += handle.read(1_048_576 - 65536)
     except OSError:
         return 0, True, True
     fam, nfc = peek_bpe_family_from_bytes(prefix)
@@ -2335,281 +2301,6 @@ class NativeBpeEncoder:
             )
 
         id_chunks = []
-        mask_chunks: list[pa.Array] = []
-        for b in range(num_batches):
-            slot = res.batches[b]
-            ndocs = int(slot.num_rows)
-            if ndocs <= 0:
-                continue
-            nids = int(slot.num_ids)
-            offs_buf = pa.foreign_buffer(int(slot.offsets), (ndocs + 1) * 4, base=owner)
-            ids_buf = pa.foreign_buffer(int(slot.ids), nids * 4, base=owner) if nids > 0 else pa.py_buffer(b"")
-            offs_arr = pa.Array.from_buffers(pa.int32(), ndocs + 1, [None, offs_buf])
-            vals_arr = pa.Array.from_buffers(pa.int32(), nids, [None, ids_buf])
-            id_chunks.append(pa.ListArray.from_arrays(offs_arr, vals_arr))
-            if include_attention_mask:
-                ones_vals = (
-                    ones_array_fn(nids)
-                    if ones_array_fn is not None
-                    else pa.array(np.ones(nids, dtype=np.int8), type=pa.int8())
-                )
-                mask_chunks.append(pa.ListArray.from_arrays(offs_arr, ones_vals))
-
-        if not id_chunks:
-            if include_attention_mask:
-                return (
-                    pa.Table.from_arrays(
-                        [_EMPTY_IDS_ARRAY, pa.array([], type=pa.list_(pa.int8()))],
-                        names=["input_ids", "attention_mask"],
-                    ),
-                    kept_rows,
-                )
-            return pa.Table.from_arrays([_EMPTY_IDS_ARRAY], names=["input_ids"]), kept_rows
-
-        if include_attention_mask:
-            return (
-                pa.Table.from_arrays(
-                    [pa.chunked_array(id_chunks), pa.chunked_array(mask_chunks)],
-                    names=["input_ids", "attention_mask"],
-                ),
-                kept_rows,
-            )
-        return pa.Table.from_arrays([pa.chunked_array(id_chunks)], names=["input_ids"]), kept_rows
-
-    @staticmethod
-    def _decode_stream_fallback_texts(res: _BpeBatchesResult) -> list[str]:
-        total_fb = int(res.total_fallbacks)
-        if total_fb <= 0:
-            return []
-        total_bytes = int(res.fb_text_bytes)
-        b_starts = np.ctypeslib.as_array(res.fb_byte_start, shape=(total_fb,))
-        b_ends = np.ctypeslib.as_array(res.fb_byte_end, shape=(total_fb,))
-        if total_bytes <= 0:
-            return [""] * total_fb
-        raw_arr = (ctypes.c_uint8 * total_bytes).from_address(int(res.fb_text_buf))
-        mv = memoryview(raw_arr)
-        return [bytes(mv[int(b_starts[i]) : int(b_ends[i])]).decode("utf-8") for i in range(total_fb)]
-
-    def encode_parquet_to_arrow_ipc(
-        self,
-        path: str,
-        parquet_file: pq.ParquetFile,
-        column_name: str,
-        backend: Any,
-        *,
-        split_dir: str,
-        schema_bytes: bytes,
-        batch_size: int,
-        eos_id: int | None,
-        append_eos: bool,
-        truncate: bool,
-        max_length: int,
-        packing_strategy: str,
-        num_threads: int,
-        min_shard_bytes: int = 8 * 1024 * 1024,
-        max_files: int = 12,
-    ) -> tuple[list[str], int, int, int] | None:
-        """Stream a local Parquet string column directly into C99 BPE -> BFD -> Arrow IPC ``writev()`` files.
-
-        Returns ``None`` if the file/column is ineligible or contains null/empty rows so the caller falls back cleanly.
-        """
-        if platform.system() == "Windows" or sys.byteorder != "little" or packing_strategy not in ("bfd", "bfd_split"):
-            return None
-        stream_info = resolve_single_column_parquet_stream(path, parquet_file, column_name)
-        if stream_info is None:
-            return None
-        chunk_arr, num_chunks, total_rows, total_uncomp_bytes, stats_no_nulls = stream_info
-        if not stats_no_nulls or total_rows <= 0:
-            return None
-
-        num_batches = (total_rows + batch_size - 1) // batch_size
-        if num_threads > 1 and total_uncomp_bytes >= min_shard_bytes and num_batches >= 2:
-            size_cap = max(1, total_uncomp_bytes // max(1, min_shard_bytes))
-            num_files = min(max_files, num_threads, num_batches, size_cap)
-        else:
-            num_files = 1
-
-        os.makedirs(split_dir, exist_ok=True)
-        filenames = [f"data-{i:05d}-of-{num_files:05d}.arrow" for i in range(num_files)]
-        full_paths = [os.path.join(split_dir, name) for name in filenames]
-        encoded_paths = [os.fsencode(p) for p in full_paths]
-        c_paths = (ctypes.c_char_p * num_files)(*encoded_paths)
-        schema_buf = ctypes.create_string_buffer(schema_bytes, len(schema_bytes))
-        out_file_bytes = (ctypes.c_int64 * num_files)()
-        out_file_rows = (ctypes.c_int64 * num_files)()
-        ipc_cfg = _BpeIpcStreamConfig(
-            schema_bytes=ctypes.addressof(schema_buf),
-            schema_len=len(schema_bytes),
-            file_paths=c_paths,
-            num_files=num_files,
-        )
-
-        add_eos = append_eos and eos_id is not None
-        c_eos_id = int(eos_id) if add_eos else -1
-        pack_mode = 2 if packing_strategy == "bfd_split" else 1
-        if truncate:
-            c_cap = max(0, max_length - 1) if add_eos else max(0, max_length)
-        elif pack_mode == 1:
-            c_cap = max(0, max_length)
-        else:
-            c_cap = -1
-        encode_flags = _BPE_FLAG_NO_INLINE_ADDED if getattr(backend, "encode_special_tokens", False) else 0
-
-        rlib = self._runtime_lib or self._require_runtime_lib()
-        res_ptr = rlib.bpe_encode_parquet_to_ipc_mt(
-            self._model_ptr,
-            os.fsencode(path),
-            chunk_arr,
-            num_chunks,
-            total_rows,
-            int(batch_size),
-            c_eos_id,
-            c_cap,
-            pack_mode,
-            int(max_length),
-            encode_flags,
-            int(num_threads),
-            ctypes.byref(ipc_cfg),
-        )
-        if not res_ptr:
-            return None
-
-        try:
-            res = res_ptr.contents
-            err = int(res.error_code)
-            if err != 0:
-                for p in full_paths:
-                    with contextlib.suppress(OSError):
-                        os.unlink(p)
-                if err in (_BPE_PQ_ERR_HAS_EMPTY, _BPE_PQ_ERR_PARQUET):
-                    return None
-                if err == -3:
-                    raise OSError(f"Native BPE Arrow IPC stream write failed in {split_dir}.")
-                raise MemoryError(f"Native streaming Parquet IPC encoding failed (code={err}).")
-
-            total_fb = int(res.total_fallbacks)
-            if total_fb > 0:
-                fb_texts = self._decode_stream_fallback_texts(res)
-                fb_ids, fb_offsets = self._resolve_fallbacks(backend, fb_texts, num_threads=num_threads)
-                fb_ids_ptr = fb_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
-                fb_offs_ptr = fb_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
-            else:
-                fb_ids_ptr = ctypes.POINTER(ctypes.c_int32)()
-                fb_offs_ptr = ctypes.POINTER(ctypes.c_int32)()
-
-            rc = rlib.bpe_finish_ipc_batches_mt(
-                res_ptr,
-                fb_ids_ptr,
-                fb_offs_ptr,
-                out_file_bytes,
-                out_file_rows,
-            )
-            if rc == -2:
-                raise OverflowError("Native BPE splice output exceeded int32 Arrow list offsets.")
-            if rc == -3:
-                raise OSError(f"Native BPE Arrow IPC stream write failed in {split_dir}.")
-            if rc != 0:
-                raise MemoryError("Native BPE Arrow IPC finalization failed.")
-            kept_rows = int(res_ptr.contents.kept_rows)
-        finally:
-            rlib.bpe_batches_result_free(res_ptr)
-
-        non_empty_indices = [i for i in range(num_files) if int(out_file_rows[i]) > 0]
-        total_packed_rows = sum(int(out_file_rows[i]) for i in non_empty_indices)
-        total_arrow_bytes = sum(int(out_file_bytes[i]) for i in non_empty_indices)
-        if not non_empty_indices:
-            return [], kept_rows, 0, 0
-        if len(non_empty_indices) == num_files:
-            return filenames, kept_rows, total_packed_rows, total_arrow_bytes
-
-        final_names: list[str] = []
-        n_kept_files = len(non_empty_indices)
-        for new_idx, old_idx in enumerate(non_empty_indices):
-            new_name = f"data-{new_idx:05d}-of-{n_kept_files:05d}.arrow"
-            if new_name != filenames[old_idx]:
-                os.replace(os.path.join(split_dir, filenames[old_idx]), os.path.join(split_dir, new_name))
-            final_names.append(new_name)
-        return final_names, kept_rows, total_packed_rows, total_arrow_bytes
-
-    def encode_parquet_mt(
-        self,
-        path: str,
-        parquet_file: pq.ParquetFile,
-        column_name: str,
-        backend: Any,
-        *,
-        eos_id: int | None,
-        append_eos: bool,
-        truncate: bool,
-        max_length: int,
-        include_attention_mask: bool,
-        num_threads: int,
-        ones_array_fn: Any = None,
-    ) -> tuple[pa.Table, int] | None:
-        """Stream a local Parquet string column directly into C99 BPE -> zero-copy unpacked Arrow table.
-
-        Returns ``None`` if the file/column is ineligible so the caller falls back to materialized Arrow decoding.
-        """
-        if platform.system() == "Windows":
-            return None
-        stream_info = resolve_single_column_parquet_stream(path, parquet_file, column_name)
-        if stream_info is None:
-            return None
-        chunk_arr, num_chunks, total_rows, _total_uncomp_bytes, _stats_no_nulls = stream_info
-        if total_rows <= 0:
-            return None
-
-        add_eos = append_eos and eos_id is not None
-        c_eos_id = int(eos_id) if add_eos else -1
-        c_cap = (max(0, max_length - 1) if add_eos else max(0, max_length)) if truncate else -1
-        encode_flags = _BPE_FLAG_NO_INLINE_ADDED if getattr(backend, "encode_special_tokens", False) else 0
-
-        rlib = self._runtime_lib or self._require_runtime_lib()
-        res_ptr = rlib.bpe_encode_parquet_mt(
-            self._model_ptr,
-            os.fsencode(path),
-            chunk_arr,
-            num_chunks,
-            total_rows,
-            c_eos_id,
-            c_cap,
-            encode_flags,
-            int(num_threads),
-        )
-        if not res_ptr:
-            return None
-
-        try:
-            res = res_ptr.contents
-            err = int(res.error_code)
-            if err != 0:
-                if err == _BPE_PQ_ERR_PARQUET:
-                    rlib.bpe_batches_result_free(res_ptr)
-                    return None
-                raise MemoryError(f"Native streaming Parquet encoding failed (code={err}).")
-            total_fb = int(res.total_fallbacks)
-            if total_fb > 0:
-                fb_texts = self._decode_stream_fallback_texts(res)
-                fb_ids, fb_offsets = self._resolve_fallbacks(backend, fb_texts, num_threads=num_threads)
-                rc = rlib.bpe_finalize_batches_mt(
-                    res_ptr,
-                    fb_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                    fb_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                )
-                if rc == -2:
-                    raise OverflowError("Native BPE splice output exceeded int32 Arrow list offsets.")
-                if rc != 0:
-                    raise MemoryError("Native BPE fallback finalization failed.")
-        except BaseException:
-            rlib.bpe_batches_result_free(res_ptr)
-            raise
-
-        res = res_ptr.contents
-        kept_rows = int(res.kept_rows)
-        num_batches = int(res.num_batches)
-        owner = _BatchesResultOwner(rlib, res_ptr)
-
-        id_chunks: list[pa.Array] = []
         mask_chunks: list[pa.Array] = []
         for b in range(num_batches):
             slot = res.batches[b]
@@ -3886,12 +3577,6 @@ def _build_from_parsed(
         )
         base_addr = int(raw_arr.ctypes.data)
 
-        # Leave 2 cores uncontended for the in-flight -O2 runtime encoder/snappy compile + link.
-        model_threads = (
-            max(1, num_threads - 2)
-            if isinstance(lib, _SplitBpeLibs) and not lib.is_runtime_ready() and num_threads >= 4
-            else num_threads
-        )
         model_ptr = builder_lib.bpe_model_create(
             base_addr + v0,
             v1 - v0,
@@ -3906,7 +3591,7 @@ def _build_from_parsed(
             len(added_bytes),
             num_vocab_added,
             inline_simple_added,
-            model_threads,
+            num_threads,
         )
         if not model_ptr:
             if isinstance(lib, _SplitBpeLibs):

@@ -149,6 +149,7 @@ int bpe_scan_document(
 #if defined(HALO_BPE_AVX512BW)
     int n_starts = check_added ? m->num_added_starts : 0;
     bpe_v64c vzero64 = bpe_v64c_splat(0);
+    (void)vzero64;
     bpe_v64c va0_64 = bpe_v64c_splat(n_starts >= 1 ? (char)m->added_starts[0] : 0);
     bpe_v64c va1_64 = bpe_v64c_splat(n_starts >= 2 ? (char)m->added_starts[1] : 0);
     bpe_v64c vb1_64 = bpe_v64c_splat(m->has_single_2b_prefix ? (char)m->added_common_b1 : 0);
@@ -515,3 +516,37 @@ size_t bpe_find_next_unhandled(const uint8_t *s, size_t start, size_t end, int h
     }
     return end;
 }
+
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == BPE_REGEX_SP_REPLACE_SPACE
+size_t bpe_next_pretoken_sp(const BpeModel *m, const uint8_t *s, size_t p, size_t end) {
+    uint8_t c0 = s[p];
+    size_t q = p + 1;
+    if (c0 == ' ' && q < end) {
+        uint8_t c1 = s[q];
+        if (is_ascii_letter(c1) && (m->sp_cross[' '][c1 >> 6] & (1ULL << (c1 & 63u)))) {
+            size_t q_alpha = scan_ascii_alpha(s, p + 2, end);
+            q = (q_alpha - p > 16u) ? (p + 16u) : q_alpha;
+            if (__builtin_expect(q >= end || (s[q] == ' ' && !m->sp_u_left_ok[s[q - 1]]), 1)) return q;
+        }
+    } else if (is_ascii_letter(c0)) {
+        size_t q_alpha = scan_ascii_alpha(s, p + 1, end);
+        q = (q_alpha - p > 16u) ? (p + 16u) : q_alpha;
+        if (__builtin_expect(q >= end || (s[q] == ' ' && !m->sp_u_left_ok[s[q - 1]]), 1)) return q;
+    }
+    uint8_t prev = s[q - 1];
+    while (q < end) {
+        uint8_t cur = s[q];
+        if (cur == ' ') {
+            if (!m->sp_u_left_ok[prev]) break;
+        } else if (cur < 0x80u && prev < 0x80u) {
+            if ((!is_ascii_letter(prev) || !is_ascii_letter(cur) || q - p >= 16u) &&
+                !(m->sp_cross[prev][cur >> 6] & (1ULL << (cur & 63u)))) {
+                break;
+            }
+        }
+        prev = cur;
+        q++;
+    }
+    return q;
+}
+#endif
