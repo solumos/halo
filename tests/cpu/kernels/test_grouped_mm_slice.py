@@ -142,7 +142,7 @@ class TestSliceGroupedMM(unittest.TestCase):
         with env_pinned("HALO_EP_SLICE_MM", "1"):
             self.assertTrue(_can_use_slice_mm(mat_a, mat_b, counts))
             # E=4 wide experts (EP8 on gpt-oss-20b, N>=1024) engage at 4,096 sorted rows; narrow E=4 needs 16,384;
-            # E=8 (EP4) needs 24,576; E=16 requires 49,152 rows and wide expert dims (>= _SLICE_MM_WIDE_EXPERT_MIN_DIM).
+            # E=8 (EP4) needs 24,576; E=16/32 wide experts (min(K,N)>=1536) engage hybrid slice-MM at 1,280 rows/expert.
             self.assertTrue(
                 _can_use_slice_mm(_FakeCudaTensor((4096, 2880)), _FakeCudaTensor((4, 2880, 2880)), (1024,) * 4)
             )
@@ -155,6 +155,9 @@ class TestSliceGroupedMM(unittest.TestCase):
                 _can_use_slice_mm(_FakeCudaTensor((16384, 2880)), _FakeCudaTensor((8, 2880, 2880)), (2048,) * 8)
             )
             self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((32768, wide)), mat_b, (1024,) * _SLICE_MM_MAX_EXPERTS))
+            self.assertTrue(
+                _can_use_slice_mm(_FakeCudaTensor((49152, 2688)), _FakeCudaTensor((32, 2688, 1856)), (1536,) * 32)
+            )
             # Narrow E=16 experts (e.g. Gemma 4 H=2816, M=704 gate_up=(2816, 1408) / down=(704, 2816)) stay on
             # F.grouped_mm, while wide E=16 and E=32 experts (e.g. Nemotron-H H=4096, M=1856) use slice_mm.
             rows_e16 = max(_SLICE_MM_MIN_ROWS, _SLICE_MM_MIN_ROWS_PER_EXPERT * 16)

@@ -18,7 +18,6 @@ from transformers.integrations.flash_attention import flash_attention_forward
 from transformers.modeling_outputs import MoeModelOutputWithPast
 
 from halo.env import env_flag, uses_direct_flash_replay
-from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.kernels.grouped_mm import grouped_mm_output_replay
 from halo.kernels.mla_rotary import (
     mla_kv_proj_qkv_rope_scale_expand,
@@ -57,13 +56,10 @@ from halo.models.attention.backend_setup import (
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import active_kernel_warmup_scope, register_kernel_warmup
 from halo.models.recompute_terminal import (
-    FusedPackedDualLinear,
     ReplayDualLinear,
     ReplayLinear,
-    ReplayPackedDualLinear,
     SkipFwdLinearZeroAlloc,
     add_or_skip_recompute,
-    can_alias_cat_dim0,
     has_only_chaining_safe_hooks,
     is_non_chaining_hook,
     is_plain_replay_linear,
@@ -95,7 +91,6 @@ _UPSTREAM_MISTRAL4_MLP_CLS = mistral4_modeling.Mistral4MLP
 _FORWARD_ATTR = "_halo_mistral4_mla_kernels"
 _DECODER_FORWARD_ATTR = "_halo_mistral4_residual_rms_norm"
 _MLP_FORWARD_ATTR = "_halo_mistral4_mlp_recompute_skip"
-_MLP_GLU_ATTR = "_halo_mistral4_mlp_glu"
 _MODEL_FORWARD_ATTR = "_halo_mistral4_model_forward"
 _NO_RNG_CKPT_ATTR = "_halo_mistral4_no_rng_ckpt"
 _CHAIN_PEAK_BYTES_ATTR = "_halo_mistral4_chain_peak_bytes"
@@ -1649,36 +1644,17 @@ def patch_mistral4_mlp() -> None:
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         scope = active_recompute_scope()
         n_tokens = x.numel() // x.shape[-1] if x.ndim >= 2 and x.shape[-1] > 0 else 0
-        plain_gu = (
-            x.is_cuda
-            and is_plain_replay_linear(self.gate_proj, x)
-            and is_plain_replay_linear(self.up_proj, x)
-            and not torch.compiler.is_compiling()
-            and not torch.is_inference_mode_enabled()
-            and not torch.cuda.is_current_stream_capturing()
-        )
-        glu = None
-        if plain_gu and self.gate_proj.weight.shape == self.up_proj.weight.shape:
-            glu = self.__dict__.get(_MLP_GLU_ATTR)
-            if glu is None and _MLP_GLU_ATTR not in self.__dict__:
-                glu = resolve_fused_glu_mul(self.act_fn)
-                self.__dict__[_MLP_GLU_ATTR] = glu
-        can_packed = (
-            glu is not None
-            and plain_gu
-            and not (torch.is_autocast_enabled("cuda") and x.dtype != torch.get_autocast_dtype("cuda"))
-            and (
-                n_tokens >= _MIN_SHARED_MLP_REPLAY_TOKENS
-                or can_alias_cat_dim0(self.gate_proj.weight, self.up_proj.weight)
-            )
-        )
         can_replay_gu = (
             scope is not None
             and scope.is_reentrant
             and scope.grad_enabled
             and uses_direct_flash_replay()
             and n_tokens >= _MIN_SHARED_MLP_REPLAY_TOKENS
-            and plain_gu
+            and is_plain_replay_linear(self.gate_proj, x)
+            and is_plain_replay_linear(self.up_proj, x)
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+            and (not x.is_cuda or not torch.cuda.is_current_stream_capturing())
         )
         if can_replay_gu and scope is not None:
             gu_slot = scope.slot(self, "mistral4_mlp_gate_up_replay")
@@ -1686,12 +1662,6 @@ def patch_mistral4_mlp() -> None:
                 prev_gu = gu_slot.pop("gu", None)
                 if prev_gu is not None and prev_gu[-1] is not None:
                     prev_gu[-1].release()
-                if can_packed and glu is not None:
-                    gu = FusedPackedDualLinear.apply(x, self.gate_proj.weight, self.up_proj.weight)
-                    gu_lease = _reserve_mistral4_tier1_replay_bytes(gu.device, gu.nbytes)
-                    if gu_lease is not None:
-                        gu_slot["gu"] = (gu.detach(), None, gu_lease)
-                    return linear_or_skip_recompute(self.down_proj, glu.packed(gu))
                 g_out = self.gate_proj(x)
                 u_out = self.up_proj(x)
                 gu_lease = _reserve_mistral4_tier1_replay_bytes(g_out.device, g_out.nbytes + u_out.nbytes)
@@ -1704,17 +1674,8 @@ def patch_mistral4_mlp() -> None:
                     g_s, u_s, gu_lease = entry
                     if gu_lease is not None:
                         gu_lease.release()
-                    if u_s is None and can_packed and glu is not None:
-                        if (
-                            g_s.shape == (*x.shape[:-1], self.gate_proj.weight.shape[0] + self.up_proj.weight.shape[0])
-                            and g_s.dtype == x.dtype
-                            and g_s.device == x.device
-                        ):
-                            gu = ReplayPackedDualLinear.apply(x, self.gate_proj.weight, self.up_proj.weight, g_s)
-                            return linear_or_skip_recompute(self.down_proj, glu.packed(gu))
-                    elif (
-                        u_s is not None
-                        and g_s.shape == (*x.shape[:-1], self.gate_proj.weight.shape[0])
+                    if (
+                        g_s.shape == (*x.shape[:-1], self.gate_proj.weight.shape[0])
                         and u_s.shape == (*x.shape[:-1], self.up_proj.weight.shape[0])
                         and g_s.dtype == x.dtype
                         and u_s.dtype == x.dtype
@@ -1722,9 +1683,6 @@ def patch_mistral4_mlp() -> None:
                     ):
                         g_out, u_out = ReplayDualLinear.apply(x, self.gate_proj.weight, self.up_proj.weight, g_s, u_s)
                         return linear_or_skip_recompute(self.down_proj, self.act_fn(g_out) * u_out)
-        if can_packed and glu is not None:
-            gu = FusedPackedDualLinear.apply(x, self.gate_proj.weight, self.up_proj.weight)
-            return linear_or_skip_recompute(self.down_proj, glu.packed(gu))
         if is_recompute_skip_target(self.down_proj):
             return linear_or_skip_recompute(self.down_proj, self.act_fn(self.gate_proj(x)) * self.up_proj(x))
         return original(self, x)

@@ -26,6 +26,7 @@ from halo.kernels.lowp.dequant_triton import (
     dequantize_bank_triton,
     ensure_dequant_dummy_offs,
     is_even_dequant_bank,
+    resolve_dequant_blocks_per_cta,
     supports_fused_dequant,
 )
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
@@ -297,13 +298,14 @@ class FrozenExpertBank:
 def warm_fused_dequant_kernels(banks: Iterable[FrozenExpertBank]) -> None:
     """Launch the fused dequant on one expert of each format, ``K``, tile-evenness, and global-scale mode among
     ``banks``, as a kernel's first launch compiles it. A bank on the eager path launches nothing."""
-    warmed: set[tuple[QuantFormat, int, bool, int]] = set()
+    warmed: set[tuple[QuantFormat, int, bool, int, int]] = set()
     for bank in banks:
         g_groups = 1 if (bank.global_scale is None or bank.global_scale.dim() < 2) else int(bank.global_scale.shape[1])
         variant = (
             bank.quant_format,
             bank.in_features,
             is_even_dequant_bank(bank.out_features, bank.in_features),
+            resolve_dequant_blocks_per_cta(bank.out_features, bank.in_features),
             g_groups,
         )
         if variant not in warmed and supports_fused_dequant(bank.data, bank.in_features):

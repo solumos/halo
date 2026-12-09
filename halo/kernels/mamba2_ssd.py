@@ -952,19 +952,27 @@ def _chunk_scan_bwd_dcb_kernel(
                 ddA_cs_parts_ptr + da_base + pid_m * CHUNK_SIZE + offs_m,
                 (ddA_l + ddA_s).to(ddA_cs_parts_ptr.dtype.element_ty),
                 mask=mask_m_chunk,
+                eviction_policy="evict_first",
             )
         else:
             tl.store(
                 ddA_cs_parts_ptr + da_base + pid_n * CHUNK_SIZE + offs_m,
                 ddA_l.to(ddA_cs_parts_ptr.dtype.element_ty),
                 mask=mask_m_chunk,
+                eviction_policy="evict_first",
             )
             tl.store(
                 ddA_cs_parts_ptr + da_base + pid_m * CHUNK_SIZE + offs_n,
                 ddA_s.to(ddA_cs_parts_ptr.dtype.element_ty),
                 mask=mask_n_chunk,
+                eviction_policy="evict_first",
             )
-        tl.store(ddt_parts_ptr + dt_pbase + pid_m * CHUNK_SIZE + offs_n, ddt_n, mask=mask_n_chunk)
+        tl.store(
+            ddt_parts_ptr + dt_pbase + pid_m * CHUNK_SIZE + offs_n,
+            ddt_n,
+            mask=mask_n_chunk,
+            eviction_policy="evict_first",
+        )
 
     tl.store(
         dCB_ptr + cb_ptrs,
@@ -1132,6 +1140,7 @@ def _chunk_scan_bwd_dc_kernel(
             ddA_cs_parts_ptr + da_base + (K_OFF_OFF + pid_n) * CHUNK_SIZE + offs_m,
             ddA_off.to(ddA_cs_parts_ptr.dtype.element_ty),
             mask=offs_m < CHUNK_SIZE,
+            eviction_policy="evict_first",
         )
 
     tl.store(
@@ -1318,16 +1327,23 @@ def _chunk_state_bwd_db_kernel(
         da_base = ((pid_b * nheads + h) * nchunks + pid_c) * K_DA * CHUNK_SIZE
         dt_pbase = ((pid_b * nheads + h) * nchunks + pid_c) * K_DT * CHUNK_SIZE
         last_base = ((pid_b * nheads + h) * nchunks + pid_c) * K_LAST
-        tl.store(ddt_parts_ptr + dt_pbase + (K_OFF_DT_ST + pid_n) * CHUNK_SIZE + offs_m, w_m, mask=offs_m < CHUNK_SIZE)
+        tl.store(
+            ddt_parts_ptr + dt_pbase + (K_OFF_DT_ST + pid_n) * CHUNK_SIZE + offs_m,
+            w_m,
+            mask=offs_m < CHUNK_SIZE,
+            eviction_policy="evict_first",
+        )
         tl.store(
             ddA_cs_parts_ptr + da_base + (K_OFF_ST + pid_n) * CHUNK_SIZE + offs_m,
             (-ddA_m).to(ddA_cs_parts_ptr.dtype.element_ty),
             mask=offs_m < CHUNK_SIZE,
+            eviction_policy="evict_first",
         )
         ddA_last_val = tl.sum(ddA_m.to(tl.float64), axis=0) if IS_FP32 else tl.sum(ddA_m, axis=0)
         tl.store(
             ddA_last_parts_ptr + last_base + K_OFF_LAST_ST + pid_mn,
             ddA_last_val.to(ddA_last_parts_ptr.dtype.element_ty),
+            eviction_policy="evict_first",
         )
 
     tl.store(
@@ -2057,7 +2073,7 @@ def mamba2_ssd_forward(
     # Stage 5: fused intra-chunk + off-diagonal + skip scan output (BLOCK_M=64 skips upper-triangular half).
     out = torch.empty((batch, seqlen, nheads, headdim), device=device, dtype=x.dtype)
     bm5, bn5 = _tile_dim(chunk_size, 64), _tile_dim(headdim)
-    bk5, bds5 = _tile_dim(chunk_size), _tile_dim(dstate)
+    bk5, bds5 = _tile_dim(chunk_size), _tile_dim(dstate, dstate_cap)
     has_D = D_c is not None
     s5_stages = 2
     g5 = (triton.cdiv(chunk_size, bm5) * triton.cdiv(headdim, bn5), batch * (nheads // ht), nchunks)
@@ -2214,10 +2230,14 @@ def mamba2_ssd_backward(
     bm3, bn3, bk3 = _tile_dim(chunk_size), _tile_dim(chunk_size), _tile_dim(headdim)
     n_bm3 = triton.cdiv(chunk_size, bm3)
     n_tri3 = n_bm3 * (n_bm3 + 1) // 2
-    # Cap BLOCK_N=64 (4 warps, 1 stage) to keep B4a/B4b register-resident on Hopper without spills.
-    bm4, bn4 = _tile_dim(chunk_size), _tile_dim(dstate, 64)
+    # Wide BLOCK_N=128 (8 warps) halves B4a/B4b streaming reads and shrinks ddA_cs_parts/ddt_parts 33-50% once CTA
+    # grid >= 256 saturates SMs; keep BLOCK_N=64 (4 warps) on short sequences and fp32.
+    bm4 = _tile_dim(chunk_size)
+    n_bm4 = triton.cdiv(chunk_size, bm4)
+    use_wide_b4 = (not is_fp32) and dstate > 64 and (batch * nchunks * ngroups * n_bm4) >= 256
+    bn4 = _tile_dim(dstate, 128 if use_wide_b4 else 64)
     bk4, bp4 = _tile_dim(chunk_size), _tile_dim(headdim)
-    n_bm4, n_bn4 = triton.cdiv(chunk_size, bm4), triton.cdiv(dstate, bn4)
+    n_bn4 = triton.cdiv(dstate, bn4)
 
     k_off_off = n_bm3
     k_off_st = k_off_off + n_bn4
@@ -2458,9 +2478,9 @@ def mamba2_ssd_backward(
         dx_sl, dB_sl, dC_sl = hp, gn, gn
 
     # B4a: dC + off-diagonal ddA_off partial (SINGLE_P unlocks async pipelining across the 8/16-head h_off loop)
-    b4_warps = 4
+    b4_warps = 8 if bn4 > 64 else 4
     single_p4 = headdim <= bp4
-    b4_h_stages = (2 if is_fp32 else 3) if single_p4 else 1
+    b4_h_stages = (2 if (is_fp32 or bn4 > 64) else 3) if single_p4 else 1
     b4_stages = 1 if single_p4 else (2 if is_fp32 else 1)
     gb4 = (n_bm4 * n_bn4, nchunks, batch * ngroups)
     kb4a = (
@@ -2676,7 +2696,7 @@ def mamba2_ssd_backward(
 
     # Backward stage 5: compute input gradient dx and optional skip gradient dD (BLOCK_M=64 skips lower-triangular half).
     bm5, bn5 = _tile_dim(chunk_size, 64), _tile_dim(headdim)
-    bk5, bds5 = _tile_dim(chunk_size), _tile_dim(dstate)
+    bk5, bds5 = _tile_dim(chunk_size), _tile_dim(dstate, dstate_cap)
     n_bm5, n_bn5 = triton.cdiv(chunk_size, bm5), triton.cdiv(headdim, bn5)
     n_d_tiles = n_bm5 * n_bn5
     has_d_fold = want_dD and n_d_tiles > 1
@@ -3281,7 +3301,15 @@ def warm_mamba2_ssd_kernels(
     length = 2 * chunk_size
     options = {"device": device, "requires_grad": True}
     # Warm both short-seq (H_TILE=4, block_h=4) and long-seq (H_TILE=1, block_h=8) variants.
-    warm_b8 = max(17, triton.cdiv(128, triton.cdiv(nheads, 8))) if nheads >= 8 else 1
+    warm_b8 = (
+        max(
+            17,
+            triton.cdiv(128, triton.cdiv(nheads, 8)),
+            triton.cdiv(256, max(1, ngroups * triton.cdiv(chunk_size, _tile_dim(chunk_size)))) if dstate > 64 else 1,
+        )
+        if nheads >= 8
+        else 1
+    )
     warm_len1 = chunk_size if nheads >= 512 else length
     warm_shapes = ((1, warm_len1), (warm_b8, chunk_size)) if nheads >= 8 else ((1, length),)
     for param_dtype in dict.fromkeys((torch.float32, dtype)):

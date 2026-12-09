@@ -105,6 +105,7 @@ _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES = 12 * 1024**3
 # VRAM is reinvested into higher-ROI Mamba-2 lean SSD (7.2 ms/GiB) and MoE up_proj (5.8 ms/GiB) Pass-2 replay.
 _INTER_LAYER_CHAIN_MAX_EXTRA_BYTES = 4 * 1024**3
 _NEMOTRON_LINEAR_REPLAY_MIN_TOKENS = 2048
+_NEMOTRON_GMM_REPLAY_MIN_TOKENS = 1024
 _NEMOTRON_REPLAY_CAP_RATIO = (3, 8)
 _MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES = 4 * 1024**3
 _NEMOTRON_SUFFIX_COUNTS_ATTR = "_halo_nemotron_suffix_counts"
@@ -788,7 +789,7 @@ class _CausalConv1dMamba2CoreLeanReplay(torch.autograd.Function):
         )
 
 
-_MAMBA2_REPLAY_MIN_TOKENS = 2048
+_MAMBA2_REPLAY_MIN_TOKENS = 1024
 
 
 def _reserve_nemotron_replay_bytes(device: torch.device, extra_bytes: int, *, reserve_margin_bytes: int = 0):
@@ -1289,7 +1290,6 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
         scope is not None
         and scope.is_reentrant
         and scope.grad_enabled
-        and n_tokens >= _NEMOTRON_LINEAR_REPLAY_MIN_TOKENS
         and uses_mamba2_replay()
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
@@ -1297,7 +1297,13 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
     in_proj_plain = is_plain_replay_linear(self.in_proj, hidden_states)
     in_proj_lora = None if in_proj_plain else _extract_fusable_lora_linear(self.in_proj, hidden_states)
     in_proj_replay_slot = (
-        scope.slot(self, "in_proj_replay") if (replay_env_ok and (in_proj_plain or in_proj_lora is not None)) else None
+        scope.slot(self, "in_proj_replay")
+        if (
+            replay_env_ok
+            and n_tokens >= _NEMOTRON_LINEAR_REPLAY_MIN_TOKENS
+            and (in_proj_plain or in_proj_lora is not None)
+        )
+        else None
     )
     projected_states: torch.Tensor | None = None
     in_proj_lora_h: torch.Tensor | None = None
@@ -3045,7 +3051,7 @@ def _patch_block_and_model() -> None:
                             and scope.is_reentrant
                             and scope.grad_enabled
                             and uses_direct_flash_replay()
-                            and hidden_states.shape[0] * hidden_states.shape[1] >= _NEMOTRON_LINEAR_REPLAY_MIN_TOKENS
+                            and hidden_states.shape[0] * hidden_states.shape[1] >= _NEMOTRON_GMM_REPLAY_MIN_TOKENS
                             and getattr(self.mixer, "ep_size", 1) > 1
                             and getattr(self.mixer, "_use_grouped_mm", False)
                             and getattr(getattr(self.mixer, "expert_lora_dropout", None), "p", 0.0) == 0.0
