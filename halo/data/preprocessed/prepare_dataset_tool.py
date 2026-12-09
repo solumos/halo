@@ -33,6 +33,7 @@ from halo.data.preprocessed.bpe_encoder import (
     pause_cyclic_gc,
     peek_bpe_hints_from_path,
     warm_native_bpe_encoder,
+    warm_native_chat_pack,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import direct_ipc_bake_context, preprocess_dataset
@@ -511,15 +512,16 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
         and os.path.isfile(args.input)
     )
 
-    # Raw-text bakes operate on acyclic C99/Arrow buffers; pause cyclic GC before AutoConfig and precompilation
-    # so large pre-existing Gen-2 graphs (e.g. MistralCommonBackend) do not trigger stop-the-world sweeps.
-    with pause_cyclic_gc() if (is_raw_text and not args.dry_run) else contextlib.nullcontext():
+    # Raw-text and chat bakes operate on acyclic C99/Arrow buffers; pause cyclic GC before AutoConfig and
+    # precompilation so large pre-existing Gen-2 graphs (e.g. MistralCommonBackend) do not trigger STW sweeps.
+    warm_chat_pack = not args.dry_run and is_raw_chat
+    with pause_cyclic_gc() if ((is_raw_text or is_raw_chat) and not args.dry_run) else contextlib.nullcontext():
         # Precompile C99 libraries concurrently while AutoConfig / lock / staging run on the main thread.
         warm_pool: ThreadPoolExecutor | None = None
         warm_futures = []
         try:
-            if warm_bpe or warm_pq:
-                n_warm = (1 if warm_bpe else 0) + (1 if warm_pq else 0)
+            if warm_bpe or warm_pq or warm_chat_pack:
+                n_warm = (1 if warm_bpe else 0) + (1 if warm_pq else 0) + (1 if warm_chat_pack else 0)
                 warm_pool = ThreadPoolExecutor(max_workers=n_warm)
                 if warm_pq:
                     warm_futures.append(warm_pool.submit(warm_parallel_parquet_reader, args.input))
@@ -534,6 +536,8 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                             wait_runtime=is_raw_chat,
                         )
                     )
+                if warm_chat_pack:
+                    warm_futures.append(warm_pool.submit(warm_native_chat_pack))
 
             if config.pack_sequences:
                 hf_config = _load_packing_check_config(config)

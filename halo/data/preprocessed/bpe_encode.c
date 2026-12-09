@@ -14,6 +14,8 @@ static inline int encode_o200k_fast_loop(
         uint64_t upper_m, lower_m, space_m, non_ascii_m;
         bpe_block64_case_space_masks(s + blk, &upper_m, &lower_m, &space_m, &non_ascii_m);
         unsigned safe_end = (non_ascii_m == 0ULL) ? 64u : (unsigned)__builtin_ctzll(non_ascii_m);
+        uint64_t inv_lower = bpe_mask_low_bits(~lower_m, safe_end);
+        uint64_t inv_upper = bpe_mask_low_bits(~upper_m, safe_end);
         size_t blk_safe = blk + (size_t)safe_end;
         while (p < blk_safe) {
             unsigned off = (unsigned)(p - blk);
@@ -21,63 +23,57 @@ static inline int encode_o200k_fast_loop(
             int check_apos = 0;
             if ((space_m >> off) & 1ULL) {
                 if (off + 1u < safe_end && ((lower_m >> (off + 1u)) & 1ULL)) {
-                    unsigned q_off = off + 1u + (unsigned)__builtin_ctzll(~(lower_m >> (off + 1u)));
-                    if (q_off < safe_end) {
-                        q = blk + (size_t)q_off;
-                        check_apos = 1;
-                    } else {
-                        break;
-                    }
+                    uint64_t rem = inv_lower >> (off + 1u);
+                    if (!rem) break;
+                    q = blk + (size_t)(off + 1u + (unsigned)__builtin_ctzll(rem));
+                    check_apos = 1;
                 } else if (off + 1u < safe_end && ((upper_m >> (off + 1u)) & 1ULL)) {
-                    uint64_t sh_u = upper_m >> (off + 1u);
-                    if (sh_u == ~0ULL) break;
-                    unsigned u_end = off + 1u + (unsigned)__builtin_ctzll(~sh_u);
-                    if (u_end >= safe_end) break;
-                    uint64_t sh_l = lower_m >> u_end;
-                    if (sh_l == ~0ULL) break;
-                    unsigned q_off = u_end + (unsigned)__builtin_ctzll(~sh_l);
-                    if (q_off < safe_end) {
-                        q = blk + (size_t)q_off;
-                        check_apos = 1;
-                    } else {
-                        break;
-                    }
+                    uint64_t rem_u = inv_upper >> (off + 1u);
+                    if (!rem_u) break;
+                    unsigned u_end = off + 1u + (unsigned)__builtin_ctzll(rem_u);
+                    uint64_t rem_l = inv_lower >> u_end;
+                    if (!rem_l) break;
+                    q = blk + (size_t)(u_end + (unsigned)__builtin_ctzll(rem_l));
+                    check_apos = 1;
                 } else if (off + 1u < safe_end && (unsigned)(s[p + 1u] - '0') <= 9u) {
                     q = p + 1u;
                 } else {
                     q = bpe_next_pretoken_o200k(s, p, end, has_nfc);
                 }
             } else if ((lower_m >> off) & 1ULL) {
-                uint64_t shifted = lower_m >> off;
-                if (shifted != ~0ULL) {
-                    unsigned q_off = off + (unsigned)__builtin_ctzll(~shifted);
-                    if (q_off < safe_end) {
-                        q = blk + (size_t)q_off;
-                        check_apos = 1;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
+                uint64_t rem = inv_lower >> off;
+                if (!rem) break;
+                q = blk + (size_t)(off + (unsigned)__builtin_ctzll(rem));
+                check_apos = 1;
             } else if ((upper_m >> off) & 1ULL) {
-                uint64_t sh_u = upper_m >> off;
-                if (sh_u == ~0ULL) break;
-                unsigned u_end = off + (unsigned)__builtin_ctzll(~sh_u);
-                if (u_end >= safe_end) break;
-                uint64_t sh_l = lower_m >> u_end;
-                if (sh_l == ~0ULL) break;
-                unsigned q_off = u_end + (unsigned)__builtin_ctzll(~sh_l);
-                if (q_off < safe_end) {
-                    q = blk + (size_t)q_off;
-                    check_apos = 1;
-                } else {
-                    break;
-                }
+                uint64_t rem_u = inv_upper >> off;
+                if (!rem_u) break;
+                unsigned u_end = off + (unsigned)__builtin_ctzll(rem_u);
+                uint64_t rem_l = inv_lower >> u_end;
+                if (!rem_l) break;
+                q = blk + (size_t)(u_end + (unsigned)__builtin_ctzll(rem_l));
+                check_apos = 1;
             } else {
                 uint8_t c0 = s[p];
-                if (off + 1u < safe_end && ((space_m >> (off + 1u)) & 1ULL) && ASCII_CLASS[c0] == CC_PUNCT) {
-                    q = p + 1u;
+                if (off + 1u < safe_end && ASCII_CLASS[c0] == CC_PUNCT) {
+                    if ((space_m >> (off + 1u)) & 1ULL) {
+                        q = p + 1u;
+                    } else if ((lower_m >> (off + 1u)) & 1ULL) {
+                        uint64_t rem = inv_lower >> (off + 1u);
+                        if (!rem) break;
+                        q = blk + (size_t)(off + 1u + (unsigned)__builtin_ctzll(rem));
+                        check_apos = 1;
+                    } else if ((upper_m >> (off + 1u)) & 1ULL) {
+                        uint64_t rem_u = inv_upper >> (off + 1u);
+                        if (!rem_u) break;
+                        unsigned u_end = off + 1u + (unsigned)__builtin_ctzll(rem_u);
+                        uint64_t rem_l = inv_lower >> u_end;
+                        if (!rem_l) break;
+                        q = blk + (size_t)(u_end + (unsigned)__builtin_ctzll(rem_l));
+                        check_apos = 1;
+                    } else {
+                        q = bpe_next_pretoken_o200k(s, p, end, has_nfc);
+                    }
                 } else if ((unsigned)(c0 - '0') <= 9u) {
                     size_t qd = p + 1u;
                     if (qd < blk_safe && (unsigned)(s[qd] - '0') <= 9u) {
@@ -104,19 +100,19 @@ static inline int encode_o200k_fast_loop(
             if (__builtin_expect(check_apos && s[q] == '\'', 0)) {
                 q += match_contraction(s, q, end);
             }
-            if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
+            if (emit_pretoken_fast_inline(m, cache, s, p, q, end, out, &wp) != 0) return -1;
             p = q;
         }
         if (p < blk + 64u && (int64_t)(wp - out->data) < stop_at_len) {
             size_t q = bpe_next_pretoken_o200k(s, p, end, has_nfc);
-            if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
+            if (emit_pretoken_cold(m, cache, s, p, q, end, out, &wp) != 0) return -1;
             p = q;
         }
     }
 #endif
     while (p < end && (int64_t)(wp - out->data) < stop_at_len) {
         size_t q = bpe_next_pretoken_o200k(s, p, end, has_nfc);
-        if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
+        if (emit_pretoken_cold(m, cache, s, p, q, end, out, &wp) != 0) return -1;
         p = q;
     }
     *wp_ptr = wp;

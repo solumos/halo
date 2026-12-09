@@ -1,6 +1,6 @@
 /*
  * Internal task descriptors and pthread table-builder prototypes shared by
- * bpe_model.c, bpe_tables.c, bpe_direct.c, and bpe_merges.c.
+ * bpe_model.c, bpe_model_meta.c, bpe_vocab_parse.c, bpe_vocab_insert.c, bpe_direct.c, and bpe_merges.c.
  */
 #ifndef HALO_BPE_TABLES_H
 #define HALO_BPE_TABLES_H
@@ -8,10 +8,12 @@
 #include "bpe_types.h"
 
 typedef struct {
+    uint64_t hash;
+    uint64_t k64;
     uint32_t off;
     uint32_t len;
     int32_t  id;
-    uint64_t hash;
+    int32_t  _pad;
 } RawVocabRec;
 
 typedef struct {
@@ -61,6 +63,7 @@ typedef struct {
     const VocabSliceTask *v_slice;
     const int16_t        *cp_to_byte;
     const BpeModel       *model;
+    const uint64_t       *merged_id_bits;
     int32_t               is_sp_mode;
     int32_t               verify_merges;
     ByteBuf               arena;
@@ -114,18 +117,22 @@ typedef struct {
     MergeSliceTask *slices;
     int32_t         num_slices;
     uint32_t        seg_id;
+    uint64_t       *merged_id_bits;
 } MergeInsertTask;
+
+#define BPE_MERGED_ID_BITS_MAX 262144u
+#define BPE_MERGED_ID_WORDS    (BPE_MERGED_ID_BITS_MAX / 64u)
 
 int bpe_radix_partition_vocab_recs(
     RawVocabRec **recs_p, size_t count, const size_t seg_counts[16], size_t seg_off[17]
 );
 int bpe_vocab_seg_insert(
     VocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
-    const uint8_t *arena, uint32_t off, uint32_t len, int32_t id, uint64_t h
+    const uint8_t *arena, uint32_t off, uint32_t len, int32_t id, uint64_t h, uint64_t k64
 );
 void bpe_direct_seg_insert(
     DirectVocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
-    const uint8_t *arena, uint32_t off, uint32_t len, int32_t id, uint64_t h
+    const uint8_t *arena, uint32_t off, uint32_t len, int32_t id, uint64_t h, uint64_t k64
 );
 void bpe_sp_cp_populate(SpCpSlot *slots, uint32_t mask, const VocabSliceTask *slices, int32_t num_slices);
 int bpe_build_added_tokens(

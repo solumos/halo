@@ -88,6 +88,9 @@ static int bfd_scratch_ensure(BfdScratch *sc, int32_t num_frags, int32_t seq_len
     return 0;
 }
 
+#ifdef __GNUC__
+__attribute__((always_inline))
+#endif
 static inline void seg_set(int32_t *tree, int32_t tree_size, int32_t val, int32_t set_val) {
     int32_t i = tree_size + val - 1;
     tree[i] = set_val;
@@ -98,6 +101,9 @@ static inline void seg_set(int32_t *tree, int32_t tree_size, int32_t val, int32_
     }
 }
 
+#ifdef __GNUC__
+__attribute__((always_inline))
+#endif
 static inline int32_t seg_search(const int32_t *tree, int32_t tree_size, int32_t val) {
     int32_t i = 1;
     while (i < tree_size) {

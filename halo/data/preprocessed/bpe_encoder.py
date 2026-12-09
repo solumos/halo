@@ -34,21 +34,23 @@ from halo.hardware import available_cpu_count
 logger = logging.getLogger(__name__)
 
 _C_DIR = Path(__file__).parent
-_C_SHARED_STACK_UNIT: tuple[str, str] = ("bpe_stack_merge.c", "-O1")
+_C_SHARED_STACK_UNIT: tuple[str, str] = ("bpe_stack_merge.c", "-Og")
 # Builder TUs link into a small builder .so first so bpe_model_create overlaps runtime encoder compiles.
 _C_BUILDER_ONLY_UNITS: tuple[tuple[str, str], ...] = (
-    ("bpe_direct.c", "-O1"),
-    ("bpe_tables.c", "-O1"),
-    ("bpe_merges.c", "-O1"),
-    ("bpe_json.c", "-O1"),
+    ("bpe_merges.c", "-Og"),
+    ("bpe_direct.c", "-Og"),
+    ("bpe_json.c", "-Og"),
+    ("bpe_vocab_parse.c", "-Og"),
+    ("bpe_vocab_insert.c", "-Og"),
     ("bpe_model.c", "-O0"),
+    ("bpe_model_meta.c", "-O0"),
 )
 # Heaviest TUs launch first so cold-compile stragglers finish before tokenizer load returns.
 _C_RUNTIME_COMMON_UNITS: tuple[tuple[str, str], ...] = (
-    ("bpe_word.c", "-O1"),
-    ("bpe_scan.c", "-O1"),
-    ("bpe_doc.c", "-O1"),
-    ("bpe_bfd_pack.c", "-O1"),
+    ("bpe_word.c", "-Og"),
+    ("bpe_scan.c", "-Og"),
+    ("bpe_doc.c", "-Og"),
+    ("bpe_bfd_pack.c", "-Og"),
     ("bpe_batches.c", "-O0"),
     ("bpe_pack.c", "-O0"),
 )
@@ -63,8 +65,15 @@ _RUNTIME_H_FILES: tuple[str, ...] = (
     "bpe_unicode_table.h",
     "bpe_nfc_table.h",
 )
-_CHAT_PACK_UNITS: tuple[tuple[str, str], ...] = (("bpe_pack_chat.c", "-O1"), ("bpe_chat_render.c", "-O1"))
-_CHAT_PACK_H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_bfd.h")
+_CHAT_PACK_UNITS: tuple[tuple[str, str], ...] = (
+    ("bpe_chat_encode.c", "-Og"),
+    ("bpe_chat_render.c", "-Og"),
+    ("bpe_chat_bfd.c", "-Og"),
+    ("bpe_chat_cols.c", "-Og"),
+    ("bpe_chat_labels.c", "-Og"),
+    ("bpe_chat_finalize.c", "-Og"),
+)
+_CHAT_PACK_H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_bfd.h", "bpe_chat_internal.h")
 _IS_LINUX_X86 = platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
 _ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()
 _LINUX_LINK_FLAGS: tuple[str, ...] = ("-Wl,-Bsymbolic",) if platform.system() == "Linux" else ()
@@ -128,11 +137,11 @@ _C_FAMILY_UNITS: dict[int, tuple[tuple[str, str], ...]] = {
         ("bpe_encode_tekken.c", "-O2"),
         ("bpe_encode_qwen.c", "-O2"),
         ("bpe_encode_sp.c", "-O2"),
-        ("bpe_dfa_slow.c", "-O1"),
+        ("bpe_dfa_slow.c", "-Og"),
     ),
-    _REGEX_QWEN3: (("bpe_encode_qwen.c", "-O2"), ("bpe_dfa_slow.c", "-O1")),
-    _REGEX_O200K: (("bpe_encode.c", "-O2"), ("bpe_dfa_slow.c", "-O1")),
-    _REGEX_TEKKEN: (("bpe_encode_tekken.c", "-O2"), ("bpe_dfa_slow.c", "-O1")),
+    _REGEX_QWEN3: (("bpe_encode_qwen.c", "-O2"), ("bpe_dfa_slow.c", "-Og")),
+    _REGEX_O200K: (("bpe_encode.c", "-O2"), ("bpe_dfa_slow.c", "-Og")),
+    _REGEX_TEKKEN: (("bpe_encode_tekken.c", "-O2"), ("bpe_dfa_slow.c", "-Og")),
     _REGEX_SP_REPLACE_SPACE: (("bpe_encode_sp.c", "-O2"),),
 }
 
@@ -1149,7 +1158,7 @@ def _compile_and_load_split_bpe(
     handed_off = False
     try:
         # Spawn -O2 runtime stragglers first, then builder TUs so bpe_model_create starts ASAP without
-        # queuing behind lightweight -O1/-O0 runtime TUs.
+        # queuing behind lightweight -Og/-O0 runtime TUs.
         runtime_procs = _spawn_compile_units(compiler, compiler_lean_flags, rt_o2_units, rt_o2_objs, extra_flags)
         builder_procs = _spawn_compile_units(
             compiler, compiler_lean_flags, builder_unit_paths, builder_obj_paths, builder_flags

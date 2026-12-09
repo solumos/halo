@@ -356,3 +356,61 @@ int bpe_encode_word_slow(
     }
     return 0;
 }
+
+int bpe_emit_pretoken_miss(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
+    IdVec *out, int32_t **wp_ptr
+) {
+    size_t wlen = q - p;
+    int32_t *wp = *wp_ptr;
+    if (wlen > 8u && wlen <= 16u && end - p >= 16u) {
+        uint64_t w0, w1;
+        memcpy(&w0, s + p, 8);
+        memcpy(&w1, s + p + 8, 8);
+        w1 = bpe_mask_low_bytes(w1, wlen - 8u);
+        uint64_t h = hash_u64(w0 ^ (w1 * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)wlen << 56));
+        const WordCacheSlot *sl = &cache->slots[(uint32_t)h & WORD_CACHE_SET_MASK];
+        if (sl[0].k0 == w0 && sl[0].k1 == w1 && sl[0].key_len == (uint16_t)wlen &&
+            (unsigned)(sl[0].val_len - 1u) <= 2u) {
+            wp[0] = sl[0].val0;
+            wp[1] = sl[0].val1;
+            wp[2] = sl[0].val2;
+            *wp_ptr = wp + sl[0].val_len;
+            return 0;
+        }
+        if (sl[1].k0 == w0 && sl[1].k1 == w1 && sl[1].key_len == (uint16_t)wlen &&
+            (unsigned)(sl[1].val_len - 1u) <= 2u) {
+            wp[0] = sl[1].val0;
+            wp[1] = sl[1].val1;
+            wp[2] = sl[1].val2;
+            *wp_ptr = wp + sl[1].val_len;
+            return 0;
+        }
+    }
+    out->len = (int64_t)(wp - out->data);
+    if (bpe_encode_word_slow(m, cache, s + p, wlen, end - p, out) != 0) return -1;
+    *wp_ptr = out->data + out->len;
+    return 0;
+}
+
+int bpe_emit_pretoken_slow(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
+    IdVec *out, int32_t **wp_ptr
+) {
+    size_t wlen = q - p;
+    int32_t *wp = *wp_ptr;
+    if (wlen <= 8u && end - p >= 8u) {
+        uint64_t a;
+        memcpy(&a, s + p, 8);
+        uint64_t w0 = bpe_mask_low_bytes(a, wlen);
+        const FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
+        uint32_t meta = fsl->meta;
+        if (fsl->k0 == w0 && (meta >> FAST_META_LEN_SHIFT) == (uint32_t)wlen) {
+            wp[0] = (int32_t)(meta & FAST_META_VAL0_MASK);
+            wp[1] = fsl->val1;
+            *wp_ptr = wp + 1u + ((meta >> FAST_META_PAIR_SHIFT) & 1u);
+            return 0;
+        }
+    }
+    return bpe_emit_pretoken_miss(m, cache, s, p, q, end, out, wp_ptr);
+}

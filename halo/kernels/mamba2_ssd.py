@@ -2127,7 +2127,7 @@ def _reduce_ssd_grad_parts_kernel(
     part = tl.program_id(0)
     offs_h = tl.arange(0, BLOCK_H)
     mask_h = offs_h < nheads
-    base = part.to(tl.int64) * n_rows * nheads
+    base = tl.cast(part, tl.int64) * n_rows * nheads
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for r in range(0, n_rows):
         acc += tl.load(grad_parts_ptr + base + r * nheads + offs_h, mask=mask_h, other=0.0)

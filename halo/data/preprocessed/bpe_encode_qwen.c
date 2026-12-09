@@ -14,35 +14,25 @@ static inline int encode_qwen_fast_loop(
         uint64_t alpha_m, space_m, non_ascii_m;
         bpe_block64_alpha_space_masks(s + blk, &alpha_m, &space_m, &non_ascii_m);
         unsigned safe_end = (non_ascii_m == 0ULL) ? 64u : (unsigned)__builtin_ctzll(non_ascii_m);
+        uint64_t inv_alpha = bpe_mask_low_bits(~alpha_m, safe_end);
         size_t blk_safe = blk + (size_t)safe_end;
         while (p < blk_safe) {
             unsigned off = (unsigned)(p - blk);
             size_t q;
             if ((space_m >> off) & 1ULL) {
                 if (off + 1u < safe_end && ((alpha_m >> (off + 1u)) & 1ULL)) {
-                    unsigned q_off = off + 1u + (unsigned)__builtin_ctzll(~(alpha_m >> (off + 1u)));
-                    if (q_off < safe_end) {
-                        q = blk + (size_t)q_off;
-                    } else {
-                        break;
-                    }
+                    uint64_t rem = inv_alpha >> (off + 1u);
+                    if (!rem) break;
+                    q = blk + (size_t)(off + 1u + (unsigned)__builtin_ctzll(rem));
                 } else if (off + 1u < safe_end && (unsigned)(s[p + 1u] - '0') <= 9u) {
                     q = p + 1u;
                 } else {
                     q = bpe_next_pretoken_qwen3_llama3(s, p, end, max_digits, has_nfc);
                 }
             } else if ((alpha_m >> off) & 1ULL) {
-                uint64_t shifted = alpha_m >> off;
-                if (shifted != ~0ULL) {
-                    unsigned q_off = off + (unsigned)__builtin_ctzll(~shifted);
-                    if (q_off < safe_end) {
-                        q = blk + (size_t)q_off;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
+                uint64_t rem = inv_alpha >> off;
+                if (!rem) break;
+                q = blk + (size_t)(off + (unsigned)__builtin_ctzll(rem));
             } else {
                 uint8_t c0 = s[p];
                 if (max_digits == 1 && (unsigned)(c0 - '0') <= 9u) {
@@ -59,12 +49,9 @@ static inline int encode_qwen_fast_loop(
                     if ((space_m >> (off + 1u)) & 1ULL) {
                         q = p + 1u;
                     } else if ((alpha_m >> (off + 1u)) & 1ULL) {
-                        unsigned q_off = off + 1u + (unsigned)__builtin_ctzll(~(alpha_m >> (off + 1u)));
-                        if (q_off < safe_end) {
-                            q = blk + (size_t)q_off;
-                        } else {
-                            break;
-                        }
+                        uint64_t rem = inv_alpha >> (off + 1u);
+                        if (!rem) break;
+                        q = blk + (size_t)(off + 1u + (unsigned)__builtin_ctzll(rem));
                     } else {
                         q = bpe_next_pretoken_qwen3_llama3(s, p, end, max_digits, has_nfc);
                     }
@@ -72,19 +59,19 @@ static inline int encode_qwen_fast_loop(
                     q = bpe_next_pretoken_qwen3_llama3(s, p, end, max_digits, has_nfc);
                 }
             }
-            if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
+            if (emit_pretoken_fast_inline(m, cache, s, p, q, end, out, &wp) != 0) return -1;
             p = q;
         }
         if (p < blk + 64u && (int64_t)(wp - out->data) < stop_at_len) {
             size_t q = bpe_next_pretoken_qwen3_llama3(s, p, end, max_digits, has_nfc);
-            if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
+            if (emit_pretoken_cold(m, cache, s, p, q, end, out, &wp) != 0) return -1;
             p = q;
         }
     }
 #endif
     while (p < end && (int64_t)(wp - out->data) < stop_at_len) {
         size_t q = bpe_next_pretoken_qwen3_llama3(s, p, end, max_digits, has_nfc);
-        if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
+        if (emit_pretoken_cold(m, cache, s, p, q, end, out, &wp) != 0) return -1;
         p = q;
     }
     *wp_ptr = wp;

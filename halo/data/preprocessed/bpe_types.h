@@ -146,8 +146,8 @@ static inline bpe_v64u bpe_v64u_splat(unsigned char c) {
 #define WORD_CACHE_SLOTS    8192u
 #define WORD_CACHE_MASK     (WORD_CACHE_SLOTS - 1u)
 #define WORD_CACHE_SET_MASK (WORD_CACHE_MASK & ~3u)
-#define WORD_CACHE_KEY_CAP  (1024u * 1024u)
-#define WORD_CACHE_VAL_CAP  (256u * 1024u)
+#define WORD_CACHE_KEY_CAP  (128u * 1024u)
+#define WORD_CACHE_VAL_CAP  (32u * 1024u)
 #define WORD_CACHE_MAX_WORD 64u
 
 #define STACK_BPE_LIMIT 64
@@ -453,35 +453,6 @@ static inline uint64_t hash_u64(uint64_t k) {
     return k;
 }
 
-static inline uint64_t hash_bytes(const uint8_t *p, size_t len) {
-    uint64_t h = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)len * 0xbf58476d1ce4e5b9ULL);
-    size_t i = 0;
-    while (i + 8 <= len) {
-        uint64_t w;
-        memcpy(&w, p + i, 8);
-        h ^= w;
-        h *= 0x94d049bb133111ebULL;
-        h ^= h >> 31;
-        i += 8;
-    }
-    if (i + 4 <= len) {
-        uint32_t w32;
-        memcpy(&w32, p + i, 4);
-        h ^= (uint64_t)w32;
-        h *= 0x94d049bb133111ebULL;
-        h ^= h >> 31;
-        i += 4;
-    }
-    while (i < len) {
-        h ^= (uint64_t)p[i++];
-        h *= 0x100000001b3ULL;
-    }
-    h ^= h >> 33;
-    h *= 0xff51afd7ed558ccdULL;
-    h ^= h >> 33;
-    return h | 1ULL; /* reserve 0 for empty slot */
-}
-
 static inline uint64_t bpe_load_u64_zpad(const uint8_t *p, size_t len) {
     if (len == 8u) {
         uint64_t v;
@@ -514,6 +485,38 @@ static inline uint64_t bpe_load_u64_zpad(const uint8_t *p, size_t len) {
         return v;
     }
     return (len == 1u) ? (uint64_t)p[0] : 0ULL;
+}
+
+static inline uint64_t hash_bytes(const uint8_t *p, size_t len) {
+    if (__builtin_expect(len <= 8u, 1)) {
+        return hash_u64(bpe_load_u64_zpad(p, len) ^ ((uint64_t)len * 0xbf58476d1ce4e5b9ULL)) | 1ULL;
+    }
+    uint64_t h = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)len * 0xbf58476d1ce4e5b9ULL);
+    size_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        h ^= w;
+        h *= 0x94d049bb133111ebULL;
+        h ^= h >> 31;
+        i += 8;
+    }
+    if (i + 4 <= len) {
+        uint32_t w32;
+        memcpy(&w32, p + i, 4);
+        h ^= (uint64_t)w32;
+        h *= 0x94d049bb133111ebULL;
+        h ^= h >> 31;
+        i += 4;
+    }
+    while (i < len) {
+        h ^= (uint64_t)p[i++];
+        h *= 0x100000001b3ULL;
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return h | 1ULL; /* reserve 0 for empty slot */
 }
 
 static inline uint32_t vocab_long_tag(uint64_t h) {
@@ -635,11 +638,22 @@ static inline uint64_t bpe_mask_low_bytes(uint64_t v, size_t wlen) {
 #endif
 }
 
+static inline uint64_t bpe_mask_low_bits(uint64_t v, unsigned nbits) {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__BMI2__)
+    return __builtin_ia32_bzhi_di(v, nbits);
+#else
+    return (nbits >= 64u) ? v : (v & ((1ULL << nbits) - 1ULL));
+#endif
+}
+
 static inline uint32_t fast_cache_index(uint64_t w0, size_t wlen) {
     uint64_t mixed = (w0 + (uint64_t)wlen) * 0x9e3779b97f4a7c15ULL;
     return (uint32_t)(mixed >> (64u - FAST_CACHE_BITS));
 }
 
+#ifdef __GNUC__
+__attribute__((always_inline))
+#endif
 static inline int merge_lookup_h(
     const BpeModel *m, uint64_t k, uint64_t h, uint32_t *out_rank, int32_t *out_merged
 ) {
@@ -658,6 +672,9 @@ static inline int merge_lookup_h(
     }
 }
 
+#ifdef __GNUC__
+__attribute__((always_inline))
+#endif
 static inline int merge_lookup(
     const BpeModel *m, int32_t left, int32_t right, uint32_t *out_rank, int32_t *out_merged
 ) {
@@ -844,6 +861,16 @@ int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32
 int bpe_encode_segment_sp(
     const BpeModel *m, BpeWorkerCache *cache,
     const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len
+);
+
+/* bpe_word.c */
+int bpe_emit_pretoken_miss(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
+    IdVec *out, int32_t **wp_ptr
+);
+int bpe_emit_pretoken_slow(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
+    IdVec *out, int32_t **wp_ptr
 );
 
 /* bpe_encode_qwen.c */

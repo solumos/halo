@@ -225,11 +225,16 @@ typedef struct {
     int32_t         m_n;
 } DualQuoteCtx;
 
+#define BPE_MAX_BUILD_SLICES 64
+
 static void team_dual_quote_fn(int32_t tid, int32_t nt, void *ctx) {
     DualQuoteCtx *c = (DualQuoteCtx *)ctx;
-    (void)nt;
-    if (tid < c->v_n) c->v_tasks[tid].quotes = bpe_count_unescaped_quotes(c->v_tasks[tid].buf, c->v_tasks[tid].start, c->v_tasks[tid].end);
-    if (tid < c->m_n) c->m_tasks[tid].quotes = bpe_count_unescaped_quotes(c->m_tasks[tid].buf, c->m_tasks[tid].start, c->m_tasks[tid].end);
+    for (int32_t i = tid; i < c->v_n; i += nt) {
+        c->v_tasks[i].quotes = bpe_count_unescaped_quotes(c->v_tasks[i].buf, c->v_tasks[i].start, c->v_tasks[i].end);
+    }
+    for (int32_t i = tid; i < c->m_n; i += nt) {
+        c->m_tasks[i].quotes = bpe_count_unescaped_quotes(c->m_tasks[i].buf, c->m_tasks[i].start, c->m_tasks[i].end);
+    }
 }
 
 static int bpe_finalize_json_cuts(
@@ -241,10 +246,10 @@ static int bpe_finalize_json_cuts(
         out_cuts[1] = inner_end;
         return 1;
     }
-    int in_str[16];
+    int in_str[BPE_MAX_BUILD_SLICES];
     in_str[0] = 0;
     for (int32_t t = 1; t < T; t++) in_str[t] = in_str[t - 1] ^ (int)(qtasks[t - 1].quotes & 1u);
-    size_t synced[17];
+    size_t synced[BPE_MAX_BUILD_SLICES + 1];
     synced[0] = inner_start;
     int32_t n_slices = 1;
     for (int32_t t = 1; t < T; t++) {
@@ -259,12 +264,18 @@ static int bpe_finalize_json_cuts(
 typedef struct {
     VocabSliceTask *tasks;
     int32_t         n;
+    uint32_t        next_idx;
     uint8_t        *arena_dst;
 } VocabPhaseCtx;
 
 static void team_vocab_parse_fn(int32_t tid, int32_t nt, void *ctx) {
+    (void)tid; (void)nt;
     VocabPhaseCtx *c = (VocabPhaseCtx *)ctx;
-    for (int32_t t = tid; t < c->n; t += nt) bpe_vocab_parse_worker(&c->tasks[t]);
+    for (;;) {
+        uint32_t t = __atomic_fetch_add(&c->next_idx, 1u, __ATOMIC_RELAXED);
+        if ((int32_t)t >= c->n) break;
+        bpe_vocab_parse_worker(&c->tasks[t]);
+    }
 }
 
 static void team_vocab_copy_fn(int32_t tid, int32_t nt, void *ctx) {
@@ -296,11 +307,17 @@ static void team_vocab_insert_fn(int32_t tid, int32_t nt, void *ctx) {
 typedef struct {
     MergeSliceTask *tasks;
     int32_t         n;
+    uint32_t        next_idx;
 } MergePhaseCtx;
 
 static void team_merge_parse_fn(int32_t tid, int32_t nt, void *ctx) {
+    (void)tid; (void)nt;
     MergePhaseCtx *c = (MergePhaseCtx *)ctx;
-    for (int32_t t = tid; t < c->n; t += nt) bpe_merge_parse_worker(&c->tasks[t]);
+    for (;;) {
+        uint32_t t = __atomic_fetch_add(&c->next_idx, 1u, __ATOMIC_RELAXED);
+        if ((int32_t)t >= c->n) break;
+        bpe_merge_parse_worker(&c->tasks[t]);
+    }
 }
 
 typedef struct {
@@ -341,12 +358,18 @@ static void team_ascii_pair_fn(int32_t tid, int32_t nt, void *ctx) {
 typedef struct {
     DirectDecodeTask *tasks;
     int32_t           n;
+    uint32_t          next_idx;
     uint8_t          *arena_dst;
 } DirectPhaseCtx;
 
 static void team_direct_decode_fn(int32_t tid, int32_t nt, void *ctx) {
+    (void)tid; (void)nt;
     DirectPhaseCtx *c = (DirectPhaseCtx *)ctx;
-    for (int32_t t = tid; t < c->n; t += nt) bpe_direct_decode_worker(&c->tasks[t]);
+    for (;;) {
+        uint32_t t = __atomic_fetch_add(&c->next_idx, 1u, __ATOMIC_RELAXED);
+        if ((int32_t)t >= c->n) break;
+        bpe_direct_decode_worker(&c->tasks[t]);
+    }
 }
 
 static void team_direct_copy_fn(int32_t tid, int32_t nt, void *ctx) {
@@ -407,7 +430,7 @@ BpeModel *bpe_model_create(
     int32_t threads = num_threads > 1 ? num_threads : 1;
     if (threads > 16) threads = 16;
 
-    /* 1. Build added-token matcher (compiled at -O1 in bpe_tables.c). */
+    /* 1. Build added-token matcher (in bpe_model_meta.c). */
     if (bpe_build_added_tokens(m, added_data, added_offsets, added_ids, num_added, is_sp_mode) != 0) {
         bpe_model_free(m);
         return NULL;
@@ -446,10 +469,12 @@ BpeModel *bpe_model_create(
     bpe_team_init(&team, threads);
     int32_t team_t = team.nthreads;
 
-    /* Fused quote-count phase for both vocab and merges in one parallel barrier. */
-    QuoteCountTask v_qtasks[16], m_qtasks[16];
-    int32_t v_qt = (team_t > 1 && (v_inner_end - v_inner_start) >= 65536u) ? team_t : 1;
-    int32_t m_qt = (team_t > 1 && (m_inner_end - m_inner_start) >= 65536u) ? team_t : 1;
+    /* Fused quote-count phase for both vocab and merges in one parallel barrier (4 slices/thread for work-stealing). */
+    QuoteCountTask v_qtasks[BPE_MAX_BUILD_SLICES], m_qtasks[BPE_MAX_BUILD_SLICES];
+    int32_t target_slices = team_t * 4;
+    if (target_slices > BPE_MAX_BUILD_SLICES) target_slices = BPE_MAX_BUILD_SLICES;
+    int32_t v_qt = (team_t > 1 && (v_inner_end - v_inner_start) >= 65536u) ? target_slices : 1;
+    int32_t m_qt = (team_t > 1 && (m_inner_end - m_inner_start) >= 65536u) ? target_slices : 1;
     if (v_qt > 1) {
         size_t span = v_inner_end - v_inner_start;
         for (int32_t t = 0; t < v_qt; t++) {
@@ -473,19 +498,24 @@ BpeModel *bpe_model_create(
         bpe_team_run(&team, team_dual_quote_fn, &dq_ctx);
     }
 
-    size_t v_cuts[17], m_cuts[17];
+    size_t v_cuts[BPE_MAX_BUILD_SLICES + 1], m_cuts[BPE_MAX_BUILD_SLICES + 1];
     int32_t v_nslices = bpe_finalize_json_cuts(vocab_json, v_inner_start, v_inner_end, '"', v_qtasks, v_qt, v_cuts);
     int32_t m_nslices = bpe_finalize_json_cuts(merges_json, m_inner_start, m_inner_end, m_marker, m_qtasks, m_qt, m_cuts);
 
-    VocabSliceTask vtasks[16];
-    memset(vtasks, 0, sizeof(vtasks));
+    VocabSliceTask *vtasks = (VocabSliceTask *)calloc((size_t)v_nslices, sizeof(VocabSliceTask));
+    MergeSliceTask *mtasks = (MergeSliceTask *)calloc((size_t)m_nslices, sizeof(MergeSliceTask));
+    uint8_t *v_arena_buf = NULL;
+    VocabSlot *v_map = NULL;
+    uint64_t *merged_id_bits = NULL;
+    if (!vtasks || !mtasks) goto fail_all;
+
     for (int32_t t = 0; t < v_nslices; t++) {
         vtasks[t].json = vocab_json;
         vtasks[t].start = v_cuts[t];
         vtasks[t].end = v_cuts[t + 1];
         vtasks[t].is_sp_mode = is_sp_mode;
     }
-    VocabPhaseCtx vp_ctx = {vtasks, v_nslices, NULL};
+    VocabPhaseCtx vp_ctx = {vtasks, v_nslices, 0u, NULL};
     bpe_team_run(&team, team_vocab_parse_fn, &vp_ctx);
 
     size_t v_total_arena = 0, v_count = 0;
@@ -498,10 +528,6 @@ BpeModel *bpe_model_create(
         v_count += vtasks[t].count;
         for (int s = 0; s < 16; s++) v_seg_totals[s] += vtasks[t].seg_counts[s];
     }
-    uint8_t *v_arena_buf = NULL;
-    VocabSlot *v_map = NULL;
-    MergeSliceTask mtasks[16];
-    memset(mtasks, 0, sizeof(mtasks));
 
     if (v_err || v_total_arena > UINT32_MAX - 16) goto fail_all;
     v_arena_buf = (uint8_t *)malloc(v_total_arena ? v_total_arena : 1u);
@@ -551,7 +577,7 @@ BpeModel *bpe_model_create(
                 v_unique_count += (size_t)bpe_vocab_seg_insert(
                     v_map, v_seg_mask, v_seg_shift, v_seg_and, v_arena_buf,
                     vtasks[t].arena_base + vtasks[t].recs[i].off, vtasks[t].recs[i].len,
-                    vtasks[t].recs[i].id, vtasks[t].recs[i].hash
+                    vtasks[t].recs[i].id, vtasks[t].recs[i].hash, vtasks[t].recs[i].k64
                 );
             }
         }
@@ -635,7 +661,7 @@ BpeModel *bpe_model_create(
         mtasks[t].v_arena = v_arena_buf;
         mtasks[t].is_sp_mode = is_sp_mode;
     }
-    MergePhaseCtx mp_ctx = {mtasks, m_nslices};
+    MergePhaseCtx mp_ctx = {mtasks, m_nslices, 0u};
     bpe_team_run(&team, team_merge_parse_fn, &mp_ctx);
 
     size_t m_count = 0;
@@ -673,6 +699,13 @@ BpeModel *bpe_model_create(
     }
     if (m_err) goto fail_all;
 
+#ifndef BPE_NO_DIRECT_VOCAB
+    int need_merged_bits = !(m->ignore_merges && !is_sp_mode);
+    if (need_merged_bits) {
+        merged_id_bits = (uint64_t *)calloc(BPE_MERGED_ID_WORDS, sizeof(uint64_t));
+    }
+#endif
+
     int m_segmented = (m_count >= 4096u && team_t > 1);
     if (m_segmented) {
         size_t max_seg = 0;
@@ -693,6 +726,7 @@ BpeModel *bpe_model_create(
             mitasks[s].slices = mtasks;
             mitasks[s].num_slices = m_nslices;
             mitasks[s].seg_id = s;
+            mitasks[s].merged_id_bits = merged_id_bits;
         }
         MergeInsertPhaseCtx mi_ctx = {mitasks, 0u};
         bpe_team_run(&team, team_merge_insert_fn, &mi_ctx);
@@ -703,7 +737,7 @@ BpeModel *bpe_model_create(
         m->merge_seg_mask = m_slots_n - 1u;
         m->merge_seg_shift = 0u;
         m->merge_seg_and = 0u;
-        MergeInsertTask mitask = {m->merges, m->merge_seg_mask, 0u, 0u, mtasks, m_nslices, 0u};
+        MergeInsertTask mitask = {m->merges, m->merge_seg_mask, 0u, 0u, mtasks, m_nslices, 0u, merged_id_bits};
         bpe_merge_insert_worker(&mitask);
     }
 
@@ -723,17 +757,18 @@ BpeModel *bpe_model_create(
     }
 #else
     {
-        DirectDecodeTask dtasks[16];
-        memset(dtasks, 0, sizeof(dtasks));
+        DirectDecodeTask *dtasks = (DirectDecodeTask *)calloc((size_t)v_nslices, sizeof(DirectDecodeTask));
+        if (!dtasks) goto fail_all;
         for (int32_t t = 0; t < v_nslices; t++) {
             dtasks[t].v_arena = v_arena_buf;
             dtasks[t].v_slice = &vtasks[t];
             dtasks[t].cp_to_byte = is_sp_mode ? NULL : cp_to_byte;
             dtasks[t].model = m;
+            dtasks[t].merged_id_bits = merged_id_bits;
             dtasks[t].is_sp_mode = is_sp_mode;
             dtasks[t].verify_merges = (m->ignore_merges && !is_sp_mode) ? 0 : 1;
         }
-        DirectPhaseCtx dp_ctx = {dtasks, v_nslices, NULL};
+        DirectPhaseCtx dp_ctx = {dtasks, v_nslices, 0u, NULL};
         bpe_team_run(&team, team_direct_decode_fn, &dp_ctx);
 
         size_t d_total_arena = 0, d_count = 0;
@@ -754,6 +789,7 @@ BpeModel *bpe_model_create(
                 free(dtasks[t].arena.buf);
                 free(dtasks[t].recs);
             }
+            free(dtasks);
             goto fail_all;
         }
         if (d_count == 0 || d_overflow) {
@@ -770,6 +806,7 @@ BpeModel *bpe_model_create(
                     free(dtasks[t].arena.buf);
                     free(dtasks[t].recs);
                 }
+                free(dtasks);
                 goto fail_all;
             }
             m->direct_arena_len = d_total_arena;
@@ -786,6 +823,7 @@ BpeModel *bpe_model_create(
                 );
                 if (!m->direct_vocab) {
                     for (int32_t t = 0; t < v_nslices; t++) free(dtasks[t].recs);
+                    free(dtasks);
                     goto fail_all;
                 }
                 m->direct_seg_mask = d_seg_sz - 1u;
@@ -810,6 +848,7 @@ BpeModel *bpe_model_create(
                 m->direct_vocab = (DirectVocabSlot *)calloc(d_slots_n, sizeof(DirectVocabSlot));
                 if (!m->direct_vocab) {
                     for (int32_t t = 0; t < v_nslices; t++) free(dtasks[t].recs);
+                    free(dtasks);
                     goto fail_all;
                 }
                 m->direct_seg_mask = d_slots_n - 1u;
@@ -820,7 +859,7 @@ BpeModel *bpe_model_create(
                         bpe_direct_seg_insert(
                             m->direct_vocab, m->direct_seg_mask, 0u, 0u, m->direct_arena,
                             dtasks[t].arena_base + dtasks[t].recs[i].off, dtasks[t].recs[i].len,
-                            dtasks[t].recs[i].id, dtasks[t].recs[i].hash
+                            dtasks[t].recs[i].id, dtasks[t].recs[i].hash, dtasks[t].recs[i].k64
                         );
                     }
                 }
@@ -831,221 +870,36 @@ BpeModel *bpe_model_create(
                 vtasks[t].recs = NULL;
             }
         }
+        free(dtasks);
     }
 #endif /* BPE_NO_DIRECT_VOCAB */
 
     bpe_team_destroy(&team);
+    free(merged_id_bits);
+    free(vtasks);
+    free(mtasks);
     free(v_map);
     free(v_arena_buf);
     return m;
 
 fail_all:
     bpe_team_destroy(&team);
-    for (int32_t t = 0; t < v_nslices; t++) {
-        free(vtasks[t].arena.buf);
-        free(vtasks[t].recs);
-        free(vtasks[t].sp_cps);
+    if (vtasks) {
+        for (int32_t t = 0; t < v_nslices; t++) {
+            free(vtasks[t].arena.buf);
+            free(vtasks[t].recs);
+            free(vtasks[t].sp_cps);
+        }
+        free(vtasks);
     }
-    for (int32_t t = 0; t < m_nslices; t++) free(mtasks[t].recs);
+    if (mtasks) {
+        for (int32_t t = 0; t < m_nslices; t++) free(mtasks[t].recs);
+        free(mtasks);
+    }
+    free(merged_id_bits);
     free(v_map);
     free(v_arena_buf);
     bpe_model_free(m);
     return NULL;
 }
 
-/* ---------------------- Once-per-run tokenizer.json field locator -------- */
-
-static int skip_json_string(const uint8_t *s, size_t len, size_t *pos) {
-    size_t i = *pos;
-    if (i >= len || s[i] != '"') return -1;
-    i++;
-    while (i < len) {
-        uint8_t c = s[i++];
-        if (c == '"') { *pos = i; return 0; }
-        if (c == '\\') { if (i >= len) return -1; i++; }
-    }
-    return -1;
-}
-
-static int skip_json_value(const uint8_t *s, size_t len, size_t *pos) {
-    skip_ws(s, len, pos);
-    size_t i = *pos;
-    if (i >= len) return -1;
-    uint8_t c = s[i];
-    if (c == '"') return skip_json_string(s, len, pos);
-    if (c == '{' || c == '[') {
-        int depth = 1;
-        i++;
-        while (i < len && depth > 0) {
-            uint8_t ch = s[i];
-            if (ch == '"') {
-                *pos = i;
-                if (skip_json_string(s, len, pos) != 0) return -1;
-                i = *pos;
-                continue;
-            }
-            if (ch == '{' || ch == '[') depth++;
-            else if (ch == '}' || ch == ']') depth--;
-            i++;
-        }
-        if (depth != 0) return -1;
-        *pos = i;
-        return 0;
-    }
-    while (i < len) {
-        uint8_t ch = s[i];
-        if (ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') break;
-        i++;
-    }
-    if (i == *pos) return -1;
-    *pos = i;
-    return 0;
-}
-
-static int enter_object_field(const uint8_t *s, size_t start, size_t end, const char *target, size_t *val_start) {
-    size_t pos = start;
-    skip_ws(s, end, &pos);
-    if (pos >= end || s[pos] != '{') return -1;
-    pos++;
-    size_t tlen = strlen(target);
-    ByteBuf key = {0};
-    int rc = -1;
-    while (pos < end) {
-        skip_ws(s, end, &pos);
-        if (pos < end && s[pos] == '}') break;
-        key.len = 0;
-        if (bpe_parse_json_string(s, end, &pos, &key) != 0) break;
-        skip_ws(s, end, &pos);
-        if (pos >= end || s[pos] != ':') break;
-        pos++;
-        skip_ws(s, end, &pos);
-        if (key.len == tlen && memcmp(key.buf, target, tlen) == 0) {
-            *val_start = pos;
-            rc = 0;
-            break;
-        }
-        if (skip_json_value(s, end, &pos) != 0) break;
-        skip_ws(s, end, &pos);
-        if (pos < end && s[pos] == ',') pos++;
-        else break;
-    }
-    free(key.buf);
-    return rc;
-}
-
-static int locate_eof_merges_end(const uint8_t *s, size_t len, size_t vs, size_t *out_end) {
-    size_t p = len;
-    while (p > vs && (s[p - 1] == ' ' || s[p - 1] == '\t' || s[p - 1] == '\n' || s[p - 1] == '\r')) p--;
-    if (p <= vs || s[p - 1] != '}') return -1;
-    p--;
-    while (p > vs && (s[p - 1] == ' ' || s[p - 1] == '\t' || s[p - 1] == '\n' || s[p - 1] == '\r')) p--;
-    if (p <= vs || s[p - 1] != '}') return -1;
-    p--;
-    while (p > vs && (s[p - 1] == ' ' || s[p - 1] == '\t' || s[p - 1] == '\n' || s[p - 1] == '\r')) p--;
-    if (p <= vs || s[p - 1] != ']') return -1;
-    *out_end = p;
-    return 0;
-}
-
-static int locate_fast_vocab_merges(
-    const uint8_t *json, size_t json_len, size_t v_start,
-    size_t *vocab_end, size_t *merges_start, size_t *merges_end
-) {
-    size_t p = v_start + 1;
-    while (p < json_len) {
-        const uint8_t *rb = (const uint8_t *)memchr(json + p, '}', json_len - p);
-        if (!rb) return -1;
-        size_t rb_pos = (size_t)(rb - json);
-        size_t q = rb_pos + 1;
-        skip_ws(json, json_len, &q);
-        if (q < json_len && json[q] == ',') {
-            q++;
-            skip_ws(json, json_len, &q);
-            if (q + 8u <= json_len && memcmp(json + q, "\"merges\"", 8u) == 0) {
-                q += 8u;
-                skip_ws(json, json_len, &q);
-                if (q < json_len && json[q] == ':') {
-                    q++;
-                    skip_ws(json, json_len, &q);
-                    if (q < json_len && json[q] == '[') {
-                        size_t tail_end = 0;
-                        if (locate_eof_merges_end(json, json_len, q, &tail_end) == 0) {
-                            *vocab_end = rb_pos + 1;
-                            *merges_start = q;
-                            *merges_end = tail_end;
-                            return 0;
-                        }
-                    }
-                }
-            }
-        }
-        p = rb_pos + 1;
-    }
-    return -1;
-}
-
-int bpe_locate_model_fields(
-    const uint8_t *json, size_t json_len,
-    size_t *vocab_start, size_t *vocab_end, size_t *merges_start, size_t *merges_end,
-    int allow_tail_fast
-) {
-    size_t pos = 0;
-    if (enter_object_field(json, 0, json_len, "model", &pos) != 0) return -1;
-    if (pos >= json_len || json[pos] != '{') return -1;
-    pos++;
-    ByteBuf key = {0};
-    int found_vocab = 0, found_merges = 0;
-    while (pos < json_len) {
-        skip_ws(json, json_len, &pos);
-        if (pos < json_len && json[pos] == '}') break;
-        key.len = 0;
-        if (bpe_parse_json_string(json, json_len, &pos, &key) != 0) break;
-        skip_ws(json, json_len, &pos);
-        if (pos >= json_len || json[pos] != ':') break;
-        pos++;
-        skip_ws(json, json_len, &pos);
-        size_t vs = pos;
-        if (allow_tail_fast && !found_vocab && !found_merges && key.len == 5u &&
-            memcmp(key.buf, "vocab", 5u) == 0 && vs < json_len && json[vs] == '{') {
-            size_t ve = 0, ms = 0, me = 0;
-            if (locate_fast_vocab_merges(json, json_len, vs, &ve, &ms, &me) == 0) {
-                *vocab_start = vs;
-                *vocab_end = ve;
-                *merges_start = ms;
-                *merges_end = me;
-                found_vocab = 1;
-                found_merges = 1;
-                break;
-            }
-        }
-        if (allow_tail_fast && found_vocab && !found_merges && key.len == 6u &&
-            memcmp(key.buf, "merges", 6u) == 0 && vs < json_len && json[vs] == '[') {
-            size_t tail_end = 0;
-            if (locate_eof_merges_end(json, json_len, vs, &tail_end) == 0) {
-                *merges_start = vs;
-                *merges_end = tail_end;
-                found_merges = 1;
-                break;
-            }
-        }
-        if (skip_json_value(json, json_len, &pos) != 0) break;
-        size_t ve = pos;
-        if (!found_vocab && key.len == 5u && memcmp(key.buf, "vocab", 5u) == 0) {
-            *vocab_start = vs;
-            *vocab_end = ve;
-            found_vocab = 1;
-        } else if (!found_merges && key.len == 6u && memcmp(key.buf, "merges", 6u) == 0) {
-            *merges_start = vs;
-            *merges_end = ve;
-            found_merges = 1;
-        }
-        if (found_vocab && found_merges) break;
-        skip_ws(json, json_len, &pos);
-        if (pos < json_len && json[pos] == ',') pos++;
-        else break;
-    }
-    free(key.buf);
-    if (!found_vocab) return -2;
-    if (!found_merges) return -3;
-    return 0;
-}

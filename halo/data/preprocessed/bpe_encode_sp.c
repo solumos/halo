@@ -88,7 +88,7 @@ static inline int encode_sp_fast_loop(
             if (q - p == 1u) {
                 uint8_t c = s[p];
                 *wp++ = (c < 0x80u) ? m->sp_ascii_to_id[c] : m->sp_byte_to_id[c];
-            } else if (emit_pretoken_fast_cached(m, cache, s, p, q, end, out, &wp) != 0) {
+            } else if (emit_pretoken_fast_cached_inline(m, cache, s, p, q, end, out, &wp) != 0) {
                 return -1;
             }
             p = q;
@@ -98,7 +98,7 @@ static inline int encode_sp_fast_loop(
             if (q - p == 1u) {
                 uint8_t c = s[p];
                 *wp++ = (c < 0x80u) ? m->sp_ascii_to_id[c] : m->sp_byte_to_id[c];
-            } else if (emit_pretoken_fast_cached(m, cache, s, p, q, end, out, &wp) != 0) {
+            } else if (bpe_emit_pretoken_slow(m, cache, s, p, q, end, out, &wp) != 0) {
                 return -1;
             }
             p = q;
@@ -110,7 +110,7 @@ static inline int encode_sp_fast_loop(
         if (q - p == 1u) {
             uint8_t c = s[p];
             *wp++ = (c < 0x80u) ? m->sp_ascii_to_id[c] : m->sp_byte_to_id[c];
-        } else if (emit_pretoken_fast_cached(m, cache, s, p, q, end, out, &wp) != 0) {
+        } else if (bpe_emit_pretoken_slow(m, cache, s, p, q, end, out, &wp) != 0) {
             return -1;
         }
         p = q;

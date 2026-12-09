@@ -218,7 +218,7 @@ def _grouped_gated_rmsnorm_bwd_single_kernel(
 
     hidden = (n_groups * BLOCK) if EVEN_G else (n_groups * group_size)
     for row in range(row_start, row_end):
-        r64 = row.to(tl.int64)
+        r64 = tl.cast(row, tl.int64)
         base = r64 * hidden + w_base
         if ALIGNED:
             base = tl.multiple_of(base, 8)

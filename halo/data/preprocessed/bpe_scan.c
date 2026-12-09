@@ -298,14 +298,18 @@ int bpe_scan_document(
             bpe_v32c mask0f = bpe_v32_splat(0x0F);
             bpe_v32c zero = bpe_v32_splat(0);
             int check_high = (!is_sp || m->added_has_non_ascii);
-            while (i + 32 <= len) {
+            while (i + 33 <= len) {
                 bpe_v32c v = bpe_v32_loadu(s + i);
                 bpe_v32c lo_bits = __builtin_ia32_pshufb256(lut_lo, v & mask0f);
                 bpe_v32c hi_idx = (bpe_v32c)((bpe_v32u)v >> 4) & mask0f;
                 bpe_v32c hi_bit = __builtin_ia32_pshufb256(lut_hi, hi_idx);
                 bpe_v32c matched = ((lo_bits & hi_bit) != zero);
-                unsigned mask = bpe_v32_movemask(check_high ? (v | matched) : matched);
-                if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
+                unsigned m_hi = check_high ? bpe_v32_movemask(v) : 0u;
+                unsigned m_add = bpe_v32_movemask(matched);
+                if (__builtin_expect((m_hi | m_add) != 0u, 0)) {
+                    unsigned m_real = m_hi | (m_add ? filter_added_candidates_u32(m, s, i, m_add) : 0u);
+                    if (m_real != 0u) { i += (size_t)__builtin_ctz(m_real); break; }
+                }
                 i += 32;
             }
         }
@@ -403,14 +407,18 @@ int bpe_scan_document(
             bpe_v32c mask0f = bpe_v32_splat(0x0F);
             bpe_v32c zero = bpe_v32_splat(0);
             int check_high = (!is_sp || m->added_has_non_ascii);
-            while (i + 32 <= len) {
+            while (i + 33 <= len) {
                 bpe_v32c v = bpe_v32_loadu(s + i);
                 bpe_v32c lo_bits = __builtin_ia32_pshufb256(lut_lo, v & mask0f);
                 bpe_v32c hi_idx = (bpe_v32c)((bpe_v32u)v >> 4) & mask0f;
                 bpe_v32c hi_bit = __builtin_ia32_pshufb256(lut_hi, hi_idx);
                 bpe_v32c matched = ((lo_bits & hi_bit) != zero);
-                unsigned mask = bpe_v32_movemask(check_high ? (v | matched) : matched);
-                if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
+                unsigned m_hi = check_high ? bpe_v32_movemask(v) : 0u;
+                unsigned m_add = bpe_v32_movemask(matched);
+                if (__builtin_expect((m_hi | m_add) != 0u, 0)) {
+                    unsigned m_real = m_hi | (m_add ? filter_added_candidates_u32(m, s, i, m_add) : 0u);
+                    if (m_real != 0u) { i += (size_t)__builtin_ctz(m_real); break; }
+                }
                 i += 32;
             }
         }

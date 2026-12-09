@@ -205,9 +205,12 @@ static inline size_t match_contraction(const uint8_t *s, size_t p, size_t end) {
     return 0;
 }
 
-/* Shared ByteLevel-BPE and SentencePiece-BPE inline direct-mapped fast-cache (2..8B 1/2-token) and
- * 2-way same-cacheline WordCacheSlot (9..16B 1/2/3-token) emitter. Caller handles wlen == 1 first so wlen >= 2. */
-static inline int emit_pretoken_fast_cached(
+/* Hot-loop inline 2..8B FastWordSlot hit path; misses and 9..16B/long words go out-of-line to
+ * bpe_emit_pretoken_slow so GCC -O2 keeps the hot BLOCK64 loop call-free and wp in a register. */
+#ifdef __GNUC__
+__attribute__((always_inline))
+#endif
+static inline int emit_pretoken_fast_cached_inline(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
     IdVec *out, int32_t **wp_ptr
 ) {
@@ -226,40 +229,14 @@ static inline int emit_pretoken_fast_cached(
             *wp_ptr = wp + 1u + ((meta >> FAST_META_PAIR_SHIFT) & 1u);
             return 0;
         }
-    } else if (__builtin_expect(wlen > 8u && wlen <= 16u && end - p >= 16u, 1)) {
-        uint64_t w0, w1;
-        memcpy(&w0, s + p, 8);
-        memcpy(&w1, s + p + 8, 8);
-        w1 = bpe_mask_low_bytes(w1, wlen - 8u);
-        uint64_t h = hash_u64(w0 ^ (w1 * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)wlen << 56));
-        const WordCacheSlot *sl = &cache->slots[(uint32_t)h & WORD_CACHE_SET_MASK];
-        /* Ways 0 and 1 share one 64B cache line (sizeof(WordCacheSlot) == 32). */
-        if (__builtin_expect(
-                sl[0].k0 == w0 && sl[0].k1 == w1 && sl[0].key_len == (uint16_t)wlen &&
-                (unsigned)(sl[0].val_len - 1u) <= 2u, 1
-            )) {
-            wp[0] = sl[0].val0;
-            wp[1] = sl[0].val1;
-            wp[2] = sl[0].val2;
-            *wp_ptr = wp + sl[0].val_len;
-            return 0;
-        }
-        if (sl[1].k0 == w0 && sl[1].k1 == w1 && sl[1].key_len == (uint16_t)wlen &&
-            (unsigned)(sl[1].val_len - 1u) <= 2u) {
-            wp[0] = sl[1].val0;
-            wp[1] = sl[1].val1;
-            wp[2] = sl[1].val2;
-            *wp_ptr = wp + sl[1].val_len;
-            return 0;
-        }
     }
-    out->len = (int64_t)(wp - out->data);
-    if (bpe_encode_word_slow(m, cache, s + p, wlen, end - p, out) != 0) return -1;
-    *wp_ptr = out->data + out->len;
-    return 0;
+    return bpe_emit_pretoken_miss(m, cache, s, p, q, end, out, wp_ptr);
 }
 
-static inline int emit_pretoken_fast(
+#ifdef __GNUC__
+__attribute__((always_inline))
+#endif
+static inline int emit_pretoken_fast_inline(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
     IdVec *out, int32_t **wp_ptr
 ) {
@@ -267,7 +244,19 @@ static inline int emit_pretoken_fast(
         *(*wp_ptr)++ = m->byte_to_id[s[p]];
         return 0;
     }
-    return emit_pretoken_fast_cached(m, cache, s, p, q, end, out, wp_ptr);
+    return emit_pretoken_fast_cached_inline(m, cache, s, p, q, end, out, wp_ptr);
+}
+
+/* Cold boundary/tail emitter: 1-byte fast path + out-of-line cache/merge fallback. */
+static inline int emit_pretoken_cold(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
+    IdVec *out, int32_t **wp_ptr
+) {
+    if (q - p == 1u) {
+        *(*wp_ptr)++ = m->byte_to_id[s[p]];
+        return 0;
+    }
+    return bpe_emit_pretoken_slow(m, cache, s, p, q, end, out, wp_ptr);
 }
 
 #endif
