@@ -46,6 +46,7 @@ from halo.models.recompute_terminal import (
 _PATCHED_MARKER = "_halo_liger_patched_role"
 _WRAPPER_LCE_MARKER = "_halo_wrapper_lce_head"
 _WRAPPER_HEAD_CLASS_NAMES = frozenset(class_name for _, class_name in WRAPPER_CAUSAL_LM_HEADS.values())
+_MIN_PACKED_GU_REPLAY_TOKENS = 2048
 
 # The resolved fused activation-and-multiply, latched per module at construction.
 _GLU_MUL_ATTR = "_halo_glu_mul"
@@ -305,7 +306,14 @@ def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
         gu_packed: torch.Tensor | None = None
         if w_gate_up is not None:
             gu_packed = F.linear(x, w_gate_up)
-        elif gu_slot is not None and x.is_cuda and x.numel() > 0 and w1.dtype == x.dtype and (w1.shape[0] % 8) == 0:
+        elif (
+            gu_slot is not None
+            and x.is_cuda
+            and x.numel() > 0
+            and (x.numel() // x.shape[-1]) >= _MIN_PACKED_GU_REPLAY_TOKENS
+            and w1.dtype == x.dtype
+            and (w1.shape[0] % 8) == 0
+        ):
             if x.nbytes > 2 * (w1.nbytes + w2.nbytes):
                 w_cat = torch.cat((w1, w2), dim=0)
                 gu_packed = F.linear(x, w_cat)

@@ -78,6 +78,7 @@ _MIN_FUSED_QKV_A_TOKENS = 1024
 _MIN_FUSED_KV_B_TOKENS = 2048
 _MIN_MLA_REPLAY_TOKENS = 2048
 _MIN_SHARED_MLP_REPLAY_TOKENS = 2048
+_MIN_FULL_NORM_REPLAY_TOKENS = 8192
 # Fallback margins when Mistral4Attention / Mistral4DecoderLayer runs standalone outside Mistral4Model.forward:
 # strictly descending ROI: Tier 1 (qkv_a/o_proj/shared_gu/gmm_gate_up, 4096 FLOP/B -> 0 GiB) > Tier 2 (gmm_down,
 # 2048 FLOP/B -> 2 GiB) > Tier 3a (lean mla_q, 1024 FLOP/B -> 4 GiB) > Tier 3b (full mla_qkv, 469 FLOP/B -> 6 GiB).
@@ -654,14 +655,15 @@ def _build_forward(original):
                         if rstd_lease is not None:
                             full_lease = None
                             try:
-                                margins_dn = getattr(_mistral4_replay_tls, "margins", None)
-                                t2_margin = _MLA_Q_FALLBACK_MARGIN_BYTES if margins_dn is None else margins_dn[1]
-                                full_lease = reserve_recompute_replay_bytes(
-                                    qkv_a.device,
-                                    q_in.nbytes + kv_normed.nbytes + k_rot.nbytes,
-                                    reserve_margin_bytes=t2_margin,
-                                    max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO,
-                                )
+                                if batch_size * seq_length >= _MIN_FULL_NORM_REPLAY_TOKENS:
+                                    margins_dn = getattr(_mistral4_replay_tls, "margins", None)
+                                    t2_margin = _MLA_Q_FALLBACK_MARGIN_BYTES if margins_dn is None else margins_dn[1]
+                                    full_lease = reserve_recompute_replay_bytes(
+                                        qkv_a.device,
+                                        q_in.nbytes + kv_normed.nbytes + k_rot.nbytes,
+                                        reserve_margin_bytes=t2_margin,
+                                        max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO,
+                                    )
                                 saved_outs = (
                                     (q_in.detach(), kv_normed.detach(), k_rot.detach())
                                     if full_lease is not None
@@ -1458,7 +1460,8 @@ def _build_decoder_forward(original):
                 else:
                     hidden_states = input_norm(hidden_states)
             elif (
-                torch.is_grad_enabled()
+                n_tokens_layer >= _MIN_MLA_REPLAY_TOKENS
+                and torch.is_grad_enabled()
                 and (hidden_states.requires_grad or input_norm.weight.requires_grad)
                 and _can_fuse_residual_norm(input_norm, hidden_states, hidden_states)
             ):
@@ -1587,14 +1590,15 @@ def _build_decoder_forward(original):
                     residual, hidden_states, post_rstd = residual_add_llama_rms_norm_with_rstd(
                         residual, hidden_states, post_norm.weight, _norm_eps(post_norm)
                     )
-                    margins_p = getattr(_mistral4_replay_tls, "margins", None)
-                    t2_post_margin = _MLA_Q_FALLBACK_MARGIN_BYTES if margins_p is None else margins_p[1]
-                    norm_lease = reserve_recompute_replay_bytes(
-                        residual.device,
-                        hidden_states.nbytes,
-                        reserve_margin_bytes=t2_post_margin,
-                        max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO,
-                    )
+                    if n_tokens_layer >= _MIN_FULL_NORM_REPLAY_TOKENS:
+                        margins_p = getattr(_mistral4_replay_tls, "margins", None)
+                        t2_post_margin = _MLA_Q_FALLBACK_MARGIN_BYTES if margins_p is None else margins_p[1]
+                        norm_lease = reserve_recompute_replay_bytes(
+                            residual.device,
+                            hidden_states.nbytes,
+                            reserve_margin_bytes=t2_post_margin,
+                            max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO,
+                        )
                     stashed_norm = hidden_states.detach() if norm_lease is not None else None
                     post_slot["post_attn_res_norm"] = (
                         residual.detach(),

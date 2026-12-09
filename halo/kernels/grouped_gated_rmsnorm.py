@@ -490,8 +490,8 @@ def grouped_gated_rmsnorm_bwd(
             & 15
         ) | ((n_rows | n_groups | group_size | gate_stride_row | dgate_stride_row) >> 31)
         even_g = group_size == block
-        # Backward runs a persistent row-block grid (n_groups * n_row_blocks CTAs), so 4 warps/CTA saturates Hopper SMs.
-        bwd_warps = 4
+        # Single warp for group_size <= 512 eliminates cross-warp bar.sync + SMEM reductions and widens to 128-bit I/O.
+        bwd_warps = 1 if block <= 512 else 4
         key = (
             _grouped_gated_rmsnorm_bwd_single_kernel,
             dev_idx,
