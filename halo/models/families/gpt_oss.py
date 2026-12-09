@@ -100,8 +100,8 @@ _MODEL_PARAMS = (
     "kwargs",
 )
 _ROUTER_PARAMS = ("self", "hidden_states")
-# Below 32768 tokens, GptOssTopKRouter is autograd/launch-bound and eager torch.topk + F.softmax ties or wins on H200.
-_MIN_FUSED_ROUTER_TOKENS = 32768
+# Multi-row _topk_softmax eliminates per-k warp sums and wins above 4096 tokens on H200/B300.
+_MIN_FUSED_ROUTER_TOKENS = 4096
 # Below 8,192 tokens, copying 28 MiB of unsharded (q, k, v) weights under FSDP2 exceeds the saved x read.
 _FUSED_QKV_MIN_ROWS = 8192
 _CHAIN_PEAK_BYTES_ATTR = "_halo_gpt_oss_chain_peak_bytes"
@@ -690,7 +690,7 @@ class _FusedQKVLinearAndHalfRoPE(torch.autograd.Function):
         q_raw = F.linear(x, wq, bq).view(batch, seq_len, q_heads, head_dim)
         k_raw = F.linear(x, wk, bk).view(batch, seq_len, kv_heads, head_dim)
         v_bshd = F.linear(x, wv, bv).view(batch, seq_len, kv_heads, head_dim)
-        q_rot, k_rot = fused_rotary_pos_emb_half(q_raw, k_raw, cos, sin, unsqueeze_dim=2)
+        q_rot, k_rot = fused_rotary_pos_emb_half(q_raw, k_raw, cos, sin, unsqueeze_dim=2, inplace=True)
         del q_raw, k_raw
         ctx.save_for_backward(x, wq, wk, wv, cos, sin)
         ctx.head_dim = head_dim
@@ -721,16 +721,16 @@ class _FusedQKVLinearAndHalfRoPE(torch.autograd.Function):
             out_dtype=x.dtype,
             need_dqkv=needs_dqkv,
             need_db=needs_db,
+            bias_dtype=ctx.bias_dtype,
         )
         db_q = db_k = db_v = None
         if db_cat is not None:
-            db_cast = db_cat.to(ctx.bias_dtype)
             if needs_bq:
-                db_q = db_cast[:dq]
+                db_q = db_cat[:dq]
             if needs_bk:
-                db_k = db_cast[dq : dq + dk]
+                db_k = db_cat[dq : dq + dk]
             if needs_bv:
-                db_v = db_cast[dq + dk :]
+                db_v = db_cat[dq + dk :]
         dx = dwq = dwk = dwv = None
         if dqkv is not None:
             n_tokens = dqkv.shape[0]
@@ -2732,6 +2732,7 @@ def _warm_gpt_oss_kernels(model: nn.Module) -> None:
         return
     norm_layouts: set[tuple] = set()
     rotary_layouts: set[tuple] = set()
+    router_layouts: set[tuple] = set()
     for module in model.modules():
         if isinstance(module, gpt_oss_modeling.GptOssDecoderLayer):
             w = getattr(module.post_attention_layernorm, "weight", None)
@@ -2751,6 +2752,14 @@ def _warm_gpt_oss_kernels(model: nn.Module) -> None:
                 hd = getattr(module, "head_dim", 0)
                 if n_q > 0 and n_kv > 0 and hd > 0 and hd % 2 == 0:
                     rotary_layouts.add((w.device, act_dt, n_q, n_kv, hd))
+        elif isinstance(module, gpt_oss_modeling.GptOssTopKRouter):
+            w = getattr(module, "weight", None)
+            if w is not None and w.is_cuda and w.dtype in (torch.bfloat16, torch.float16, torch.float32):
+                act_dt = torch.bfloat16 if w.dtype == torch.float32 else w.dtype
+                n_exp = getattr(module, "num_experts", w.shape[0])
+                top_k = getattr(module, "top_k", 0)
+                if n_exp > 0 and top_k > 0:
+                    router_layouts.add((w.device, act_dt, n_exp, top_k))
 
     for device, dtype, hidden, eps in sorted(norm_layouts, key=str):
         w = torch.ones((hidden,), device=device, dtype=dtype, requires_grad=True)
@@ -2772,27 +2781,45 @@ def _warm_gpt_oss_kernels(model: nn.Module) -> None:
             torch.autograd.grad(norm_only.sum(), (r, d, w))
 
     for device, dtype, n_q, n_kv, hd in sorted(rotary_layouts, key=str):
+        for b_warm, s_warm in ((1, 16), (2, 16), (2, 12)):
+            qg = torch.zeros((b_warm, s_warm, n_q, hd), device=device, dtype=dtype, requires_grad=True)
+            kg = torch.zeros((b_warm, s_warm, n_kv, hd), device=device, dtype=dtype, requires_grad=True)
+            cg = torch.ones((b_warm, s_warm, hd // 2), device=device, dtype=dtype)
+            sg = torch.zeros((b_warm, s_warm, hd // 2), device=device, dtype=dtype)
+            if supports_fused_rotary_pair(qg, kg, cg, sg, 2, half_cos=True):
+                with torch.no_grad():
+                    fused_rotary_pos_emb_half(qg, kg, cg, sg, unsqueeze_dim=2)
+                qo, ko = fused_rotary_pos_emb_half(qg, kg, cg, sg, unsqueeze_dim=2)
+                torch.autograd.grad(qo.sum() + ko.sum(), (qg, kg))
         q = torch.zeros((1, 16, n_q, hd), device=device, dtype=dtype, requires_grad=True)
         k = torch.zeros((1, 16, n_kv, hd), device=device, dtype=dtype, requires_grad=True)
         cos = torch.ones((1, 16, hd // 2), device=device, dtype=dtype)
         sin = torch.zeros((1, 16, hd // 2), device=device, dtype=dtype)
-        if supports_fused_rotary_pair(q, k, cos, sin, 2, half_cos=True):
-            with torch.no_grad():
-                fused_rotary_pos_emb_half(q, k, cos, sin, unsqueeze_dim=2)
-            qo, ko = fused_rotary_pos_emb_half(q, k, cos, sin, unsqueeze_dim=2)
-            torch.autograd.grad(qo.sum() + ko.sum(), (q, k))
         x_probe = torch.zeros((1, 16, 1), device=device, dtype=dtype)
         if supports_packed_qkv_half_rope(x_probe, cos, sin, n_q, n_kv, hd):
-            v = torch.zeros((1, 16, n_kv, hd), device=device, dtype=dtype)
-            packed_qkv_half_rope_bwd(q, k, v, cos, sin, n_q, n_kv, hd, out_dtype=dtype, need_dqkv=True, need_db=True)
-            packed_qkv_half_rope_bwd(q, k, v, cos, sin, n_q, n_kv, hd, out_dtype=dtype, need_dqkv=True, need_db=False)
             for b_warm, s_warm in ((1, 16), (2, 16), (2, 12)):
                 qw = torch.zeros((b_warm, s_warm, n_q, hd), device=device, dtype=dtype)
                 kw = torch.zeros((b_warm, s_warm, n_kv, hd), device=device, dtype=dtype)
                 vw = torch.zeros((b_warm, s_warm, n_kv, hd), device=device, dtype=dtype)
                 cw = torch.ones((b_warm, s_warm, hd // 2), device=device, dtype=dtype)
                 sw = torch.zeros((b_warm, s_warm, hd // 2), device=device, dtype=dtype)
+                with torch.no_grad():
+                    fused_rotary_pos_emb_half(qw, kw, cw, sw, unsqueeze_dim=2, inplace=True)
                 for need_db_w in (True, False):
+                    packed_qkv_half_rope_bwd(
+                        qw,
+                        kw,
+                        vw,
+                        cw,
+                        sw,
+                        n_q,
+                        n_kv,
+                        hd,
+                        out_dtype=dtype,
+                        need_dqkv=True,
+                        need_db=need_db_w,
+                        bias_dtype=dtype,
+                    )
                     rotary_qkv_half_bwd_inplace_dq_packed_dkv(
                         qw,
                         kw,
@@ -2824,6 +2851,14 @@ def _warm_gpt_oss_kernels(model: nn.Module) -> None:
                 need_db_q=True,
                 need_db_k=True,
             )
+
+    for device, dtype, n_exp, top_k in sorted(router_layouts, key=str):
+        logits = torch.zeros((32, n_exp), device=device, dtype=dtype, requires_grad=True)
+        if supports_fused_topk_softmax(logits, top_k):
+            with torch.no_grad():
+                fused_topk_softmax(logits, top_k)
+            _, weights = fused_topk_softmax(logits, top_k)
+            torch.autograd.grad(weights.sum(), (logits,))
 
 
 def apply_gpt_oss_patches() -> None:

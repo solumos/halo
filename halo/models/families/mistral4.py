@@ -29,8 +29,11 @@ from halo.kernels.mla_rotary import (
 from halo.kernels.rms_norm import (
     fused_dual_llama_rms_norm_split,
     fused_dual_llama_rms_norm_split_with_rstd,
+    llama_rms_norm_with_rstd,
     replay_dual_llama_rms_norm_split,
+    replay_llama_rms_norm,
     replay_residual_add_llama_rms_norm,
+    replay_residual_add_llama_rms_norm_from_rstd,
     residual_add_llama_rms_norm,
     residual_add_llama_rms_norm_with_rstd,
     supports_fused_rms_norm,
@@ -1254,21 +1257,98 @@ def _build_decoder_forward(original):
                 position_embeddings=position_embeddings,
                 **kwargs,
             )
+        input_norm = self.input_layernorm
+        scope = active_recompute_scope()
+        n_tokens_layer = (
+            hidden_states.numel() // hidden_states.shape[-1]
+            if hidden_states.ndim >= 2 and hidden_states.shape[-1] > 0
+            else 0
+        )
+        can_replay_input_norm = (
+            scope is not None
+            and scope.is_reentrant
+            and scope.grad_enabled
+            and uses_direct_flash_replay()
+            and cache is None
+            and not use_cache
+            and n_tokens_layer >= _MIN_MLA_REPLAY_TOKENS
+            and has_only_chaining_safe_hooks(self)
+            and _can_fuse_residual_norm(
+                input_norm, hidden_states, prev_mlp_out if prev_mlp_out is not None else hidden_states
+            )
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+            and not torch.is_anomaly_enabled()
+            and (not hidden_states.is_cuda or not torch.cuda.is_current_stream_capturing())
+        )
+        in_slot = scope.slot(self, "input_norm_rstd_replay") if (can_replay_input_norm and scope is not None) else None
+        in_pass1 = in_slot is not None and not scope.is_recompute and not torch.is_grad_enabled()
+        saved_in_rstd: torch.Tensor | None = None
+        if in_slot is not None and scope.is_recompute and torch.is_grad_enabled():
+            saved_in_entry = in_slot.pop("input_norm_rstd", None)
+            if saved_in_entry is not None:
+                cand_rstd, in_lease, was_chained = saved_in_entry
+                if in_lease is not None:
+                    in_lease.release()
+                if (
+                    was_chained == (prev_mlp_out is not None)
+                    and cand_rstd.shape == (n_tokens_layer,)
+                    and cand_rstd.dtype == torch.float32
+                    and cand_rstd.device == hidden_states.device
+                    and (
+                        hidden_states.requires_grad
+                        or input_norm.weight.requires_grad
+                        or (prev_mlp_out is not None and prev_mlp_out.requires_grad)
+                    )
+                ):
+                    saved_in_rstd = cand_rstd
         if prev_mlp_out is not None:
-            input_norm = self.input_layernorm
-            if _can_fuse_residual_norm(input_norm, hidden_states, prev_mlp_out):
-                residual, hidden_states = residual_add_llama_rms_norm(
-                    hidden_states, prev_mlp_out, input_norm.weight, _norm_eps(input_norm)
+            if saved_in_rstd is not None:
+                residual, hidden_states = replay_residual_add_llama_rms_norm_from_rstd(
+                    hidden_states, prev_mlp_out, input_norm.weight, saved_in_rstd
                 )
+            elif _can_fuse_residual_norm(input_norm, hidden_states, prev_mlp_out):
+                in_lease = (
+                    _reserve_mistral4_tier1_replay_bytes(hidden_states.device, n_tokens_layer * 4)
+                    if in_pass1
+                    else None
+                )
+                if in_lease is not None and in_slot is not None:
+                    try:
+                        residual, hidden_states, in_rstd = residual_add_llama_rms_norm_with_rstd(
+                            hidden_states, prev_mlp_out, input_norm.weight, _norm_eps(input_norm)
+                        )
+                        in_slot["input_norm_rstd"] = (in_rstd.detach(), in_lease, True)
+                    except BaseException:
+                        in_lease.release()
+                        raise
+                else:
+                    residual, hidden_states = residual_add_llama_rms_norm(
+                        hidden_states, prev_mlp_out, input_norm.weight, _norm_eps(input_norm)
+                    )
             else:
                 residual = hidden_states + prev_mlp_out
                 hidden_states = input_norm(residual)
         else:
             residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
+            if saved_in_rstd is not None:
+                hidden_states = replay_llama_rms_norm(hidden_states, input_norm.weight, saved_in_rstd)
+            elif in_pass1 and in_slot is not None:
+                in_lease = _reserve_mistral4_tier1_replay_bytes(hidden_states.device, n_tokens_layer * 4)
+                if in_lease is not None:
+                    try:
+                        hidden_states, in_rstd = llama_rms_norm_with_rstd(
+                            hidden_states, input_norm.weight, _norm_eps(input_norm)
+                        )
+                        in_slot["input_norm_rstd"] = (in_rstd.detach(), in_lease, False)
+                    except BaseException:
+                        in_lease.release()
+                        raise
+                else:
+                    hidden_states = input_norm(hidden_states)
+            else:
+                hidden_states = input_norm(hidden_states)
         post_norm = self.post_attention_layernorm
-        scope = active_recompute_scope()
-        n_tokens_layer = residual.numel() // residual.shape[-1] if residual.ndim >= 2 and residual.shape[-1] > 0 else 0
         o_proj_mod = getattr(self.self_attn, "o_proj", None)
         can_replay_post_norm = (
             scope is not None

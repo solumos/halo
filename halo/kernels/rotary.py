@@ -21,6 +21,8 @@ _TRITON_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 @triton.jit(
     do_not_specialize=[
         "seq_len",
+        "seq_shift",
+        "seq_mask",
         "h_q",
         "h_k",
         "q_blocks",
@@ -50,6 +52,8 @@ def _rotary_qk_kernel(
     cos_ptr,
     sin_ptr,
     seq_len,
+    seq_shift,
+    seq_mask,
     h_q,
     h_k,
     q_blocks,
@@ -74,6 +78,8 @@ def _rotary_qk_kernel(
     BLOCK_HALF: tl.constexpr,
     BLOCK_PASS: tl.constexpr,
     HEADS_PER_CTA: tl.constexpr,
+    SINGLE_BATCH: tl.constexpr,
+    POW2_SEQ: tl.constexpr,
     HAS_K: tl.constexpr,
     HAS_PASS: tl.constexpr,
     INTERLEAVED_IN: tl.constexpr,
@@ -86,8 +92,15 @@ def _rotary_qk_kernel(
     ``[0, 2*rotary_half)`` and copies ``[2*rotary_half, head_dim)`` in one 2-D head-tiled pass."""
     bs = tl.program_id(0).to(tl.int64)
     pid_h = tl.program_id(1)
-    b = bs // seq_len
-    s = bs - b * seq_len
+    if SINGLE_BATCH:
+        b = tl.zeros((), dtype=tl.int64)
+        s = bs
+    elif POW2_SEQ:
+        b = bs >> seq_shift
+        s = bs & seq_mask
+    else:
+        b = bs // seq_len
+        s = bs - b * seq_len
 
     half_cols = tl.arange(0, BLOCK_HALF)
     cos_base = b * cos_sb + s * cos_ss
@@ -190,67 +203,31 @@ def _rotary_qk_kernel(
         rot_cols = tl.arange(0, 2 * BLOCK_HALF)
         y_pair = tl.reshape(tl.join(y1, y2), (HEADS_PER_CTA, 2 * BLOCK_HALF))
         if EVEN_HALF and EVEN_H:
-            tl.store(
-                out_ptr + rows_out + rot_cols[None, :],
-                y_pair.to(out_ptr.dtype.element_ty),
-                eviction_policy="evict_first",
-            )
+            tl.store(out_ptr + rows_out + rot_cols[None, :], y_pair.to(out_ptr.dtype.element_ty))
         elif EVEN_HALF:
             h_mask = heads < h_lim
-            tl.store(
-                out_ptr + rows_out + rot_cols[None, :],
-                y_pair.to(out_ptr.dtype.element_ty),
-                mask=h_mask[:, None],
-                eviction_policy="evict_first",
-            )
+            tl.store(out_ptr + rows_out + rot_cols[None, :], y_pair.to(out_ptr.dtype.element_ty), mask=h_mask[:, None])
         else:
             h_mask = heads < h_lim
             rot_mask_2d = h_mask[:, None] & (rot_cols < 2 * rotary_half)[None, :]
-            tl.store(
-                out_ptr + rows_out + rot_cols[None, :],
-                y_pair.to(out_ptr.dtype.element_ty),
-                mask=rot_mask_2d,
-                eviction_policy="evict_first",
-            )
+            tl.store(out_ptr + rows_out + rot_cols[None, :], y_pair.to(out_ptr.dtype.element_ty), mask=rot_mask_2d)
     elif EVEN_HALF and EVEN_H:
-        tl.store(
-            out_ptr + rows_out + half_cols[None, :],
-            y1.to(out_ptr.dtype.element_ty),
-            eviction_policy="evict_first",
-        )
-        tl.store(
-            out_ptr + rows_out + rotary_half + half_cols[None, :],
-            y2.to(out_ptr.dtype.element_ty),
-            eviction_policy="evict_first",
-        )
+        tl.store(out_ptr + rows_out + half_cols[None, :], y1.to(out_ptr.dtype.element_ty))
+        tl.store(out_ptr + rows_out + rotary_half + half_cols[None, :], y2.to(out_ptr.dtype.element_ty))
     elif EVEN_HALF:
         h_mask = heads < h_lim
-        tl.store(
-            out_ptr + rows_out + half_cols[None, :],
-            y1.to(out_ptr.dtype.element_ty),
-            mask=h_mask[:, None],
-            eviction_policy="evict_first",
-        )
+        tl.store(out_ptr + rows_out + half_cols[None, :], y1.to(out_ptr.dtype.element_ty), mask=h_mask[:, None])
         tl.store(
             out_ptr + rows_out + rotary_half + half_cols[None, :],
             y2.to(out_ptr.dtype.element_ty),
             mask=h_mask[:, None],
-            eviction_policy="evict_first",
         )
     else:
         h_mask = heads < h_lim
         half_mask_2d = h_mask[:, None] & (half_cols < rotary_half)[None, :]
+        tl.store(out_ptr + rows_out + half_cols[None, :], y1.to(out_ptr.dtype.element_ty), mask=half_mask_2d)
         tl.store(
-            out_ptr + rows_out + half_cols[None, :],
-            y1.to(out_ptr.dtype.element_ty),
-            mask=half_mask_2d,
-            eviction_policy="evict_first",
-        )
-        tl.store(
-            out_ptr + rows_out + rotary_half + half_cols[None, :],
-            y2.to(out_ptr.dtype.element_ty),
-            mask=half_mask_2d,
-            eviction_policy="evict_first",
+            out_ptr + rows_out + rotary_half + half_cols[None, :], y2.to(out_ptr.dtype.element_ty), mask=half_mask_2d
         )
 
     if HAS_PASS:
@@ -268,7 +245,6 @@ def _rotary_qk_kernel(
             out_ptr + rows_out + rot_dim + pass_cols[None, :],
             xp.to(out_ptr.dtype.element_ty),
             mask=pass_mask_2d,
-            eviction_policy="evict_first",
         )
 
 
@@ -325,6 +301,20 @@ def _alloc_matching_4d(ref: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     return torch.empty((bsz, n_heads, seq_len, head_dim), device=ref.device, dtype=dtype)
 
 
+def _can_inplace_rotary_4d(t: torch.Tensor, out_dtype: torch.dtype, *others: torch.Tensor | None) -> bool:
+    """True when ``t`` is a unique non-broadcast no-grad BHSD/BSHD tensor whose storage does not alias ``others``."""
+    if (
+        t.dtype != out_dtype
+        or t.requires_grad
+        or t.is_inference()
+        or t.stride(-1) != 1
+        or not (t.is_contiguous() or t.transpose(1, 2).is_contiguous())
+    ):
+        return False
+    t_stor = t.untyped_storage().data_ptr()
+    return all(o is None or t_stor != o.untyped_storage().data_ptr() for o in others)
+
+
 def _launch_rotary(
     q: torch.Tensor,
     k: torch.Tensor | None,
@@ -336,6 +326,7 @@ def _launch_rotary(
     interleaved_in: bool = False,
     half_cos: bool = False,
     is_bwd: bool,
+    inplace: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     bsz, h_q, seq_len, head_dim = q.shape
     rotary_half = cos.shape[-1] if half_cos else cos.shape[-1] // 2
@@ -357,11 +348,21 @@ def _launch_rotary(
         heads_per_cta = 2
     num_warps = 4 if heads_per_cta * tile_cols <= 512 else 8
 
-    out_q = _alloc_matching_4d(q, out_q_dtype)
+    allow_inplace = inplace and not is_bwd and not interleaved_in and not torch.is_anomaly_enabled()
+    out_q = (
+        q
+        if (allow_inplace and _can_inplace_rotary_4d(q, out_q_dtype, k, cos, sin))
+        else _alloc_matching_4d(q, out_q_dtype)
+    )
     q_blocks = triton.cdiv(h_q, heads_per_cta)
     if k is not None:
         h_k = k.shape[1]
-        out_k = _alloc_matching_4d(k, out_k_dtype)
+        assert out_k_dtype is not None
+        out_k = (
+            k
+            if (allow_inplace and _can_inplace_rotary_4d(k, out_k_dtype, q, cos, sin))
+            else _alloc_matching_4d(k, out_k_dtype)
+        )
         k_blocks = triton.cdiv(h_k, heads_per_cta)
         k_sb, k_sh, k_ss, _ = k.stride()
         ok_sb, ok_sh, ok_ss, _ = out_k.stride()
@@ -385,6 +386,10 @@ def _launch_rotary(
     gx = bsz * seq_len
     gy = q_blocks + k_blocks
     dev_idx = q.device.index if q.is_cuda and q.device.index is not None else -1
+    single_batch = bsz == 1
+    pow2_seq = not single_batch and seq_len > 0 and (seq_len & (seq_len - 1)) == 0
+    seq_shift = seq_len.bit_length() - 1 if pow2_seq else 0
+    seq_mask = seq_len - 1 if pow2_seq else 0
     max_int = max(
         seq_len,
         h_q,
@@ -427,6 +432,8 @@ def _launch_rotary(
         block_half,
         block_pass,
         heads_per_cta,
+        single_batch,
+        pow2_seq,
         has_k,
         has_pass,
         interleaved_in,
@@ -444,6 +451,8 @@ def _launch_rotary(
         cos_c,
         sin_c,
         seq_len,
+        seq_shift,
+        seq_mask,
         h_q,
         h_k,
         q_blocks,
@@ -478,6 +487,8 @@ def _launch_rotary(
                 "BLOCK_HALF": block_half,
                 "BLOCK_PASS": block_pass,
                 "HEADS_PER_CTA": heads_per_cta,
+                "SINGLE_BATCH": single_batch,
+                "POW2_SEQ": pow2_seq,
                 "HAS_K": has_k,
                 "HAS_PASS": has_pass,
                 "INTERLEAVED_IN": interleaved_in,
@@ -714,11 +725,13 @@ def fused_rotary_pos_emb_half(
     *,
     q_bias: torch.Tensor | None = None,
     k_bias: torch.Tensor | None = None,
+    inplace: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused Q/K half-width ``cos``/``sin`` RoPE in one Triton launch, matching GptOss's ``apply_rotary_pos_emb``.
 
     When ``q_bias`` or ``k_bias`` is supplied on BSHD (``unsqueeze_dim=2``), forward runs the exact 16-head/CTA kernel
-    and backward accumulates ``dq.sum(0)`` / ``dk.sum(0)`` in registers without packing ``dqkv`` or touching ``grad_v``."""
+    and backward accumulates ``dq.sum(0)`` / ``dk.sum(0)`` in registers without packing ``dqkv`` or touching ``grad_v``.
+    ``inplace=True`` mutates uniquely owned no-grad ``(q, k)`` in-place when dtypes match."""
     has_bias_grad = torch.is_grad_enabled() and (
         (q_bias is not None and q_bias.requires_grad) or (k_bias is not None and k_bias.requires_grad)
     )
@@ -736,6 +749,7 @@ def fused_rotary_pos_emb_half(
                 interleaved_in=False,
                 half_cos=True,
                 is_bwd=False,
+                inplace=inplace,
             )
             if unsqueeze_dim == 2:
                 return out_q.transpose(1, 2), out_k.transpose(1, 2)
@@ -804,6 +818,8 @@ def fused_rotary_pos_emb_interleave(
     do_not_specialize=[
         "n_tokens",
         "seq_len",
+        "seq_shift",
+        "seq_mask",
         "rows_per_cta",
         "q_blocks",
         "kv_blocks",
@@ -826,6 +842,8 @@ def _packed_qkv_half_rope_bwd_kernel(
     db_part_ptr,
     n_tokens,
     seq_len,
+    seq_shift,
+    seq_mask,
     rows_per_cta,
     q_blocks,
     kv_blocks,
@@ -838,6 +856,8 @@ def _packed_qkv_half_rope_bwd_kernel(
     sin_ss,
     BLOCK_HALF: tl.constexpr,
     HEADS_PER_CTA: tl.constexpr,
+    SINGLE_BATCH: tl.constexpr,
+    POW2_SEQ: tl.constexpr,
     HAS_GQ: tl.constexpr,
     HAS_GK: tl.constexpr,
     HAS_GV: tl.constexpr,
@@ -890,24 +910,31 @@ def _packed_qkv_half_rope_bwd_kernel(
                     dx1 = g1.to(out_ty)
                     dx2 = g2.to(out_ty)
                 else:
-                    b = t // seq_len
-                    s = t - b * seq_len
+                    if SINGLE_BATCH:
+                        b = tl.zeros((), dtype=tl.int64)
+                        s = t
+                    elif POW2_SEQ:
+                        b = t >> seq_shift
+                        s = t & seq_mask
+                    else:
+                        b = t // seq_len
+                        s = t - b * seq_len
                     cos1 = tl.load(cos_ptr + b * cos_sb + s * cos_ss + half_cols).to(tl.float32)
                     sin1 = tl.load(sin_ptr + b * sin_sb + s * sin_ss + half_cols).to(tl.float32)
                     dx1 = (g1 * cos1[None, :] + g2 * sin1[None, :]).to(out_ty)
                     dx2 = (g2 * cos1[None, :] - g1 * sin1[None, :]).to(out_ty)
                 if NEEDS_DQKV:
                     out_rows = t * total_dim + out_col_offs
-                    tl.store(dqkv_ptr + out_rows + half_cols[None, :], dx1, eviction_policy="evict_first")
-                    tl.store(dqkv_ptr + out_rows + BLOCK_HALF + half_cols[None, :], dx2, eviction_policy="evict_first")
+                    tl.store(dqkv_ptr + out_rows + half_cols[None, :], dx1)
+                    tl.store(dqkv_ptr + out_rows + BLOCK_HALF + half_cols[None, :], dx2)
                 if NEEDS_DB:
                     db1 += dx1.to(tl.float32)
                     db2 += dx2.to(tl.float32)
             elif NEEDS_DQKV:
                 out_rows = t * total_dim + out_col_offs
                 z = tl.zeros((HEADS_PER_CTA, BLOCK_HALF), dtype=out_ty)
-                tl.store(dqkv_ptr + out_rows + half_cols[None, :], z, eviction_policy="evict_first")
-                tl.store(dqkv_ptr + out_rows + BLOCK_HALF + half_cols[None, :], z, eviction_policy="evict_first")
+                tl.store(dqkv_ptr + out_rows + half_cols[None, :], z)
+                tl.store(dqkv_ptr + out_rows + BLOCK_HALF + half_cols[None, :], z)
 
     if NEEDS_DB:
         db_rows = pid_t * total_dim + out_col_offs
@@ -967,6 +994,7 @@ def packed_qkv_half_rope_bwd(
     out_dtype: torch.dtype,
     need_dqkv: bool,
     need_db: bool,
+    bias_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Inverse half-cos RoPE on ``(grad_q, grad_k)`` plus ``grad_v`` gather into ``[B*S, total_dim]`` and ``d_bias``."""
     ref = grad_q if grad_q is not None else (grad_k if grad_k is not None else grad_v)
@@ -1000,6 +1028,10 @@ def packed_qkv_half_rope_bwd(
     sin_sb = 0 if sin_c.shape[0] == 1 else sin_c.stride(0)
     block_half = head_dim // 2
     has_gq, has_gk, has_gv = gq is not None, gk is not None, gv is not None
+    single_batch = batch == 1
+    pow2_seq = not single_batch and seq_len > 0 and (seq_len & (seq_len - 1)) == 0
+    seq_shift = seq_len.bit_length() - 1 if pow2_seq else 0
+    seq_mask = seq_len - 1 if pow2_seq else 0
     key = (
         "rotary_packed_qkv_half_bwd",
         dev_idx,
@@ -1007,6 +1039,8 @@ def packed_qkv_half_rope_bwd(
         cos_c.dtype,
         sin_c.dtype,
         block_half,
+        single_batch,
+        pow2_seq,
         has_gq,
         has_gk,
         has_gv,
@@ -1036,6 +1070,8 @@ def packed_qkv_half_rope_bwd(
         db_part,
         n_tokens,
         seq_len,
+        seq_shift,
+        seq_mask,
         rows_per_cta,
         q_blocks,
         kv_blocks,
@@ -1058,6 +1094,8 @@ def packed_qkv_half_rope_bwd(
             {
                 "BLOCK_HALF": block_half,
                 "HEADS_PER_CTA": _PACKED_QKV_HEADS_PER_CTA,
+                "SINGLE_BATCH": single_batch,
+                "POW2_SEQ": pow2_seq,
                 "HAS_GQ": has_gq,
                 "HAS_GK": has_gk,
                 "HAS_GV": has_gv,
@@ -1066,7 +1104,7 @@ def packed_qkv_half_rope_bwd(
                 "num_warps": 4,
             },
         )
-    db_cat = db_part.sum(dim=0) if need_db else None
+    db_cat = reduce_dw_part(db_part, bias_dtype or torch.float32) if need_db else None
     return (dqkv if need_dqkv else None), db_cat
 
 

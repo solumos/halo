@@ -3,6 +3,8 @@ and 1-pass deterministic Switch-Transformer auxiliary load-balancing loss withou
 
 from __future__ import annotations
 
+import threading
+
 import torch
 import triton
 import triton.language as tl
@@ -16,6 +18,40 @@ MAX_FUSED_ROUTING_TOP_K = 32
 _AUX_LOSS_FWD_TARGET_CTAS = 4096
 _AUX_LOSS_FWD_MIN_ROWS = 16
 _AUX_LOSS_BWD_ROWS_PER_CTA = 16
+_AUX_LOSS_BWD_NARROW_ROWS_PER_CTA = 64
+_AUX_LOSS_OFFS_RING_SIZE = 4
+_aux_loss_offs_ring: dict[tuple[int, int], tuple[list[tuple[torch.Tensor, torch.cuda.Event]], list[int]]] = {}
+_aux_loss_offs_lock = threading.Lock()
+
+
+def _stage_layer_offs(offsets: list[int], device: torch.device) -> torch.Tensor:
+    """Async H2D upload of per-layer pointer offsets via a bounded pinned-host ring (no pageable-copy stall)."""
+    if device.type != "cuda" or torch.cuda.is_current_stream_capturing():
+        return torch.tensor(offsets, dtype=torch.int64, device=device)
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    num_layers = len(offsets)
+    key = (dev_idx, num_layers)
+    with _aux_loss_offs_lock:
+        entry = _aux_loss_offs_ring.get(key)
+        if entry is None:
+            slots = [
+                (torch.empty((num_layers,), dtype=torch.int64, pin_memory=True), torch.cuda.Event())
+                for _ in range(_AUX_LOSS_OFFS_RING_SIZE)
+            ]
+            entry = (slots, [0])
+            _aux_loss_offs_ring[key] = entry
+        slots, cursor = entry
+        idx = cursor[0]
+        cursor[0] = (idx + 1) % _AUX_LOSS_OFFS_RING_SIZE
+        cpu_buf, ev = slots[idx]
+        if not ev.query():
+            ev.synchronize()
+        for i, off in enumerate(offsets):
+            cpu_buf[i] = off
+        gpu_offs = torch.empty((num_layers,), dtype=torch.int64, device=device)
+        gpu_offs.copy_(cpu_buf, non_blocking=True)
+        ev.record(torch.cuda.current_stream(device))
+    return gpu_offs
 
 
 def _routing_rows_per_cta(n_tokens: int, *, backward: bool = False) -> int:
@@ -500,99 +536,114 @@ def warm_moe_routing_kernels(
         torch.autograd.grad(weights.sum(), logits)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_tokens", "rows_per_cta"])
 def _topk_softmax_fwd_kernel(
     logits_ptr,
     topk_idx_ptr,
     topk_weights_ptr,
+    n_tokens,
+    rows_per_cta,
     num_experts,
     TOP_K: tl.constexpr,
     K_PAD: tl.constexpr,
     E_PAD: tl.constexpr,
     EVEN_E: tl.constexpr,
 ):
-    """1-warp fused top-k selection (left tie-break) + softmax over the selected top-k logits."""
-    row = tl.program_id(0).to(tl.int64)
+    """Multi-row 1-warp fused top-k selection (left tie-break) + softmax over the selected top-k logits."""
+    pid = tl.program_id(0).to(tl.int64)
     row_stride = E_PAD if EVEN_E else num_experts
     cols = tl.arange(0, E_PAD)
-    if EVEN_E:
-        logits = tl.load(logits_ptr + row * row_stride + cols, eviction_policy="evict_first").to(tl.float32)
-        sel = logits
-    else:
+    if not EVEN_E:
         col_mask = cols < num_experts
-        logits = tl.load(
-            logits_ptr + row * row_stride + cols,
-            mask=col_mask,
-            other=float("-inf"),
-            eviction_policy="evict_first",
-        ).to(tl.float32)
-        sel = tl.where(col_mask, logits, float("-inf"))
-
-    avail = tl.full([E_PAD], True, dtype=tl.int1) if EVEN_E else col_mask
     k_offs = tl.arange(0, K_PAD)
     k_mask = k_offs < TOP_K
-    idx_vec = tl.zeros([K_PAD], dtype=tl.int64)
-    val_vec = tl.full([K_PAD], float("-inf"), dtype=tl.float32)
 
-    for k in tl.static_range(TOP_K):
-        max_sel = tl.max(sel, axis=0)
-        if max_sel == float("-inf"):
-            best_idx = tl.argmax(avail.to(tl.int32), axis=0, tie_break_left=True).to(tl.int64)
+    start_row = pid * rows_per_cta
+    end_row = tl.minimum(start_row + rows_per_cta, n_tokens)
+    for row in range(start_row, end_row):
+        if EVEN_E:
+            logits = tl.load(logits_ptr + row * row_stride + cols, eviction_policy="evict_first").to(tl.float32)
+            sel = logits
         else:
-            best_idx = tl.argmax(sel, axis=0, tie_break_left=True).to(tl.int64)
-        is_best = cols == best_idx
-        val_k = tl.sum(tl.where(is_best, logits, 0.0), axis=0)
-        idx_vec = tl.where(k_offs == k, best_idx, idx_vec)
-        val_vec = tl.where(k_offs == k, val_k, val_vec)
-        avail = avail & (~is_best)
-        sel = tl.where(is_best, float("-inf"), sel)
+            logits = tl.load(
+                logits_ptr + row * row_stride + cols,
+                mask=col_mask,
+                other=float("-inf"),
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            sel = tl.where(col_mask, logits, float("-inf"))
 
-    max_v = tl.max(tl.where(k_mask, val_vec, float("-inf")), axis=0)
-    exp_v = tl.where(k_mask, tl.exp(val_vec - max_v), 0.0)
-    out_w = exp_v / tl.sum(exp_v, axis=0)
+        avail = tl.full([E_PAD], True, dtype=tl.int1) if EVEN_E else col_mask
+        idx_vec = tl.zeros([K_PAD], dtype=tl.int64)
+        val_vec = tl.full([K_PAD], float("-inf"), dtype=tl.float32)
 
-    base_k = row * TOP_K + k_offs
-    tl.store(topk_idx_ptr + base_k, idx_vec, mask=k_mask)
-    tl.store(topk_weights_ptr + base_k, out_w.to(topk_weights_ptr.dtype.element_ty), mask=k_mask)
+        for k in tl.static_range(TOP_K):
+            max_sel = tl.max(sel, axis=0)
+            if max_sel == float("-inf"):
+                best_idx = tl.argmax(avail.to(tl.int32), axis=0, tie_break_left=True).to(tl.int64)
+                val_k = tl.load(
+                    logits_ptr + row * row_stride + best_idx, mask=best_idx < num_experts, other=float("-inf")
+                ).to(tl.float32)
+            else:
+                best_idx = tl.argmax(sel, axis=0, tie_break_left=True).to(tl.int64)
+                val_k = max_sel
+            is_best = cols == best_idx
+            idx_vec = tl.where(k_offs == k, best_idx, idx_vec)
+            val_vec = tl.where(k_offs == k, val_k, val_vec)
+            avail = avail & (~is_best)
+            sel = tl.where(is_best, float("-inf"), sel)
+
+        max_v = tl.max(tl.where(k_mask, val_vec, float("-inf")), axis=0)
+        exp_v = tl.where(k_mask, tl.exp(val_vec - max_v), 0.0)
+        out_w = exp_v / tl.sum(exp_v, axis=0)
+
+        base_k = row * TOP_K + k_offs
+        tl.store(topk_idx_ptr + base_k, idx_vec, mask=k_mask)
+        tl.store(topk_weights_ptr + base_k, out_w.to(topk_weights_ptr.dtype.element_ty), mask=k_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_tokens", "rows_per_cta"])
 def _topk_softmax_bwd_kernel(
     grad_weights_ptr,
     topk_idx_ptr,
     topk_weights_ptr,
     grad_logits_ptr,
+    n_tokens,
+    rows_per_cta,
     num_experts,
     TOP_K: tl.constexpr,
     E_PAD: tl.constexpr,
     EVEN_E: tl.constexpr,
 ):
-    """1-warp coalesced backward for ``softmax(topk(logits))``."""
-    row = tl.program_id(0).to(tl.int64)
+    """Multi-row 1-warp coalesced backward for ``softmax(topk(logits))``."""
+    pid = tl.program_id(0).to(tl.int64)
     row_stride = E_PAD if EVEN_E else num_experts
     cols = tl.arange(0, E_PAD)
     if not EVEN_E:
         col_mask = cols < num_experts
 
-    base_k = row * TOP_K
-    dot = 0.0
-    for k in tl.static_range(TOP_K):
-        gw_k = tl.load(grad_weights_ptr + base_k + k).to(tl.float32)
-        p_k = tl.load(topk_weights_ptr + base_k + k).to(tl.float32)
-        dot += gw_k * p_k
+    start_row = pid * rows_per_cta
+    end_row = tl.minimum(start_row + rows_per_cta, n_tokens)
+    for row in range(start_row, end_row):
+        base_k = row * TOP_K
+        dot = 0.0
+        for k in tl.static_range(TOP_K):
+            gw_k = tl.load(grad_weights_ptr + base_k + k).to(tl.float32)
+            p_k = tl.load(topk_weights_ptr + base_k + k).to(tl.float32)
+            dot += gw_k * p_k
 
-    d_logits = tl.zeros([E_PAD], dtype=tl.float32)
-    for k in tl.static_range(TOP_K):
-        idx_k = tl.load(topk_idx_ptr + base_k + k)
-        gw_k = tl.load(grad_weights_ptr + base_k + k).to(tl.float32)
-        p_k = tl.load(topk_weights_ptr + base_k + k).to(tl.float32)
-        d_logits = tl.where(cols == idx_k, p_k * (gw_k - dot), d_logits)
+        d_logits = tl.zeros([E_PAD], dtype=tl.float32)
+        for k in tl.static_range(TOP_K):
+            idx_k = tl.load(topk_idx_ptr + base_k + k)
+            gw_k = tl.load(grad_weights_ptr + base_k + k).to(tl.float32)
+            p_k = tl.load(topk_weights_ptr + base_k + k).to(tl.float32)
+            d_logits = tl.where(cols == idx_k, p_k * (gw_k - dot), d_logits)
 
-    out = d_logits.to(grad_logits_ptr.dtype.element_ty)
-    if EVEN_E:
-        tl.store(grad_logits_ptr + row * row_stride + cols, out)
-    else:
-        tl.store(grad_logits_ptr + row * row_stride + cols, out, mask=col_mask)
+        out = d_logits.to(grad_logits_ptr.dtype.element_ty)
+        if EVEN_E:
+            tl.store(grad_logits_ptr + row * row_stride + cols, out)
+        else:
+            tl.store(grad_logits_ptr + row * row_stride + cols, out, mask=col_mask)
 
 
 def _launch_topk_softmax_fwd(
@@ -607,14 +658,18 @@ def _launch_topk_softmax_fwd(
         e_pad = max(16, triton.next_power_of_2(num_experts))
         k_pad = max(4, triton.next_power_of_2(top_k))
         num_warps = _routing_num_warps(e_pad)
+        rows_per_cta = _routing_rows_per_cta(n_tokens, backward=False)
+        n_ctas = triton.cdiv(n_tokens, rows_per_cta)
         dev_idx = (device.index or 0) if device.type == "cuda" else -1
-        align_or = (logits_c.data_ptr() | topk_idx.data_ptr() | topk_weights.data_ptr()) & 15
+        align_or = ((logits_c.data_ptr() | topk_idx.data_ptr() | topk_weights.data_ptr()) & 15) | (
+            (n_tokens | rows_per_cta) >> 31
+        )
         cache_key = (_topk_softmax_fwd_kernel, dev_idx, logits_c.dtype, out_dtype, num_experts, top_k)
-        args = (logits_c, topk_idx, topk_weights, num_experts)
-        if not try_direct_launch(_topk_softmax_fwd_kernel, n_tokens, 1, 1, cache_key, dev_idx, align_or, args):
+        args = (logits_c, topk_idx, topk_weights, n_tokens, rows_per_cta, num_experts)
+        if not try_direct_launch(_topk_softmax_fwd_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, args):
             launch_triton_kernel(
                 _topk_softmax_fwd_kernel,
-                (n_tokens,),
+                (n_ctas,),
                 cache_key,
                 dev_idx,
                 align_or,
@@ -657,10 +712,12 @@ class _FusedTopKSoftmax(torch.autograd.Function):
         if n_tokens > 0:
             e_pad = max(16, triton.next_power_of_2(num_experts))
             num_warps = _routing_num_warps(e_pad)
+            rows_per_cta = _routing_rows_per_cta(n_tokens, backward=True)
+            n_ctas = triton.cdiv(n_tokens, rows_per_cta)
             dev_idx = (grad_w_c.device.index or 0) if grad_w_c.device.type == "cuda" else -1
             align_or = (
-                grad_w_c.data_ptr() | topk_idx.data_ptr() | topk_weights.data_ptr() | grad_logits.data_ptr()
-            ) & 15
+                (grad_w_c.data_ptr() | topk_idx.data_ptr() | topk_weights.data_ptr() | grad_logits.data_ptr()) & 15
+            ) | ((n_tokens | rows_per_cta) >> 31)
             cache_key = (
                 _topk_softmax_bwd_kernel,
                 dev_idx,
@@ -670,11 +727,11 @@ class _FusedTopKSoftmax(torch.autograd.Function):
                 num_experts,
                 ctx.top_k,
             )
-            args = (grad_w_c, topk_idx, topk_weights, grad_logits, num_experts)
-            if not try_direct_launch(_topk_softmax_bwd_kernel, n_tokens, 1, 1, cache_key, dev_idx, align_or, args):
+            args = (grad_w_c, topk_idx, topk_weights, grad_logits, n_tokens, rows_per_cta, num_experts)
+            if not try_direct_launch(_topk_softmax_bwd_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, args):
                 launch_triton_kernel(
                     _topk_softmax_bwd_kernel,
-                    (n_tokens,),
+                    (n_ctas,),
                     cache_key,
                     dev_idx,
                     align_or,
@@ -857,8 +914,9 @@ def _aux_loss_fwd_grid(n_tokens: int, num_layers: int) -> tuple[int, int]:
     return rows_per_cta, triton.cdiv(n_tokens, rows_per_cta)
 
 
-def _aux_loss_bwd_grid(n_tokens: int) -> tuple[int, int]:
-    rows_per_cta = min(_AUX_LOSS_BWD_ROWS_PER_CTA, max(1, n_tokens))
+def _aux_loss_bwd_grid(n_tokens: int, num_experts: int) -> tuple[int, int]:
+    base_rows = _AUX_LOSS_BWD_NARROW_ROWS_PER_CTA if num_experts <= 64 else _AUX_LOSS_BWD_ROWS_PER_CTA
+    rows_per_cta = min(base_rows, max(1, n_tokens))
     return rows_per_cta, triton.cdiv(n_tokens, rows_per_cta)
 
 
@@ -874,9 +932,7 @@ class _FusedLoadBalancingLoss(torch.autograd.Function):
         device = base.device
         elem_size = base.element_size()
         base_addr = base.data_ptr()
-        layer_offs = torch.tensor(
-            [(t.data_ptr() - base_addr) // elem_size for t in contig], dtype=torch.int64, device=device
-        )
+        layer_offs = _stage_layer_offs([(t.data_ptr() - base_addr) // elem_size for t in contig], device)
 
         has_mask = attention_mask is not None
         mask_c = attention_mask.reshape(-1).contiguous() if has_mask else base
@@ -970,9 +1026,7 @@ class _FusedLoadBalancingLoss(torch.autograd.Function):
             base = min(contig, key=lambda t: t.data_ptr())
             elem_size = base.element_size()
             base_addr = base.data_ptr()
-            layer_offs = torch.tensor(
-                [(t.data_ptr() - base_addr) // elem_size for t in contig], dtype=torch.int64, device=device
-            )
+            layer_offs = _stage_layer_offs([(t.data_ptr() - base_addr) // elem_size for t in contig], device)
         num_layers = ctx.num_layers
         n_tokens = ctx.n_tokens
         num_experts = ctx.num_experts
@@ -981,7 +1035,7 @@ class _FusedLoadBalancingLoss(torch.autograd.Function):
         c_vec = c_base * grad_output.to(dtype=torch.float32)
 
         grad_all = torch.empty((num_layers, n_tokens, num_experts), dtype=base.dtype, device=device)
-        rows_per_cta, n_ctas_per_layer = _aux_loss_bwd_grid(n_tokens)
+        rows_per_cta, n_ctas_per_layer = _aux_loss_bwd_grid(n_tokens, num_experts)
         e_pad = max(16, triton.next_power_of_2(num_experts))
         num_warps = _routing_num_warps(e_pad)
         dev_idx = (device.index or 0) if device.type == "cuda" else -1
