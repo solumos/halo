@@ -101,7 +101,7 @@ _FUSED_MLP_STACK_MIN_ROWS = 16384
 _SWIGLU_LORA_FWD_MIN_ROWS = 2048
 # At >= 1024 tokens (official 1024x1 SFT/GRPO and up), Pass-2 GEMM savings outweigh replay bookkeeping overhead;
 # TP rowwise projections skip a full-hidden AllReduce in addition to the GEMM, matching the same 1024-token floor.
-_MIN_PROJ_REPLAY_TOKENS = 1024
+_MIN_PROJ_REPLAY_TOKENS = 2048
 _MIN_TP_ROWWISE_REPLAY_TOKENS = 1024
 _glimmer_replay_tls = threading.local()
 _FLASH_EXPLICIT_KEYS = frozenset(("is_causal", "sliding_window", "dropout", "softmax_scale", "layer_idx", "head_mask"))
