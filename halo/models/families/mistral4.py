@@ -32,6 +32,8 @@ from halo.kernels.mla_rotary import (
 from halo.kernels.rms_norm import (
     fused_dual_llama_rms_norm_split,
     fused_dual_llama_rms_norm_split_with_rstd,
+    fused_residual_add_rms_norm_stacked_linear,
+    fused_rms_norm_stacked_linear,
     fused_rms_norm_with_residual,
     llama_rms_norm_with_rstd,
     replay_dual_llama_rms_norm_split,
@@ -187,6 +189,15 @@ def _log_fallback(reason: str) -> None:
 def _norm_eps(norm: nn.Module) -> float:
     eps = getattr(norm, "variance_epsilon", None)
     return eps if eps is not None else getattr(norm, "eps", 1e-6)
+
+
+def _has_global_hooks() -> bool:
+    return bool(
+        torch.nn.modules.module._global_forward_hooks
+        or torch.nn.modules.module._global_forward_pre_hooks
+        or torch.nn.modules.module._global_backward_hooks
+        or torch.nn.modules.module._global_backward_pre_hooks
+    )
 
 
 def _has_no_hooks(module: nn.Module) -> bool:
@@ -693,6 +704,12 @@ def _build_forward(original):
             return original(
                 self, hidden_states, position_embeddings, attention_mask, position_ids, cache=cache, **kwargs
             )
+        precomp_entry = getattr(_mistral4_replay_tls, "precomputed_qkv_a", None)
+        precomp_qkv_a: torch.Tensor | None = None
+        if precomp_entry is not None and precomp_entry[0] is self:
+            _mistral4_replay_tls.precomputed_qkv_a = None
+            precomp_qkv_a = precomp_entry[1]
+
         scale_params = _scale_params(self)
         reason = _unfusable_reason(self, hidden_states, position_embeddings, position_ids, cache, scale_params)
         if reason is not None:
@@ -720,39 +737,42 @@ def _build_forward(original):
             compressed_kv = self.kv_a_proj_with_mqa(hidden_states)
             kv_pass, k_rot = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
             kv_normed = self.kv_a_layernorm(kv_pass)
-        elif _can_fuse_qkv_a(self, batch_size, seq_length):
+        elif precomp_qkv_a is not None or _can_fuse_qkv_a(self, batch_size, seq_length):
             q_proj_mod = self.q_b_proj
-            w_q_a = self.q_a_proj.weight
-            w_kv_a = self.kv_a_proj_with_mqa.weight
-            can_use_stacked = (
-                not (torch.is_autocast_enabled("cuda") and hidden_states.dtype != torch.get_autocast_dtype("cuda"))
-                and w_q_a.dtype == hidden_states.dtype
-            )
-            qkv_a_replayed = False
-            if slot is not None and scope.is_recompute and torch.is_grad_enabled() and can_use_stacked:
-                saved_qkv_entry = slot.pop("qkv_a", None)
-                if saved_qkv_entry is not None:
-                    saved_qkv_a, qkv_a_lease = saved_qkv_entry
-                    if qkv_a_lease is not None:
-                        qkv_a_lease.release()
-                    if (
-                        saved_qkv_a.shape == (batch_size, seq_length, w_q_a.shape[0] + w_kv_a.shape[0])
-                        and saved_qkv_a.dtype == hidden_states.dtype
-                        and saved_qkv_a.device == hidden_states.device
-                        and (hidden_states.requires_grad or w_q_a.requires_grad or w_kv_a.requires_grad)
-                    ):
-                        qkv_a = _ReplayStackedLinear.apply(hidden_states, saved_qkv_a, w_q_a, w_kv_a)
-                        qkv_a_replayed = True
-            if not qkv_a_replayed:
-                if can_use_stacked:
-                    qkv_a = _FusedStackedLinear.apply(hidden_states, w_q_a, w_kv_a)
-                else:
-                    w_qkv_a = torch.cat((w_q_a, w_kv_a), dim=0)
-                    qkv_a = F.linear(hidden_states, w_qkv_a)
-                if can_use_stacked and slot is not None and not scope.is_recompute and not torch.is_grad_enabled():
-                    qkv_a_lease = _reserve_mistral4_tier1_replay_bytes(qkv_a.device, qkv_a.nbytes)
-                    if qkv_a_lease is not None:
-                        slot["qkv_a"] = (qkv_a.detach(), qkv_a_lease)
+            if precomp_qkv_a is not None:
+                qkv_a = precomp_qkv_a
+            else:
+                w_q_a = self.q_a_proj.weight
+                w_kv_a = self.kv_a_proj_with_mqa.weight
+                can_use_stacked = (
+                    not (torch.is_autocast_enabled("cuda") and hidden_states.dtype != torch.get_autocast_dtype("cuda"))
+                    and w_q_a.dtype == hidden_states.dtype
+                )
+                qkv_a_replayed = False
+                if slot is not None and scope.is_recompute and torch.is_grad_enabled() and can_use_stacked:
+                    saved_qkv_entry = slot.pop("qkv_a", None)
+                    if saved_qkv_entry is not None:
+                        saved_qkv_a, qkv_a_lease = saved_qkv_entry
+                        if qkv_a_lease is not None:
+                            qkv_a_lease.release()
+                        if (
+                            saved_qkv_a.shape == (batch_size, seq_length, w_q_a.shape[0] + w_kv_a.shape[0])
+                            and saved_qkv_a.dtype == hidden_states.dtype
+                            and saved_qkv_a.device == hidden_states.device
+                            and (hidden_states.requires_grad or w_q_a.requires_grad or w_kv_a.requires_grad)
+                        ):
+                            qkv_a = _ReplayStackedLinear.apply(hidden_states, saved_qkv_a, w_q_a, w_kv_a)
+                            qkv_a_replayed = True
+                if not qkv_a_replayed:
+                    if can_use_stacked:
+                        qkv_a = _FusedStackedLinear.apply(hidden_states, w_q_a, w_kv_a)
+                    else:
+                        w_qkv_a = torch.cat((w_q_a, w_kv_a), dim=0)
+                        qkv_a = F.linear(hidden_states, w_qkv_a)
+                    if can_use_stacked and slot is not None and not scope.is_recompute and not torch.is_grad_enabled():
+                        qkv_a_lease = _reserve_mistral4_tier1_replay_bytes(qkv_a.device, qkv_a.nbytes)
+                        if qkv_a_lease is not None:
+                            slot["qkv_a"] = (qkv_a.detach(), qkv_a_lease)
             if _can_fuse_qkv_a_norms(self, qkv_a):
                 replayed_dual_norm = False
                 if slot is not None and scope.is_recompute and torch.is_grad_enabled():
@@ -1656,7 +1676,76 @@ def _build_decoder_forward(original):
                     )
                 ):
                     saved_in_rstd = cand_rstd
-        if prev_mlp_out is not None:
+        precomp_qkv_a: torch.Tensor | None = None
+        unckpt_for_bwd = torch.is_grad_enabled() and (scope is None or is_adaptive_probe_active())
+        attn_mod = self.self_attn
+        if (
+            unckpt_for_bwd
+            and saved_in_rstd is None
+            and not in_pass1
+            and uses_triton_llama_rms_norm()
+            and uses_mistral4_mla_kernels()
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+            and not torch.is_anomaly_enabled()
+            and (not hidden_states.is_cuda or not is_cuda_stream_capturing())
+            and cache is None
+            and not use_cache
+            and position_ids is not None
+            and position_embeddings is not None
+            and hidden_states.ndim == 3
+            and type(attn_mod) is mistral4_modeling.Mistral4Attention
+            and getattr(type(attn_mod).forward, _FORWARD_ATTR, False)
+            and "forward" not in vars(attn_mod)
+            and _has_no_hooks(attn_mod)
+            and not _has_global_hooks()
+            and attn_mod.q_lora_rank is not None
+            and "forward" not in vars(input_norm)
+            and getattr(input_norm, "offset", 0.0) == 0.0
+            and _can_fuse_residual_norm(
+                input_norm, hidden_states, prev_mlp_out if prev_mlp_out is not None else hidden_states
+            )
+            and input_norm.weight.dtype == hidden_states.dtype
+            and _can_fuse_qkv_a(attn_mod, hidden_states.shape[0], hidden_states.shape[1])
+            and attn_mod.q_a_proj.weight.shape[1] == hidden_states.shape[-1]
+            and attn_mod.kv_a_proj_with_mqa.weight.shape[1] == hidden_states.shape[-1]
+            and attn_mod.q_a_proj.weight.dtype == hidden_states.dtype
+            and attn_mod.q_a_proj.weight.device == hidden_states.device
+            and attn_mod.kv_a_proj_with_mqa.weight.device == hidden_states.device
+            and not (torch.is_autocast_enabled("cuda") and hidden_states.dtype != torch.get_autocast_dtype("cuda"))
+            and (
+                hidden_states.requires_grad
+                or (prev_mlp_out is not None and prev_mlp_out.requires_grad)
+                or input_norm.weight.requires_grad
+                or attn_mod.q_a_proj.weight.requires_grad
+                or attn_mod.kv_a_proj_with_mqa.weight.requires_grad
+            )
+            and _unfusable_reason(
+                attn_mod, hidden_states, position_embeddings, position_ids, cache, _scale_params(attn_mod)
+            )
+            is None
+        ):
+            w_q_a = attn_mod.q_a_proj.weight
+            w_kv_a = attn_mod.kv_a_proj_with_mqa.weight
+            if prev_mlp_out is not None:
+                residual, precomp_qkv_a = fused_residual_add_rms_norm_stacked_linear(
+                    hidden_states,
+                    prev_mlp_out,
+                    input_norm.weight,
+                    _norm_eps(input_norm),
+                    (w_q_a, w_kv_a),
+                    casting_mode="llama",
+                )
+            else:
+                residual, precomp_qkv_a = fused_rms_norm_stacked_linear(
+                    hidden_states,
+                    input_norm.weight,
+                    _norm_eps(input_norm),
+                    (w_q_a, w_kv_a),
+                    casting_mode="llama",
+                )
+            hidden_states = residual
+        elif prev_mlp_out is not None:
             if saved_in_rstd is not None:
                 residual, hidden_states = replay_residual_add_llama_rms_norm_from_rstd(
                     hidden_states, prev_mlp_out, input_norm.weight, saved_in_rstd
@@ -1779,10 +1868,13 @@ def _build_decoder_forward(original):
                         saved_post_norm = cand_norm
         prev_skip_o_stash = getattr(_mistral4_replay_tls, "skip_o_proj_stash_attn_id", 0)
         prev_zero_o = getattr(_mistral4_replay_tls, "zero_alloc_o_proj_attn_id", 0)
+        prev_precomp_qkv_a = getattr(_mistral4_replay_tls, "precomputed_qkv_a", None)
         if post_pass1:
             _mistral4_replay_tls.skip_o_proj_stash_attn_id = id(self.self_attn)
         if saved_post_res is not None:
             _mistral4_replay_tls.zero_alloc_o_proj_attn_id = id(self.self_attn)
+        if precomp_qkv_a is not None:
+            _mistral4_replay_tls.precomputed_qkv_a = (self.self_attn, precomp_qkv_a)
         try:
             hidden_states, _ = self.self_attn(
                 hidden_states=hidden_states,
@@ -1798,6 +1890,8 @@ def _build_decoder_forward(original):
                 _mistral4_replay_tls.skip_o_proj_stash_attn_id = prev_skip_o_stash
             if saved_post_res is not None:
                 _mistral4_replay_tls.zero_alloc_o_proj_attn_id = prev_zero_o
+            if precomp_qkv_a is not None:
+                _mistral4_replay_tls.precomputed_qkv_a = prev_precomp_qkv_a
         if saved_post_res is not None and saved_post_rstd is not None:
             if saved_post_norm is not None:
                 residual, hidden_states = replay_residual_add_rms_norm_full(

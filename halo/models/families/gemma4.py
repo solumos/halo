@@ -80,11 +80,15 @@ from halo.kernels.gemma4_norms import (
 )
 from halo.kernels.grouped_mm import grouped_mm_output_replay
 from halo.kernels.rms_norm import (
+    fused_rms_norm_multi_proj_linear,
+    fused_rms_norm_q_and_stacked_kv_linear,
+    fused_rms_norm_stacked_linear,
     fused_rms_norm_with_residual,
     fused_rms_norm_with_rstd,
     replay_fused_rms_norm_with_residual,
     supports_fused_rms_norm,
 )
+from halo.models.adaptive_checkpointing import is_adaptive_probe_active
 from halo.models.attention.backend_setup import (
     is_memoized_all_ones_mask,
     mark_unpacked_position_ids,
@@ -1960,6 +1964,12 @@ def _gemma4_attention_forward(
     **kwargs,
 ):
     """Upstream ``Gemma4TextAttention.forward`` with bit-exact fused Q+K RoPE + transpose on CUDA."""
+    precomp_entry = getattr(_post_attn_tls, "precomp_qkv", None)
+    precomp: tuple | None = None
+    if precomp_entry is not None and precomp_entry[0] is self:
+        _post_attn_tls.precomp_qkv = None
+        precomp = precomp_entry
+
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
     cos, sin = position_embeddings
@@ -1975,26 +1985,29 @@ def _gemma4_attention_forward(
     dropout = self.attention_dropout if self.training else 0.0
 
     if self.is_kv_shared_layer:
-        q_scope = active_recompute_scope()
-        q_lora = _extract_fusable_lora_proj(self.q_proj, hidden_states) if uses_gemma4_fused_layer() else None
-        if q_lora is not None:
-            q_raw = _single_proj_lora_with_replay(
-                self,
-                "gemma4_q_only_replay",
-                hidden_states,
-                q_lora,
-                scope=q_scope,
-                margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
-            )
+        if precomp is not None and precomp[1] == "q_only":
+            q_raw = precomp[2]
         else:
-            q_raw = _plain_linear_with_replay(
-                self,
-                "gemma4_q_only_replay",
-                self.q_proj,
-                hidden_states,
-                scope=q_scope,
-                margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
-            )
+            q_scope = active_recompute_scope()
+            q_lora = _extract_fusable_lora_proj(self.q_proj, hidden_states) if uses_gemma4_fused_layer() else None
+            if q_lora is not None:
+                q_raw = _single_proj_lora_with_replay(
+                    self,
+                    "gemma4_q_only_replay",
+                    hidden_states,
+                    q_lora,
+                    scope=q_scope,
+                    margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
+                )
+            else:
+                q_raw = _plain_linear_with_replay(
+                    self,
+                    "gemma4_q_only_replay",
+                    self.q_proj,
+                    hidden_states,
+                    scope=q_scope,
+                    margin_bytes=_GEMMA4_TIER3_REPLAY_MARGIN_BYTES,
+                )
         query_states = self.q_norm(q_raw.view(hidden_shape))
         query_states = _apply_rotary_bshd_to_bhsd(query_states, cos, sin)
         key_states, value_states = shared_kv_states[self.layer_type]
@@ -2007,18 +2020,22 @@ def _gemma4_attention_forward(
         if (
             self.v_proj is not None
             and fused_layer
-            and _can_use_fused_projs(hidden_states, self.q_proj, self.k_proj, self.v_proj)
+            and (precomp is not None or _can_use_fused_projs(hidden_states, self.q_proj, self.k_proj, self.v_proj))
         ):
             q_out = self.q_proj.weight.shape[0]
             k_out, v_out = self.k_proj.weight.shape[0], self.v_proj.weight.shape[0]
             qkv_ws = (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight)
-            qkv_order = _find_contiguous_weight_order(*qkv_ws)
+            qkv_order = _find_contiguous_weight_order(*qkv_ws) if precomp is None else None
             kv_order = (
-                _find_contiguous_weight_order(self.k_proj.weight, self.v_proj.weight) if qkv_order is None else None
+                _find_contiguous_weight_order(self.k_proj.weight, self.v_proj.weight)
+                if (precomp is None and qkv_order is None)
+                else None
             )
             attn_scope = active_recompute_scope()
             can_alias_qkv = qkv_order == (0, 1, 2)
-            can_unckpt_permuted = attn_scope is None and (qkv_order is not None or kv_order is not None)
+            can_unckpt_permuted = (attn_scope is None and (qkv_order is not None or kv_order is not None)) or (
+                precomp is not None and precomp[1] in ("qkv_packed", "q_and_kv_packed")
+            )
             qkv_norm_spec = (
                 _can_use_fused_qkv_norm_rotary(self, hidden_states, cos, sin)
                 if (
@@ -2045,7 +2062,62 @@ def _gemma4_attention_forward(
                     dropout,
                     kwargs,
                 )
-                if can_alias_qkv:
+                if precomp is not None and precomp[1] == "qkv_packed":
+                    qkv_packed, p_order = precomp[2], precomp[3]
+                    dims_by_id = (q_out, k_out, v_out)
+                    offs = [0, 0, 0]
+                    cur_off = 0
+                    for idx_p in p_order:
+                        offs[idx_p] = cur_off
+                        cur_off += dims_by_id[idx_p]
+                    query_states, key_states, value_states = fused_qkv_rmsnorm_rotary(
+                        qkv_packed,
+                        q_weight,
+                        k_weight,
+                        cos,
+                        sin,
+                        q_eps,
+                        q_heads,
+                        kv_heads,
+                        self.head_dim,
+                        layout=target_layout,
+                        q_in_off=offs[0],
+                        k_in_off=offs[1],
+                        v_in_off=offs[2],
+                    )
+                elif precomp is not None and precomp[1] == "q_and_kv_packed":
+                    q_raw, kv_packed, v_first = precomp[2], precomp[3], precomp[4]
+                    query_states, key_states, value_states = fused_qkv_rmsnorm_rotary_q_and_kv(
+                        q_raw,
+                        kv_packed,
+                        q_weight,
+                        k_weight,
+                        cos,
+                        sin,
+                        q_eps,
+                        q_heads,
+                        kv_heads,
+                        self.head_dim,
+                        layout=target_layout,
+                        v_first=v_first,
+                    )
+                elif precomp is not None and precomp[1] == "multi":
+                    q_raw, k_raw, v_raw = precomp[2]
+                    query_states, key_states, value_states = fused_qkv_rmsnorm_rotary_sep(
+                        q_raw,
+                        k_raw,
+                        v_raw,
+                        q_weight,
+                        k_weight,
+                        cos,
+                        sin,
+                        q_eps,
+                        q_heads,
+                        kv_heads,
+                        self.head_dim,
+                        layout=target_layout,
+                    )
+                elif can_alias_qkv:
                     qkv_packed = _stacked_linear_with_replay(
                         self,
                         "gemma4_qkv_replay",
@@ -2150,7 +2222,19 @@ def _gemma4_attention_forward(
                 k_weight = getattr(self.k_norm, "weight", None)
                 k_eps = getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", None))
                 v_eps = getattr(self.v_norm, "eps", getattr(self.v_norm, "variance_epsilon", None))
-                if (
+                if precomp is not None and precomp[1] == "q_and_kv_packed_fallback":
+                    q_raw, kv_packed = precomp[2], precomp[3]
+                    query_states = self.q_norm(q_raw.view(hidden_shape))
+                    key_normed, value_bshd = fused_kv_packed_rmsnorm(
+                        kv_packed, k_weight, k_eps, k_out // self.head_dim, self.head_dim
+                    )
+                    value_states = value_bshd.transpose(1, 2)
+                elif precomp is not None and precomp[1] == "multi":
+                    q_raw, k_raw, v_raw = precomp[2]
+                    query_states = self.q_norm(q_raw.view(hidden_shape))
+                    key_normed = self.k_norm(k_raw.view(hidden_shape))
+                    value_states = self.v_norm(v_raw.view(hidden_shape)).transpose(1, 2)
+                elif (
                     _can_alias_cat_dim0(self.k_proj.weight, self.v_proj.weight)
                     and k_out == v_out
                     and k_out % self.head_dim == 0
@@ -2336,13 +2420,23 @@ def _gemma4_attention_forward(
             if (
                 self.v_proj is None
                 and fused_layer
-                and _can_use_fused_projs(hidden_states, self.q_proj, self.k_proj)
+                and (precomp is not None or _can_use_fused_projs(hidden_states, self.q_proj, self.k_proj))
                 and self.q_proj.weight.shape[0] % self.head_dim == 0
                 and self.k_proj.weight.shape[0] % self.head_dim == 0
             ):
-                qk_order = _find_contiguous_weight_order(self.q_proj.weight, self.k_proj.weight)
-                if qk_order == (0, 1) or (qk_order == (1, 0) and attn_scope is None) or uses_gemma4_fused_qkv_sep():
+                if precomp is not None and precomp[1] == "qk_packed":
                     qk_norm_spec = _can_use_fused_qkv_norm_rotary(self, hidden_states, cos, sin)
+                elif precomp is not None and precomp[1] == "multi":
+                    if uses_gemma4_fused_qkv_sep():
+                        qk_norm_spec = _can_use_fused_qkv_norm_rotary(self, hidden_states, cos, sin)
+                else:
+                    qk_order = _find_contiguous_weight_order(self.q_proj.weight, self.k_proj.weight)
+                    if (
+                        qk_order == (0, 1)
+                        or (qk_order == (1, 0) and attn_scope is None)
+                        or uses_gemma4_fused_qkv_sep()
+                    ):
+                        qk_norm_spec = _can_use_fused_qkv_norm_rotary(self, hidden_states, cos, sin)
             if qk_norm_spec is not None:
                 q_weight, k_weight, q_eps = qk_norm_spec
                 q_heads = self.q_proj.weight.shape[0] // self.head_dim
@@ -2360,7 +2454,40 @@ def _gemma4_attention_forward(
                     dropout,
                     kwargs,
                 )
-                if qk_order == (0, 1):
+                if precomp is not None and precomp[1] == "qk_packed":
+                    qk_packed, p_order = precomp[2], precomp[3]
+                    q_in_off = 0 if p_order == (0, 1) else kv_heads * self.head_dim
+                    k_in_off = q_heads * self.head_dim if p_order == (0, 1) else 0
+                    query_states, key_states, value_states = fused_qk_shared_rmsnorm_rotary(
+                        qk_packed,
+                        q_weight,
+                        k_weight,
+                        cos,
+                        sin,
+                        q_eps,
+                        q_heads,
+                        kv_heads,
+                        self.head_dim,
+                        layout=target_layout,
+                        q_in_off=q_in_off,
+                        k_in_off=k_in_off,
+                    )
+                elif precomp is not None and precomp[1] == "multi":
+                    q_raw, k_raw = precomp[2]
+                    query_states, key_states, value_states = fused_qk_shared_rmsnorm_rotary_sep(
+                        q_raw,
+                        k_raw,
+                        q_weight,
+                        k_weight,
+                        cos,
+                        sin,
+                        q_eps,
+                        q_heads,
+                        kv_heads,
+                        self.head_dim,
+                        layout=target_layout,
+                    )
+                elif qk_order == (0, 1):
                     qk_packed = _stacked_linear_with_replay(
                         self,
                         "gemma4_qk_replay",
@@ -2432,7 +2559,11 @@ def _gemma4_attention_forward(
                     )
                 rotary_done = True
             else:
-                if (
+                if precomp is not None and precomp[1] == "multi":
+                    q_raw, k_raw = precomp[2]
+                    query_states = self.q_norm(q_raw.view(hidden_shape))
+                    key_states = k_raw.view(hidden_shape)
+                elif (
                     self.v_proj is None
                     and fused_layer
                     and _can_use_fused_projs(hidden_states, self.q_proj, self.k_proj)
@@ -3011,6 +3142,126 @@ def _stash_triple_replay_slot(
     )
 
 
+def _try_fuse_gemma4_input_norm_qkv(
+    layer,
+    hidden_states: torch.Tensor,
+    in_w: torch.Tensor,
+    in_eps: float,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+    cache,
+    use_cache: bool,
+) -> tuple[torch.Tensor, tuple] | None:
+    """Fuse ``input_layernorm`` into QKV projection on uncheckpointed Gemma 4 layers, dropping ``norm_out``."""
+    if (
+        cache is not None
+        or use_cache
+        or position_embeddings is None
+        or hidden_states.ndim != 3
+        or torch.compiler.is_compiling()
+        or torch.is_inference_mode_enabled()
+        or torch.is_anomaly_enabled()
+        or (hidden_states.is_cuda and is_cuda_stream_capturing())
+        or _has_global_hooks()
+    ):
+        return None
+    attn = layer.self_attn
+    if (
+        type(attn) is not modeling_gemma4.Gemma4TextAttention
+        or not getattr(type(attn).forward, _PATCHED_ATTR, False)
+        or "forward" in vars(attn)
+        or _has_module_hooks(attn)
+    ):
+        return None
+    hidden_dim = hidden_states.shape[-1]
+    if attn.is_kv_shared_layer:
+        projs = (attn.q_proj,)
+    elif attn.v_proj is not None:
+        projs = (attn.q_proj, attn.k_proj, attn.v_proj)
+    else:
+        projs = (attn.q_proj, attn.k_proj)
+    if not _can_use_fused_projs(hidden_states, *projs):
+        return None
+    for p in projs:
+        w = p.weight
+        if hasattr(w, "_local_tensor") or w.shape[1] != hidden_dim or w.device != hidden_states.device:
+            return None
+    if not (hidden_states.requires_grad or in_w.requires_grad or any(p.weight.requires_grad for p in projs)):
+        return None
+    cos, sin = position_embeddings
+    if attn.is_kv_shared_layer:
+        res, q_raw = fused_rms_norm_stacked_linear(
+            hidden_states, in_w, in_eps, (attn.q_proj.weight,), casting_mode="gemma"
+        )
+        return res, (attn, "q_only", q_raw)
+    if attn.v_proj is not None:
+        w_q, w_k, w_v = attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight
+        q_out, k_out, v_out = w_q.shape[0], w_k.shape[0], w_v.shape[0]
+        qkv_ws = (w_q, w_k, w_v)
+        qkv_order = _find_contiguous_weight_order(*qkv_ws)
+        kv_order = _find_contiguous_weight_order(w_k, w_v) if qkv_order is None else None
+        can_qkv_nr = (
+            k_out == v_out
+            and q_out % attn.head_dim == 0
+            and k_out % attn.head_dim == 0
+            and _can_use_fused_qkv_norm_rotary(attn, hidden_states, cos, sin) is not None
+        )
+        if can_qkv_nr and qkv_order is not None:
+            ordered_ws = tuple(qkv_ws[idx_p] for idx_p in qkv_order)
+            res, qkv_packed = fused_rms_norm_stacked_linear(
+                hidden_states, in_w, in_eps, ordered_ws, casting_mode="gemma"
+            )
+            return res, (attn, "qkv_packed", qkv_packed, qkv_order)
+        if can_qkv_nr and kv_order is not None:
+            v_first = kv_order == (1, 0)
+            w_kv0, w_kv1 = (w_v, w_k) if v_first else (w_k, w_v)
+            res, q_raw, kv_packed = fused_rms_norm_q_and_stacked_kv_linear(
+                hidden_states, in_w, in_eps, w_q, w_kv0, w_kv1, casting_mode="gemma"
+            )
+            return res, (attn, "q_and_kv_packed", q_raw, kv_packed, v_first)
+        if not can_qkv_nr and kv_order == (0, 1):
+            k_weight = getattr(attn.k_norm, "weight", None)
+            k_eps = getattr(attn.k_norm, "eps", getattr(attn.k_norm, "variance_epsilon", None))
+            v_eps = getattr(attn.v_norm, "eps", getattr(attn.v_norm, "variance_epsilon", None))
+            if (
+                k_out == v_out
+                and k_out % attn.head_dim == 0
+                and 1 <= attn.head_dim <= _KV_PACKED_MAX_HEAD_DIM
+                and (attn.head_dim & (attn.head_dim - 1)) == 0
+                and k_weight is not None
+                and k_weight.dtype == hidden_states.dtype
+                and type(k_weight.data) is torch.Tensor
+                and not _has_module_hooks(attn.k_norm)
+                and not _has_module_hooks(attn.v_norm)
+                and "forward" not in vars(attn.k_norm)
+                and "forward" not in vars(attn.v_norm)
+                and getattr(attn.k_norm, "with_scale", True)
+                and not getattr(attn.v_norm, "with_scale", True)
+                and getattr(attn.v_norm, "weight", None) is None
+                and k_eps is not None
+                and k_eps == v_eps
+            ):
+                res, q_raw, kv_packed = fused_rms_norm_q_and_stacked_kv_linear(
+                    hidden_states, in_w, in_eps, w_q, w_k, w_v, casting_mode="gemma"
+                )
+                return res, (attn, "q_and_kv_packed_fallback", q_raw, kv_packed)
+        res, outs = fused_rms_norm_multi_proj_linear(hidden_states, in_w, in_eps, qkv_ws, casting_mode="gemma")
+        return res, (attn, "multi", outs)
+    w_q, w_k = attn.q_proj.weight, attn.k_proj.weight
+    q_out, k_out = w_q.shape[0], w_k.shape[0]
+    qk_order = _find_contiguous_weight_order(w_q, w_k)
+    can_qk_nr = (
+        q_out % attn.head_dim == 0
+        and k_out % attn.head_dim == 0
+        and _can_use_fused_qkv_norm_rotary(attn, hidden_states, cos, sin) is not None
+    )
+    if can_qk_nr and qk_order is not None:
+        ordered_ws = (w_q, w_k) if qk_order == (0, 1) else (w_k, w_q)
+        res, qk_packed = fused_rms_norm_stacked_linear(hidden_states, in_w, in_eps, ordered_ws, casting_mode="gemma")
+        return res, (attn, "qk_packed", qk_packed, qk_order)
+    res, outs = fused_rms_norm_multi_proj_linear(hidden_states, in_w, in_eps, (w_q, w_k), casting_mode="gemma")
+    return res, (attn, "multi", outs)
+
+
 def _gemma4_decoder_layer_forward_impl(
     self,
     hidden_states: torch.Tensor,
@@ -3078,7 +3329,19 @@ def _gemma4_decoder_layer_forward_impl(
                     hidden_states, in_w, saved_in_rstd, casting_mode="gemma"
                 )
                 replayed_in = True
+    precomp_qkv: tuple | None = None
     if not replayed_in:
+        can_basic_in_norm = (
+            fused_layer
+            and in_eps is not None
+            and in_w is not None
+            and in_w.shape == (hidden_states.shape[-1],)
+            and hidden_states.dtype == in_w.dtype
+            and supports_fused_rms_norm(hidden_states, in_w)
+            and not _has_module_hooks(in_norm)
+            and not (torch.is_autocast_enabled("cuda") and hidden_states.dtype != torch.get_autocast_dtype("cuda"))
+        )
+        unckpt_for_bwd = torch.is_grad_enabled() and (scope is None or is_adaptive_probe_active())
         if in_slot is not None and scope is not None and not scope.is_recompute and not torch.is_grad_enabled():
             prev_in = in_slot.pop("in_rstd", None)
             if prev_in is not None and prev_in[-1] is not None:
@@ -3088,16 +3351,18 @@ def _gemma4_decoder_layer_forward_impl(
             in_lease = reserve_recompute_replay_bytes(hidden_states.device, in_rstd.nbytes, reserve_margin_bytes=0)
             if in_lease is not None:
                 in_slot["in_rstd"] = (in_rstd.detach(), in_lease)
-        elif (
-            fused_layer
-            and in_eps is not None
-            and in_w is not None
-            and in_w.shape == (hidden_states.shape[-1],)
-            and hidden_states.dtype == in_w.dtype
-            and supports_fused_rms_norm(hidden_states, in_w)
-            and not _has_module_hooks(in_norm)
-            and not (torch.is_autocast_enabled("cuda") and hidden_states.dtype != torch.get_autocast_dtype("cuda"))
-        ):
+        elif can_basic_in_norm and unckpt_for_bwd and in_slot is None:
+            fused_qkv_res = _try_fuse_gemma4_input_norm_qkv(
+                self, hidden_states, in_w, in_eps, position_embeddings, cache, bool(kwargs.get("use_cache"))
+            )
+            if fused_qkv_res is not None:
+                residual, precomp_qkv = fused_qkv_res
+                hidden_states = residual
+            else:
+                hidden_states, residual = fused_rms_norm_with_residual(
+                    hidden_states, in_w, in_eps, casting_mode="gemma"
+                )
+        elif can_basic_in_norm:
             hidden_states, residual = fused_rms_norm_with_residual(hidden_states, in_w, in_eps, casting_mode="gemma")
         else:
             residual = hidden_states
@@ -3161,8 +3426,11 @@ def _gemma4_decoder_layer_forward_impl(
                 post_pass2 = True
 
     prev_post_ctx = getattr(_post_attn_tls, "ctx", None)
+    prev_precomp_qkv = getattr(_post_attn_tls, "precomp_qkv", None)
     if can_replay_post_attn:
         _post_attn_tls.ctx = (self.self_attn, True, post_pass1, post_pass2, can_replay_runtime)
+    if precomp_qkv is not None:
+        _post_attn_tls.precomp_qkv = precomp_qkv
     try:
         hidden_states, _ = self.self_attn(
             hidden_states=hidden_states,
@@ -3176,6 +3444,8 @@ def _gemma4_decoder_layer_forward_impl(
     finally:
         if can_replay_post_attn:
             _post_attn_tls.ctx = prev_post_ctx
+        if precomp_qkv is not None:
+            _post_attn_tls.precomp_qkv = prev_precomp_qkv
 
     triple_min_rows = TRIPLE_NORM_REPLAY_MIN_ROWS if can_replay_runtime else None
     fused_pass1_triple = (
@@ -4210,6 +4480,9 @@ def _warm_gemma4_kernels(model: torch.nn.Module) -> None:
                     _, rstd_w = fused_rms_norm_with_rstd(x_w, w_w, 1e-6, casting_mode="gemma")
                 y_w, r_w = replay_fused_rms_norm_with_residual(x_w, w_w, rstd_w, casting_mode="gemma")
                 torch.autograd.grad(y_w.sum() + r_w.sum(), (x_w, w_w))
+                wp_w = torch.ones((32, hidden_size), device=device, dtype=dtype, requires_grad=True)
+                r_s, o_s = fused_rms_norm_stacked_linear(x_w, w_w, 1e-6, (wp_w,), casting_mode="gemma")
+                torch.autograd.grad(r_s.sum() + o_s.sum(), (x_w, w_w, wp_w))
 
 
 def apply_gemma4_patches() -> None:

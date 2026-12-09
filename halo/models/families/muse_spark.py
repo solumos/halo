@@ -45,6 +45,8 @@ from halo.kernels.muse_spark import (
     MAX_SINGLE_PASS_NORM,
     build_muse_spark_warmup_units,
     centered_rms_norm,
+    centered_rms_norm_lora_da_bwd,
+    centered_rms_norm_scale_with_rstd,
     centered_rms_norm_with_res,
     input_scaled_rms_norm,
     input_scaled_rms_norm_residual_gate,
@@ -123,6 +125,24 @@ _EXPECTED_FALLBACK = "off CUDA, empty or misshapen input"
 _warned_fallbacks: set[str] = set()
 _zero_1_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
 _latent_replay_tls = threading.local()
+_in_norm_tls = threading.local()
+
+
+def _pop_in_norm_src(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Consume input centered-RMSNorm ``(res_2d, norm_w, rstd)`` from TLS if ``x`` matches."""
+    nctx = getattr(_in_norm_tls, "ctx", None)
+    if (
+        nctx is None
+        or x.data_ptr() != nctx["norm_ptr"]
+        or x._version != nctx["norm_ver"]
+        or x.shape != nctx["norm_shape"]
+        or x.dtype != nctx["norm_dtype"]
+        or x.device != nctx["res_2d"].device
+        or not x.is_contiguous()
+    ):
+        return None
+    _in_norm_tls.ctx = None
+    return nctx["res_2d"], nctx["w"], nctx["rstd"]
 
 
 def _cached_zero_1(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -407,7 +427,15 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
         outs, x_lora, h_all, a_cat, b_cast, x_shape, a_param_dtype, compute_dtype, ranks = (
             _fused_attn_proj_lora_fwd_impl(x, wq, wk, wv, wg, bq, bk, bv, bg, qa, ka, va, ga, qb, kb, vb, gb, scales)
         )
-        ctx.save_for_backward(x_lora, h_all, a_cat, wq, wk, wv, wg, *b_cast)
+        norm_src = _pop_in_norm_src(x) if (torch.is_grad_enabled() and compute_dtype == x.dtype) else None
+        ctx.has_norm_src = norm_src is not None
+        ctx.x_nbytes = x_lora.nbytes
+        if norm_src is not None:
+            res_2d, norm_w, rstd = norm_src
+            del x_lora
+            ctx.save_for_backward(res_2d, norm_w, rstd, h_all, a_cat, wq, wk, wv, wg, *b_cast)
+        else:
+            ctx.save_for_backward(x_lora, h_all, a_cat, wq, wk, wv, wg, *b_cast)
         ctx.x_shape = x_shape
         ctx.x_dtype = x.dtype
         ctx.a_param_dtype = a_param_dtype
@@ -418,7 +446,12 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_q, grad_k, grad_v, grad_g):
-        x_lora, h_all, a_cat, wq, wk, wv, wg, qb_c, kb_c, vb_c, gb_c = ctx.saved_tensors
+        if ctx.has_norm_src:
+            res_2d, norm_w, rstd, h_all, a_cat, wq, wk, wv, wg, qb_c, kb_c, vb_c, gb_c = ctx.saved_tensors
+            x_lora = None
+        else:
+            x_lora, h_all, a_cat, wq, wk, wv, wg, qb_c, kb_c, vb_c, gb_c = ctx.saved_tensors
+            res_2d = norm_w = rstd = None
         ranks = ctx.ranks
         scales = ctx.scales
         compute_dtype = ctx.compute_dtype
@@ -443,9 +476,9 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
         dh_cat = torch.empty_like(h_all) if need_dh else None
         d_bs: list[torch.Tensor | None] = [None, None, None, None]
         any_scaled = any(s != 1.0 for s in scales)
-        fp32_out = _supports_fp32_out_mm(x_lora.device, compute_dtype, a_param_dtype)
-        zero_1 = _cached_zero_1(x_lora.device, x_lora.dtype) if any_scaled else None
-        zero_fp32 = _cached_zero_1(x_lora.device, torch.float32) if (any_scaled and fp32_out) else None
+        fp32_out = _supports_fp32_out_mm(h_all.device, compute_dtype, a_param_dtype)
+        zero_1 = _cached_zero_1(h_all.device, compute_dtype) if any_scaled else None
+        zero_fp32 = _cached_zero_1(h_all.device, torch.float32) if (any_scaled and fp32_out) else None
         offset = 0
         for idx, (g_lora, b_c, h_i, r_i, scale_i) in enumerate(
             zip(grads_lora, b_weights, h_parts, ranks, scales, strict=True)
@@ -475,9 +508,14 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
 
         d_as: list[torch.Tensor | None] = [None, None, None, None]
         if any(need_a) and dh_cat is not None:
-            d_a_all = (
-                torch.mm(dh_cat.t(), x_lora, out_dtype=torch.float32) if fp32_out else torch.mm(dh_cat.t(), x_lora)
-            )
+            if ctx.has_norm_src:
+                d_a_all = centered_rms_norm_lora_da_bwd(
+                    res_2d, norm_w, rstd, dh_cat, a_param_dtype=a_param_dtype, add_in_weight_dtype=True
+                )
+            else:
+                d_a_all = (
+                    torch.mm(dh_cat.t(), x_lora, out_dtype=torch.float32) if fp32_out else torch.mm(dh_cat.t(), x_lora)
+                )
             d_a_parts = d_a_all.split(ranks, dim=0)
             for idx, req in enumerate(need_a):
                 if req:
@@ -488,7 +526,7 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
         if need_x:
             # At T >= 4k, starting d_x from the bandwidth-bound LoRA GEMM (write-only) hides the d_x read inside the
             # compute-bound base-weight addmm_ epilogues.
-            lora_first = dh_cat is not None and x_lora.shape[0] >= 4096 and compute_dtype == ctx.x_dtype
+            lora_first = dh_cat is not None and h_all.shape[0] >= 4096 and compute_dtype == ctx.x_dtype
             if lora_first:
                 d_x = torch.mm(dh_cat, a_cat)
             fused_kv = False
@@ -503,7 +541,7 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
             ):
                 w_kv = _try_alias_cat_dim0_no_grad(base_weights[1], base_weights[2])
                 # LoRA backward has no dW_kv reuse; only pay torch.cat(wk, wv) + torch.cat(gk, gv) when x dominates.
-                if w_kv is None and x_lora.nbytes >= 3 * (base_weights[1].nbytes + base_weights[2].nbytes):
+                if w_kv is None and ctx.x_nbytes >= 3 * (base_weights[1].nbytes + base_weights[2].nbytes):
                     w_kv = torch.cat((base_weights[1], base_weights[2]), dim=0)
                 if w_kv is not None:
                     g_kv = torch.cat((grads_2d[1], grads_2d[2]), dim=1)
@@ -595,7 +633,8 @@ class _ReplayAttnProjLoRA(torch.autograd.Function):
         x_2d = x.reshape(-1, x_shape[-1])
         a_param_dtype = qa.dtype
         compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
-        x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
+        norm_src = _pop_in_norm_src(x) if (torch.is_grad_enabled() and compute_dtype == x.dtype) else None
+        x_lora = None if norm_src is not None else (x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype))
         ranks = (qa.shape[0], ka.shape[0], va.shape[0], ga.shape[0])
         if saved_a_cat is not None:
             a_cat = saved_a_cat
@@ -620,7 +659,13 @@ class _ReplayAttnProjLoRA(torch.autograd.Function):
             b_cast = tuple(b_cast_list)
         else:
             b_cast = tuple(b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype) for b_w in raw_bs)
-        ctx.save_for_backward(x_lora, saved_h_all.detach(), a_cat, wq, wk, wv, wg, *b_cast)
+        ctx.has_norm_src = norm_src is not None
+        ctx.x_nbytes = x_2d.nbytes
+        if norm_src is not None:
+            res_2d, norm_w, rstd = norm_src
+            ctx.save_for_backward(res_2d, norm_w, rstd, saved_h_all.detach(), a_cat, wq, wk, wv, wg, *b_cast)
+        else:
+            ctx.save_for_backward(x_lora, saved_h_all.detach(), a_cat, wq, wk, wv, wg, *b_cast)
         ctx.x_shape = x_shape
         ctx.x_dtype = x.dtype
         ctx.a_param_dtype = a_param_dtype
@@ -661,31 +706,46 @@ class _FusedAttnProjPlain(torch.autograd.Function):
         wv: torch.Tensor,
         wg: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        norm_src = _pop_in_norm_src(x) if torch.is_grad_enabled() else None
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(x, wq, wk, wv, wg)
+        ctx.has_norm_src = norm_src is not None
+        ctx.x_shape = x.shape
+        ctx.x_dtype = x.dtype
+        ctx.x_nbytes = x.nbytes
+        ctx.x_numel = x.numel()
+        if norm_src is not None:
+            res_2d, norm_w, rstd = norm_src
+            ctx.save_for_backward(res_2d, norm_w, rstd, wq, wk, wv, wg)
+        else:
+            ctx.save_for_backward(x, wq, wk, wv, wg)
         with torch.amp.autocast(x.device.type, enabled=False):
             return _project_qkv_gate_plain_fwd(x, wq, wk, wv, wg)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_q, grad_k, grad_v, grad_g):
-        x, wq, wk, wv, wg = ctx.saved_tensors
+        if ctx.has_norm_src:
+            res_2d, norm_w, rstd, wq, wk, wv, wg = ctx.saved_tensors
+            x = None
+        else:
+            x, wq, wk, wv, wg = ctx.saved_tensors
+            res_2d = norm_w = rstd = None
         need_x = ctx.needs_input_grad[0]
         need_ws = ctx.needs_input_grad[1:5]
         weights = (wq, wk, wv, wg)
-        if x.numel() == 0:
+        if ctx.x_numel == 0:
             return (
-                torch.empty_like(x) if need_x else None,
+                torch.empty(ctx.x_shape, device=wq.device, dtype=ctx.x_dtype) if need_x else None,
                 *(torch.zeros_like(w) if req else None for w, req in zip(weights, need_ws, strict=True)),
             )
         raw_grads = (grad_q, grad_k, grad_v, grad_g)
         grads_2d: list[torch.Tensor | None] = [None, None, None, None]
         dx_2d: torch.Tensor | None = None
-        with torch.amp.autocast(x.device.type, enabled=False):
+        with torch.amp.autocast(wq.device.type, enabled=False):
             for idx, (grad, w) in enumerate(zip(raw_grads, weights, strict=True)):
                 if grad is None or not (need_x or need_ws[idx]):
                     continue
-                g = grad if grad.dtype == x.dtype else grad.to(x.dtype)
+                g = grad if grad.dtype == ctx.x_dtype else grad.to(ctx.x_dtype)
                 g_2d = g.reshape(-1, w.shape[0])
                 if 0 in g_2d.stride():
                     g_2d = g_2d.contiguous()
@@ -693,20 +753,24 @@ class _FusedAttnProjPlain(torch.autograd.Function):
             d_ws: list[torch.Tensor | None] = [None, None, None, None]
             x_2d: torch.Tensor | None = None
             if any(req and g is not None for req, g in zip(need_ws, grads_2d, strict=True)):
-                x_2d = x.reshape(-1, x.shape[-1])
-                if 0 in x_2d.stride():
-                    x_2d = x_2d.contiguous()
+                if ctx.has_norm_src:
+                    x_2d = centered_rms_norm_scale_with_rstd(res_2d, norm_w, rstd, add_in_weight_dtype=True)
+                else:
+                    assert x is not None
+                    x_2d = x.reshape(-1, x.shape[-1])
+                    if 0 in x_2d.stride():
+                        x_2d = x_2d.contiguous()
             kv_pair_small = (
                 grads_2d[1] is not None
                 and grads_2d[2] is not None
-                and wk.dtype == wv.dtype == x.dtype
+                and wk.dtype == wv.dtype == ctx.x_dtype
                 and wk.shape[1] == wv.shape[1]
                 and 2 * (wk.shape[0] + wv.shape[0]) <= wk.shape[1]
             )
             w_kv: torch.Tensor | None = None
             if kv_pair_small and need_x:
                 w_kv = _try_alias_cat_dim0_no_grad(wk, wv)
-                if w_kv is None and x.nbytes >= 2 * (wk.nbytes + wv.nbytes):
+                if w_kv is None and ctx.x_nbytes >= 2 * (wk.nbytes + wv.nbytes):
                     w_kv = torch.cat((wk, wv), dim=0)
             fuse_dw_kv = kv_pair_small and need_ws[1] and need_ws[2] and x_2d is not None
             g_kv: torch.Tensor | None = None
@@ -714,7 +778,7 @@ class _FusedAttnProjPlain(torch.autograd.Function):
                 fuse_dw_kv
                 and grads_2d[1] is not None
                 and grads_2d[2] is not None
-                and x.nbytes >= 2 * (grads_2d[1].nbytes + grads_2d[2].nbytes)
+                and ctx.x_nbytes >= 2 * (grads_2d[1].nbytes + grads_2d[2].nbytes)
             ):
                 assert grads_2d[1] is not None and grads_2d[2] is not None
                 g_kv = torch.cat((grads_2d[1], grads_2d[2]), dim=1)
@@ -735,7 +799,9 @@ class _FusedAttnProjPlain(torch.autograd.Function):
                 for idx, (g_2d, req) in enumerate(zip(grads_2d, need_ws, strict=True)):
                     if req and g_2d is not None and not (fuse_dw_kv and g_kv is not None and idx in (1, 2)):
                         d_ws[idx] = torch.mm(g_2d.t(), x_2d)
-        return (None if dx_2d is None else dx_2d.view_as(x), d_ws[0], d_ws[1], d_ws[2], d_ws[3])
+                if ctx.has_norm_src:
+                    del x_2d
+        return (None if dx_2d is None else dx_2d.view(ctx.x_shape), d_ws[0], d_ws[1], d_ws[2], d_ws[3])
 
 
 class _ReplayAttnProjPlain(torch.autograd.Function):
@@ -754,8 +820,18 @@ class _ReplayAttnProjPlain(torch.autograd.Function):
         q_stub_shape: tuple[int, ...],
         k_stub_shape: tuple[int, ...],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        norm_src = _pop_in_norm_src(x) if torch.is_grad_enabled() else None
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(x, wq, wk, wv, wg)
+        ctx.has_norm_src = norm_src is not None
+        ctx.x_shape = x.shape
+        ctx.x_dtype = x.dtype
+        ctx.x_nbytes = x.nbytes
+        ctx.x_numel = x.numel()
+        if norm_src is not None:
+            res_2d, norm_w, rstd = norm_src
+            ctx.save_for_backward(res_2d, norm_w, rstd, wq, wk, wv, wg)
+        else:
+            ctx.save_for_backward(x, wq, wk, wv, wg)
         zero = _cached_zero_1(x.device, x.dtype).view(1)
         q_stub = zero.expand(q_stub_shape)
         k_stub = zero.expand(k_stub_shape)
@@ -2008,11 +2084,14 @@ def _decoder_layer_forward_impl(
         residual = hidden_states
         in_norm = self.input_layernorm
         orig_shape = hidden_states.shape
+        in_rstd_live: torch.Tensor | None = None
+        in_res_2d: torch.Tensor | None = None
+        in_w_live: torch.Tensor | None = None
         if isinstance(in_norm, modeling_muse_spark.MuseSparkTextCenteredRMSNorm) and _is_norm_fusable(
             in_norm, hidden_states
         ):
             in_width = in_norm.weight.numel()
-            in_2d = hidden_states.reshape(-1, in_width)
+            in_2d = hidden_states.contiguous().view(-1, in_width)
             in_w = in_norm.weight
             in_eps = float(in_norm.eps)
             can_in_replay = (
@@ -2065,6 +2144,7 @@ def _decoder_layer_forward_impl(
                                 in_out, res_out = replay_centered_rms_norm_with_res(
                                     in_2d, in_w, saved_in, saved_in_rstd
                                 )
+                                in_rstd_live = saved_in_rstd
                         elif in_kind == "rstd_only":
                             _, saved_in_rstd, saved_in_sig, _ = in_entry
                             if (
@@ -2076,20 +2156,49 @@ def _decoder_layer_forward_impl(
                                 in_out, res_out = replay_centered_rms_norm_from_rstd_with_res(
                                     in_2d, in_w, saved_in_rstd
                                 )
+                                in_rstd_live = saved_in_rstd
             if in_out is None:
                 if torch.is_grad_enabled():
-                    in_out, res_out = centered_rms_norm_with_res(in_2d, in_w, in_eps)
+                    in_rstd_live_box: dict[str, torch.Tensor] = {}
+                    in_out, res_out = centered_rms_norm_with_res(in_2d, in_w, in_eps, rstd_slot=in_rstd_live_box)
+                    in_rstd_live = in_rstd_live_box.get("rstd")
                 else:
                     in_out = centered_rms_norm(in_2d, in_w, in_eps)
             if res_out is not None:
                 residual = res_out.view(orig_shape)
+                in_res_2d = in_2d.detach()
+                in_w_live = in_w
             hidden_states = in_out.view(orig_shape)
         else:
             hidden_states = in_norm(hidden_states)
+        in_nctx = None
+        if (
+            torch.is_grad_enabled()
+            and in_rstd_live is not None
+            and in_res_2d is not None
+            and in_w_live is not None
+            and in_w_live.is_contiguous()
+            and not _has_hooks(self.self_attn)
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+            and not torch.is_anomaly_enabled()
+            and not (hidden_states.is_cuda and is_cuda_stream_capturing())
+        ):
+            in_nctx = {
+                "norm_ptr": hidden_states.data_ptr(),
+                "norm_ver": hidden_states._version,
+                "norm_shape": hidden_states.shape,
+                "norm_dtype": hidden_states.dtype,
+                "res_2d": in_res_2d,
+                "w": in_w_live,
+                "rstd": in_rstd_live.detach(),
+            }
         prev_o_margin = getattr(_latent_replay_tls, "o_proj_margin", 0)
         prev_fa_margin = getattr(_latent_replay_tls, "fa_margin", None)
+        prev_in_nctx = getattr(_in_norm_tls, "ctx", None)
         _latent_replay_tls.o_proj_margin = tier2_margin
         _latent_replay_tls.fa_margin = fa_margin
+        _in_norm_tls.ctx = in_nctx
         try:
             hidden_states, _ = self.self_attn(
                 hidden_states=hidden_states,
@@ -2102,6 +2211,7 @@ def _decoder_layer_forward_impl(
         finally:
             _latent_replay_tls.o_proj_margin = prev_o_margin
             _latent_replay_tls.fa_margin = prev_fa_margin
+            _in_norm_tls.ctx = prev_in_nctx
         if _can_fuse_attn_residual_pre_ffn(self, residual, hidden_states, check_env=False):
             width = self.post_attention_residual_gate.gate.numel()
             res_2d = residual.reshape(-1, width)
@@ -3631,6 +3741,18 @@ def _collect_muse_spark_warmup_units(model: nn.Module) -> list[Callable[[], None
                 per_row_position_ids=hints.per_row_position_ids,
             )
         )
+        if centered and warm_frozen and dtype in (torch.bfloat16, torch.float16):
+            h_warm = max(h for h, _ in centered)
+            r_tot = 4 * (hints.lora_rank or 32)
+
+            def _warm_spark_lora_da(dev=device, dt=dtype, h=h_warm, r=r_tot):
+                x_t = torch.zeros((2048, h), device=dev, dtype=dt)
+                w_t = torch.zeros((h,), device=dev, dtype=dt)
+                rstd_t = torch.ones((2048,), device=dev, dtype=torch.float32)
+                dh_t = torch.zeros((2048, r), device=dev, dtype=dt)
+                centered_rms_norm_lora_da_bwd(x_t, w_t, rstd_t, dh_t, a_param_dtype=dt, add_in_weight_dtype=True)
+
+            units.append(_warm_spark_lora_da)
     return units
 
 

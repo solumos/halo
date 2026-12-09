@@ -46,6 +46,7 @@ from halo.kernels.rms_norm import (
     replay_residual_add_rms_norm_from_rstd,
     residual_add_rms_norm,
     residual_add_rms_norm_with_rstd,
+    rms_norm_scale_with_rstd,
     supports_fused_rms_norm,
     supports_residual_add_rms_norm,
 )
@@ -151,6 +152,118 @@ _SINGLE_DOC_VARLEN_KWARGS = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_le
 _ALLOWED_DIRECT_FLASH_KWARGS = _INERT_DIRECT_FLASH_KWARGS | _SINGLE_DOC_VARLEN_KWARGS
 _post_attn_tls = threading.local()
 _model_fwd_tls = threading.local()
+_in_norm_tls = threading.local()
+_post_norm_tls = threading.local()
+
+
+def _consume_in_norm_src(module: nn.Module, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Consume input-norm ``(res_x, w, rstd)`` from TLS if ``x`` is the unmodified norm output for ``module``."""
+    ictx = getattr(_in_norm_tls, "ctx", None)
+    if (
+        ictx is None
+        or ictx["attn"] is not module
+        or x.data_ptr() != ictx["norm_ptr"]
+        or x._version != ictx["norm_ver"]
+        or x.shape != ictx["norm_shape"]
+        or x.dtype != ictx["norm_dtype"]
+        or x.device != ictx["res_x"].device
+        or not x.is_contiguous()
+    ):
+        return None
+    ictx["attn"] = None
+    return ictx["res_x"], ictx["w"], ictx["rstd"]
+
+
+def _matches_post_norm_src(
+    module: nn.Module, flat: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Return ``(res_x, w, rstd)`` if ``flat`` is the post-attn norm output (or direct fp32 cast of it) for ``module``."""
+    rctx = getattr(_post_norm_tls, "ctx", None)
+    if rctx is None or rctx["router"] is not module or flat.device != rctx["res_x"].device:
+        return None
+    if flat.shape != (rctx["n_tokens"], rctx["hidden"]):
+        return None
+    if (
+        flat.data_ptr() == rctx["norm_ptr"]
+        and flat.dtype == rctx["norm_dtype"]
+        and flat._version == rctx["norm_ver"]
+        and flat.is_contiguous()
+    ):
+        rctx["router"] = None
+        return rctx["res_x"], rctx["w"], rctx["rstd"]
+    norm_gf = rctx["norm_grad_fn"]
+    if flat.dtype == torch.float32 and rctx["norm_dtype"] != torch.float32 and norm_gf is not None:
+        gf = flat.grad_fn
+        if gf is not None and type(gf).__name__ == "ToCopyBackward0" and gf.next_functions:
+            nf = gf.next_functions[0][0]
+            if nf is norm_gf or (
+                nf is not None
+                and type(nf).__name__ == "ViewBackward0"
+                and nf.next_functions
+                and nf.next_functions[0][0] is norm_gf
+            ):
+                rctx["router"] = None
+                return rctx["res_x"], rctx["w"], rctx["rstd"]
+    return None
+
+
+class _NormSourceLinear(torch.autograd.Function):
+    """Linear projection dropping ``flat`` (post-attention norm output) and recomputing it from ``(res_x, w, rstd)``
+    only when ``weight.requires_grad``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        flat: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        res_x: torch.Tensor,
+        norm_w: torch.Tensor,
+        norm_rstd: torch.Tensor,
+    ) -> torch.Tensor:
+        out = F.linear(flat, weight, bias)
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(res_x, norm_w, norm_rstd, weight)
+        ctx.flat_dtype = flat.dtype
+        ctx.has_bias = bias is not None
+        ctx.bias_dtype = bias.dtype if bias is not None else out.dtype
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor | None):
+        if grad_out is None:
+            return None, None, None, None, None, None
+        res_x, norm_w, norm_rstd, weight = ctx.saved_tensors
+        need_x = ctx.needs_input_grad[0]
+        need_w = ctx.needs_input_grad[1]
+        need_b = ctx.has_bias and ctx.needs_input_grad[2]
+        go_2d = grad_out.reshape(-1, weight.shape[0])
+        if 0 in go_2d.stride():
+            go_2d = go_2d.contiguous()
+        mm_dtype = go_2d.dtype
+        dx = None
+        if need_x:
+            w_mm = weight if weight.dtype == mm_dtype else weight.to(mm_dtype)
+            dx = torch.mm(go_2d, w_mm)
+            if dx.dtype != ctx.flat_dtype:
+                dx = dx.to(ctx.flat_dtype)
+        db = None
+        if need_b:
+            db = go_2d.sum(dim=0, dtype=torch.float32) if ctx.bias_dtype == torch.float32 else go_2d.sum(dim=0)
+            if db.dtype != ctx.bias_dtype:
+                db = db.to(ctx.bias_dtype)
+        dw = None
+        if need_w:
+            x_bf16 = rms_norm_scale_with_rstd(res_x, norm_w, norm_rstd, casting_mode="gemma").reshape(
+                -1, res_x.shape[-1]
+            )
+            x_use = x_bf16 if x_bf16.dtype == mm_dtype else x_bf16.to(mm_dtype)
+            dw = torch.mm(go_2d.t(), x_use)
+            if dw.dtype != weight.dtype:
+                dw = dw.to(weight.dtype)
+            del x_bf16, x_use
+        return dx, dw, db, None, None, None
 
 
 class _ModelFwdCtx:
@@ -546,21 +659,28 @@ def _has_no_hooks(module: nn.Module) -> bool:
 
 
 def _qkv_backward_core(
-    x: torch.Tensor,
+    x: torch.Tensor | None,
     weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     grads: tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None],
     needs: tuple[bool, ...],
+    *,
+    norm_src: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    x_shape: tuple[int, ...] | None = None,
+    x_dtype: torch.dtype | None = None,
 ):
     """Fold QKV ``dx`` via ``mm`` + ``addmm`` first, then run ``dW`` GEMMs back-to-back while ``x2d`` stays L2-hot."""
     needs_x = needs[0]
+    eff_dtype = x.dtype if x is not None else x_dtype
+    eff_shape = x.shape if x is not None else x_shape
+    assert eff_dtype is not None and eff_shape is not None
     g2ds: list[torch.Tensor | None] = []
     dx: torch.Tensor | None = None
     for grad, w in zip(grads, weights, strict=True):
         if grad is None:
             g2ds.append(None)
             continue
-        if grad.dtype != x.dtype:
-            grad = grad.to(x.dtype)
+        if grad.dtype != eff_dtype:
+            grad = grad.to(eff_dtype)
         g2d = grad.reshape(-1, w.shape[0])
         g2ds.append(g2d)
         if needs_x:
@@ -569,12 +689,20 @@ def _qkv_backward_core(
             else:
                 torch.addmm(dx, g2d, w, out=dx)
     if dx is not None:
-        dx = dx.view_as(x)
-    x2d = x.reshape(-1, x.shape[-1]) if any(needs[1:4]) else None
+        dx = dx.view(eff_shape)
+    x2d = None
+    if any(g is not None and req for g, req in zip(g2ds, needs[1:4], strict=True)):
+        if norm_src is not None:
+            res_x, norm_w, norm_rstd = norm_src
+            x2d = rms_norm_scale_with_rstd(res_x, norm_w, norm_rstd, casting_mode="gemma").reshape(-1, res_x.shape[-1])
+        else:
+            assert x is not None
+            x2d = x.reshape(-1, x.shape[-1])
     d_weights = tuple(
         torch.mm(g2d.t(), x2d) if (g2d is not None and need_w) else None
         for g2d, need_w in zip(g2ds, needs[1:4], strict=True)
     )
+    del x2d
     d_biases = tuple(
         g2d.sum(dim=0) if (g2d is not None and need_b) else None for g2d, need_b in zip(g2ds, needs[4:7], strict=True)
     )
@@ -595,6 +723,9 @@ class _FusedStackedQKVLinear(torch.autograd.Function):
         bq: torch.Tensor | None,
         bk: torch.Tensor | None,
         bv: torch.Tensor | None,
+        res_x: torch.Tensor | None = None,
+        norm_w: torch.Tensor | None = None,
+        norm_rstd: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         w_cat = try_alias_cat_dim0_no_grad(wq, wk, wv)
         if w_cat is None:
@@ -610,14 +741,33 @@ class _FusedStackedQKVLinear(torch.autograd.Function):
         q = qkv[..., :dq]
         k = qkv[..., dq : dq + dk]
         v = qkv[..., dq + dk :].contiguous()
-        ctx.save_for_backward(x, wq, wk, wv)
+        ctx.has_norm_src = res_x is not None
+        ctx.x_shape = x.shape
+        ctx.x_dtype = x.dtype
+        if res_x is not None:
+            ctx.save_for_backward(res_x, norm_w, norm_rstd, wq, wk, wv)
+        else:
+            ctx.save_for_backward(x, wq, wk, wv)
         return q, k, v
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
-        x, wq, wk, wv = ctx.saved_tensors
-        return _qkv_backward_core(x, (wq, wk, wv), (grad_q, grad_k, grad_v), ctx.needs_input_grad)
+        if ctx.has_norm_src:
+            res_x, norm_w, norm_rstd, wq, wk, wv = ctx.saved_tensors
+            out = _qkv_backward_core(
+                None,
+                (wq, wk, wv),
+                (grad_q, grad_k, grad_v),
+                ctx.needs_input_grad[:7],
+                norm_src=(res_x, norm_w, norm_rstd),
+                x_shape=ctx.x_shape,
+                x_dtype=ctx.x_dtype,
+            )
+        else:
+            x, wq, wk, wv = ctx.saved_tensors
+            out = _qkv_backward_core(x, (wq, wk, wv), (grad_q, grad_k, grad_v), ctx.needs_input_grad[:7])
+        return (*out, None, None, None)
 
 
 class _ReplayStackedQKVLinear(_FusedStackedQKVLinear):
@@ -636,9 +786,18 @@ class _ReplayStackedQKVLinear(_FusedStackedQKVLinear):
         saved_q: torch.Tensor,
         saved_k: torch.Tensor,
         saved_v: torch.Tensor,
+        res_x: torch.Tensor | None = None,
+        norm_w: torch.Tensor | None = None,
+        norm_rstd: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         del bq, bk, bv
-        ctx.save_for_backward(x, wq, wk, wv)
+        ctx.has_norm_src = res_x is not None
+        ctx.x_shape = x.shape
+        ctx.x_dtype = x.dtype
+        if res_x is not None:
+            ctx.save_for_backward(res_x, norm_w, norm_rstd, wq, wk, wv)
+        else:
+            ctx.save_for_backward(x, wq, wk, wv)
         q_d, k_d, v_d = saved_q.detach(), saved_k.detach(), saved_v.detach()
         if q_d.is_cuda:
             stream = torch.cuda.current_stream(q_d.device)
@@ -654,7 +813,7 @@ class _ReplayStackedQKVLinear(_FusedStackedQKVLinear):
 
 
 def _qkv_half_rope_packed_kv_backward(
-    x: torch.Tensor,
+    x: torch.Tensor | None,
     wq: torch.Tensor,
     wk: torch.Tensor,
     wv: torch.Tensor,
@@ -668,6 +827,11 @@ def _qkv_half_rope_packed_kv_backward(
     q_bias_dtype: torch.dtype,
     k_bias_dtype: torch.dtype,
     v_bias_dtype: torch.dtype,
+    *,
+    norm_src: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    x_shape: tuple[int, ...] | None = None,
+    x_dtype: torch.dtype | None = None,
+    x_nbytes: int | None = None,
 ):
     """Shared backward for ``_FusedStackedQKVAndHalfRoPE`` and ``_ReplayStackedQKVAndHalfRoPE``: in-place ``dq``,
     compact packed ``dkv = [dk, dv]``, fused ``(db_q, db_k, db_v)``, and 2-GEMM ``dx`` / ``dW``."""
@@ -676,6 +840,10 @@ def _qkv_half_rope_packed_kv_backward(
     need_bq, need_bk, need_bv = needs[4], needs[5], needs[6]
     if not (need_x or need_wq or need_wk or need_wv or need_bq or need_bk or need_bv):
         return None, None, None, None, None, None, None
+    eff_dtype = x.dtype if x is not None else x_dtype
+    eff_shape = x.shape if x is not None else x_shape
+    eff_nbytes = x.nbytes if x is not None else x_nbytes
+    assert eff_dtype is not None and eff_shape is not None and eff_nbytes is not None
     q_heads = wq.shape[0] // head_dim
     kv_heads = wk.shape[0] // head_dim
     dk_dim = wk.shape[0]
@@ -696,7 +864,7 @@ def _qkv_half_rope_packed_kv_backward(
         q_heads,
         kv_heads,
         head_dim,
-        out_dtype=x.dtype,
+        out_dtype=eff_dtype,
         need_dq=need_dq,
         need_dk=need_dk,
         need_dv=need_dv,
@@ -712,13 +880,13 @@ def _qkv_half_rope_packed_kv_backward(
     has_dv = dkv_2d is not None and grad_v is not None and need_dv
     dx: torch.Tensor | None = None
     dwq = dwk = dwv = None
-    with torch.amp.autocast(x.device.type, enabled=False):
+    with torch.amp.autocast(wq.device.type, enabled=False):
         if need_x:
             if dq_2d is not None:
                 dx = torch.mm(dq_2d, wq)
             if has_dk and has_dv:
                 w_kv = try_alias_cat_dim0_no_grad(wk, wv)
-                if w_kv is None and x.nbytes > 2 * (wk.nbytes + wv.nbytes):
+                if w_kv is None and eff_nbytes > 2 * (wk.nbytes + wv.nbytes):
                     w_kv = torch.cat((wk, wv), dim=0)
                 if w_kv is not None:
                     if dx is None:
@@ -747,11 +915,18 @@ def _qkv_half_rope_packed_kv_backward(
                 else:
                     torch.addmm(dx, dv_2d, wv, out=dx)
             if dx is not None:
-                dx = dx.view_as(x)
+                dx = dx.view(eff_shape)
         if need_wq or need_wk or need_wv:
-            x2d = x.reshape(-1, x.shape[-1])
-            if 0 in x2d.stride():
-                x2d = x2d.contiguous()
+            if norm_src is not None:
+                res_x, norm_w, norm_rstd = norm_src
+                x2d = rms_norm_scale_with_rstd(res_x, norm_w, norm_rstd, casting_mode="gemma").reshape(
+                    -1, res_x.shape[-1]
+                )
+            else:
+                assert x is not None
+                x2d = x.reshape(-1, x.shape[-1])
+                if 0 in x2d.stride():
+                    x2d = x2d.contiguous()
             if need_wq and dq_2d is not None:
                 dwq = torch.mm(dq_2d.t(), x2d)
             if need_wk and need_wv and has_dk and has_dv:
@@ -762,6 +937,7 @@ def _qkv_half_rope_packed_kv_backward(
                     dwk = torch.mm(dkv_2d[:, :dk_dim].t(), x2d)
                 if need_wv and has_dv:
                     dwv = torch.mm(dkv_2d[:, dk_dim:].t(), x2d)
+            del x2d
     return dx, dwq, dwk, dwv, db_q, db_k, db_v
 
 
@@ -782,6 +958,9 @@ class _FusedStackedQKVAndHalfRoPE(torch.autograd.Function):
         cos: torch.Tensor,
         sin: torch.Tensor,
         head_dim: int,
+        res_x: torch.Tensor | None = None,
+        norm_w: torch.Tensor | None = None,
+        norm_rstd: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         ctx.set_materialize_grads(False)
         if (bq is None) != (bk is None) or (bq is None) != (bv is None):
@@ -801,7 +980,14 @@ class _FusedStackedQKVAndHalfRoPE(torch.autograd.Function):
         dq, dk = wq.shape[0], wk.shape[0]
         q_out, k_out, v_out = fused_rotary_qkv_half_fwd(qkv, cos, sin, dq, dk, head_dim)
         del qkv
-        ctx.save_for_backward(x, wq, wk, wv, cos, sin)
+        ctx.has_norm_src = res_x is not None
+        ctx.x_shape = x.shape
+        ctx.x_dtype = x.dtype
+        ctx.x_nbytes = x.nbytes
+        if res_x is not None:
+            ctx.save_for_backward(res_x, norm_w, norm_rstd, wq, wk, wv, cos, sin)
+        else:
+            ctx.save_for_backward(x, wq, wk, wv, cos, sin)
         ctx.head_dim = head_dim
         ctx.q_bias_dtype = bq.dtype if bq is not None else x.dtype
         ctx.k_bias_dtype = bk.dtype if bk is not None else x.dtype
@@ -811,9 +997,15 @@ class _FusedStackedQKVAndHalfRoPE(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
-        x, wq, wk, wv, cos, sin = ctx.saved_tensors
+        if ctx.has_norm_src:
+            res_x, norm_w, norm_rstd, wq, wk, wv, cos, sin = ctx.saved_tensors
+            x_t = None
+            norm_src = (res_x, norm_w, norm_rstd)
+        else:
+            x_t, wq, wk, wv, cos, sin = ctx.saved_tensors
+            norm_src = None
         dx, dwq, dwk, dwv, db_q, db_k, db_v = _qkv_half_rope_packed_kv_backward(
-            x,
+            x_t,
             wq,
             wk,
             wv,
@@ -823,12 +1015,16 @@ class _FusedStackedQKVAndHalfRoPE(torch.autograd.Function):
             grad_q,
             grad_k,
             grad_v,
-            ctx.needs_input_grad,
+            ctx.needs_input_grad[:7],
             ctx.q_bias_dtype,
             ctx.k_bias_dtype,
             ctx.v_bias_dtype,
+            norm_src=norm_src,
+            x_shape=ctx.x_shape,
+            x_dtype=ctx.x_dtype,
+            x_nbytes=ctx.x_nbytes,
         )
-        return dx, dwq, dwk, dwv, db_q, db_k, db_v, None, None, None
+        return dx, dwq, dwk, dwv, db_q, db_k, db_v, None, None, None, None, None, None
 
 
 class _ReplayStackedQKVAndHalfRoPE(torch.autograd.Function):
@@ -851,9 +1047,19 @@ class _ReplayStackedQKVAndHalfRoPE(torch.autograd.Function):
         saved_q: torch.Tensor,
         saved_k: torch.Tensor,
         saved_v: torch.Tensor,
+        res_x: torch.Tensor | None = None,
+        norm_w: torch.Tensor | None = None,
+        norm_rstd: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(x, wq, wk, wv, cos, sin)
+        ctx.has_norm_src = res_x is not None
+        ctx.x_shape = x.shape
+        ctx.x_dtype = x.dtype
+        ctx.x_nbytes = x.nbytes
+        if res_x is not None:
+            ctx.save_for_backward(res_x, norm_w, norm_rstd, wq, wk, wv, cos, sin)
+        else:
+            ctx.save_for_backward(x, wq, wk, wv, cos, sin)
         ctx.head_dim = head_dim
         ctx.q_bias_dtype = bq.dtype if bq is not None else x.dtype
         ctx.k_bias_dtype = bk.dtype if bk is not None else x.dtype
@@ -869,9 +1075,15 @@ class _ReplayStackedQKVAndHalfRoPE(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
-        x, wq, wk, wv, cos, sin = ctx.saved_tensors
+        if ctx.has_norm_src:
+            res_x, norm_w, norm_rstd, wq, wk, wv, cos, sin = ctx.saved_tensors
+            x_t = None
+            norm_src = (res_x, norm_w, norm_rstd)
+        else:
+            x_t, wq, wk, wv, cos, sin = ctx.saved_tensors
+            norm_src = None
         dx, dwq, dwk, dwv, db_q, db_k, db_v = _qkv_half_rope_packed_kv_backward(
-            x,
+            x_t,
             wq,
             wk,
             wv,
@@ -881,12 +1093,16 @@ class _ReplayStackedQKVAndHalfRoPE(torch.autograd.Function):
             grad_q,
             grad_k,
             grad_v,
-            ctx.needs_input_grad,
+            ctx.needs_input_grad[:7],
             ctx.q_bias_dtype,
             ctx.k_bias_dtype,
             ctx.v_bias_dtype,
+            norm_src=norm_src,
+            x_shape=ctx.x_shape,
+            x_dtype=ctx.x_dtype,
+            x_nbytes=ctx.x_nbytes,
         )
-        return dx, dwq, dwk, dwv, db_q, db_k, db_v, None, None, None, None, None, None
+        return dx, dwq, dwk, dwv, db_q, db_k, db_v, None, None, None, None, None, None, None, None, None
 
 
 class _FusedQKVLinearAndHalfRoPE(torch.autograd.Function):
@@ -907,6 +1123,9 @@ class _FusedQKVLinearAndHalfRoPE(torch.autograd.Function):
         cos: torch.Tensor,
         sin: torch.Tensor,
         head_dim: int,
+        res_x: torch.Tensor | None = None,
+        norm_w: torch.Tensor | None = None,
+        norm_rstd: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         ctx.set_materialize_grads(False)
         batch, seq_len = x.shape[0], x.shape[1]
@@ -917,7 +1136,14 @@ class _FusedQKVLinearAndHalfRoPE(torch.autograd.Function):
         v_bshd = F.linear(x, wv, bv).view(batch, seq_len, kv_heads, head_dim)
         q_rot, k_rot = fused_rotary_pos_emb_half(q_raw, k_raw, cos, sin, unsqueeze_dim=2, inplace=True)
         del q_raw, k_raw
-        ctx.save_for_backward(x, wq, wk, wv, cos, sin)
+        ctx.has_norm_src = res_x is not None
+        ctx.x_shape = x.shape
+        ctx.x_dtype = x.dtype
+        ctx.x_nbytes = x.nbytes
+        if res_x is not None:
+            ctx.save_for_backward(res_x, norm_w, norm_rstd, wq, wk, wv, cos, sin)
+        else:
+            ctx.save_for_backward(x, wq, wk, wv, cos, sin)
         ctx.head_dim = head_dim
         ctx.bias_dtypes = (
             bq.dtype if bq is not None else x.dtype,
@@ -929,9 +1155,15 @@ class _FusedQKVLinearAndHalfRoPE(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
-        x, wq, wk, wv, cos, sin = ctx.saved_tensors
+        if ctx.has_norm_src:
+            res_x, norm_w, norm_rstd, wq, wk, wv, cos, sin = ctx.saved_tensors
+            x_t = None
+            norm_src = (res_x, norm_w, norm_rstd)
+        else:
+            x_t, wq, wk, wv, cos, sin = ctx.saved_tensors
+            norm_src = None
         dx, dwq, dwk, dwv, db_q, db_k, db_v = _qkv_half_rope_packed_kv_backward(
-            x,
+            x_t,
             wq,
             wk,
             wv,
@@ -943,8 +1175,12 @@ class _FusedQKVLinearAndHalfRoPE(torch.autograd.Function):
             grad_v,
             ctx.needs_input_grad[:7],
             *ctx.bias_dtypes,
+            norm_src=norm_src,
+            x_shape=ctx.x_shape,
+            x_dtype=ctx.x_dtype,
+            x_nbytes=ctx.x_nbytes,
         )
-        return dx, dwq, dwk, dwv, db_q, db_k, db_v, None, None, None
+        return dx, dwq, dwk, dwv, db_q, db_k, db_v, None, None, None, None, None, None
 
 
 class _ReplayQKVLinearAndHalfRoPE(_FusedQKVLinearAndHalfRoPE):
@@ -966,9 +1202,19 @@ class _ReplayQKVLinearAndHalfRoPE(_FusedQKVLinearAndHalfRoPE):
         saved_q: torch.Tensor,
         saved_k: torch.Tensor,
         saved_v: torch.Tensor,
+        res_x: torch.Tensor | None = None,
+        norm_w: torch.Tensor | None = None,
+        norm_rstd: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(x, wq, wk, wv, cos, sin)
+        ctx.has_norm_src = res_x is not None
+        ctx.x_shape = x.shape
+        ctx.x_dtype = x.dtype
+        ctx.x_nbytes = x.nbytes
+        if res_x is not None:
+            ctx.save_for_backward(res_x, norm_w, norm_rstd, wq, wk, wv, cos, sin)
+        else:
+            ctx.save_for_backward(x, wq, wk, wv, cos, sin)
         ctx.head_dim = head_dim
         ctx.bias_dtypes = (
             bq.dtype if bq is not None else x.dtype,
@@ -1247,12 +1493,21 @@ class _FusedBiasedQKVLoRA(torch.autograd.Function):
         kb: torch.Tensor,
         vb: torch.Tensor,
         scales: tuple[float, float, float],
+        res_x: torch.Tensor | None = None,
+        norm_w: torch.Tensor | None = None,
+        norm_rstd: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         outs, x_lora, h_all, a_cat, b_cast, x_shape, a_param_dtype, compute_dtype, ranks = (
             _fused_biased_qkv_lora_fwd_impl(x, wq, wk, wv, bq, bk, bv, qa, ka, va, qb, kb, vb, scales)
         )
+        use_norm_src = res_x is not None and compute_dtype == x.dtype
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(x_lora, h_all, a_cat, wq, wk, wv, *b_cast)
+        ctx.has_norm_src = use_norm_src
+        if use_norm_src:
+            del x_lora
+            ctx.save_for_backward(res_x, norm_w, norm_rstd, h_all, a_cat, wq, wk, wv, *b_cast)
+        else:
+            ctx.save_for_backward(x_lora, h_all, a_cat, wq, wk, wv, *b_cast)
         ctx.x_shape = x_shape
         ctx.x_dtype = x.dtype
         ctx.a_param_dtype = a_param_dtype
@@ -1264,7 +1519,12 @@ class _FusedBiasedQKVLoRA(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
-        x_lora, h_all, a_cat, wq, wk, wv, qb_c, kb_c, vb_c = ctx.saved_tensors
+        if ctx.has_norm_src:
+            res_x, norm_w, norm_rstd, h_all, a_cat, wq, wk, wv, qb_c, kb_c, vb_c = ctx.saved_tensors
+            x_lora = None
+        else:
+            x_lora, h_all, a_cat, wq, wk, wv, qb_c, kb_c, vb_c = ctx.saved_tensors
+            res_x = norm_w = norm_rstd = None
         ranks = ctx.ranks
         scales = ctx.scales
         compute_dtype = ctx.compute_dtype
@@ -1289,9 +1549,9 @@ class _FusedBiasedQKVLoRA(torch.autograd.Function):
         dh_cat = torch.empty_like(h_all) if need_dh else None
         d_bs: list[torch.Tensor | None] = [None, None, None]
         any_scaled = any(s != 1.0 for s in scales)
-        fp32_out = _supports_fp32_out_mm(x_lora.device, compute_dtype, a_param_dtype)
-        zero_1 = _cached_zero_1(x_lora.device, x_lora.dtype) if any_scaled else None
-        zero_fp32 = _cached_zero_1(x_lora.device, torch.float32) if (any_scaled and fp32_out) else None
+        fp32_out = _supports_fp32_out_mm(h_all.device, compute_dtype, a_param_dtype)
+        zero_1 = _cached_zero_1(h_all.device, compute_dtype) if any_scaled else None
+        zero_fp32 = _cached_zero_1(h_all.device, torch.float32) if (any_scaled and fp32_out) else None
         offset = 0
         for idx, (g_lora, b_c, h_i, r_i, scale_i) in enumerate(
             zip(grads_lora, b_weights, h_parts, ranks, scales, strict=True)
@@ -1321,9 +1581,21 @@ class _FusedBiasedQKVLoRA(torch.autograd.Function):
 
         d_as: list[torch.Tensor | None] = [None, None, None]
         if any(need_a) and dh_cat is not None:
+            if ctx.has_norm_src:
+                x_lora_use = rms_norm_scale_with_rstd(res_x, norm_w, norm_rstd, casting_mode="gemma").reshape(
+                    -1, res_x.shape[-1]
+                )
+                if x_lora_use.dtype != compute_dtype:
+                    x_lora_use = x_lora_use.to(compute_dtype)
+            else:
+                x_lora_use = x_lora
             d_a_all = (
-                torch.mm(dh_cat.t(), x_lora, out_dtype=torch.float32) if fp32_out else torch.mm(dh_cat.t(), x_lora)
+                torch.mm(dh_cat.t(), x_lora_use, out_dtype=torch.float32)
+                if fp32_out
+                else torch.mm(dh_cat.t(), x_lora_use)
             )
+            if ctx.has_norm_src:
+                del x_lora_use
             d_a_parts = d_a_all.split(ranks, dim=0)
             for idx, req in enumerate(need_a):
                 if req:
@@ -1332,7 +1604,7 @@ class _FusedBiasedQKVLoRA(torch.autograd.Function):
 
         d_x = None
         if need_x:
-            lora_first = dh_cat is not None and x_lora.shape[0] >= 4096 and compute_dtype == ctx.x_dtype
+            lora_first = dh_cat is not None and h_all.shape[0] >= 4096 and compute_dtype == ctx.x_dtype
             if lora_first:
                 d_x = torch.mm(dh_cat, a_cat)
             for g_i, w_i in zip(grads_2d, base_weights, strict=True):
@@ -1372,6 +1644,9 @@ class _FusedBiasedQKVLoRA(torch.autograd.Function):
             d_bs[1],
             d_bs[2],
             None,
+            None,
+            None,
+            None,
         )
 
 
@@ -1401,15 +1676,20 @@ class _ReplayBiasedQKVLoRA(torch.autograd.Function):
         saved_v: torch.Tensor,
         saved_a_cat: torch.Tensor | None = None,
         saved_b_cast: tuple[torch.Tensor | None, ...] | None = None,
+        res_x: torch.Tensor | None = None,
+        norm_w: torch.Tensor | None = None,
+        norm_rstd: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         del bq, bk, bv
         x_shape = x.shape
-        x_2d = x.reshape(-1, x_shape[-1])
-        if 0 in x_2d.stride():
-            x_2d = x_2d.contiguous()
         a_param_dtype = qa.dtype
         compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
-        x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
+        use_norm_src = res_x is not None and compute_dtype == x.dtype
+        if not use_norm_src:
+            x_2d = x.reshape(-1, x_shape[-1])
+            if 0 in x_2d.stride():
+                x_2d = x_2d.contiguous()
+            x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
         ranks = (qa.shape[0], ka.shape[0], va.shape[0])
         cur_stream = torch.cuda.current_stream(x.device) if x.is_cuda else None
         if saved_a_cat is not None:
@@ -1441,7 +1721,11 @@ class _ReplayBiasedQKVLoRA(torch.autograd.Function):
             k_d.record_stream(cur_stream)
             v_d.record_stream(cur_stream)
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(x_lora, h_d, a_cat, wq, wk, wv, *b_cast)
+        ctx.has_norm_src = use_norm_src
+        if use_norm_src:
+            ctx.save_for_backward(res_x, norm_w, norm_rstd, h_d, a_cat, wq, wk, wv, *b_cast)
+        else:
+            ctx.save_for_backward(x_lora, h_d, a_cat, wq, wk, wv, *b_cast)
         ctx.x_shape = x_shape
         ctx.x_dtype = x.dtype
         ctx.a_param_dtype = a_param_dtype
@@ -2016,6 +2300,8 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                     qkv_slot = scope.slot(self, "gpt_oss_qkv_rope_replay") if can_replay else None
                     replayed_qkv = False
                     if torch.is_grad_enabled():
+                        in_norm_src = _consume_in_norm_src(self, hidden_states)
+                        ns_args = in_norm_src if in_norm_src is not None else (None, None, None)
                         if qkv_slot is not None and scope.is_recompute:
                             entry = qkv_slot.pop("qkv", None)
                             if entry is not None:
@@ -2030,12 +2316,25 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                                     and sq.device == hidden_states.device
                                 ):
                                     query_states, key_states, value_states = _ReplayQKVLinearAndHalfRoPE.apply(
-                                        hidden_states, wq, wk, wv, bq, bk, bv, cos, sin, self.head_dim, sq, sk, sv
+                                        hidden_states,
+                                        wq,
+                                        wk,
+                                        wv,
+                                        bq,
+                                        bk,
+                                        bv,
+                                        cos,
+                                        sin,
+                                        self.head_dim,
+                                        sq,
+                                        sk,
+                                        sv,
+                                        *ns_args,
                                     )
                                     replayed_qkv = True
                         if not replayed_qkv:
                             query_states, key_states, value_states = _FusedQKVLinearAndHalfRoPE.apply(
-                                hidden_states, wq, wk, wv, bq, bk, bv, cos, sin, self.head_dim
+                                hidden_states, wq, wk, wv, bq, bk, bv, cos, sin, self.head_dim, *ns_args
                             )
                     else:
                         q_bshd = F.linear(hidden_states, wq, bq).view(hidden_shape)
@@ -2102,6 +2401,8 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                 flash_fn, call_kwargs, is_varlen = direct_long
                 replayed_post = False
                 if torch.is_grad_enabled():
+                    in_norm_src = _consume_in_norm_src(self, hidden_states)
+                    ns_args = in_norm_src if in_norm_src is not None else (None, None, None)
                     if stacked_slot is not None and scope.is_recompute:
                         entry = stacked_slot.pop("qkv_post", None)
                         if entry is not None:
@@ -2116,12 +2417,25 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                                 and sq.device == hidden_states.device
                             ):
                                 query_states, key_states, value_states = _ReplayStackedQKVAndHalfRoPE.apply(
-                                    hidden_states, wq, wk, wv, bq, bk, bv, cos, sin, self.head_dim, sq, sk, sv
+                                    hidden_states,
+                                    wq,
+                                    wk,
+                                    wv,
+                                    bq,
+                                    bk,
+                                    bv,
+                                    cos,
+                                    sin,
+                                    self.head_dim,
+                                    sq,
+                                    sk,
+                                    sv,
+                                    *ns_args,
                                 )
                                 replayed_post = True
                     if not replayed_post:
                         query_states, key_states, value_states = _FusedStackedQKVAndHalfRoPE.apply(
-                            hidden_states, wq, wk, wv, bq, bk, bv, cos, sin, self.head_dim
+                            hidden_states, wq, wk, wv, bq, bk, bv, cos, sin, self.head_dim, *ns_args
                         )
                 else:
                     w_cat = try_alias_cat_dim0_no_grad(wq, wk, wv)
@@ -2174,6 +2488,8 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                 )
                 return _o_proj_with_replay(self, attn_output, scope), None
             if torch.is_grad_enabled():
+                in_norm_src = _consume_in_norm_src(self, hidden_states)
+                ns_args = in_norm_src if in_norm_src is not None else (None, None, None)
                 replayed_stacked = False
                 if stacked_slot is not None and scope.is_recompute:
                     entry = stacked_slot.pop("qkv", None)
@@ -2190,11 +2506,11 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                             sk = saved_qkv[..., dq : dq + dk]
                             sv = saved_qkv[..., dq + dk :].contiguous()
                             q_raw, k_raw, v_raw = _ReplayStackedQKVLinear.apply(
-                                hidden_states, wq, wk, wv, bq, bk, bv, sq, sk, sv
+                                hidden_states, wq, wk, wv, bq, bk, bv, sq, sk, sv, *ns_args
                             )
                             replayed_stacked = True
                 if not replayed_stacked:
-                    q_raw, k_raw, v_raw = _FusedStackedQKVLinear.apply(hidden_states, wq, wk, wv, bq, bk, bv)
+                    q_raw, k_raw, v_raw = _FusedStackedQKVLinear.apply(hidden_states, wq, wk, wv, bq, bk, bv, *ns_args)
             else:
                 w_cat = try_alias_cat_dim0_no_grad(wq, wk, wv)
                 if w_cat is None:
@@ -2231,6 +2547,10 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                     tuple((p.shape, p.dtype, p.device, p._version) for p in (qa, ka, va, qb, kb, vb)),
                 )
                 if torch.is_grad_enabled():
+                    in_norm_src = (
+                        _consume_in_norm_src(self, hidden_states) if compute_dtype == hidden_states.dtype else None
+                    )
+                    ns_args = in_norm_src if in_norm_src is not None else (None, None, None)
                     replayed_lora = False
                     if lora_slot is not None and scope.is_recompute:
                         entry = lora_slot.pop("qkv_lora", None)
@@ -2270,11 +2590,12 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                                     sv,
                                     saved_a_cat,
                                     saved_b_cast,
+                                    *ns_args,
                                 )
                                 replayed_lora = True
                     if not replayed_lora:
                         q_raw, k_raw, v_raw = _FusedBiasedQKVLoRA.apply(
-                            hidden_states, wq, wk, wv, bq, bk, bv, qa, ka, va, qb, kb, vb, scales
+                            hidden_states, wq, wk, wv, bq, bk, bv, qa, ka, va, qb, kb, vb, scales, *ns_args
                         )
                 else:
                     (q_raw, k_raw, v_raw), _, h_all, a_cat, b_cast, *_ = _fused_biased_qkv_lora_fwd_impl(
@@ -2520,6 +2841,8 @@ def patch_gpt_oss_decoder_layer() -> None:
         )
         in_norm = self.input_layernorm
         in_eps = getattr(in_norm, "variance_epsilon", getattr(in_norm, "eps", 1e-6))
+        in_rstd_live: torch.Tensor | None = None
+        in_res_ok = False
         if prev_delta is not None:
             if _can_fuse_gpt_oss_norm(in_norm, prev_residual, prev_delta):
                 in_slot = scope.slot(self, "gpt_oss_in_norm_rstd") if can_in_rstd_replay else None
@@ -2553,14 +2876,32 @@ def patch_gpt_oss_decoder_layer() -> None:
                         residual, hidden_states = replay_residual_add_rms_norm_from_rstd(
                             prev_residual, prev_delta, in_norm.weight, saved_in[0], casting_mode="gemma"
                         )
+                        in_rstd_live = saved_in[0]
+                        in_res_ok = True
                     else:
+                        in_rstd_box: dict[str, torch.Tensor] = {}
                         residual, hidden_states = residual_add_rms_norm(
-                            prev_residual, prev_delta, in_norm.weight, in_eps, casting_mode="gemma"
+                            prev_residual,
+                            prev_delta,
+                            in_norm.weight,
+                            in_eps,
+                            casting_mode="gemma",
+                            rstd_slot=in_rstd_box,
                         )
+                        in_rstd_live = in_rstd_box.get("rstd")
+                        in_res_ok = True
                 else:
+                    in_rstd_box = {} if torch.is_grad_enabled() else None
                     residual, hidden_states = residual_add_rms_norm(
-                        prev_residual, prev_delta, in_norm.weight, in_eps, casting_mode="gemma"
+                        prev_residual,
+                        prev_delta,
+                        in_norm.weight,
+                        in_eps,
+                        casting_mode="gemma",
+                        rstd_slot=in_rstd_box,
                     )
+                    in_rstd_live = in_rstd_box.get("rstd") if in_rstd_box is not None else None
+                    in_res_ok = True
             else:
                 residual = prev_residual + prev_delta
                 hidden_states = in_norm(residual)
@@ -2607,14 +2948,22 @@ def patch_gpt_oss_decoder_layer() -> None:
                         hidden_states, residual = replay_fused_rms_norm_with_residual(
                             hidden_states, in_w, saved_in[0], casting_mode="gemma"
                         )
+                        in_rstd_live = saved_in[0]
+                        in_res_ok = residual.is_contiguous()
                     else:
+                        in_rstd_box = {}
                         hidden_states, residual = fused_rms_norm_with_residual(
-                            hidden_states, in_w, in_eps, casting_mode="gemma"
+                            hidden_states, in_w, in_eps, casting_mode="gemma", rstd_slot=in_rstd_box
                         )
+                        in_rstd_live = in_rstd_box.get("rstd")
+                        in_res_ok = residual.is_contiguous()
                 else:
+                    in_rstd_box = {} if torch.is_grad_enabled() else None
                     hidden_states, residual = fused_rms_norm_with_residual(
-                        hidden_states, in_w, in_eps, casting_mode="gemma"
+                        hidden_states, in_w, in_eps, casting_mode="gemma", rstd_slot=in_rstd_box
                     )
+                    in_rstd_live = in_rstd_box.get("rstd") if in_rstd_box is not None else None
+                    in_res_ok = residual.is_contiguous()
             else:
                 residual = hidden_states
                 hidden_states = in_norm(hidden_states)
@@ -2695,8 +3044,38 @@ def patch_gpt_oss_decoder_layer() -> None:
                 "device": residual.device,
                 "deferred_bias": None,
             }
+        in_w_live = getattr(in_norm, "weight", None)
+        ictx = None
+        if (
+            torch.is_grad_enabled()
+            and in_rstd_live is not None
+            and in_res_ok
+            and in_w_live is not None
+            and in_w_live.is_contiguous()
+            and supports_fused_rms_norm(residual, in_w_live)
+            and _has_no_hooks(in_norm)
+            and _has_no_hooks(self.self_attn)
+            and not is_compiling
+            and not is_inference
+            and not is_anomaly
+            and not (residual.is_cuda and is_cuda_stream_capturing())
+            and cache is None
+            and not use_cache
+        ):
+            ictx = {
+                "attn": self.self_attn,
+                "norm_ptr": hidden_states.data_ptr(),
+                "norm_ver": hidden_states._version,
+                "norm_shape": hidden_states.shape,
+                "norm_dtype": hidden_states.dtype,
+                "res_x": residual.detach(),
+                "w": in_w_live,
+                "rstd": in_rstd_live.detach(),
+            }
         prev_pctx = getattr(_post_attn_tls, "ctx", None)
+        prev_ictx = getattr(_in_norm_tls, "ctx", None)
         _post_attn_tls.ctx = pctx
+        _in_norm_tls.ctx = ictx
         try:
             hidden_states, _ = self.self_attn(
                 hidden_states=hidden_states,
@@ -2709,6 +3088,7 @@ def patch_gpt_oss_decoder_layer() -> None:
             )
         finally:
             _post_attn_tls.ctx = prev_pctx
+            _in_norm_tls.ctx = prev_ictx
         deferred_bias = pctx["deferred_bias"] if pctx is not None else None
         bias_ok = (
             deferred_bias is not None
@@ -2725,6 +3105,7 @@ def patch_gpt_oss_decoder_layer() -> None:
             and hidden_states.dtype == residual.dtype
             and hidden_states.device == residual.device
         ) or _can_fuse_gpt_oss_norm(post_norm, residual, hidden_states)
+        post_rstd_live: torch.Tensor | None = None
         if saved_post_res is not None and post_norm_ok:
             residual, hidden_states = replay_residual_add_rms_norm(
                 residual,
@@ -2735,6 +3116,7 @@ def patch_gpt_oss_decoder_layer() -> None:
                 casting_mode="gemma",
                 delta_bias=deferred_bias if bias_ok else None,
             )
+            post_rstd_live = saved_post_rstd
         elif post_pass1 and post_norm_ok:
             prev_post = post_slot.pop("post_attn_res_norm", None)
             if prev_post is not None and prev_post[-1] is not None:
@@ -2761,14 +3143,27 @@ def patch_gpt_oss_decoder_layer() -> None:
                 if stale_h is not None:
                     stale_h[1].release()
             eps = getattr(post_norm, "variance_epsilon", getattr(post_norm, "eps", 1e-6))
+            post_rstd_box: dict[str, torch.Tensor] | None = {} if torch.is_grad_enabled() else None
             if bias_ok:
                 residual, hidden_states = residual_add_rms_norm(
-                    residual, hidden_states, post_norm.weight, eps, casting_mode="gemma", delta_bias=deferred_bias
+                    residual,
+                    hidden_states,
+                    post_norm.weight,
+                    eps,
+                    casting_mode="gemma",
+                    delta_bias=deferred_bias,
+                    rstd_slot=post_rstd_box,
                 )
             else:
                 residual, hidden_states = residual_add_rms_norm(
-                    residual, hidden_states, post_norm.weight, eps, casting_mode="gemma"
+                    residual,
+                    hidden_states,
+                    post_norm.weight,
+                    eps,
+                    casting_mode="gemma",
+                    rstd_slot=post_rstd_box,
                 )
+            post_rstd_live = post_rstd_box.get("rstd") if post_rstd_box is not None else None
         else:
             if post_pass1 and scope is not None:
                 stale_h = scope.slot(self.self_attn, "gpt_oss_o_proj_replay").pop("o_proj_lora_h", None)
@@ -2779,26 +3174,62 @@ def patch_gpt_oss_decoder_layer() -> None:
             hidden_states = residual + hidden_states
             residual = hidden_states
             hidden_states = post_norm(hidden_states)
+        router_mod = getattr(self.mlp, "router", None)
+        post_w_live = getattr(post_norm, "weight", None)
+        rctx = None
         if (
-            scope is not None
-            and scope.is_reentrant
-            and scope.grad_enabled
-            and uses_direct_flash_replay()
-            and getattr(self.mlp, "ep_size", 1) > 1
-            and getattr(self.mlp, "_use_grouped_mm", False)
-            and getattr(getattr(self.mlp, "expert_lora_dropout", None), "p", 0.0) == 0.0
-            and not torch.compiler.is_compiling()
-            and not torch.is_inference_mode_enabled()
-            and not (hidden_states.is_cuda and is_cuda_stream_capturing())
+            torch.is_grad_enabled()
+            and post_rstd_live is not None
+            and residual.is_contiguous()
+            and post_w_live is not None
+            and post_w_live.is_contiguous()
+            and supports_fused_rms_norm(residual, post_w_live)
+            and _has_no_hooks(post_norm)
+            and _has_no_hooks(self.mlp)
+            and isinstance(router_mod, gpt_oss_modeling.GptOssTopKRouter)
+            and _has_no_hooks(router_mod)
+            and not is_compiling
+            and not is_inference
+            and not is_anomaly
+            and not (residual.is_cuda and is_cuda_stream_capturing())
         ):
-            with grouped_mm_output_replay(
-                scope.slot(self, "gpt_oss_gmm_replay"),
-                is_recompute=scope.is_recompute,
-                call_reserve_fn=_reserve_gpt_oss_gmm_replay,
+            rctx = {
+                "router": router_mod,
+                "norm_ptr": hidden_states.data_ptr(),
+                "norm_ver": hidden_states._version,
+                "norm_dtype": hidden_states.dtype,
+                "norm_grad_fn": hidden_states.grad_fn,
+                "n_tokens": hidden_states.numel() // hidden_states.shape[-1],
+                "hidden": hidden_states.shape[-1],
+                "res_x": residual.detach(),
+                "w": post_w_live,
+                "rstd": post_rstd_live.detach(),
+            }
+        prev_rctx = getattr(_post_norm_tls, "ctx", None)
+        _post_norm_tls.ctx = rctx
+        try:
+            if (
+                scope is not None
+                and scope.is_reentrant
+                and scope.grad_enabled
+                and uses_direct_flash_replay()
+                and getattr(self.mlp, "ep_size", 1) > 1
+                and getattr(self.mlp, "_use_grouped_mm", False)
+                and getattr(getattr(self.mlp, "expert_lora_dropout", None), "p", 0.0) == 0.0
+                and not torch.compiler.is_compiling()
+                and not torch.is_inference_mode_enabled()
+                and not (hidden_states.is_cuda and is_cuda_stream_capturing())
             ):
+                with grouped_mm_output_replay(
+                    scope.slot(self, "gpt_oss_gmm_replay"),
+                    is_recompute=scope.is_recompute,
+                    call_reserve_fn=_reserve_gpt_oss_gmm_replay,
+                ):
+                    hidden_states, _ = self.mlp(hidden_states)
+            else:
                 hidden_states, _ = self.mlp(hidden_states)
-        else:
-            hidden_states, _ = self.mlp(hidden_states)
+        finally:
+            _post_norm_tls.ctx = prev_rctx
         if defer_residual_add:
             return (residual, hidden_states)
         if not getattr(self, "gradient_checkpointing", False):
@@ -3182,7 +3613,19 @@ def patch_gpt_oss_topk_router() -> None:
         if hidden_states.numel() // hidden_states.shape[-1] < _MIN_FUSED_ROUTER_TOKENS or not fused_router_on:
             return original_forward(self, hidden_states)
         flat = hidden_states if hidden_states.ndim == 2 else hidden_states.reshape(-1, hidden_states.shape[-1])
-        router_logits = F.linear(flat, self.weight, self.bias)
+        post_src = (
+            _matches_post_norm_src(self, flat)
+            if (
+                torch.is_grad_enabled()
+                and _is_plain_tensor(self.weight)
+                and (self.bias is None or _is_plain_tensor(self.bias))
+            )
+            else None
+        )
+        if post_src is not None:
+            router_logits = _NormSourceLinear.apply(flat, self.weight, self.bias, *post_src)
+        else:
+            router_logits = F.linear(flat, self.weight, self.bias)
         if supports_fused_topk_softmax(router_logits, self.top_k):
             router_indices, router_scores = fused_topk_softmax(
                 router_logits, self.top_k, out_dtype=router_logits.dtype

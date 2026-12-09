@@ -156,8 +156,16 @@ def _load_rope_2d(cos_ptr, sin_ptr, cos_base, cols, half_dim, mask):
 
 
 @triton.jit
-def _load_centered_scale(weight_ptr, cols, mask, EVEN_H: tl.constexpr = False, CENTERED: tl.constexpr = True):
-    # Centered matches upstream `(1.0 + self.weight).float()` rounding in weight.dtype before upcasting;
+def _load_centered_scale(
+    weight_ptr,
+    cols,
+    mask,
+    EVEN_H: tl.constexpr = False,
+    CENTERED: tl.constexpr = True,
+    ADD_IN_WEIGHT_DTYPE: tl.constexpr = True,
+):
+    # Centered matches upstream `(1.0 + self.weight).float()` rounding in weight.dtype before upcasting when
+    # ADD_IN_WEIGHT_DTYPE=True, or `1.0 + self.weight.float()` when False (Glimmer sandwich);
     # non-centered matches `F.rms_norm`'s direct `weight.float()` scale.
     w_dtype = weight_ptr.dtype.element_ty
     w = (
@@ -166,7 +174,9 @@ def _load_centered_scale(weight_ptr, cols, mask, EVEN_H: tl.constexpr = False, C
         else tl.load(weight_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last")
     )
     if CENTERED:
-        return (w.to(tl.float32) + 1.0).to(w_dtype).to(tl.float32)
+        if ADD_IN_WEIGHT_DTYPE:
+            return (w.to(tl.float32) + 1.0).to(w_dtype).to(tl.float32)
+        return 1.0 + w.to(tl.float32)
     return w.to(tl.float32)
 
 
@@ -655,6 +665,7 @@ def _centered_rms_norm_scale_with_rstd_fwd_kernel(
     EVEN_H: tl.constexpr,
     BLOCK: tl.constexpr,
     CENTERED: tl.constexpr = True,
+    ADD_IN_WEIGHT_DTYPE: tl.constexpr = True,
 ):
     pid_r = tl.program_id(0).to(tl.int64)
     pid_c = tl.program_id(1).to(tl.int64)
@@ -664,7 +675,7 @@ def _centered_rms_norm_scale_with_rstd_fwd_kernel(
     row_end = tl.minimum(row_start + rows_per_cta, n_rows)
     cols = pid_c * BLOCK + tl.arange(0, BLOCK)
     in_col = cols < hidden
-    scale = _load_centered_scale(weight_ptr, cols, None if EVEN_H else in_col, EVEN_H, CENTERED)
+    scale = _load_centered_scale(weight_ptr, cols, None if EVEN_H else in_col, EVEN_H, CENTERED, ADD_IN_WEIGHT_DTYPE)
     out_dtype = out_ptr.dtype.element_ty
     for row in range(row_start, row_end):
         base = row * hidden
@@ -680,6 +691,70 @@ def _centered_rms_norm_scale_with_rstd_fwd_kernel(
                 mask=in_col,
                 eviction_policy="evict_first",
             )
+
+
+@triton.jit(do_not_specialize=["n_rows", "rows_per_split"])
+def _centered_rms_norm_lora_da_bwd_kernel(
+    x_ptr,
+    w_ptr,
+    rstd_ptr,
+    dh_ptr,
+    da_out_ptr,
+    n_rows,
+    cols,
+    rank,
+    rows_per_split,
+    SPLIT_T: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    EVEN_R: tl.constexpr,
+    ADD_IN_WEIGHT_DTYPE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    """Fused centered-RMSNorm scaling + LoRA ``dA = dH^T @ norm_out`` without materializing ``norm_out``."""
+    pid_r = tl.program_id(0).to(tl.int64)
+    pid_k = tl.program_id(1).to(tl.int64)
+    pid_t = tl.program_id(2).to(tl.int64)
+    k_offs = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    k_mask = k_offs < cols
+    r_offs = pid_r * BLOCK_R + tl.arange(0, BLOCK_R).to(tl.int64)
+    r_mask = r_offs < rank
+    act_dtype = x_ptr.dtype.element_ty
+    scale = _load_centered_scale(w_ptr, k_offs, None if EVEN_K else k_mask, EVEN_K, True, ADD_IN_WEIGHT_DTYPE)
+    t_start = pid_t * rows_per_split
+    t_end = tl.minimum(t_start + rows_per_split, n_rows)
+    da_acc = tl.zeros((BLOCK_R, BLOCK_K), dtype=tl.float32)
+    for row_base in range(t_start, t_end, BLOCK_M):
+        m_offs = row_base + tl.arange(0, BLOCK_M)
+        m_mask = m_offs < t_end
+        rstd = tl.load(rstd_ptr + m_offs, mask=m_mask, other=0.0)
+        x_ptrs = m_offs[:, None] * cols + k_offs[None, :]
+        if EVEN_K:
+            x_val = tl.load(x_ptr + x_ptrs, mask=m_mask[:, None], other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+        else:
+            x_val = tl.load(
+                x_ptr + x_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
+        norm_tile = ((x_val * rstd[:, None]) * scale[None, :]).to(act_dtype)
+        dh_ptrs = m_offs[:, None] * rank + r_offs[None, :]
+        if EVEN_R:
+            dh_tile = tl.load(dh_ptr + dh_ptrs, mask=m_mask[:, None], other=0.0).to(act_dtype)
+        else:
+            dh_tile = tl.load(dh_ptr + dh_ptrs, mask=m_mask[:, None] & r_mask[None, :], other=0.0).to(act_dtype)
+        da_acc = tl.dot(tl.trans(dh_tile), norm_tile, acc=da_acc)
+    da_ptrs = (pid_t * rank + r_offs)[:, None] * cols + k_offs[None, :]
+    out_val = da_acc.to(da_out_ptr.dtype.element_ty) if SPLIT_T == 1 else da_acc
+    if EVEN_R and EVEN_K:
+        tl.store(da_out_ptr + da_ptrs, out_val)
+    elif EVEN_K:
+        tl.store(da_out_ptr + da_ptrs, out_val, mask=r_mask[:, None])
+    elif EVEN_R:
+        tl.store(da_out_ptr + da_ptrs, out_val, mask=k_mask[None, :])
+    else:
+        tl.store(da_out_ptr + da_ptrs, out_val, mask=r_mask[:, None] & k_mask[None, :])
 
 
 @triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
@@ -3173,7 +3248,12 @@ def _reduce_norm_gate_partials(
 
 
 def _centered_rms_norm_scale_with_rstd_impl(
-    x: torch.Tensor, weight: torch.Tensor, rstd: torch.Tensor, *, centered: bool = True
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    *,
+    centered: bool = True,
+    add_in_weight_dtype: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     hidden = weight.numel()
     require_shape(x, (x.numel() // hidden, hidden), "x")
@@ -3205,6 +3285,7 @@ def _centered_rms_norm_scale_with_rstd_impl(
             block,
             num_warps,
             centered,
+            add_in_weight_dtype,
         )
         args = (x_2d, w_1d, rstd_1d, out, n_rows, hidden, rows_per_cta)
         if not try_direct_launch(
@@ -3217,9 +3298,124 @@ def _centered_rms_norm_scale_with_rstd_impl(
                 dev_idx,
                 align_or,
                 args,
-                {"EVEN_H": even_h, "BLOCK": block, "CENTERED": centered, "num_warps": num_warps},
+                {
+                    "EVEN_H": even_h,
+                    "BLOCK": block,
+                    "CENTERED": centered,
+                    "ADD_IN_WEIGHT_DTYPE": add_in_weight_dtype,
+                    "num_warps": num_warps,
+                },
             )
     return x_2d, w_1d, rstd_1d, out
+
+
+def centered_rms_norm_scale_with_rstd(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    *,
+    add_in_weight_dtype: bool = True,
+) -> torch.Tensor:
+    """Reduction-free centered RMSNorm scaling from saved ``(x_2d, weight, rstd)`` without ``tl.sum`` or ``rsqrt``."""
+    return _centered_rms_norm_scale_with_rstd_impl(
+        x_2d, weight, rstd, centered=True, add_in_weight_dtype=add_in_weight_dtype
+    )[3]
+
+
+def centered_rms_norm_lora_da_bwd(
+    x_2d: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    dh_2d: torch.Tensor,
+    *,
+    a_param_dtype: torch.dtype,
+    add_in_weight_dtype: bool = True,
+) -> torch.Tensor:
+    """Compute fused LoRA ``dA = dh_2d.T @ centered_rms_norm(x_2d, weight, rstd)`` without materializing ``norm_out``."""
+    cols = weight.numel()
+    n_rows = x_2d.shape[0]
+    rank = dh_2d.shape[1]
+    if n_rows == 0 or rank == 0 or cols == 0:
+        return torch.zeros((rank, cols), device=x_2d.device, dtype=a_param_dtype)
+    if x_2d.dtype not in (torch.bfloat16, torch.float16) or dh_2d.dtype != x_2d.dtype:
+        norm_2d = centered_rms_norm_scale_with_rstd(x_2d, weight, rstd, add_in_weight_dtype=add_in_weight_dtype)
+        norm_use = norm_2d if norm_2d.dtype == dh_2d.dtype else norm_2d.to(dh_2d.dtype)
+        da = torch.mm(dh_2d.t(), norm_use)
+        del norm_2d, norm_use
+        return da if da.dtype == a_param_dtype else da.to(a_param_dtype)
+    x_c = x_2d.contiguous()
+    w_c = weight.contiguous()
+    rstd_c = rstd.detach().contiguous()
+    if rstd_c.dtype != torch.float32:
+        rstd_c = rstd_c.float()
+    dh_c = dh_2d.contiguous()
+    block_m = 32 if n_rows < 2048 else 64
+    block_k = 64
+    even_k = cols % block_k == 0
+    if rank <= 128:
+        block_r = max(16, triton.next_power_of_2(rank))
+        r_blocks = 1
+        num_warps = 8 if block_r == 128 else 4
+    else:
+        block_r = 64
+        r_blocks = triton.cdiv(rank, block_r)
+        num_warps = 4
+    even_r = rank % block_r == 0
+    k_blocks = triton.cdiv(cols, block_k)
+    split_t = max(1, min(8, triton.cdiv(n_rows, block_m), triton.cdiv(384, max(1, r_blocks * k_blocks))))
+    rows_per_split = triton.cdiv(n_rows, split_t)
+    da_out = (
+        torch.empty((split_t, rank, cols), device=x_c.device, dtype=torch.float32)
+        if split_t > 1
+        else torch.empty((rank, cols), device=x_c.device, dtype=a_param_dtype)
+    )
+    dev_idx = (x_c.device.index or 0) if x_c.is_cuda else -1
+    align_or = ((x_c.data_ptr() | w_c.data_ptr() | rstd_c.data_ptr() | dh_c.data_ptr() | da_out.data_ptr()) & 15) | (
+        (n_rows | cols | rank | rows_per_split) >> 31
+    )
+    key = (
+        _centered_rms_norm_lora_da_bwd_kernel,
+        dev_idx,
+        x_c.dtype,
+        w_c.dtype,
+        da_out.dtype,
+        cols,
+        rank,
+        split_t,
+        even_k,
+        even_r,
+        add_in_weight_dtype,
+        block_m,
+        block_k,
+        block_r,
+        num_warps,
+    )
+    args = (x_c, w_c, rstd_c, dh_c, da_out, n_rows, cols, rank, rows_per_split)
+    if not try_direct_launch(
+        _centered_rms_norm_lora_da_bwd_kernel, r_blocks, k_blocks, split_t, key, dev_idx, align_or, args
+    ):
+        launch_triton_kernel(
+            _centered_rms_norm_lora_da_bwd_kernel,
+            (r_blocks, k_blocks, split_t),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "SPLIT_T": split_t,
+                "EVEN_K": even_k,
+                "EVEN_R": even_r,
+                "ADD_IN_WEIGHT_DTYPE": add_in_weight_dtype,
+                "BLOCK_M": block_m,
+                "BLOCK_K": block_k,
+                "BLOCK_R": block_r,
+                "num_warps": num_warps,
+            },
+        )
+    if split_t > 1:
+        da_sum = da_out.sum(dim=0)
+        return da_sum if da_sum.dtype == a_param_dtype else da_sum.to(a_param_dtype)
+    return da_out
 
 
 def _centered_rms_norm_fwd_impl(

@@ -611,11 +611,11 @@ def test_dual_rms_fwd_one_warp_has_zero_spills_and_zero_barriers(capability):
 
 
 @pytest.mark.parametrize("capability", [90, 100, 103])
-@pytest.mark.parametrize("compute_db,even_h", [(False, True), (True, False)])
-def test_residual_rms_bwd_16w_native_w_has_zero_spills(capability, compute_db, even_h):
+@pytest.mark.parametrize("compute_db,even_h,emit_y", [(False, True, False), (False, True, True), (True, False, False)])
+def test_residual_rms_bwd_16w_native_w_has_zero_spills(capability, compute_db, even_h, emit_y):
     """Residual-add RMSNorm backward (16w, ``HAS_D_RES=True``) compiles with 0 ``.local`` spills on SM90/100/103
     for both Mistral 4 (``H=4096, EVEN_H=True, COMPUTE_DB=False``) and GPT-OSS deferred-bias
-    (``H=2880, BLOCK_H=4096, EVEN_H=False, COMPUTE_DB=True``)."""
+    (``H=2880, BLOCK_H=4096, EVEN_H=False, COMPUTE_DB=True``), including ``EMIT_Y_INPLACE=True``."""
     src = ASTSource(
         fn=_rms_norm_bwd_1d_kernel,
         signature={
@@ -644,11 +644,12 @@ def test_residual_rms_bwd_16w_native_w_has_zero_spills(capability, compute_db, e
             "COMPUTE_DW": True,
             "COMPUTE_DB": compute_db,
             "FUSED_DW_DB": compute_db,
+            "EMIT_Y_INPLACE": emit_y,
         },
     )
     compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 16})
     assert ".local" not in compiled.asm["ptx"], (
-        f"SM{capability} 16w residual_rms bwd (compute_db={compute_db}) spilled to .local"
+        f"SM{capability} 16w residual_rms bwd (compute_db={compute_db}, emit_y={emit_y}) spilled to .local"
     )
 
 
@@ -677,8 +678,8 @@ def test_dual_rms_norm_rstd_pair_keeps_16byte_alignment_for_unaligned_rows(monke
 
 
 @pytest.mark.parametrize("capability", [90, 100, 103])
-@pytest.mark.parametrize("compute_db", [False, True])
-def test_split_tile_rms_norm_kernels_zero_spills(capability, compute_db):
+@pytest.mark.parametrize("compute_db,emit_y", [(False, False), (False, True), (True, False)])
+def test_split_tile_rms_norm_kernels_zero_spills(capability, compute_db, emit_y):
     """Split-tile (2048+1024) forward and backward kernels compile with zero .local register spills on SM90/100/103."""
     target = GPUTarget("cuda", capability, 32)
     bwd_src = ASTSource(
@@ -710,11 +711,14 @@ def test_split_tile_rms_norm_kernels_zero_spills(capability, compute_db):
             "COMPUTE_DW": True,
             "COMPUTE_DB": compute_db,
             "FUSED_DW_DB": compute_db,
+            "EMIT_Y_INPLACE": emit_y,
         },
     )
     compiled = triton.compile(bwd_src, target=target, options={"num_warps": 8})
-    assert ".local" not in compiled.asm["ptx"], f"SM{capability} split bwd (compute_db={compute_db}) spilled"
-    if not compute_db:
+    assert ".local" not in compiled.asm["ptx"], (
+        f"SM{capability} split bwd (compute_db={compute_db}, emit_y={emit_y}) spilled"
+    )
+    if not compute_db and not emit_y:
         fwd_src = ASTSource(
             fn=_residual_add_rms_norm_split_fwd_kernel,
             signature={
