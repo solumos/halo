@@ -217,46 +217,15 @@ static inline int emit_pretoken_fast_cached(
         uint64_t a;
         memcpy(&a, s + p, 8);
         uint64_t w0 = bpe_mask_low_bytes(a, wlen);
-        const FastWordSet *fset = &cache->fast[fast_cache_index(w0, wlen)];
-#ifdef HALO_BPE_AVX2
-        bpe_v4ll keys;
-        memcpy(&keys, fset->k0, 32);
-        bpe_v4ll target = (bpe_v4ll){(long long)w0, (long long)w0, (long long)w0, (long long)w0};
-        unsigned hit = (unsigned)__builtin_ia32_movmskpd256((bpe_v4d)(keys == target));
-        if (__builtin_expect(hit != 0u, 1)) {
-            uint32_t way = (uint32_t)__builtin_ctz(hit);
-            uint32_t meta = fset->meta[way];
-            if (__builtin_expect((meta >> FAST_META_LEN_SHIFT) == (uint32_t)wlen, 1)) {
-                /* Callers reserve >= (end - start) ids (or stop_at_len + 16), so wp[1] is strictly in bounds. */
-                wp[0] = (int32_t)(meta & FAST_META_VAL0_MASK);
-                wp[1] = fset->val1[way];
-                *wp_ptr = wp + 1u + ((meta >> FAST_META_PAIR_SHIFT) & 1u);
-                return 0;
-            }
-            hit &= hit - 1u;
-            while (hit) {
-                way = (uint32_t)__builtin_ctz(hit);
-                meta = fset->meta[way];
-                if ((meta >> FAST_META_LEN_SHIFT) == (uint32_t)wlen) {
-                    wp[0] = (int32_t)(meta & FAST_META_VAL0_MASK);
-                    wp[1] = fset->val1[way];
-                    *wp_ptr = wp + 1u + ((meta >> FAST_META_PAIR_SHIFT) & 1u);
-                    return 0;
-                }
-                hit &= hit - 1u;
-            }
+        const FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
+        uint32_t meta = fsl->meta;
+        if (__builtin_expect(fsl->k0 == w0 && (meta >> FAST_META_LEN_SHIFT) == (uint32_t)wlen, 1)) {
+            /* Callers reserve >= (end - start) ids (or stop_at_len + 16), so wp[1] is strictly in bounds. */
+            wp[0] = (int32_t)(meta & FAST_META_VAL0_MASK);
+            wp[1] = fsl->val1;
+            *wp_ptr = wp + 1u + ((meta >> FAST_META_PAIR_SHIFT) & 1u);
+            return 0;
         }
-#else
-        for (uint32_t way = 0u; way < 4u; way++) {
-            uint32_t meta = fset->meta[way];
-            if (fset->k0[way] == w0 && (meta >> FAST_META_LEN_SHIFT) == (uint32_t)wlen) {
-                wp[0] = (int32_t)(meta & FAST_META_VAL0_MASK);
-                wp[1] = fset->val1[way];
-                *wp_ptr = wp + 1u + ((meta >> FAST_META_PAIR_SHIFT) & 1u);
-                return 0;
-            }
-        }
-#endif
     } else if (__builtin_expect(wlen > 8u && wlen <= 16u && end - p >= 16u, 1)) {
         uint64_t w0, w1;
         memcpy(&w0, s + p, 8);

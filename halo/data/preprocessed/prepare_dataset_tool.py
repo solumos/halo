@@ -30,8 +30,7 @@ from halo.data.preprocessed.bpe_encoder import (
     DirectTextTokenizer,
     load_direct_text_tokenizer,
     pause_cyclic_gc,
-    peek_bpe_family_from_path,
-    peek_bpe_needs_direct_from_path,
+    peek_bpe_hints_from_path,
     warm_native_bpe_encoder,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -224,6 +223,7 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
         if (
             is_default_auto_tok
             and not getattr(_bake_parquet_managed, "active", False)
+            and not (getattr(config, "mode", None) == "text" and not config.is_vlm)
             and not is_native_parquet_library_loaded()
             and available_cpu_count() >= 4
         ):
@@ -526,8 +526,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                 if warm_pq:
                     warm_futures.append(warm_pool.submit(warm_parallel_parquet_reader, args.input))
                 if warm_bpe:
-                    fam_key, fam_nfc = peek_bpe_family_from_path(config.model_name_or_path)
-                    fam_direct = peek_bpe_needs_direct_from_path(config.model_name_or_path)
+                    fam_key, fam_nfc, fam_direct = peek_bpe_hints_from_path(config.model_name_or_path)
                     warm_futures.append(
                         warm_pool.submit(
                             warm_native_bpe_encoder,

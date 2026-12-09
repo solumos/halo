@@ -140,9 +140,9 @@ static inline bpe_v64u bpe_v64u_splat(unsigned char c) {
 
 #define MERGE_EMPTY_KEY UINT64_MAX
 
-/* Per-worker L2-hot 4-way SoA short-word cache (512 KiB) + 4-way set-associative word cache (256 KiB). */
-#define FAST_CACHE_SET_BITS 13u
-#define FAST_CACHE_SETS     (1u << FAST_CACHE_SET_BITS)
+/* Per-worker L2-hot direct-mapped short-word cache (512 KiB) + 4-way set-associative word cache (256 KiB). */
+#define FAST_CACHE_BITS     15u
+#define FAST_CACHE_SLOTS    (1u << FAST_CACHE_BITS)
 #define WORD_CACHE_SLOTS    8192u
 #define WORD_CACHE_MASK     (WORD_CACHE_SLOTS - 1u)
 #define WORD_CACHE_SET_MASK (WORD_CACHE_MASK & ~3u)
@@ -203,16 +203,11 @@ typedef struct {
 } AsciiPairMerge;
 
 /* 16-byte direct-mapped slot (4 slots per 64B cache line) for 2..8-byte 1- or 2-token words.
- * meta packs [31:28]=key_len (2..8; 0=empty; 0xFFFFFFFFu=write-once claim in shared_fast),
- * [27]=is_pair, [26:0]=val0 (< 2^27). */
+ * meta packs [31:28]=key_len (2..8; 0=empty), [27]=is_pair, [26:0]=val0 (< 2^27). */
 #define FAST_META_LEN_SHIFT  28u
 #define FAST_META_PAIR_SHIFT 27u
 #define FAST_META_PAIR_BIT   (1u << FAST_META_PAIR_SHIFT)
 #define FAST_META_VAL0_MASK  0x07FFFFFFu
-#define SHARED_FAST_SLOTS    65536u
-#define SHARED_FAST_MASK     (SHARED_FAST_SLOTS - 1u)
-#define SHARED_LONG_SLOTS    32768u
-#define SHARED_LONG_MASK     (SHARED_LONG_SLOTS - 1u)
 
 typedef struct {
     uint64_t k0;
@@ -220,14 +215,7 @@ typedef struct {
     int32_t  val1;
 } FastWordSlot;
 
-/* 64-byte cache-line-aligned 4-way SoA set for per-worker 2..8B 1- or 2-token words (1x AVX2 vpcmpeqq). */
-typedef struct __attribute__((aligned(64))) {
-    uint64_t k0[4];
-    uint32_t meta[4];
-    int32_t  val1[4];
-} FastWordSet;
-
-/* 32-byte slot (2 slots per 64B cache line). key_len == 0 marks an empty slot (0xFFFFu = write-once claim in shared_long).
+/* 32-byte slot (2 slots per 64B cache line). key_len == 0 marks an empty slot.
  * For key_len <= 16, k0/k1 store the raw zero-padded key; for key_len > 16, k0 stores
  * the 64-bit hash and k1 stores key_off in key_arena.
  * For val_len <= 3, val0/val1/val2 store token ids directly; for val_len > 3, val0 stores offset in val_arena. */
@@ -271,9 +259,6 @@ typedef struct {
     uint32_t   direct_seg_and;
     uint8_t   *direct_arena;
     size_t     direct_arena_len;
-    /* 1 MiB lock-free write-once L3 shared caches for 2..8B and 9..16B words when ignore_merges == 0. */
-    FastWordSlot  *shared_fast;
-    WordCacheSlot *shared_long;
 
     /* Fused per-byte fast scan flags: bit 0 = added-token start, bit 1 = byte >= 0x80. */
     uint8_t    scan_flags[256];
@@ -298,7 +283,7 @@ typedef struct {
 } BpeModel;
 
 typedef struct {
-    FastWordSet   *fast;
+    FastWordSlot  *fast;
     WordCacheSlot *slots;
     uint8_t       *key_arena;
     size_t         key_used;
@@ -656,7 +641,7 @@ static inline uint64_t bpe_mask_low_bytes(uint64_t v, size_t wlen) {
 
 static inline uint32_t fast_cache_index(uint64_t w0, size_t wlen) {
     uint64_t mixed = (w0 + (uint64_t)wlen) * 0x9e3779b97f4a7c15ULL;
-    return (uint32_t)(mixed >> (64u - FAST_CACHE_SET_BITS));
+    return (uint32_t)(mixed >> (64u - FAST_CACHE_BITS));
 }
 
 static inline int merge_lookup_h(
@@ -1123,6 +1108,7 @@ void *bpe_ipc_ctx_create_from_bytes(
 int32_t bpe_ipc_num_files(const void *ipc_ctx);
 int32_t bpe_ipc_shard_for_rank(const void *ipc_ctx, int32_t rank_idx);
 int32_t bpe_ipc_claim_from_shard(void *ipc_ctx, int32_t shard_id);
+int32_t bpe_ipc_reserve_tail_batch(void *ipc_ctx, int32_t rank_idx);
 int bpe_try_drain_ipc_shard(
     void *ipc_ctx, BpeBatchesResult *res, int32_t just_finished_b, BpeWorkerSlab *own_slab
 );

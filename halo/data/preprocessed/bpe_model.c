@@ -56,8 +56,6 @@ void bpe_model_free(BpeModel *m) {
     free(m->merges);
     free(m->direct_vocab);
     free(m->direct_arena);
-    free(m->shared_fast);
-    free(m->shared_long);
     free(m->added_entries);
     free(m->added_arena);
     free(m);
@@ -683,15 +681,12 @@ BpeModel *bpe_model_create(
         bpe_team_run(&team, team_ascii_pair_fn, &ap_ctx);
     }
 
-    /* 4. Build direct raw-byte vocab table only when required (ignore_merges == 1); otherwise allocate a 1 MiB
-     * lock-free write-once L3 shared word cache so cold workers share merged 2..8B words without upfront 200K merges. */
+    /* 4. Build direct raw-byte vocab table only when required (ignore_merges == 1). */
     if (!m->ignore_merges) {
         for (int32_t t = 0; t < v_nslices; t++) {
             free(vtasks[t].recs);
             vtasks[t].recs = NULL;
         }
-        m->shared_fast = (FastWordSlot *)calloc(SHARED_FAST_SLOTS, sizeof(FastWordSlot));
-        m->shared_long = (WordCacheSlot *)calloc(SHARED_LONG_SLOTS, sizeof(WordCacheSlot));
     } else {
 #ifdef BPE_NO_DIRECT_VOCAB
         goto fail_all;

@@ -37,24 +37,25 @@ logger = logging.getLogger(__name__)
 
 _C_DIR = Path(__file__).parent
 _C_SHARED_STACK_UNIT: tuple[str, str] = ("bpe_stack_merge.c", "-O1")
-# Builder TUs link into a small builder .so first so bpe_model_create overlaps -O2 runtime encoder compiles.
+# Builder TUs link into a small builder .so first so bpe_model_create overlaps runtime encoder compiles.
 _C_BUILDER_ONLY_UNITS: tuple[tuple[str, str], ...] = (
-    ("bpe_merges.c", "-O1"),
     ("bpe_model.c", "-O0"),
-    ("bpe_tables.c", "-O1"),
+    ("bpe_tables.c", "-O0"),
+    ("bpe_merges.c", "-O0"),
+    ("bpe_json.c", "-O0"),
     ("bpe_direct.c", "-O1"),
-    ("bpe_json.c", "-O1"),
 )
-_C_BUILDER_UNITS: tuple[tuple[str, str], ...] = (*_C_BUILDER_ONLY_UNITS, _C_SHARED_STACK_UNIT)
+# Heaviest TUs launch first so cold-compile stragglers finish before tokenizer load returns.
 _C_RUNTIME_COMMON_UNITS: tuple[tuple[str, str], ...] = (
+    ("bpe_word.c", "-O1"),
+    ("bpe_parquet_stream.c", "-O0"),
     ("bpe_batches.c", "-O0"),
-    ("bpe_scan.c", "-O2"),
-    ("bpe_doc.c", "-O1"),
-    ("bpe_word.c", "-O2"),
-    ("bpe_bfd_pack.c", "-O2"),
+    ("bpe_bfd_pack.c", "-O1"),
+    ("bpe_scan.c", "-O1"),
+    ("../sources/parquet_snappy.c", "-O2"),
     ("bpe_pack.c", "-O0"),
-    ("bpe_parquet_stream.c", "-O1"),
-    ("../sources/parquet_decode.c", "-O1"),
+    ("bpe_doc.c", "-O0"),
+    ("../sources/parquet_decode.c", "-O0"),
     ("../sources/parquet_thrift.c", "-O0"),
 )
 _BUILDER_H_FILES: tuple[str, ...] = (
@@ -183,7 +184,8 @@ _UNSET = object()
 
 # Lazily compiled native handles for the C99 BPE and chat-pack libraries (False means unavailable).
 _native_lib: _SplitBpeLibs | ctypes.CDLL | None | bool = None
-_native_libs: dict[tuple[int, bool], _SplitBpeLibs | ctypes.CDLL | bool] = {}
+_native_libs: dict[tuple[int, bool, bool], _SplitBpeLibs | ctypes.CDLL | bool] = {}
+_native_libs_inflight: dict[tuple[int, bool, bool], threading.Event] = {}
 _active_split_handles: set[_SplitBpeLibs] = set()
 _native_lib_lock = threading.Lock()
 _active_split_lock = threading.Lock()
@@ -1093,7 +1095,7 @@ def _compile_and_load_split_bpe(
     builder_flags = extra_flags if needs_direct else (*extra_flags, "-DBPE_NO_DIRECT_VOCAB")
     builder_only_paths = [(_C_DIR / name, opt) for name, opt in active_builder_only]
     stack_unit_path = (_C_DIR / _C_SHARED_STACK_UNIT[0], _C_SHARED_STACK_UNIT[1])
-    builder_unit_paths = [*builder_only_paths, stack_unit_path]
+    builder_unit_paths = [*builder_only_paths, stack_unit_path] if needs_direct else list(builder_only_paths)
     runtime_only_paths = [(_C_DIR / name, opt) for name, opt in (*family_units, *_C_RUNTIME_COMMON_UNITS)]
     runtime_all_paths = [*runtime_only_paths, stack_unit_path]
     builder_hdr_paths = [_C_DIR / name for name in _BUILDER_H_FILES]
@@ -1102,7 +1104,7 @@ def _compile_and_load_split_bpe(
     if (
         compiler is None
         or not all(p.is_file() for p, _ in builder_unit_paths)
-        or not all(p.is_file() for p, _ in runtime_only_paths)
+        or not all(p.is_file() for p, _ in runtime_all_paths)
         or not all(p.is_file() for p in builder_hdr_paths)
         or not all(p.is_file() for p in runtime_hdr_paths)
     ):
@@ -1129,9 +1131,10 @@ def _compile_and_load_split_bpe(
         runtime_lib = _load_existing_so(runtime_so_path, _configure_runtime_signatures, f"{label} runtime")
         if runtime_lib is None:
             return None
+        builder_units = (*active_builder_only, _C_SHARED_STACK_UNIT) if needs_direct else active_builder_only
         builder_lib = _compile_and_load_so(
             f"{so_prefix}-b",
-            (*active_builder_only, _C_SHARED_STACK_UNIT),
+            builder_units,
             _BUILDER_H_FILES,
             _configure_builder_signatures,
             f"{label} builder",
@@ -1169,8 +1172,9 @@ def _compile_and_load_split_bpe(
     builder_tmp_path = f"{builder_so_path}.{tag}.tmp.so"
     builder_only_objs = [f"{builder_so_path}.{tag}.{idx}.o" for idx in range(len(builder_only_paths))]
     stack_obj_path = f"{builder_so_path}.{tag}.stack.o"
-    builder_obj_paths = [*builder_only_objs, stack_obj_path]
-    runtime_obj_paths = [f"{runtime_so_path}.{tag}.{idx}.o" for idx in range(len(runtime_only_paths))]
+    builder_obj_paths = [*builder_only_objs, stack_obj_path] if needs_direct else list(builder_only_objs)
+    runtime_compile_paths = runtime_only_paths if needs_direct else runtime_all_paths
+    runtime_obj_paths = [f"{runtime_so_path}.{tag}.{idx}.o" for idx in range(len(runtime_compile_paths))]
     builder_procs: list[subprocess.Popen[bytes]] = []
     runtime_procs = []
     builder_replaced = False
@@ -1178,7 +1182,7 @@ def _compile_and_load_split_bpe(
     try:
         # Spawn runtime TUs first so the -O2 family encoder straggler starts on CPU 0 immediately.
         runtime_procs = _spawn_compile_units(
-            compiler, compiler_lean_flags, runtime_only_paths, runtime_obj_paths, extra_flags
+            compiler, compiler_lean_flags, runtime_compile_paths, runtime_obj_paths, extra_flags
         )
         builder_procs = _spawn_compile_units(
             compiler, compiler_lean_flags, builder_unit_paths, builder_obj_paths, builder_flags
@@ -1199,14 +1203,15 @@ def _compile_and_load_split_bpe(
         if builder_lib is None:
             return None
 
-        # Builder-only objects are no longer needed; keep stack_obj_path for the runtime link.
+        # Builder-only objects are no longer needed; keep stack_obj_path for the runtime link when shared.
         _unlink_paths(builder_only_objs)
         handle = _SplitBpeLibs(builder_lib)
+        rt_link_objs = [*runtime_obj_paths, stack_obj_path] if needs_direct else runtime_obj_paths
         _start_runtime_link_thread(
             handle,
             compiler,
             runtime_procs,
-            [*runtime_obj_paths, stack_obj_path],
+            rt_link_objs,
             runtime_so_path,
             runtime_tmp_path,
             label,
@@ -1298,17 +1303,38 @@ def _load_native_library() -> _SplitBpeLibs | ctypes.CDLL | None:
     if _is_usable_handle(_native_lib):
         return _native_lib
 
-    with _native_lib_lock:
-        if _native_lib is False:
-            return None
-        if _is_usable_handle(_native_lib):
-            return _native_lib
+    key = (0, True, True)
+    while True:
+        with _native_lib_lock:
+            if _native_lib is False:
+                return None
+            if _is_usable_handle(_native_lib):
+                return _native_lib
+            inflight = _native_libs_inflight.get(key)
+            if inflight is None:
+                inflight = threading.Event()
+                _native_libs_inflight[key] = inflight
+                break
+        inflight.wait()
+
+    lib: _SplitBpeLibs | ctypes.CDLL | None = None
+    completed = False
+    try:
         lib = _compile_and_load_split_bpe("halo-bpe-encoder", _C_FAMILY_UNITS[0], True, (), "native BPE encoder")
         if lib is not None:
-            lib._halo_bpe_cap = (0, True, True)
-            _native_libs[(0, True, True)] = lib
-        _native_lib = lib if lib is not None else False
+            lib._halo_bpe_cap = key
+        completed = True
         return lib
+    finally:
+        with _native_lib_lock:
+            usable = lib if (lib is not None and _is_usable_handle(lib)) else None
+            if usable is not None:
+                _native_libs[key] = usable
+                _native_lib = usable
+            elif completed:
+                _native_lib = False
+            _native_libs_inflight.pop(key, None)
+            inflight.set()
 
 
 _DEFAULT_LOAD_NATIVE_LIBRARY = _load_native_library
@@ -1333,20 +1359,31 @@ def _load_native_library_for(
     if _native_libs.get(key) is False:
         return None
 
-    with _native_lib_lock:
-        if _native_lib is False:
-            return None
-        for ckey, cached_lib in _native_libs.items():
-            cached_fam, cached_nfc, cached_direct = ckey if len(ckey) == 3 else (ckey[0], ckey[1], True)
-            if (
-                _is_usable_handle(cached_lib)
-                and (cached_fam == 0 or cached_fam == fam)
-                and (cached_nfc or not eff_nfc)
-                and (cached_direct or not eff_direct)
-            ):
-                return cached_lib
-        if _native_libs.get(key) is False:
-            return None
+    while True:
+        with _native_lib_lock:
+            if _native_lib is False:
+                return None
+            for ckey, cached_lib in _native_libs.items():
+                cached_fam, cached_nfc, cached_direct = ckey if len(ckey) == 3 else (ckey[0], ckey[1], True)
+                if (
+                    _is_usable_handle(cached_lib)
+                    and (cached_fam == 0 or cached_fam == fam)
+                    and (cached_nfc or not eff_nfc)
+                    and (cached_direct or not eff_direct)
+                ):
+                    return cached_lib
+            if _native_libs.get(key) is False:
+                return None
+            inflight = _native_libs_inflight.get(key)
+            if inflight is None:
+                inflight = threading.Event()
+                _native_libs_inflight[key] = inflight
+                break
+        inflight.wait()
+
+    lib: _SplitBpeLibs | ctypes.CDLL | None = None
+    completed = False
+    try:
         extra_flags = tuple(
             flag
             for flag in (
@@ -1365,10 +1402,17 @@ def _load_native_library_for(
         )
         if lib is not None:
             lib._halo_bpe_cap = key
-            _native_libs[key] = lib
-        else:
-            _native_libs[key] = False
+        completed = True
         return lib
+    finally:
+        with _native_lib_lock:
+            usable = lib if (lib is not None and _is_usable_handle(lib)) else None
+            if usable is not None:
+                _native_libs[key] = usable
+            elif completed:
+                _native_libs[key] = False
+            _native_libs_inflight.pop(key, None)
+            inflight.set()
 
 
 def _load_any_native_library() -> ctypes.CDLL | None:
@@ -1418,6 +1462,20 @@ def peek_bpe_needs_direct_from_bytes(raw_json: bytes | mmap.mmap) -> bool:
         return True
     head = raw_json[model_pos : model_pos + 1024]
     return b'"ignore_merges":true' in head or b'"ignore_merges": true' in head
+
+
+def peek_bpe_hints_from_path(model_dir: str) -> tuple[int, bool, bool]:
+    """Read ``tokenizer.json`` prefix once and return ``(family_key, has_nfc, needs_direct)``."""
+    tok_json_path = os.path.join(model_dir, "tokenizer.json")
+    if not os.path.isfile(tok_json_path):
+        return 0, True, True
+    try:
+        with open(tok_json_path, "rb") as handle:
+            prefix = handle.read(1_048_576)
+    except OSError:
+        return 0, True, True
+    fam, nfc = peek_bpe_family_from_bytes(prefix)
+    return fam, nfc, peek_bpe_needs_direct_from_bytes(prefix)
 
 
 def peek_bpe_needs_direct_from_path(model_dir: str) -> bool:

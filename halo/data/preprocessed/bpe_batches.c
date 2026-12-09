@@ -88,7 +88,7 @@ int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32
 BpeWorkerCache *bpe_cache_create_with_slot_mem(uint8_t *ext_slot_mem) {
     BpeWorkerCache *c = (BpeWorkerCache *)calloc(1, sizeof(BpeWorkerCache));
     if (!c) return NULL;
-    size_t fast_bytes = FAST_CACHE_SETS * sizeof(FastWordSet);
+    size_t fast_bytes = FAST_CACHE_SLOTS * sizeof(FastWordSlot);
     size_t slots_bytes = WORD_CACHE_SLOTS * sizeof(WordCacheSlot);
     uint8_t *slot_mem = NULL;
     int owns_slot_mem;
@@ -111,7 +111,7 @@ BpeWorkerCache *bpe_cache_create_with_slot_mem(uint8_t *ext_slot_mem) {
         free(c);
         return NULL;
     }
-    c->fast = (FastWordSet *)slot_mem;
+    c->fast = (FastWordSlot *)slot_mem;
     c->slots = (WordCacheSlot *)(slot_mem + fast_bytes);
     c->key_arena = arena_mem;
     c->val_arena = (int32_t *)(arena_mem + WORD_CACHE_KEY_CAP);
@@ -159,7 +159,7 @@ int32_t *bpe_slab_alloc_ids(BpeWorkerSlab *slab, int64_t count, int *out_from_sl
 }
 
 void bpe_cache_reset(BpeWorkerCache *c) {
-    /* FastWordSet stores keys and values inline with no arena pointers, so arena resets leave c->fast intact. */
+    /* FastWordSlot stores keys and values inline with no arena pointers, so arena resets leave c->fast intact. */
     memset(c->slots, 0, WORD_CACHE_SLOTS * sizeof(WordCacheSlot));
     c->key_used = 0;
     c->val_used = 0;
@@ -1377,7 +1377,7 @@ static BpeBatchesResult *bpe_encode_batches_mt_impl(
     }
     free(sched_idx);
 
-    size_t slot_stride = (FAST_CACHE_SETS * sizeof(FastWordSet) + WORD_CACHE_SLOTS * sizeof(WordCacheSlot) + 63u) & ~(size_t)63u;
+    size_t slot_stride = (FAST_CACHE_SLOTS * sizeof(FastWordSlot) + WORD_CACHE_SLOTS * sizeof(WordCacheSlot) + 63u) & ~(size_t)63u;
     uint8_t *slot_pool = (workers >= 3) ? (uint8_t *)alloc_batch_ids((size_t)workers * slot_stride) : NULL;
     BatchEncodeCtx ctx = {
         m, chunks, num_chunks, total_rows, batch_size, encode_flags, res,
@@ -1812,6 +1812,20 @@ int32_t bpe_ipc_claim_from_shard(void *ipc_ctx, int32_t shard_id) {
     ArrowIpcShard *sh = &((ArrowIpcCtx *)ipc_ctx)->shards[shard_id];
     int32_t b = __atomic_fetch_add(&sh->next_claim, 1, __ATOMIC_RELAXED);
     return (b < sh->claim_end) ? b : -1;
+#endif
+}
+
+int32_t bpe_ipc_reserve_tail_batch(void *ipc_ctx, int32_t rank_idx) {
+#ifdef _WIN32
+    (void)ipc_ctx; (void)rank_idx;
+    return -1;
+#else
+    ArrowIpcCtx *ipc = (ArrowIpcCtx *)ipc_ctx;
+    ArrowIpcShard *sh = &ipc->shards[ipc->shard_rank_to_id[rank_idx]];
+    if (sh->b_end - sh->b_start < 2) return -1;
+    int32_t b = sh->b_end - 1;
+    sh->claim_end = b;
+    return b;
 #endif
 }
 
