@@ -283,7 +283,8 @@ def test_decoder_layer_router_and_memoized_mask_patches(monkeypatch):
     layer = model.model.layers[0]
     called = []
 
-    def fake_res_norm(res, delta, weight, eps, *, casting_mode="gemma", offset=0.0):
+    def fake_res_norm(res, delta, weight, eps, *, casting_mode="gemma", offset=0.0, rstd_slot=None):
+        del rstd_slot
         called.append((casting_mode, offset))
         out_res = res + delta
         return out_res, torch.nn.functional.rms_norm(out_res, (out_res.shape[-1],), weight, eps)
@@ -345,7 +346,8 @@ def test_gpt_oss_model_inter_layer_chaining_and_guards(monkeypatch):
     monkeypatch.setenv("HALO_GPTOSS_RESIDUAL_NORM", "1")
     fused_calls = []
 
-    def fake_res_norm(res, delta, weight, eps, *, casting_mode="gemma", offset=0.0):
+    def fake_res_norm(res, delta, weight, eps, *, casting_mode="gemma", offset=0.0, rstd_slot=None):
+        del rstd_slot
         fused_calls.append(casting_mode)
         out_res = res + delta
         x_f = out_res.float()
