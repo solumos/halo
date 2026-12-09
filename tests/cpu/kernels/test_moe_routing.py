@@ -21,6 +21,7 @@ from halo.env import env_pinned
 from halo.kernels.moe_routing import (
     _aux_loss_bwd_kernel,
     _aux_loss_fwd_kernel,
+    _aux_loss_reduce_tail_kernel,
     _moe_routing_bwd_kernel,
     _moe_routing_fwd_kernel,
     _routing_num_warps,
@@ -387,7 +388,8 @@ print("INTERP_TOPK_AND_AUX_PASS")
                         "base_ptr": "*bf16",
                         "layer_offs_ptr": "*i64",
                         "mask_ptr": "*i64",
-                        "c_vec_ptr": "*fp32",
+                        "c_base_ptr": "*fp32",
+                        "grad_output_ptr": "*fp32",
                         "grad_all_ptr": "*bf16",
                         "n_tokens": "i32",
                         "rows_per_cta": "i32",
@@ -402,6 +404,36 @@ print("INTERP_TOPK_AND_AUX_PASS")
                 self.assertNotIn(".local", ptx, f"{fn.fn.__name__} spilled on sm_{cc}")
                 self.assertNotIn("bar.sync", ptx, f"{fn.fn.__name__} emitted bar.sync on sm_{cc}")
                 self.assertEqual(compiled.metadata.shared, 0, f"{fn.fn.__name__} used shmem on sm_{cc}")
+
+            for num_exp, has_mask in ((32, False), (32, True), (128, True), (256, False), (384, True)):
+                e_pad = max(16, triton.next_power_of_2(num_exp))
+                block_r = max(4, 2048 // e_pad)
+                warps = 4 if e_pad <= 128 else 8
+                tail_src = ASTSource(
+                    fn=_aux_loss_reduce_tail_kernel,
+                    signature={
+                        "partials_ptr": "*fp32",
+                        "mask_partials_ptr": "*fp32",
+                        "loss_out_ptr": "*fp32",
+                        "c_base_ptr": "*fp32",
+                        "total_ctas": "i32",
+                        "n_mask_ctas": "i32",
+                        "num_layers_f": "fp32",
+                        "total_rows_unmasked": "fp32",
+                        "num_experts_f": "fp32",
+                        "num_experts": "i32",
+                    },
+                    constexprs={
+                        "E_PAD": e_pad,
+                        "EVEN_E": num_exp == e_pad,
+                        "HAS_MASK": has_mask,
+                        "BLOCK_R": block_r,
+                    },
+                )
+                compiled = triton.compile(tail_src, target=target, options={"num_warps": warps})
+                self.assertNotIn(
+                    ".local", compiled.asm["ptx"], f"_aux_loss_reduce_tail_kernel E={num_exp} spilled on sm_{cc}"
+                )
 
 
 if __name__ == "__main__":

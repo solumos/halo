@@ -120,13 +120,14 @@ def _select_o_lora_split_h(n_tokens: int, n_heads: int, block_m: int = 16) -> in
 
 
 @triton.jit
-def _load_rope_1d(cos_ptr, sin_ptr, cos_base, cols, half_dim, EVEN_HALF: tl.constexpr):
+def _load_rope_1d(cos_ptr, sin_ptr, cos_base, cols, half_dim, EVEN_HALF: tl.constexpr, HALF_BLOCK: tl.constexpr):
     if EVEN_HALF:
-        c1 = tl.load(cos_ptr + cos_base + cols, eviction_policy="evict_last").to(tl.float32)[None, :]
-        c2 = tl.load(cos_ptr + cos_base + half_dim + cols, eviction_policy="evict_last").to(tl.float32)[None, :]
-        s1 = tl.load(sin_ptr + cos_base + cols, eviction_policy="evict_last").to(tl.float32)[None, :]
-        s2 = tl.load(sin_ptr + cos_base + half_dim + cols, eviction_policy="evict_last").to(tl.float32)[None, :]
-        return c1, c2, s1, s2
+        full_cols = tl.arange(0, 2 * HALF_BLOCK)
+        c_full = tl.load(cos_ptr + cos_base + full_cols, eviction_policy="evict_last").to(tl.float32)
+        s_full = tl.load(sin_ptr + cos_base + full_cols, eviction_policy="evict_last").to(tl.float32)
+        c1, c2 = tl.split(tl.permute(tl.reshape(c_full, (2, HALF_BLOCK)), (1, 0)))
+        s1, s2 = tl.split(tl.permute(tl.reshape(s_full, (2, HALF_BLOCK)), (1, 0)))
+        return c1[None, :], c2[None, :], s1[None, :], s2[None, :]
     in_col = cols < half_dim
     c1 = tl.load(cos_ptr + cos_base + cols, mask=in_col, other=0.0, eviction_policy="evict_last").to(tl.float32)[
         None, :
@@ -2047,25 +2048,35 @@ def _rms_norm_sigmoid_gate_fwd_kernel(
     head_dim,
     inv_head_dim,
     eps,
+    EVEN_D: tl.constexpr,
     ROWS_PER_CTA: tl.constexpr,
     SINGLE_PASS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     out_dtype = out_ptr.dtype.element_ty
     if SINGLE_PASS:
-        row_offs = tl.program_id(0).to(tl.int64) * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+        row_base = tl.program_id(0).to(tl.int64) * ROWS_PER_CTA
+        row_offs = row_base + tl.arange(0, ROWS_PER_CTA)
         cols = tl.arange(0, BLOCK)
-        in_row = row_offs < n_rows
-        in_col = cols < head_dim
-        mask = in_row[:, None] & in_col[None, :]
         ptrs = row_offs[:, None] * head_dim + cols[None, :]
-        x = tl.load(x_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
-        rstd = tl.rsqrt(tl.sum(x * x, axis=1) * inv_head_dim + eps)
-        tl.store(rstd_ptr + row_offs, rstd, mask=in_row)
-        normed = (x * rstd[:, None]).to(out_dtype).to(tl.float32)
-        g = tl.load(gate_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
-        sig = tl.sigmoid(g).to(out_dtype).to(tl.float32)
-        tl.store(out_ptr + ptrs, (normed * sig).to(out_dtype), mask=mask)
+        if EVEN_D and row_base + ROWS_PER_CTA <= n_rows:
+            x = tl.load(x_ptr + ptrs, eviction_policy="evict_first").to(tl.float32)
+            rstd = tl.rsqrt(tl.sum(x * x, axis=1) * inv_head_dim + eps)
+            tl.store(rstd_ptr + row_offs, rstd, eviction_policy="evict_first")
+            normed = (x * rstd[:, None]).to(out_dtype).to(tl.float32)
+            g = tl.load(gate_ptr + ptrs, eviction_policy="evict_first").to(tl.float32)
+            sig = tl.sigmoid(g).to(out_dtype).to(tl.float32)
+            tl.store(out_ptr + ptrs, (normed * sig).to(out_dtype), eviction_policy="evict_first")
+        else:
+            in_row = row_offs < n_rows
+            mask = in_row[:, None] if EVEN_D else (in_row[:, None] & (cols[None, :] < head_dim))
+            x = tl.load(x_ptr + ptrs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            rstd = tl.rsqrt(tl.sum(x * x, axis=1) * inv_head_dim + eps)
+            tl.store(rstd_ptr + row_offs, rstd, mask=in_row, eviction_policy="evict_first")
+            normed = (x * rstd[:, None]).to(out_dtype).to(tl.float32)
+            g = tl.load(gate_ptr + ptrs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            sig = tl.sigmoid(g).to(out_dtype).to(tl.float32)
+            tl.store(out_ptr + ptrs, (normed * sig).to(out_dtype), mask=mask, eviction_policy="evict_first")
     else:
         row = tl.program_id(0).to(tl.int64)
         if row >= n_rows:
@@ -2404,11 +2415,21 @@ def _qk_rms_norm_rope_bthd_fwd_kernel(
         in_base = tok * q_stride_t + h_offs[:, None] * head_dim
         out_base = (tok * n_q_heads + h_offs[:, None]) * head_dim
         if EVEN_Q and EVEN_HALF:
-            x1 = tl.load(q_ptr + in_base + cols[None, :], eviction_policy="evict_first").to(tl.float32)
-            x2 = tl.load(q_ptr + in_base + half_dim + cols[None, :], eviction_policy="evict_first").to(tl.float32)
+            full_cols = tl.arange(0, 2 * HALF_BLOCK)
+            x_full = tl.load(q_ptr + in_base + full_cols[None, :], eviction_policy="evict_first")
+            x1_raw, x2_raw = tl.split(tl.permute(tl.reshape(x_full, (H_TILE, 2, HALF_BLOCK)), (0, 2, 1)))
+            x1, x2 = x1_raw.to(tl.float32), x2_raw.to(tl.float32)
+        elif EVEN_HALF:
+            in_h = h_offs < n_q_heads
+            full_cols = tl.arange(0, 2 * HALF_BLOCK)
+            x_full = tl.load(
+                q_ptr + in_base + full_cols[None, :], mask=in_h[:, None], other=0.0, eviction_policy="evict_first"
+            )
+            x1_raw, x2_raw = tl.split(tl.permute(tl.reshape(x_full, (H_TILE, 2, HALF_BLOCK)), (0, 2, 1)))
+            x1, x2 = x1_raw.to(tl.float32), x2_raw.to(tl.float32)
         else:
             in_h = h_offs < n_q_heads
-            mask = in_h[:, None] if EVEN_HALF else (in_h[:, None] & (cols[None, :] < half_dim))
+            mask = in_h[:, None] & (cols[None, :] < half_dim)
             x1 = tl.load(q_ptr + in_base + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first").to(
                 tl.float32
             )
@@ -2434,18 +2455,24 @@ def _qk_rms_norm_rope_bthd_fwd_kernel(
                 cos_base = ((b % cos_batch) * seq_len + t) * head_dim
             else:
                 cos_base = tok * head_dim
-            qc1, qc2, qs1, qs2 = _load_rope_1d(cos_ptr, sin_ptr, cos_base, cols, half_dim, EVEN_HALF)
+            qc1, qc2, qs1, qs2 = _load_rope_1d(cos_ptr, sin_ptr, cos_base, cols, half_dim, EVEN_HALF, HALF_BLOCK)
             out1 = (y1_f * qc1 - y2_f * qs1).to(out_dtype)
             out2 = (y2_f * qc2 + y1_f * qs2).to(out_dtype)
         else:
             out1 = y1
             out2 = y2
         if EVEN_Q and EVEN_HALF:
-            tl.store(q_out_ptr + out_base + cols[None, :], out1, eviction_policy="evict_first")
-            tl.store(q_out_ptr + out_base + half_dim + cols[None, :], out2, eviction_policy="evict_first")
+            out_full = tl.reshape(tl.permute(tl.join(out1, out2), (0, 2, 1)), (H_TILE, 2 * HALF_BLOCK))
+            tl.store(q_out_ptr + out_base + full_cols[None, :], out_full, eviction_policy="evict_first")
+        elif EVEN_HALF:
+            in_h = h_offs < n_q_heads
+            out_full = tl.reshape(tl.permute(tl.join(out1, out2), (0, 2, 1)), (H_TILE, 2 * HALF_BLOCK))
+            tl.store(
+                q_out_ptr + out_base + full_cols[None, :], out_full, mask=in_h[:, None], eviction_policy="evict_first"
+            )
         else:
             in_h = h_offs < n_q_heads
-            mask = in_h[:, None] if EVEN_HALF else (in_h[:, None] & (cols[None, :] < half_dim))
+            mask = in_h[:, None] & (cols[None, :] < half_dim)
             tl.store(q_out_ptr + out_base + cols[None, :], out1, mask=mask, eviction_policy="evict_first")
             tl.store(q_out_ptr + out_base + half_dim + cols[None, :], out2, mask=mask, eviction_policy="evict_first")
         return
@@ -2467,12 +2494,20 @@ def _qk_rms_norm_rope_bthd_fwd_kernel(
         k_out_base = (k_tok_s * n_k_heads + k_h_offs[:, None]) * head_dim
         k_rstd_offs = n_q_rows + k_tok_s * n_k_heads + k_h_offs
     k_mask = k_in_h[:, None] if EVEN_HALF else (k_in_h[:, None] & (cols[None, :] < half_dim))
-    kx1 = tl.load(k_ptr + k_in_base + cols[None, :], mask=k_mask, other=0.0, eviction_policy="evict_first").to(
-        tl.float32
-    )
-    kx2 = tl.load(
-        k_ptr + k_in_base + half_dim + cols[None, :], mask=k_mask, other=0.0, eviction_policy="evict_first"
-    ).to(tl.float32)
+    if EVEN_HALF:
+        k_full_cols = tl.arange(0, 2 * HALF_BLOCK)
+        kx_full = tl.load(
+            k_ptr + k_in_base + k_full_cols[None, :], mask=k_in_h[:, None], other=0.0, eviction_policy="evict_first"
+        )
+        kx1_raw, kx2_raw = tl.split(tl.permute(tl.reshape(kx_full, (H_TILE, 2, HALF_BLOCK)), (0, 2, 1)))
+        kx1, kx2 = kx1_raw.to(tl.float32), kx2_raw.to(tl.float32)
+    else:
+        kx1 = tl.load(k_ptr + k_in_base + cols[None, :], mask=k_mask, other=0.0, eviction_policy="evict_first").to(
+            tl.float32
+        )
+        kx2 = tl.load(
+            k_ptr + k_in_base + half_dim + cols[None, :], mask=k_mask, other=0.0, eviction_policy="evict_first"
+        ).to(tl.float32)
     k_rstd = tl.rsqrt(tl.sum(kx1 * kx1 + kx2 * kx2, axis=1) * inv_head_dim + eps)
     if WRITE_RSTD:
         tl.store(rstd_ptr + k_rstd_offs, k_rstd, mask=k_in_h, eviction_policy="evict_first")
@@ -2496,14 +2531,23 @@ def _qk_rms_norm_rope_bthd_fwd_kernel(
                 k_cos_base = ((kb % cos_batch) * seq_len + kt) * head_dim
             else:
                 k_cos_base = k_tok_s * head_dim
-            kc1, kc2, ks1, ks2 = _load_rope_1d(cos_ptr, sin_ptr, k_cos_base, cols, half_dim, EVEN_HALF)
+            kc1, kc2, ks1, ks2 = _load_rope_1d(cos_ptr, sin_ptr, k_cos_base, cols, half_dim, EVEN_HALF, HALF_BLOCK)
         k_out1 = (ky1_f * kc1 - ky2_f * ks1).to(out_dtype)
         k_out2 = (ky2_f * kc2 + ky1_f * ks2).to(out_dtype)
     else:
         k_out1 = ky1
         k_out2 = ky2
-    tl.store(k_out_ptr + k_out_base + cols[None, :], k_out1, mask=k_mask, eviction_policy="evict_first")
-    tl.store(k_out_ptr + k_out_base + half_dim + cols[None, :], k_out2, mask=k_mask, eviction_policy="evict_first")
+    if EVEN_HALF:
+        k_out_full = tl.reshape(tl.permute(tl.join(k_out1, k_out2), (0, 2, 1)), (H_TILE, 2 * HALF_BLOCK))
+        tl.store(
+            k_out_ptr + k_out_base + k_full_cols[None, :],
+            k_out_full,
+            mask=k_in_h[:, None],
+            eviction_policy="evict_first",
+        )
+    else:
+        tl.store(k_out_ptr + k_out_base + cols[None, :], k_out1, mask=k_mask, eviction_policy="evict_first")
+        tl.store(k_out_ptr + k_out_base + half_dim + cols[None, :], k_out2, mask=k_mask, eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["n_ctas", "q_total_ctas", "n_q_rows", "n_k_rows", "seq_len", "cos_batch"])
@@ -2556,14 +2600,31 @@ def _qk_rms_norm_rope_bthd_bwd_kernel(
         h_offs = h_blk * H_TILE + tl.arange(0, H_TILE)
         base = (tok * n_q_heads + h_offs[:, None]) * head_dim
         if EVEN_Q and EVEN_HALF:
-            g1 = tl.load(grad_q_ptr + base + cols[None, :], eviction_policy="evict_first").to(tl.float32)
-            g2 = tl.load(grad_q_ptr + base + half_dim + cols[None, :], eviction_policy="evict_first").to(tl.float32)
-            x1 = tl.load(q_ptr + base + cols[None, :], eviction_policy="evict_first").to(tl.float32)
-            x2 = tl.load(q_ptr + base + half_dim + cols[None, :], eviction_policy="evict_first").to(tl.float32)
+            full_cols = tl.arange(0, 2 * HALF_BLOCK)
+            g_full = tl.load(grad_q_ptr + base + full_cols[None, :], eviction_policy="evict_first")
+            g1_raw, g2_raw = tl.split(tl.permute(tl.reshape(g_full, (H_TILE, 2, HALF_BLOCK)), (0, 2, 1)))
+            g1, g2 = g1_raw.to(tl.float32), g2_raw.to(tl.float32)
+            x_full = tl.load(q_ptr + base + full_cols[None, :], eviction_policy="evict_first")
+            x1_raw, x2_raw = tl.split(tl.permute(tl.reshape(x_full, (H_TILE, 2, HALF_BLOCK)), (0, 2, 1)))
+            x1, x2 = x1_raw.to(tl.float32), x2_raw.to(tl.float32)
             rstd = tl.load(rstd_ptr + tok * n_q_heads + h_offs, eviction_policy="evict_first")
+        elif EVEN_HALF:
+            in_h = h_offs < n_q_heads
+            full_cols = tl.arange(0, 2 * HALF_BLOCK)
+            g_full = tl.load(
+                grad_q_ptr + base + full_cols[None, :], mask=in_h[:, None], other=0.0, eviction_policy="evict_first"
+            )
+            g1_raw, g2_raw = tl.split(tl.permute(tl.reshape(g_full, (H_TILE, 2, HALF_BLOCK)), (0, 2, 1)))
+            g1, g2 = g1_raw.to(tl.float32), g2_raw.to(tl.float32)
+            x_full = tl.load(
+                q_ptr + base + full_cols[None, :], mask=in_h[:, None], other=0.0, eviction_policy="evict_first"
+            )
+            x1_raw, x2_raw = tl.split(tl.permute(tl.reshape(x_full, (H_TILE, 2, HALF_BLOCK)), (0, 2, 1)))
+            x1, x2 = x1_raw.to(tl.float32), x2_raw.to(tl.float32)
+            rstd = tl.load(rstd_ptr + tok * n_q_heads + h_offs, mask=in_h, other=0.0, eviction_policy="evict_first")
         else:
             in_h = h_offs < n_q_heads
-            mask = in_h[:, None] if EVEN_HALF else (in_h[:, None] & (cols[None, :] < half_dim))
+            mask = in_h[:, None] & (cols[None, :] < half_dim)
             g1 = tl.load(grad_q_ptr + base + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first").to(
                 tl.float32
             )
@@ -2589,7 +2650,7 @@ def _qk_rms_norm_rope_bthd_bwd_kernel(
                     cos_base = ((b % cos_batch) * seq_len + t) * head_dim
                 else:
                     cos_base = tok * head_dim
-                qc1, qc2, qs1, qs2 = _load_rope_1d(cos_ptr, sin_ptr, cos_base, cols, half_dim, EVEN_HALF)
+                qc1, qc2, qs1, qs2 = _load_rope_1d(cos_ptr, sin_ptr, cos_base, cols, half_dim, EVEN_HALF, HALF_BLOCK)
                 dx1 = ((du1 * qc1 + du2 * qs2) * rstd[:, None]).to(dx_dtype)
                 dx2 = ((du2 * qc2 - du1 * qs1) * rstd[:, None]).to(dx_dtype)
             else:
@@ -2603,7 +2664,7 @@ def _qk_rms_norm_rope_bthd_bwd_kernel(
                     cos_base = ((b % cos_batch) * seq_len + t) * head_dim
                 else:
                     cos_base = tok * head_dim
-                qc1, qc2, qs1, qs2 = _load_rope_1d(cos_ptr, sin_ptr, cos_base, cols, half_dim, EVEN_HALF)
+                qc1, qc2, qs1, qs2 = _load_rope_1d(cos_ptr, sin_ptr, cos_base, cols, half_dim, EVEN_HALF, HALF_BLOCK)
                 dy1 = (g1 * qc1 + g2 * qs2) * q_scale
                 dy2 = (g2 * qc2 - g1 * qs1) * q_scale
             else:
@@ -2613,11 +2674,15 @@ def _qk_rms_norm_rope_bthd_bwd_kernel(
             dx1 = (dy1 * rstd[:, None] - x1 * coeff[:, None]).to(dx_dtype)
             dx2 = (dy2 * rstd[:, None] - x2 * coeff[:, None]).to(dx_dtype)
         if EVEN_Q and EVEN_HALF:
-            tl.store(dq_ptr + base + cols[None, :], dx1, eviction_policy="evict_first")
-            tl.store(dq_ptr + base + half_dim + cols[None, :], dx2, eviction_policy="evict_first")
+            dx_full = tl.reshape(tl.permute(tl.join(dx1, dx2), (0, 2, 1)), (H_TILE, 2 * HALF_BLOCK))
+            tl.store(dq_ptr + base + full_cols[None, :], dx_full, eviction_policy="evict_first")
+        elif EVEN_HALF:
+            in_h = h_offs < n_q_heads
+            dx_full = tl.reshape(tl.permute(tl.join(dx1, dx2), (0, 2, 1)), (H_TILE, 2 * HALF_BLOCK))
+            tl.store(dq_ptr + base + full_cols[None, :], dx_full, mask=in_h[:, None], eviction_policy="evict_first")
         else:
             in_h = h_offs < n_q_heads
-            mask = in_h[:, None] if EVEN_HALF else (in_h[:, None] & (cols[None, :] < half_dim))
+            mask = in_h[:, None] & (cols[None, :] < half_dim)
             tl.store(dq_ptr + base + cols[None, :], dx1, mask=mask, eviction_policy="evict_first")
             tl.store(dq_ptr + base + half_dim + cols[None, :], dx2, mask=mask, eviction_policy="evict_first")
         return
@@ -2637,16 +2702,31 @@ def _qk_rms_norm_rope_bthd_bwd_kernel(
         k_base = (k_tok_s * n_k_heads + k_h_offs[:, None]) * head_dim
         k_rstd_offs = n_q_rows + k_tok_s * n_k_heads + k_h_offs
     k_mask = k_in_h[:, None] if EVEN_HALF else (k_in_h[:, None] & (cols[None, :] < half_dim))
-    kg1 = tl.load(grad_k_ptr + k_base + cols[None, :], mask=k_mask, other=0.0, eviction_policy="evict_first").to(
-        tl.float32
-    )
-    kg2 = tl.load(
-        grad_k_ptr + k_base + half_dim + cols[None, :], mask=k_mask, other=0.0, eviction_policy="evict_first"
-    ).to(tl.float32)
-    kx1 = tl.load(k_ptr + k_base + cols[None, :], mask=k_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-    kx2 = tl.load(k_ptr + k_base + half_dim + cols[None, :], mask=k_mask, other=0.0, eviction_policy="evict_first").to(
-        tl.float32
-    )
+    if EVEN_HALF:
+        k_full_cols = tl.arange(0, 2 * HALF_BLOCK)
+        kg_full = tl.load(
+            grad_k_ptr + k_base + k_full_cols[None, :], mask=k_in_h[:, None], other=0.0, eviction_policy="evict_first"
+        )
+        kg1_raw, kg2_raw = tl.split(tl.permute(tl.reshape(kg_full, (H_TILE, 2, HALF_BLOCK)), (0, 2, 1)))
+        kg1, kg2 = kg1_raw.to(tl.float32), kg2_raw.to(tl.float32)
+        kx_full = tl.load(
+            k_ptr + k_base + k_full_cols[None, :], mask=k_in_h[:, None], other=0.0, eviction_policy="evict_first"
+        )
+        kx1_raw, kx2_raw = tl.split(tl.permute(tl.reshape(kx_full, (H_TILE, 2, HALF_BLOCK)), (0, 2, 1)))
+        kx1, kx2 = kx1_raw.to(tl.float32), kx2_raw.to(tl.float32)
+    else:
+        kg1 = tl.load(grad_k_ptr + k_base + cols[None, :], mask=k_mask, other=0.0, eviction_policy="evict_first").to(
+            tl.float32
+        )
+        kg2 = tl.load(
+            grad_k_ptr + k_base + half_dim + cols[None, :], mask=k_mask, other=0.0, eviction_policy="evict_first"
+        ).to(tl.float32)
+        kx1 = tl.load(k_ptr + k_base + cols[None, :], mask=k_mask, other=0.0, eviction_policy="evict_first").to(
+            tl.float32
+        )
+        kx2 = tl.load(
+            k_ptr + k_base + half_dim + cols[None, :], mask=k_mask, other=0.0, eviction_policy="evict_first"
+        ).to(tl.float32)
     k_rstd = tl.load(rstd_ptr + k_rstd_offs, mask=k_in_h, other=0.0, eviction_policy="evict_first")
     if USE_OUT:
         k_mean_gu = tl.sum(kg1 * kx1 + kg2 * kx2, axis=1) * inv_head_dim
@@ -2669,7 +2749,7 @@ def _qk_rms_norm_rope_bthd_bwd_kernel(
                     k_cos_base = ((kb % cos_batch) * seq_len + kt) * head_dim
                 else:
                     k_cos_base = k_tok_s * head_dim
-                kc1, kc2, ks1, ks2 = _load_rope_1d(cos_ptr, sin_ptr, k_cos_base, cols, half_dim, EVEN_HALF)
+                kc1, kc2, ks1, ks2 = _load_rope_1d(cos_ptr, sin_ptr, k_cos_base, cols, half_dim, EVEN_HALF, HALF_BLOCK)
             k_dx1 = ((k_du1 * kc1 + k_du2 * ks2) * k_rstd[:, None]).to(dx_dtype)
             k_dx2 = ((k_du2 * kc2 - k_du1 * ks1) * k_rstd[:, None]).to(dx_dtype)
         else:
@@ -2693,7 +2773,7 @@ def _qk_rms_norm_rope_bthd_bwd_kernel(
                     k_cos_base = ((kb % cos_batch) * seq_len + kt) * head_dim
                 else:
                     k_cos_base = k_tok_s * head_dim
-                kc1, kc2, ks1, ks2 = _load_rope_1d(cos_ptr, sin_ptr, k_cos_base, cols, half_dim, EVEN_HALF)
+                kc1, kc2, ks1, ks2 = _load_rope_1d(cos_ptr, sin_ptr, k_cos_base, cols, half_dim, EVEN_HALF, HALF_BLOCK)
             k_dy1 = kg1 * kc1 + kg2 * ks2
             k_dy2 = kg2 * kc2 - kg1 * ks1
         else:
@@ -2702,8 +2782,14 @@ def _qk_rms_norm_rope_bthd_bwd_kernel(
         k_coeff = k_rstd * k_rstd * k_rstd * (tl.sum(k_dy1 * kx1 + k_dy2 * kx2, axis=1) * inv_head_dim)
         k_dx1 = (k_dy1 * k_rstd[:, None] - kx1 * k_coeff[:, None]).to(dx_dtype)
         k_dx2 = (k_dy2 * k_rstd[:, None] - kx2 * k_coeff[:, None]).to(dx_dtype)
-    tl.store(dk_ptr + k_base + cols[None, :], k_dx1, mask=k_mask, eviction_policy="evict_first")
-    tl.store(dk_ptr + k_base + half_dim + cols[None, :], k_dx2, mask=k_mask, eviction_policy="evict_first")
+    if EVEN_HALF:
+        k_dx_full = tl.reshape(tl.permute(tl.join(k_dx1, k_dx2), (0, 2, 1)), (H_TILE, 2 * HALF_BLOCK))
+        tl.store(
+            dk_ptr + k_base + k_full_cols[None, :], k_dx_full, mask=k_in_h[:, None], eviction_policy="evict_first"
+        )
+    else:
+        tl.store(dk_ptr + k_base + cols[None, :], k_dx1, mask=k_mask, eviction_policy="evict_first")
+        tl.store(dk_ptr + k_base + half_dim + cols[None, :], k_dx2, mask=k_mask, eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["n_src"])
@@ -4716,6 +4802,7 @@ def _rms_norm_sigmoid_gate_fwd_impl(
         else:
             block, single_pass, num_warps = _norm_launch(head_dim)
             grid_x = n_rows
+        even_d = single_pass and head_dim == block
         dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
         align_or = ((x_2d.data_ptr() | g_2d.data_ptr() | out.data_ptr() | rstd.data_ptr()) & 15) | (
             (n_rows | head_dim) >> 31
@@ -4727,6 +4814,7 @@ def _rms_norm_sigmoid_gate_fwd_impl(
             g_2d.dtype,
             out.dtype,
             head_dim,
+            even_d,
             rows_per_cta,
             single_pass,
             block,
@@ -4741,7 +4829,13 @@ def _rms_norm_sigmoid_gate_fwd_impl(
                 dev_idx,
                 align_or,
                 args,
-                {"ROWS_PER_CTA": rows_per_cta, "SINGLE_PASS": single_pass, "BLOCK": block, "num_warps": num_warps},
+                {
+                    "EVEN_D": even_d,
+                    "ROWS_PER_CTA": rows_per_cta,
+                    "SINGLE_PASS": single_pass,
+                    "BLOCK": block,
+                    "num_warps": num_warps,
+                },
             )
     return x_2d, g_2d, out, rstd
 
@@ -5040,8 +5134,11 @@ def rms_norm_sigmoid_gate_bwd_lora_da(
         )
     d_a = None
     if write_da:
-        da_fp32 = da_part[0] if n_splits == 1 else da_part.sum(dim=0)
-        d_a = da_fp32 if a_param_dtype == torch.float32 else da_fp32.to(a_param_dtype)
+        if n_splits == 1:
+            da_fp32 = da_part[0]
+            d_a = da_fp32 if a_param_dtype == torch.float32 else da_fp32.to(a_param_dtype)
+        else:
+            d_a = reduce_dw_part(da_part.view(n_splits, rank * hidden), a_param_dtype).view(rank, hidden)
     return (d_x if write_x else None), (d_gate if write_gate else None), d_a
 
 

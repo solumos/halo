@@ -86,6 +86,7 @@ from halo.models.recompute_terminal import (
     is_recompute_skip_target,
     linear_or_skip_recompute,
     set_recompute_skip_target_id,
+    try_alias_cat_dim0_no_grad,
 )
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
@@ -1060,6 +1061,20 @@ def _cached_zero_1(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     return torch.zeros(1, device=device, dtype=dtype)
 
 
+# Row floor where LoRA-first (h @ B^T then addmm_(x, base^T)) hides the large output read inside the base GEMM.
+_LORA_FIRST_MIN_ROWS = 4096
+# L2-spill floor before paying a non-aliased torch.cat(wk, wv) copy in _FusedNoPEQKVLinear.backward.
+_NOPE_KV_CAT_MIN_X_BYTES = 32 * 1024 * 1024
+
+
+def _mm_out_dtype(a: torch.Tensor, b: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
+    """Use cuBLAS Tensor-Core FP32 output epilogue when projecting BF16/FP16 inputs directly into FP32 gradients."""
+    if target_dtype == torch.float32 and a.is_cuda and a.dtype in (torch.bfloat16, torch.float16):
+        return torch.mm(a, b, out_dtype=torch.float32)
+    out = torch.mm(a, b)
+    return out if out.dtype == target_dtype else out.to(target_dtype)
+
+
 def _scaled_mm(a: torch.Tensor, b: torch.Tensor, alpha: float) -> torch.Tensor:
     """Compute ``alpha * (a @ b)`` in one cuBLAS call via ``addmm(..., beta=0, alpha=alpha)``."""
     if alpha == 1.0:
@@ -1165,19 +1180,25 @@ class _SkipFwdLoRALinear(torch.autograd.Function):
                 dy = dy.contiguous()
             grad_b = None
             if need_b:
-                gb = _scaled_mm(dy.t(), h, scaling)
-                grad_b = gb if gb.dtype == b_dtype else gb.to(b_dtype)
+                if scaling == 1.0:
+                    grad_b = _mm_out_dtype(dy.t(), h, b_dtype)
+                else:
+                    gb = _scaled_mm(dy.t(), h, scaling)
+                    grad_b = gb if gb.dtype == b_dtype else gb.to(b_dtype)
             dh = None
             if need_x or need_a:
                 dh = _scaled_mm(dy, b_c, scaling)
             grad_a = None
             if need_a:
-                ga = torch.mm(dh.t(), x_2d)
-                grad_a = ga if ga.dtype == a_dtype else ga.to(a_dtype)
+                grad_a = _mm_out_dtype(dh.t(), x_2d, a_dtype)
             grad_x = None
             if need_x:
-                gx = torch.mm(dy, base_c)
-                gx.addmm_(dh, a_c)
+                if dy.shape[0] >= _LORA_FIRST_MIN_ROWS:
+                    gx = torch.mm(dh, a_c)
+                    gx.addmm_(dy, base_c)
+                else:
+                    gx = torch.mm(dy, base_c)
+                    gx.addmm_(dh, a_c)
                 grad_x = (gx if gx.dtype == x_dtype else gx.to(x_dtype)).view(x_shape)
         return grad_x, None, grad_a, grad_b, None, None
 
@@ -1205,8 +1226,12 @@ class _FusedLoRALinear(torch.autograd.Function):
             a_c = a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)
             b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
             h = torch.mm(x_2d, a_c.t())
-            out_2d = torch.mm(x_2d, base_c.t())
-            out_2d.addmm_(h, b_c.t(), alpha=scaling)
+            if x_2d.shape[0] >= _LORA_FIRST_MIN_ROWS:
+                out_2d = _scaled_mm(h, b_c.t(), scaling)
+                out_2d.addmm_(x_2d, base_c.t())
+            else:
+                out_2d = torch.mm(x_2d, base_c.t())
+                out_2d.addmm_(h, b_c.t(), alpha=scaling)
         ctx.save_for_backward(
             x_2d if need_a else None,
             h if need_b else None,
@@ -2085,15 +2110,49 @@ class _FusedNoPEQKVLinear(torch.autograd.Function):
         dq2d = dq.reshape(-1, w_q.shape[0])
         dk2d = dk.reshape(-1, w_k.shape[0])
         dv2d = dv.reshape(-1, w_v.shape[0])
+        need_x = ctx.needs_input_grad[0]
+        need_wq = ctx.needs_input_grad[1]
+        need_wk = ctx.needs_input_grad[2]
+        need_wv = ctx.needs_input_grad[3]
+        fuse_kv = (
+            (need_x or (need_wk and need_wv))
+            and w_k.dtype == w_v.dtype == dk2d.dtype == dv2d.dtype
+            and 2 * (w_k.shape[0] + w_v.shape[0]) <= hidden
+        )
+        w_kv: torch.Tensor | None = None
+        if fuse_kv and need_x:
+            w_kv = try_alias_cat_dim0_no_grad(w_k, w_v)
+            if w_kv is None and x2d.nbytes >= _NOPE_KV_CAT_MIN_X_BYTES and x2d.nbytes >= 4 * (w_k.nbytes + w_v.nbytes):
+                w_kv = torch.cat((w_k, w_v), dim=0)
+            if w_kv is None:
+                fuse_kv = False
+        elif fuse_kv and not (x2d.nbytes >= _NOPE_KV_CAT_MIN_X_BYTES and x2d.nbytes >= 4 * (w_k.nbytes + w_v.nbytes)):
+            fuse_kv = False
         dx: torch.Tensor | None = None
-        if ctx.needs_input_grad[0]:
+        dw_q = torch.mm(dq2d.t(), x2d) if need_wq else None
+        if fuse_kv:
+            g_kv = torch.cat((dk2d, dv2d), dim=1)
+            if need_x:
+                assert w_kv is not None
+                dx = torch.mm(dq2d, w_q)
+                torch.addmm(dx, g_kv, w_kv, out=dx)
+                dx = dx.view_as(x)
+            if need_wk and need_wv:
+                dw_kv = torch.mm(g_kv.t(), x2d)
+                dk_dim = w_k.shape[0]
+                dw_k = dw_kv[:dk_dim].contiguous()
+                dw_v = dw_kv[dk_dim:].contiguous()
+            else:
+                dw_k = torch.mm(dk2d.t(), x2d) if need_wk else None
+                dw_v = torch.mm(dv2d.t(), x2d) if need_wv else None
+            return dx, dw_q, dw_k, dw_v
+        if need_x:
             dx = torch.mm(dq2d, w_q)
             torch.addmm(dx, dk2d, w_k, out=dx)
             torch.addmm(dx, dv2d, w_v, out=dx)
             dx = dx.view_as(x)
-        dw_q = torch.mm(dq2d.t(), x2d) if ctx.needs_input_grad[1] else None
-        dw_k = torch.mm(dk2d.t(), x2d) if ctx.needs_input_grad[2] else None
-        dw_v = torch.mm(dv2d.t(), x2d) if ctx.needs_input_grad[3] else None
+        dw_k = torch.mm(dk2d.t(), x2d) if need_wk else None
+        dw_v = torch.mm(dv2d.t(), x2d) if need_wv else None
         return dx, dw_q, dw_k, dw_v
 
 
@@ -2129,15 +2188,24 @@ class _FusedNoPEQKVLoRA(torch.autograd.Function):
             bq_c = bq if bq.dtype == compute_dtype else bq.to(compute_dtype)
             bk_c = bk if bk.dtype == compute_dtype else bk.to(compute_dtype)
             bv_c = bv if bv.dtype == compute_dtype else bv.to(compute_dtype)
-            hq = torch.mm(x_2d, aq_c.t())
-            hk = torch.mm(x_2d, ak_c.t())
-            hv = torch.mm(x_2d, av_c.t())
-            q_2d = torch.mm(x_2d, wq_c.t())
-            q_2d.addmm_(hq, bq_c.t(), alpha=sq)
-            k_2d = torch.mm(x_2d, wk_c.t())
-            k_2d.addmm_(hk, bk_c.t(), alpha=sk)
-            v_2d = torch.mm(x_2d, wv_c.t())
-            v_2d.addmm_(hv, bv_c.t(), alpha=sv)
+            a_cat = torch.cat((aq_c, ak_c, av_c), dim=0)
+            rq, rk, rv = aq_c.shape[0], ak_c.shape[0], av_c.shape[0]
+            h_all = torch.mm(x_2d, a_cat.t())
+            hq, hk, hv = h_all.split((rq, rk, rv), dim=-1)
+            if x_2d.shape[0] >= _LORA_FIRST_MIN_ROWS:
+                q_2d = _scaled_mm(hq, bq_c.t(), sq)
+                q_2d.addmm_(x_2d, wq_c.t())
+                k_2d = _scaled_mm(hk, bk_c.t(), sk)
+                k_2d.addmm_(x_2d, wk_c.t())
+                v_2d = _scaled_mm(hv, bv_c.t(), sv)
+                v_2d.addmm_(x_2d, wv_c.t())
+            else:
+                q_2d = torch.mm(x_2d, wq_c.t())
+                q_2d.addmm_(hq, bq_c.t(), alpha=sq)
+                k_2d = torch.mm(x_2d, wk_c.t())
+                k_2d.addmm_(hk, bk_c.t(), alpha=sk)
+                v_2d = torch.mm(x_2d, wv_c.t())
+                v_2d.addmm_(hv, bv_c.t(), alpha=sv)
         need_x = ctx.needs_input_grad[0]
         need_a = ctx.needs_input_grad[2] or ctx.needs_input_grad[6] or ctx.needs_input_grad[10]
         ctx.save_for_backward(
@@ -2148,9 +2216,7 @@ class _FusedNoPEQKVLoRA(torch.autograd.Function):
             wq_c if need_x else None,
             wk_c if need_x else None,
             wv_c if need_x else None,
-            aq_c if need_x else None,
-            ak_c if need_x else None,
-            av_c if need_x else None,
+            a_cat if need_x else None,
             bq_c if (need_x or ctx.needs_input_grad[2]) else None,
             bk_c if (need_x or ctx.needs_input_grad[6]) else None,
             bv_c if (need_x or ctx.needs_input_grad[10]) else None,
@@ -2168,6 +2234,7 @@ class _FusedNoPEQKVLoRA(torch.autograd.Function):
             bv.dtype,
             sv,
             compute_dtype,
+            (rq, rk, rv),
         )
         lead = x.shape[:-1]
         return q_2d.view(*lead, wq.shape[0]), k_2d.view(*lead, wk.shape[0]), v_2d.view(*lead, wv.shape[0])
@@ -2175,8 +2242,8 @@ class _FusedNoPEQKVLoRA(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, dq: torch.Tensor, dk: torch.Tensor, dv: torch.Tensor):
-        x_2d, hq, hk, hv, wq_c, wk_c, wv_c, aq_c, ak_c, av_c, bq_c, bk_c, bv_c = ctx.saved_tensors
-        x_shape, x_dtype, aq_dt, bq_dt, sq, ak_dt, bk_dt, sk, av_dt, bv_dt, sv, compute_dtype = ctx.meta
+        x_2d, hq, hk, hv, wq_c, wk_c, wv_c, a_cat, bq_c, bk_c, bv_c = ctx.saved_tensors
+        x_shape, x_dtype, aq_dt, bq_dt, sq, ak_dt, bk_dt, sk, av_dt, bv_dt, sv, compute_dtype, ranks = ctx.meta
         need_x = ctx.needs_input_grad[0]
         need_aq, need_bq = ctx.needs_input_grad[2], ctx.needs_input_grad[3]
         need_ak, need_bk = ctx.needs_input_grad[6], ctx.needs_input_grad[7]
@@ -2196,14 +2263,23 @@ class _FusedNoPEQKVLoRA(torch.autograd.Function):
             dv2 = dv2.contiguous()
             gb_q = gb_k = gb_v = ga_q = ga_k = ga_v = dx = None
             if need_bq:
-                t = _scaled_mm(dq2.t(), hq, sq)
-                gb_q = t if t.dtype == bq_dt else t.to(bq_dt)
+                if sq == 1.0:
+                    gb_q = _mm_out_dtype(dq2.t(), hq, bq_dt)
+                else:
+                    t = _scaled_mm(dq2.t(), hq, sq)
+                    gb_q = t if t.dtype == bq_dt else t.to(bq_dt)
             if need_bk:
-                t = _scaled_mm(dk2.t(), hk, sk)
-                gb_k = t if t.dtype == bk_dt else t.to(bk_dt)
+                if sk == 1.0:
+                    gb_k = _mm_out_dtype(dk2.t(), hk, bk_dt)
+                else:
+                    t = _scaled_mm(dk2.t(), hk, sk)
+                    gb_k = t if t.dtype == bk_dt else t.to(bk_dt)
             if need_bv:
-                t = _scaled_mm(dv2.t(), hv, sv)
-                gb_v = t if t.dtype == bv_dt else t.to(bv_dt)
+                if sv == 1.0:
+                    gb_v = _mm_out_dtype(dv2.t(), hv, bv_dt)
+                else:
+                    t = _scaled_mm(dv2.t(), hv, sv)
+                    gb_v = t if t.dtype == bv_dt else t.to(bv_dt)
             dh_q = dh_k = dh_v = None
             if need_x or need_aq:
                 dh_q = _scaled_mm(dq2, bq_c, sq)
@@ -2211,22 +2287,33 @@ class _FusedNoPEQKVLoRA(torch.autograd.Function):
                 dh_k = _scaled_mm(dk2, bk_c, sk)
             if need_x or need_av:
                 dh_v = _scaled_mm(dv2, bv_c, sv)
-            if need_aq:
-                t = torch.mm(dh_q.t(), x_2d)
-                ga_q = t if t.dtype == aq_dt else t.to(aq_dt)
-            if need_ak:
-                t = torch.mm(dh_k.t(), x_2d)
-                ga_k = t if t.dtype == ak_dt else t.to(ak_dt)
-            if need_av:
-                t = torch.mm(dh_v.t(), x_2d)
-                ga_v = t if t.dtype == av_dt else t.to(av_dt)
+            dh_cat = (
+                torch.cat((dh_q, dh_k, dh_v), dim=1)
+                if (dh_q is not None and dh_k is not None and dh_v is not None)
+                else None
+            )
+            if dh_cat is not None and need_aq and need_ak and need_av and aq_dt == ak_dt == av_dt:
+                ga_all = _mm_out_dtype(dh_cat.t(), x_2d, aq_dt)
+                ga_q, ga_k, ga_v = (p.contiguous() for p in ga_all.split(ranks, dim=0))
+            else:
+                if need_aq:
+                    ga_q = _mm_out_dtype(dh_q.t(), x_2d, aq_dt)
+                if need_ak:
+                    ga_k = _mm_out_dtype(dh_k.t(), x_2d, ak_dt)
+                if need_av:
+                    ga_v = _mm_out_dtype(dh_v.t(), x_2d, av_dt)
             if need_x:
-                gx = torch.mm(dq2, wq_c)
-                gx.addmm_(dk2, wk_c)
-                gx.addmm_(dv2, wv_c)
-                gx.addmm_(dh_q, aq_c)
-                gx.addmm_(dh_k, ak_c)
-                gx.addmm_(dh_v, av_c)
+                if dh_cat is not None and dq2.shape[0] >= _LORA_FIRST_MIN_ROWS:
+                    gx = torch.mm(dh_cat, a_cat)
+                    gx.addmm_(dq2, wq_c)
+                    gx.addmm_(dk2, wk_c)
+                    gx.addmm_(dv2, wv_c)
+                else:
+                    gx = torch.mm(dq2, wq_c)
+                    gx.addmm_(dk2, wk_c)
+                    gx.addmm_(dv2, wv_c)
+                    if dh_cat is not None:
+                        gx.addmm_(dh_cat, a_cat)
                 dx = (gx if gx.dtype == x_dtype else gx.to(x_dtype)).view(x_shape)
         return dx, None, ga_q, gb_q, None, None, ga_k, gb_k, None, None, ga_v, gb_v, None, None
 
@@ -2261,9 +2348,12 @@ class _ReplayNoPEQKVLoRA(torch.autograd.Function):
             wq_c = (wq if wq.dtype == compute_dtype else wq.to(compute_dtype)) if need_x else None
             wk_c = (wk if wk.dtype == compute_dtype else wk.to(compute_dtype)) if need_x else None
             wv_c = (wv if wv.dtype == compute_dtype else wv.to(compute_dtype)) if need_x else None
-            aq_c = (aq if aq.dtype == compute_dtype else aq.to(compute_dtype)) if need_x else None
-            ak_c = (ak if ak.dtype == compute_dtype else ak.to(compute_dtype)) if need_x else None
-            av_c = (av if av.dtype == compute_dtype else av.to(compute_dtype)) if need_x else None
+            a_cat = None
+            if need_x:
+                aq_c = aq if aq.dtype == compute_dtype else aq.to(compute_dtype)
+                ak_c = ak if ak.dtype == compute_dtype else ak.to(compute_dtype)
+                av_c = av if av.dtype == compute_dtype else av.to(compute_dtype)
+                a_cat = torch.cat((aq_c, ak_c, av_c), dim=0)
             bq_c = (
                 (bq if bq.dtype == compute_dtype else bq.to(compute_dtype))
                 if (need_x or ctx.needs_input_grad[2])
@@ -2287,9 +2377,7 @@ class _ReplayNoPEQKVLoRA(torch.autograd.Function):
             wq_c,
             wk_c,
             wv_c,
-            aq_c,
-            ak_c,
-            av_c,
+            a_cat,
             bq_c,
             bk_c,
             bv_c,
@@ -2307,6 +2395,7 @@ class _ReplayNoPEQKVLoRA(torch.autograd.Function):
             bv.dtype,
             sv,
             compute_dtype,
+            (aq.shape[0], ak.shape[0], av.shape[0]),
         )
         qv, kv, vv = q_s.detach(), k_s.detach(), v_s.detach()
         return qv.view_as(qv), kv.view_as(kv), vv.view_as(vv)

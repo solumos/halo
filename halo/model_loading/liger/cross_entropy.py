@@ -43,6 +43,7 @@ from transformers.loss import loss_utils
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 from transformers.models.muse_spark import modeling_muse_spark
 
+from halo.hardware import is_cuda_stream_capturing, read_cuda_memory_watermarks
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.kernels.lowp.frozen_bank import evict_persistent_for_headroom
 from halo.kernels.muse_glimmer import fused_scale_softcap, scatter_active_rows
@@ -1911,7 +1912,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             input_requires_grad
             and device.type == "cuda"
             and grad_input_rows > 0
-            and not torch.cuda.is_current_stream_capturing()
+            and not is_cuda_stream_capturing()
             and not torch.compiler.is_compiling()
             and torch.cuda.get_sync_debug_mode() == 0
         ):
@@ -2008,13 +2009,12 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         if (
             device.type == "cuda"
             and full_logits_bytes > _FLCE_TIGHT_VRAM_BUDGET_BYTES
-            and not torch.cuda.is_current_stream_capturing()
+            and not is_cuda_stream_capturing()
             and not torch.compiler.is_compiling()
             and torch.cuda.get_sync_debug_mode() == 0
         ):
             gw_reserve = weight.numel() * gw_req_dtype.itemsize if want_grad_weight else 0
-            cur_alloc = torch.cuda.memory_allocated(device)
-            cur_reserved = torch.cuda.memory_reserved(device)
+            cur_alloc, cur_reserved, _, _ = read_cuda_memory_watermarks(device, need_peak_alloc=False)
             raw_cached_free = max(0, cur_reserved - cur_alloc)
             cached_free = max(0, raw_cached_free - gw_reserve)
             if not weight_needs_grad:
@@ -2095,8 +2095,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                         device, _FLCE_TIGHT_VRAM_MIN_FREE_BYTES + gw_reserve
                     ):
                         evicted = True
-                        cur_alloc = torch.cuda.memory_allocated(device)
-                        cur_reserved = torch.cuda.memory_reserved(device)
+                        cur_alloc, cur_reserved, _, _ = read_cuda_memory_watermarks(device, need_peak_alloc=False)
                         raw_cached_free = max(0, cur_reserved - cur_alloc)
                         cuda_free, _ = torch.cuda.mem_get_info(device)
                         live_free = max(0, raw_cached_free + cuda_free - gw_reserve)

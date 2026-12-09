@@ -436,6 +436,8 @@ def _bmm_chunk_fwd_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     IS_FP32: tl.constexpr,
+    EVEN_CHUNK: tl.constexpr,
+    EVEN_DSTATE: tl.constexpr,
 ):
     """Stage 4: lower-triangular grouped CB = C @ B^T [B, C, G, Q, Q] in fp32."""
     tri_id = tl.program_id(0)
@@ -460,28 +462,47 @@ def _bmm_chunk_fwd_kernel(
 
     for start_k in range(0, dstate, BLOCK_K):
         offs_k = start_k + tl.arange(0, BLOCK_K)
-        mask_k = offs_k < dstate
-        C_tile = tl.load(
-            C_ptr + tok_m[:, None] * stride_C_l + pid_g * dstate + offs_k[None, :],
-            mask=mask_m[:, None] & mask_k[None, :],
-            other=0.0,
-        )
-        B_tile = tl.load(
-            B_ptr + tok_n[:, None] * stride_B_l + pid_g * dstate + offs_k[None, :],
-            mask=mask_n[:, None] & mask_k[None, :],
-            other=0.0,
-        )
+        if EVEN_DSTATE:
+            C_tile = tl.load(
+                C_ptr + tok_m[:, None] * stride_C_l + pid_g * dstate + offs_k[None, :],
+                mask=mask_m[:, None],
+                other=0.0,
+                eviction_policy="evict_last",
+            )
+            B_tile = tl.load(
+                B_ptr + tok_n[:, None] * stride_B_l + pid_g * dstate + offs_k[None, :],
+                mask=mask_n[:, None],
+                other=0.0,
+                eviction_policy="evict_last",
+            )
+        else:
+            mask_k = offs_k < dstate
+            C_tile = tl.load(
+                C_ptr + tok_m[:, None] * stride_C_l + pid_g * dstate + offs_k[None, :],
+                mask=mask_m[:, None] & mask_k[None, :],
+                other=0.0,
+                eviction_policy="evict_last",
+            )
+            B_tile = tl.load(
+                B_ptr + tok_n[:, None] * stride_B_l + pid_g * dstate + offs_k[None, :],
+                mask=mask_n[:, None] & mask_k[None, :],
+                other=0.0,
+                eviction_policy="evict_last",
+            )
         B_t = tl.trans(B_tile)
         acc = _dot_pair(C_tile if IS_FP32 else C_tile.to(x_dtype), B_t if IS_FP32 else B_t.to(x_dtype), acc, IS_FP32)
 
     cb_ptrs = (((pid_b * nchunks + pid_c) * ngroups + pid_g) * CHUNK_SIZE + offs_m[:, None]) * CHUNK_SIZE + offs_n[
         None, :
     ]
-    tl.store(
-        CB_ptr + cb_ptrs,
-        acc.to(CB_ptr.dtype.element_ty),
-        mask=(offs_m[:, None] < CHUNK_SIZE) & (offs_n[None, :] < CHUNK_SIZE),
-    )
+    if EVEN_CHUNK:
+        tl.store(CB_ptr + cb_ptrs, acc.to(CB_ptr.dtype.element_ty))
+    else:
+        tl.store(
+            CB_ptr + cb_ptrs,
+            acc.to(CB_ptr.dtype.element_ty),
+            mask=(offs_m[:, None] < CHUNK_SIZE) & (offs_n[None, :] < CHUNK_SIZE),
+        )
 
 
 @triton.jit(
@@ -1773,10 +1794,26 @@ def mamba2_ssd_cb_forward(C: torch.Tensor, B: torch.Tensor, chunk_size: int) -> 
     C_t, C_sl = _ensure_token_strided(C)
     CB = torch.empty((batch, nchunks, ngroups, chunk_size, chunk_size), device=device, dtype=torch.float32)
     bm4, bn4, bk4 = _tile_dim(chunk_size), _tile_dim(chunk_size), _tile_dim(dstate)
+    even_chunk = (chunk_size % bm4 == 0) and (chunk_size % bn4 == 0)
+    even_dstate = dstate % bk4 == 0
     n_blocks4 = triton.cdiv(chunk_size, bm4)
     n_tri4 = n_blocks4 * (n_blocks4 + 1) // 2
     g4 = (n_tri4, nchunks, batch * ngroups)
-    k4 = ("mamba2_ssd_s4", dev_idx, C_t.dtype, B_t.dtype, CB.dtype, chunk_size, bm4, bn4, bk4, is_fp32, stages)
+    k4 = (
+        "mamba2_ssd_s4",
+        dev_idx,
+        C_t.dtype,
+        B_t.dtype,
+        CB.dtype,
+        chunk_size,
+        bm4,
+        bn4,
+        bk4,
+        is_fp32,
+        even_chunk,
+        even_dstate,
+        stages,
+    )
     a4 = ((C_t.data_ptr() | B_t.data_ptr() | CB.data_ptr()) & 15) | (
         (seqlen | nchunks | ngroups | dstate | C_sl | B_sl) >> 31
     )
@@ -1795,6 +1832,8 @@ def mamba2_ssd_cb_forward(C: torch.Tensor, B: torch.Tensor, chunk_size: int) -> 
                 "BLOCK_N": bn4,
                 "BLOCK_K": bk4,
                 "IS_FP32": is_fp32,
+                "EVEN_CHUNK": even_chunk,
+                "EVEN_DSTATE": even_dstate,
                 "num_warps": 4,
                 "num_stages": stages,
             },

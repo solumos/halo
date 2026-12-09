@@ -89,7 +89,7 @@ def _residual_fused_launch(
         block_h = triton.next_power_of_2(max(hidden, 16))
         num_warps = 16 if block_h >= 8192 else (8 if block_h >= 4096 else 4)
         return True, block_h, num_warps
-    if num_q == 4 and not fuse_rms_norm and hidden >= 128 and (hidden % 128) == 0:
+    if num_q == 4 and not fuse_rms_norm and 128 <= hidden <= 2560 and (hidden % 128) == 0:
         return False, 128, 1
     block_h = min(256, _single_cta_block_h(hidden)) if (num_q > 1 and fuse_rms_norm) else _single_cta_block_h(hidden)
     return False, block_h, 4
@@ -5732,16 +5732,17 @@ def _dual_norm_cat_fwd_kernel(
     if SPLIT_TILE:
         c0 = tl.arange(0, BLOCK_H)
         c1 = BLOCK_H + tl.arange(0, BLOCK_H1)
+        # Finish independent half ``a`` before loading ``b`` to halve live registers at H=4608 (4096+512).
         a0 = tl.load(a_ptr + in_base + c0, eviction_policy="evict_first").to(tl.float32)
         a1 = tl.load(a_ptr + in_base + c1, eviction_policy="evict_first").to(tl.float32)
-        b0 = tl.load(b_ptr + in_base + c0, eviction_policy="evict_first").to(tl.float32)
-        b1 = tl.load(b_ptr + in_base + c1, eviction_policy="evict_first").to(tl.float32)
         rstd_a = tl.rsqrt((tl.sum(a0 * a0, axis=0) + tl.sum(a1 * a1, axis=0)) / hidden + eps)
-        rstd_b = tl.rsqrt((tl.sum(b0 * b0, axis=0) + tl.sum(b1 * b1, axis=0)) / hidden + eps)
         tl.store(rstd_a_ptr + row, rstd_a)
-        tl.store(rstd_b_ptr + row, rstd_b)
         tl.store(out_ptr + out_a_base + c0, (a0 * rstd_a).to(out_dtype))
         tl.store(out_ptr + out_a_base + c1, (a1 * rstd_a).to(out_dtype))
+        b0 = tl.load(b_ptr + in_base + c0, eviction_policy="evict_first").to(tl.float32)
+        b1 = tl.load(b_ptr + in_base + c1, eviction_policy="evict_first").to(tl.float32)
+        rstd_b = tl.rsqrt((tl.sum(b0 * b0, axis=0) + tl.sum(b1 * b1, axis=0)) / hidden + eps)
+        tl.store(rstd_b_ptr + row, rstd_b)
         tl.store(out_ptr + out_b_base + c0, (b0 * rstd_b).to(out_dtype))
         tl.store(out_ptr + out_b_base + c1, (b1 * rstd_b).to(out_dtype))
     elif SINGLE_PASS:
@@ -5806,20 +5807,21 @@ def _dual_norm_cat_bwd_kernel(
     if SPLIT_TILE:
         c0 = tl.arange(0, BLOCK_H)
         c1 = BLOCK_H + tl.arange(0, BLOCK_H1)
-        a0 = tl.load(a_ptr + in_base + c0, eviction_policy="evict_first").to(tl.float32)
-        a1 = tl.load(a_ptr + in_base + c1, eviction_policy="evict_first").to(tl.float32)
-        b0 = tl.load(b_ptr + in_base + c0, eviction_policy="evict_first").to(tl.float32)
-        b1 = tl.load(b_ptr + in_base + c1, eviction_policy="evict_first").to(tl.float32)
-        ga0 = tl.load(grad_out_ptr + out_a_base + c0, eviction_policy="evict_first").to(tl.float32)
-        ga1 = tl.load(grad_out_ptr + out_a_base + c1, eviction_policy="evict_first").to(tl.float32)
-        gb0 = tl.load(grad_out_ptr + out_b_base + c0, eviction_policy="evict_first").to(tl.float32)
-        gb1 = tl.load(grad_out_ptr + out_b_base + c1, eviction_policy="evict_first").to(tl.float32)
-        coeff_a = rstd_a * rstd_a * rstd_a * (tl.sum(ga0 * a0, axis=0) + tl.sum(ga1 * a1, axis=0)) / hidden
-        coeff_b = rstd_b * rstd_b * rstd_b * (tl.sum(gb0 * b0, axis=0) + tl.sum(gb1 * b1, axis=0)) / hidden
         da_dtype = da_ptr.dtype.element_ty
         db_dtype = db_ptr.dtype.element_ty
+        # Finish independent half ``a`` before loading ``b`` to halve live registers (72 -> 36 fp32 regs/thread).
+        a0 = tl.load(a_ptr + in_base + c0, eviction_policy="evict_first").to(tl.float32)
+        a1 = tl.load(a_ptr + in_base + c1, eviction_policy="evict_first").to(tl.float32)
+        ga0 = tl.load(grad_out_ptr + out_a_base + c0, eviction_policy="evict_first").to(tl.float32)
+        ga1 = tl.load(grad_out_ptr + out_a_base + c1, eviction_policy="evict_first").to(tl.float32)
+        coeff_a = rstd_a * rstd_a * rstd_a * (tl.sum(ga0 * a0, axis=0) + tl.sum(ga1 * a1, axis=0)) / hidden
         tl.store(da_ptr + in_base + c0, (ga0 * rstd_a - a0 * coeff_a).to(da_dtype), eviction_policy="evict_first")
         tl.store(da_ptr + in_base + c1, (ga1 * rstd_a - a1 * coeff_a).to(da_dtype), eviction_policy="evict_first")
+        b0 = tl.load(b_ptr + in_base + c0, eviction_policy="evict_first").to(tl.float32)
+        b1 = tl.load(b_ptr + in_base + c1, eviction_policy="evict_first").to(tl.float32)
+        gb0 = tl.load(grad_out_ptr + out_b_base + c0, eviction_policy="evict_first").to(tl.float32)
+        gb1 = tl.load(grad_out_ptr + out_b_base + c1, eviction_policy="evict_first").to(tl.float32)
+        coeff_b = rstd_b * rstd_b * rstd_b * (tl.sum(gb0 * b0, axis=0) + tl.sum(gb1 * b1, axis=0)) / hidden
         tl.store(db_ptr + in_base + c0, (gb0 * rstd_b - b0 * coeff_b).to(db_dtype), eviction_policy="evict_first")
         tl.store(db_ptr + in_base + c1, (gb1 * rstd_b - b1 * coeff_b).to(db_dtype), eviction_policy="evict_first")
     elif SINGLE_PASS:

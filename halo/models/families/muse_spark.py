@@ -500,7 +500,8 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
                 and 2 * (base_weights[1].shape[0] + base_weights[2].shape[0]) <= base_weights[1].shape[1]
             ):
                 w_kv = _try_alias_cat_dim0_no_grad(base_weights[1], base_weights[2])
-                if w_kv is None and x_lora.nbytes >= 2 * (base_weights[1].nbytes + base_weights[2].nbytes):
+                # LoRA backward has no dW_kv reuse; only pay torch.cat(wk, wv) + torch.cat(gk, gv) when x dominates.
+                if w_kv is None and x_lora.nbytes >= 3 * (base_weights[1].nbytes + base_weights[2].nbytes):
                     w_kv = torch.cat((base_weights[1], base_weights[2]), dim=0)
                 if w_kv is not None:
                     g_kv = torch.cat((grads_2d[1], grads_2d[2]), dim=1)

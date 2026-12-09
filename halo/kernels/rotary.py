@@ -1869,3 +1869,278 @@ def rotary_qkv_half_bwd_inplace_dq_packed_dkv(
                 s_v = db_part[:, dq_dim + dk_dim :].sum(dim=0)
                 db_v = s_v.to(dt_v) if dt_v != torch.float32 else s_v
     return (dq_out if eff_need_dq else None), (dkv_out if need_any_dkv else None), db_q, db_k, db_v
+
+
+@triton.jit(
+    do_not_specialize=[
+        "n_tokens",
+        "seq_len",
+        "seq_shift",
+        "seq_mask",
+        "rows_per_cta",
+        "q_blocks",
+        "kv_blocks",
+        "h_q",
+        "h_k",
+        "dq_dim",
+        "dk_dim",
+        "qkv_dim",
+        "cos_sb",
+        "cos_ss",
+        "sin_sb",
+        "sin_ss",
+    ]
+)
+def _rotary_qkv_half_fwd_kernel(
+    qkv_ptr,
+    cos_ptr,
+    sin_ptr,
+    out_q_ptr,
+    out_k_ptr,
+    out_v_ptr,
+    n_tokens,
+    seq_len,
+    seq_shift,
+    seq_mask,
+    rows_per_cta,
+    q_blocks,
+    kv_blocks,
+    h_q,
+    h_k,
+    dq_dim,
+    dk_dim,
+    qkv_dim,
+    cos_sb,
+    cos_ss,
+    sin_sb,
+    sin_ss,
+    BLOCK_HALF: tl.constexpr,
+    HEADS_PER_CTA: tl.constexpr,
+    EVEN_H: tl.constexpr,
+    SINGLE_BATCH: tl.constexpr,
+    POW2_SEQ: tl.constexpr,
+):
+    """Fused 1-warp BSHD half-cos Q/K RoPE + V contiguous extract directly from stacked ``[B, S, dq+dk+dv]``."""
+    pid_t = tl.program_id(0).to(tl.int64)
+    pid_h = tl.program_id(1).to(tl.int64)
+    row_start = pid_t * rows_per_cta
+    if row_start >= n_tokens:
+        return
+    row_end = tl.minimum(row_start + rows_per_cta, n_tokens)
+    full_cols = tl.arange(0, 2 * BLOCK_HALF)
+    half_cols = tl.arange(0, BLOCK_HALF)
+    out_dtype = out_q_ptr.dtype.element_ty
+
+    if pid_h >= q_blocks + kv_blocks:
+        h_offs = (pid_h - q_blocks - kv_blocks) * HEADS_PER_CTA + tl.arange(0, HEADS_PER_CTA)
+        in_col_base = dq_dim + dk_dim + h_offs[:, None] * (2 * BLOCK_HALF) + full_cols[None, :]
+        out_col_base = h_offs[:, None] * (2 * BLOCK_HALF) + full_cols[None, :]
+        if EVEN_H:
+            for row in range(row_start, row_end):
+                v = tl.load(qkv_ptr + row * qkv_dim + in_col_base, eviction_policy="evict_first")
+                tl.store(out_v_ptr + row * dk_dim + out_col_base, v)
+        else:
+            h_mask = h_offs < h_k
+            for row in range(row_start, row_end):
+                v = tl.load(
+                    qkv_ptr + row * qkv_dim + in_col_base,
+                    mask=h_mask[:, None],
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+                tl.store(out_v_ptr + row * dk_dim + out_col_base, v, mask=h_mask[:, None])
+        return
+
+    is_q = pid_h < q_blocks
+    if is_q:
+        h_offs = pid_h * HEADS_PER_CTA + tl.arange(0, HEADS_PER_CTA)
+        h_lim = h_q
+        in_offset = 0
+        out_ptr = out_q_ptr
+        out_row_stride = dq_dim
+    else:
+        h_offs = (pid_h - q_blocks) * HEADS_PER_CTA + tl.arange(0, HEADS_PER_CTA)
+        h_lim = h_k
+        in_offset = dq_dim
+        out_ptr = out_k_ptr
+        out_row_stride = dk_dim
+
+    in_col_base = in_offset + h_offs[:, None] * (2 * BLOCK_HALF) + full_cols[None, :]
+    out_col_base = h_offs[:, None] * (2 * BLOCK_HALF) + full_cols[None, :]
+    if not EVEN_H:
+        h_mask = h_offs < h_lim
+
+    for row in range(row_start, row_end):
+        if SINGLE_BATCH:
+            b = 0
+            s = row
+        elif POW2_SEQ:
+            b = row >> seq_shift
+            s = row & seq_mask
+        else:
+            b = row // seq_len
+            s = row - b * seq_len
+        c = tl.load(cos_ptr + b * cos_sb + s * cos_ss + half_cols, eviction_policy="evict_last").to(tl.float32)
+        sn = tl.load(sin_ptr + b * sin_sb + s * sin_ss + half_cols, eviction_policy="evict_last").to(tl.float32)
+        if EVEN_H:
+            x_full = tl.load(qkv_ptr + row * qkv_dim + in_col_base, eviction_policy="evict_first")
+        else:
+            x_full = tl.load(
+                qkv_ptr + row * qkv_dim + in_col_base, mask=h_mask[:, None], other=0.0, eviction_policy="evict_first"
+            )
+        x1_raw, x2_raw = tl.split(tl.permute(tl.reshape(x_full, (HEADS_PER_CTA, 2, BLOCK_HALF)), (0, 2, 1)))
+        x1, x2 = x1_raw.to(tl.float32), x2_raw.to(tl.float32)
+        y1 = (x1 * c[None, :] - x2 * sn[None, :]).to(out_dtype)
+        y2 = (x2 * c[None, :] + x1 * sn[None, :]).to(out_dtype)
+        y_full = tl.reshape(tl.permute(tl.join(y1, y2), (0, 2, 1)), (HEADS_PER_CTA, 2 * BLOCK_HALF))
+        if EVEN_H:
+            tl.store(out_ptr + row * out_row_stride + out_col_base, y_full)
+        else:
+            tl.store(out_ptr + row * out_row_stride + out_col_base, y_full, mask=h_mask[:, None])
+
+
+def fused_rotary_qkv_half_fwd(
+    qkv: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    dq: int,
+    dk: int,
+    head_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused BSHD half-cos Q/K RoPE + V contiguous extract directly from stacked ``qkv`` ``[B, S, dq+dk+dv]``."""
+    hidden_shape = (*qkv.shape[:-1], -1, head_dim)
+    dv = qkv.shape[-1] - dq - dk
+    bsz, seq_len = (qkv.shape[0], qkv.shape[1]) if qkv.ndim == 3 else (0, 0)
+    if (
+        not qkv.is_cuda
+        or not qkv.is_contiguous()
+        or qkv.ndim != 3
+        or qkv.dtype not in _TRITON_DTYPES
+        or dq <= 0
+        or dk <= 0
+        or dk != dv
+        or head_dim not in (64, 128)
+        or dq % head_dim != 0
+        or dk % head_dim != 0
+        or cos.shape[-1] != head_dim // 2
+        or sin.shape[-1] != head_dim // 2
+        or cos.device != qkv.device
+        or sin.device != qkv.device
+        or cos.ndim != 3
+        or sin.ndim != 3
+        or cos.shape[0] not in (1, bsz)
+        or sin.shape[0] not in (1, bsz)
+        or cos.shape[1] != seq_len
+        or sin.shape[1] != seq_len
+    ):
+        q_raw = qkv[..., :dq].view(hidden_shape)
+        k_raw = qkv[..., dq : dq + dk].view(hidden_shape)
+        v_out = qkv[..., dq + dk :].contiguous().view(hidden_shape)
+        q_out, k_out = fused_rotary_pos_emb_half(q_raw, k_raw, cos, sin, unsqueeze_dim=2)
+        return q_out, k_out, v_out
+
+    bsz, seq_len, qkv_dim = qkv.shape
+    h_q = dq // head_dim
+    h_k = dk // head_dim
+    n_tokens = bsz * seq_len
+    out_q = torch.empty((bsz, seq_len, h_q, head_dim), device=qkv.device, dtype=qkv.dtype)
+    out_k = torch.empty((bsz, seq_len, h_k, head_dim), device=qkv.device, dtype=qkv.dtype)
+    out_v = torch.empty((bsz, seq_len, h_k, head_dim), device=qkv.device, dtype=qkv.dtype)
+    if n_tokens == 0:
+        return out_q, out_k, out_v
+
+    cos_c = cos if cos.stride(-1) == 1 else cos.contiguous()
+    sin_c = sin if sin.stride(-1) == 1 else sin.contiguous()
+    cos_sb = 0 if cos_c.shape[0] == 1 else cos_c.stride(0)
+    sin_sb = 0 if sin_c.shape[0] == 1 else sin_c.stride(0)
+    single_batch = bsz == 1
+    pow2_seq = (not single_batch) and seq_len > 0 and (seq_len & (seq_len - 1)) == 0
+    seq_shift = (seq_len.bit_length() - 1) if pow2_seq else 0
+    seq_mask = (seq_len - 1) if pow2_seq else 0
+
+    block_half = head_dim // 2
+    heads_per_cta = _PACKED_QKV_HEADS_PER_CTA
+    q_blocks = triton.cdiv(h_q, heads_per_cta)
+    kv_blocks = triton.cdiv(h_k, heads_per_cta)
+    total_blocks = q_blocks + 2 * kv_blocks
+    even_h = (h_q % heads_per_cta == 0) and (h_k % heads_per_cta == 0)
+    rows_per_cta = 4 if n_tokens >= 4096 else 1
+    n_tok_ctas = triton.cdiv(n_tokens, rows_per_cta)
+    num_warps = 1 if block_half <= 32 else 2
+
+    dev_idx = qkv.device.index or 0
+    key = (
+        _rotary_qkv_half_fwd_kernel,
+        dev_idx,
+        qkv.dtype,
+        cos_c.dtype,
+        sin_c.dtype,
+        block_half,
+        heads_per_cta,
+        even_h,
+        single_batch,
+        pow2_seq,
+        num_warps,
+    )
+    max_int = (
+        n_tokens
+        | seq_len
+        | rows_per_cta
+        | q_blocks
+        | kv_blocks
+        | h_q
+        | h_k
+        | dq
+        | dk
+        | qkv_dim
+        | cos_sb
+        | cos_c.stride(1)
+        | sin_sb
+        | sin_c.stride(1)
+    )
+    align = (
+        (qkv.data_ptr() | cos_c.data_ptr() | sin_c.data_ptr() | out_q.data_ptr() | out_k.data_ptr() | out_v.data_ptr())
+        & 15
+    ) | (max_int >> 31)
+    args = (
+        qkv,
+        cos_c,
+        sin_c,
+        out_q,
+        out_k,
+        out_v,
+        n_tokens,
+        seq_len,
+        seq_shift,
+        seq_mask,
+        rows_per_cta,
+        q_blocks,
+        kv_blocks,
+        h_q,
+        h_k,
+        dq,
+        dk,
+        qkv_dim,
+        cos_sb,
+        cos_c.stride(1),
+        sin_sb,
+        sin_c.stride(1),
+    )
+    if not try_direct_launch(_rotary_qkv_half_fwd_kernel, n_tok_ctas, total_blocks, 1, key, dev_idx, align, args):
+        launch_triton_kernel(
+            _rotary_qkv_half_fwd_kernel,
+            (n_tok_ctas, total_blocks),
+            key,
+            dev_idx,
+            align,
+            args,
+            {
+                "BLOCK_HALF": block_half,
+                "HEADS_PER_CTA": heads_per_cta,
+                "EVEN_H": even_h,
+                "SINGLE_BATCH": single_batch,
+                "POW2_SEQ": pow2_seq,
+                "num_warps": num_warps,
+            },
+        )
+    return out_q, out_k, out_v

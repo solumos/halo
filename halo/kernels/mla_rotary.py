@@ -559,8 +559,11 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
                 q_tok_ptr + q_rows[:, None] + D_NOPE + rot_cols[None, :], rot_mask_2d, EVEN_DIMS, not IN_PLACE_Q
             ).to(tl.float32)
             q1, q2 = tl.split(tl.reshape(q_pair, (HEAD_TILE, BLOCK_ROPE_HALF, 2)))
-            r1 = (q1 * c[None, :] - q2 * s[None, :]).to(out_dtype).to(tl.float32)
-            r2 = (q2 * c[None, :] + q1 * s[None, :]).to(out_dtype).to(tl.float32)
+            r1_raw = (q1 * c[None, :] - q2 * s[None, :]).to(out_dtype)
+            r2_raw = (q2 * c[None, :] + q1 * s[None, :]).to(out_dtype)
+            if not UNIT_SCALE:
+                r1 = r1_raw.to(tl.float32)
+                r2 = r2_raw.to(tl.float32)
         k_pair = _load_opt_mask(k_rot_ptr + kr_row + rot_cols, rot_mask_1d, EVEN_DIMS, N_HEAD_TILES == 1).to(
             tl.float32
         )
@@ -579,8 +582,11 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
             q2 = _load_opt_mask(
                 q_tok_ptr + q_rows[:, None] + D_NOPE + HALF_ROPE + j[None, :], j_mask_2d, EVEN_DIMS, not IN_PLACE_Q
             ).to(tl.float32)
-            r1 = (q1 * c1[None, :] - q2 * s1[None, :]).to(out_dtype).to(tl.float32)
-            r2 = (q2 * c2[None, :] + q1 * s2[None, :]).to(out_dtype).to(tl.float32)
+            r1_raw = (q1 * c1[None, :] - q2 * s1[None, :]).to(out_dtype)
+            r2_raw = (q2 * c2[None, :] + q1 * s2[None, :]).to(out_dtype)
+            if not UNIT_SCALE:
+                r1 = r1_raw.to(tl.float32)
+                r2 = r2_raw.to(tl.float32)
         k1 = _load_opt_mask(k_rot_ptr + kr_row + j, j_mask, EVEN_DIMS, N_HEAD_TILES == 1).to(tl.float32)
         k2 = _load_opt_mask(k_rot_ptr + kr_row + HALF_ROPE + j, j_mask, EVEN_DIMS, N_HEAD_TILES == 1).to(tl.float32)
         kr1 = (k1 * c1 - k2 * s1).to(out_dtype)
@@ -593,15 +599,17 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
     if EVEN_DIMS:
         rot_cols_all = tl.arange(0, 2 * BLOCK_ROPE_HALF)
     if not SKIP_Q:
+        COALESCED_Q_OUT: tl.constexpr = EVEN_DIMS and (not IN_PLACE_Q) and (D_NOPE == D_ROPE)
         if UNIT_SCALE:
+            q_r1_out, q_r2_out = r1_raw, r2_raw
             if not IN_PLACE_Q:
-                q_nope_raw = _load_opt_mask(
+                q_nope_out = _load_opt_mask(
                     q_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True
-                )
-                _store_opt_mask(
-                    q_out_tok_ptr + q_rows[:, None] + nope_off[None, :], q_nope_raw, nope_mask, EVEN_DIMS, False
-                )
-            q_r1_out, q_r2_out = r1.to(out_dtype), r2.to(out_dtype)
+                ).to(out_dtype)
+                if not COALESCED_Q_OUT:
+                    _store_opt_mask(
+                        q_out_tok_ptr + q_rows[:, None] + nope_off[None, :], q_nope_out, nope_mask, EVEN_DIMS, False
+                    )
         else:
             if IN_PLACE_Q:
                 if not is_unit_scale:
@@ -616,28 +624,34 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
                         False,
                     )
             elif is_unit_scale:
-                q_nope_raw = _load_opt_mask(
+                q_nope_out = _load_opt_mask(
                     q_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True
-                )
-                _store_opt_mask(
-                    q_out_tok_ptr + q_rows[:, None] + nope_off[None, :], q_nope_raw, nope_mask, EVEN_DIMS, False
-                )
+                ).to(out_dtype)
+                if not COALESCED_Q_OUT:
+                    _store_opt_mask(
+                        q_out_tok_ptr + q_rows[:, None] + nope_off[None, :], q_nope_out, nope_mask, EVEN_DIMS, False
+                    )
             else:
                 q_nope = _load_opt_mask(
                     q_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True
                 ).to(tl.float32)
-                _store_opt_mask(
-                    q_out_tok_ptr + q_rows[:, None] + nope_off[None, :],
-                    (q_nope * scale).to(out_dtype),
-                    nope_mask,
-                    EVEN_DIMS,
-                    False,
-                )
+                q_nope_out = (q_nope * scale).to(out_dtype)
+                if not COALESCED_Q_OUT:
+                    _store_opt_mask(
+                        q_out_tok_ptr + q_rows[:, None] + nope_off[None, :], q_nope_out, nope_mask, EVEN_DIMS, False
+                    )
             if is_unit_scale:
-                q_r1_out, q_r2_out = r1.to(out_dtype), r2.to(out_dtype)
+                q_r1_out, q_r2_out = r1_raw, r2_raw
             else:
                 q_r1_out, q_r2_out = (r1 * scale).to(out_dtype), (r2 * scale).to(out_dtype)
-        if EVEN_DIMS:
+        if COALESCED_Q_OUT:
+            q_rot_out = tl.reshape(
+                tl.permute(tl.join(q_r1_out, q_r2_out), (0, 2, 1)), (HEAD_TILE, 2 * BLOCK_ROPE_HALF)
+            )
+            q_full = tl.reshape(tl.permute(tl.join(q_nope_out, q_rot_out), (0, 2, 1)), (HEAD_TILE, 2 * BLOCK_NOPE))
+            q_full_cols = tl.arange(0, 2 * BLOCK_NOPE)
+            tl.store(q_out_tok_ptr + q_rows[:, None] + q_full_cols[None, :], q_full)
+        elif EVEN_DIMS:
             q_rot_out = tl.reshape(
                 tl.permute(tl.join(q_r1_out, q_r2_out), (0, 2, 1)), (HEAD_TILE, 2 * BLOCK_ROPE_HALF)
             )
@@ -958,10 +972,24 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
     else:
         dq1 = (dy1_f * c1[None, :] + dy2_f * s2[None, :]).to(out_dtype)
         dq2 = (-dy1_f * s1[None, :] + dy2_f * c2[None, :]).to(out_dtype)
-        _store_opt_mask(dq_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :], dq1, j_mask_2d, EVEN_DIMS, SKIP_DV_COPY)
-        _store_opt_mask(
-            dq_tok_ptr + q_rows[:, None] + D_NOPE + HALF_ROPE + j[None, :], dq2, j_mask_2d, EVEN_DIMS, SKIP_DV_COPY
-        )
+        if EVEN_DIMS:
+            dq_full = tl.reshape(tl.permute(tl.join(dq1, dq2), (0, 2, 1)), (HEAD_TILE, 2 * BLOCK_ROPE_HALF))
+            rot_cols_all = tl.arange(0, 2 * BLOCK_ROPE_HALF)
+            if SKIP_DV_COPY:
+                tl.store(
+                    dq_tok_ptr + q_rows[:, None] + D_NOPE + rot_cols_all[None, :],
+                    dq_full,
+                    eviction_policy="evict_first",
+                )
+            else:
+                tl.store(dq_tok_ptr + q_rows[:, None] + D_NOPE + rot_cols_all[None, :], dq_full)
+        else:
+            _store_opt_mask(
+                dq_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :], dq1, j_mask_2d, EVEN_DIMS, SKIP_DV_COPY
+            )
+            _store_opt_mask(
+                dq_tok_ptr + q_rows[:, None] + D_NOPE + HALF_ROPE + j[None, :], dq2, j_mask_2d, EVEN_DIMS, SKIP_DV_COPY
+            )
 
     if not COALESCED_DK:
         dk_nope = _load_opt_mask(dk_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True)
@@ -2278,7 +2306,12 @@ def _mla_kv_proj_bwd_core(
             if grad_k is not None
             else dy.new_zeros(batch_size, seq_len, num_heads, d_q)
         )
-        if not skip_dv_copy:
+        # Only split kv_b backward into 4 GEMMs + _split_w_kv_b/_pack_dw_kv_b when dv copy exceeds weight/dweight
+        # unpack+pack traffic (crossover ~T=2048 on Mistral4; at 1k fused 2-GEMM saves 4 launches + ~11 MiB/layer).
+        dv_copy_bytes = n_tokens * num_heads * d_v * dy.element_size()
+        w_pack_bytes = w_kv_b.nbytes * (2 if need_w_kv else 1)
+        use_skip_dv_copy = skip_dv_copy and (dv_copy_bytes > w_pack_bytes)
+        if not use_skip_dv_copy:
             dv_in = (
                 (grad_v if grad_v.is_contiguous() else grad_v.contiguous())
                 if grad_v is not None
@@ -2962,6 +2995,29 @@ def warm_mla_rotary_kernels(
                             )
                             torch.autograd.grad(
                                 q_out.sum() + k_out.sum() + v_out.sum(), (q_base, kv_normed, w_kv_b, k_rot)
+                            )
+                            # Warm the skip_dv_copy=True backward kernel explicitly (seq_len=1 uses skip_dv_copy=False).
+                            cos_w, cos_sb_w, cos_ss_w = _prepare_bs_strides(cos, has_feature_dim=True)
+                            sin_w, sin_sb_w, sin_ss_w = _prepare_bs_strides(sin, has_feature_dim=True)
+                            pos_w, pos_sb_w, pos_ss_w = _prepare_bs_strides(pos, has_feature_dim=False)
+                            _launch_mla_qkv_bwd_fused(
+                                q_out.detach(),
+                                k_out.detach(),
+                                q_out.detach(),
+                                cos_w,
+                                sin_w,
+                                pos_w,
+                                (cos_sb_w, cos_ss_w, sin_sb_w, sin_ss_w, pos_sb_w, pos_ss_w),
+                                d_nope,
+                                d_rope,
+                                d_v,
+                                0.1,
+                                16384,
+                                interleave,
+                                k_rot.shape,
+                                skip_dv_copy=True,
+                                in_place_dq=True,
+                                unit_scale=unit_scale,
                             )
                         q_in_r = torch.zeros(bsz, seq_len, 16, device=device, dtype=dtype, requires_grad=True)
                         w_q_r = torch.zeros(

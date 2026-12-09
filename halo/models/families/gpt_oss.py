@@ -24,7 +24,12 @@ from halo.env import (
     uses_gptoss_fused_router,
     uses_gptoss_residual_norm,
 )
-from halo.hardware import begin_cuda_capture_scope, end_cuda_capture_scope, is_cuda_stream_capturing
+from halo.hardware import (
+    begin_cuda_capture_scope,
+    end_cuda_capture_scope,
+    is_cuda_stream_capturing,
+    read_cuda_memory_watermarks,
+)
 from halo.kernels.grouped_mm import grouped_mm_output_replay
 from halo.kernels.histogram import sync_free_bincount, sync_free_masked_bincount
 from halo.kernels.moe_routing import (
@@ -46,6 +51,7 @@ from halo.kernels.rms_norm import (
 )
 from halo.kernels.rotary import (
     fused_rotary_pos_emb_half,
+    fused_rotary_qkv_half_fwd,
     packed_qkv_half_rope_bwd,
     rotary_qk_half_bwd_with_db,
     rotary_qkv_half_bwd_inplace_dq_packed_dkv,
@@ -143,6 +149,83 @@ _INERT_DIRECT_FLASH_KWARGS = frozenset(
 _SINGLE_DOC_VARLEN_KWARGS = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"})
 _ALLOWED_DIRECT_FLASH_KWARGS = _INERT_DIRECT_FLASH_KWARGS | _SINGLE_DOC_VARLEN_KWARGS
 _post_attn_tls = threading.local()
+_model_fwd_tls = threading.local()
+
+
+class _ModelFwdCtx:
+    """Single-forward snapshot of step-invariant flags/flash checks for ``GptOssModel.forward`` (never cached across calls)."""
+
+    __slots__ = (
+        "res_norm_on",
+        "fused_router_on",
+        "is_compiling",
+        "is_inference",
+        "is_anomaly",
+        "layer_hooks_safe",
+        "attn_impl",
+        "flash_step_backend",
+        "flash_deterministic",
+        "batch_size",
+        "seq_length",
+        "position_ids",
+    )
+
+    def __init__(
+        self,
+        *,
+        res_norm_on: bool,
+        fused_router_on: bool,
+        is_compiling: bool,
+        is_inference: bool,
+        is_anomaly: bool,
+        layer_hooks_safe: bool,
+        attn_impl: str,
+        flash_step_backend,
+        flash_deterministic: bool,
+        batch_size: int,
+        seq_length: int,
+        position_ids: torch.Tensor | None,
+    ) -> None:
+        self.res_norm_on = res_norm_on
+        self.fused_router_on = fused_router_on
+        self.is_compiling = is_compiling
+        self.is_inference = is_inference
+        self.is_anomaly = is_anomaly
+        self.layer_hooks_safe = layer_hooks_safe
+        self.attn_impl = attn_impl
+        self.flash_step_backend = flash_step_backend
+        self.flash_deterministic = flash_deterministic
+        self.batch_size = batch_size
+        self.seq_length = seq_length
+        self.position_ids = position_ids
+
+
+def _prevalidate_direct_flash_step(
+    attn_impl: str,
+    kwargs: dict,
+    position_ids: torch.Tensor | None,
+    batch_size: int,
+    seq_length: int,
+):
+    """Validate step-constant direct-flash preconditions once in ``GptOssModel.forward``."""
+    if attn_impl not in _DIRECT_FLASH_IMPLS:
+        return None
+    has_varlen_keys = False
+    if kwargs:
+        if kwargs.get("output_attentions"):
+            return None
+        for key in kwargs:
+            if key not in _ALLOWED_DIRECT_FLASH_KWARGS:
+                return None
+            if key in _SINGLE_DOC_VARLEN_KWARGS:
+                has_varlen_keys = True
+        if has_varlen_keys and not _is_single_dense_varlen(kwargs, batch_size, seq_length):
+            return None
+    if gpt_oss_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(attn_impl, None) is not flash_attention_forward:
+        return None
+    if not has_varlen_keys and position_ids is not None and flash_utils._is_packed_sequence(position_ids, batch_size):
+        return None
+    return _direct_flash_backend(attn_impl)
 
 
 @functools.cache
@@ -205,25 +288,44 @@ def _resolve_direct_flash(
         or attn_impl not in _DIRECT_FLASH_IMPLS
     ):
         return None
-    has_varlen_keys = False
-    if kwargs:
-        if kwargs.get("output_attentions"):
-            return None
-        for key in kwargs:
-            if key not in _ALLOWED_DIRECT_FLASH_KWARGS:
+    mctx = getattr(_model_fwd_tls, "ctx", None)
+    if (
+        mctx is not None
+        and mctx.attn_impl == attn_impl
+        and mctx.batch_size == batch_size
+        and mctx.seq_length == seq_length
+        and mctx.flash_step_backend is not None
+        and _has_no_hooks(module)
+        and kwargs.get("position_ids") is mctx.position_ids
+        and not kwargs.get("output_attentions")
+    ):
+        backend = mctx.flash_step_backend
+        det_flag = mctx.flash_deterministic
+    else:
+        has_varlen_keys = False
+        if kwargs:
+            if kwargs.get("output_attentions"):
                 return None
-            if key in _SINGLE_DOC_VARLEN_KWARGS:
-                has_varlen_keys = True
-        if has_varlen_keys and not _is_single_dense_varlen(kwargs, batch_size, seq_length):
+            for key in kwargs:
+                if key not in _ALLOWED_DIRECT_FLASH_KWARGS:
+                    return None
+                if key in _SINGLE_DOC_VARLEN_KWARGS:
+                    has_varlen_keys = True
+            if has_varlen_keys and not _is_single_dense_varlen(kwargs, batch_size, seq_length):
+                return None
+        if gpt_oss_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(attn_impl, None) is not flash_attention_forward:
             return None
-    if gpt_oss_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(attn_impl, None) is not flash_attention_forward:
-        return None
-    position_ids = kwargs.get("position_ids")
-    if not has_varlen_keys and position_ids is not None and flash_utils._is_packed_sequence(position_ids, batch_size):
-        return None
-    backend = _direct_flash_backend(attn_impl)
-    if backend is None:
-        return None
+        position_ids = kwargs.get("position_ids")
+        if (
+            not has_varlen_keys
+            and position_ids is not None
+            and flash_utils._is_packed_sequence(position_ids, batch_size)
+        ):
+            return None
+        backend = _direct_flash_backend(attn_impl)
+        if backend is None:
+            return None
+        det_flag = flash_attention_deterministic()
     (
         flash_fn,
         supports_dropout,
@@ -263,7 +365,7 @@ def _resolve_direct_flash(
     if supports_dropout:
         call_kwargs["dropout_p"] = 0.0
     if supports_deterministic:
-        call_kwargs["deterministic"] = flash_attention_deterministic()
+        call_kwargs["deterministic"] = det_flag
     return flash_fn, call_kwargs
 
 
@@ -596,11 +698,7 @@ class _FusedStackedQKVAndHalfRoPE(torch.autograd.Function):
             qkv = F.linear(x, w_cat, b_cat)
             del w_cat, b_cat
         dq, dk = wq.shape[0], wk.shape[0]
-        hidden_shape = (*x.shape[:-1], -1, head_dim)
-        q_raw = qkv[..., :dq].view(hidden_shape)
-        k_raw = qkv[..., dq : dq + dk].view(hidden_shape)
-        v_out = qkv[..., dq + dk :].contiguous().view(hidden_shape)
-        q_out, k_out = fused_rotary_pos_emb_half(q_raw, k_raw, cos, sin, unsqueeze_dim=2)
+        q_out, k_out, v_out = fused_rotary_qkv_half_fwd(qkv, cos, sin, dq, dk, head_dim)
         del qkv
         ctx.save_for_backward(x, wq, wk, wv, cos, sin)
         ctx.head_dim = head_dim
@@ -1672,26 +1770,42 @@ def _can_use_fused_qkv_weights(module: nn.Module, hidden_states: torch.Tensor) -
     ):
         return False
     q_proj, k_proj, v_proj = module.q_proj, module.k_proj, module.v_proj
-    projs = (q_proj, k_proj, v_proj)
-    if not all(
-        type(p) is nn.Linear
-        and "forward" not in vars(p)
-        and _has_no_hooks(p)
-        and p.weight.dtype == hidden_states.dtype
-        and p.weight.device == hidden_states.device
-        and type(p.weight.data) is torch.Tensor
-        for p in projs
+    h_dtype, h_dev = hidden_states.dtype, hidden_states.device
+    if (
+        type(q_proj) is not nn.Linear
+        or type(k_proj) is not nn.Linear
+        or type(v_proj) is not nn.Linear
+        or "forward" in vars(q_proj)
+        or "forward" in vars(k_proj)
+        or "forward" in vars(v_proj)
+        or not (_has_no_hooks(q_proj) and _has_no_hooks(k_proj) and _has_no_hooks(v_proj))
+        or q_proj.weight.dtype != h_dtype
+        or k_proj.weight.dtype != h_dtype
+        or v_proj.weight.dtype != h_dtype
+        or q_proj.weight.device != h_dev
+        or k_proj.weight.device != h_dev
+        or v_proj.weight.device != h_dev
+        or type(q_proj.weight.data) is not torch.Tensor
+        or type(k_proj.weight.data) is not torch.Tensor
+        or type(v_proj.weight.data) is not torch.Tensor
     ):
         return False
-    biases = (q_proj.bias, k_proj.bias, v_proj.bias)
-    if all(b is None for b in biases):
+    bq, bk, bv = q_proj.bias, k_proj.bias, v_proj.bias
+    if bq is None and bk is None and bv is None:
         return True
-    return all(
-        b is not None
-        and b.dtype == hidden_states.dtype
-        and b.device == hidden_states.device
-        and type(b.data) is torch.Tensor
-        for b in biases
+    return (
+        bq is not None
+        and bk is not None
+        and bv is not None
+        and bq.dtype == h_dtype
+        and bk.dtype == h_dtype
+        and bv.dtype == h_dtype
+        and bq.device == h_dev
+        and bk.device == h_dev
+        and bv.device == h_dev
+        and type(bq.data) is torch.Tensor
+        and type(bk.data) is torch.Tensor
+        and type(bv.data) is torch.Tensor
     )
 
 
@@ -1723,15 +1837,19 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
         cos, sin = position_embeddings
         attn_impl = self.config._attn_implementation
         skip_sinks = getattr(self, SKIP_FLASH_SINKS_ATTR, False) and attn_impl in FLASH_SINK_ATTN_IMPLEMENTATIONS
-        sinks_param = getattr(self, "sinks", None)
-        can_direct_sinks = skip_sinks or (
-            attn_impl in FLASH_SINK_ATTN_IMPLEMENTATIONS
-            and type(sinks_param) in (torch.Tensor, nn.Parameter)
-            and not hasattr(sinks_param, "_local_tensor")
-            and type(sinks_param.data) is torch.Tensor
-            and not sinks_param.requires_grad
-            and sinks_param.is_cuda
-        )
+        if skip_sinks:
+            can_direct_sinks = True
+        elif attn_impl in FLASH_SINK_ATTN_IMPLEMENTATIONS:
+            sinks_param = getattr(self, "sinks", None)
+            can_direct_sinks = (
+                type(sinks_param) in (torch.Tensor, nn.Parameter)
+                and not hasattr(sinks_param, "_local_tensor")
+                and type(sinks_param.data) is torch.Tensor
+                and not sinks_param.requires_grad
+                and sinks_param.is_cuda
+            )
+        else:
+            can_direct_sinks = False
         scope = active_recompute_scope()
         can_replay = (
             scope is not None
@@ -1896,9 +2014,9 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                     qkv = F.linear(hidden_states, w_cat, b_cat)
                     del w_cat, b_cat
                     dq, dk = wq.shape[0], wk.shape[0]
-                    q_bshd_p, k_bshd_p = qkv[..., :dq].view(hidden_shape), qkv[..., dq : dq + dk].view(hidden_shape)
-                    value_states = qkv[..., dq + dk :].contiguous().view(hidden_shape)
-                    query_states, key_states = fused_rotary_pos_emb_half(q_bshd_p, k_bshd_p, cos, sin, unsqueeze_dim=2)
+                    query_states, key_states, value_states = fused_rotary_qkv_half_fwd(
+                        qkv, cos, sin, dq, dk, self.head_dim
+                    )
                     del qkv
                     if stacked_slot is not None and not scope.is_recompute:
                         for stale_k in ("qkv_post", "qkv"):
@@ -2180,8 +2298,7 @@ def _resolve_inter_layer_chain_count(model: nn.Module, layers: nn.ModuleList, hi
     dev_idx = hidden_states.device.index or 0
     try:
         total_mem = _device_total_memory(dev_idx)
-        reserved = torch.cuda.memory_reserved(dev_idx)
-        allocated = torch.cuda.memory_allocated(dev_idx)
+        allocated, reserved, _, _ = read_cuda_memory_watermarks(dev_idx, need_peak_alloc=False)
     except RuntimeError:
         return 0
     alloc_budget = total_mem - allocated - _INTER_LAYER_CHAIN_MIN_FREE_BYTES
@@ -2235,7 +2352,9 @@ def patch_gpt_oss_decoder_layer() -> None:
         **kwargs,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         defer_residual_add = kwargs.pop("_defer_residual_add", False)
-        if not uses_gptoss_residual_norm():
+        mctx = getattr(_model_fwd_tls, "ctx", None)
+        res_norm_on = mctx.res_norm_on if mctx is not None else uses_gptoss_residual_norm()
+        if not res_norm_on:
             if prev_mlp_out is not None:
                 hidden_states = hidden_states + prev_mlp_out
             elif isinstance(hidden_states, tuple):
@@ -2372,15 +2491,20 @@ def patch_gpt_oss_decoder_layer() -> None:
         post_norm = self.post_attention_layernorm
         n_tokens_layer = residual.numel() // residual.shape[-1] if residual.ndim >= 2 and residual.shape[-1] > 0 else 0
         o_proj_mod = getattr(self.self_attn, "o_proj", None)
+        is_compiling = mctx.is_compiling if mctx is not None else torch.compiler.is_compiling()
+        is_inference = mctx.is_inference if mctx is not None else torch.is_inference_mode_enabled()
+        is_anomaly = mctx.is_anomaly if mctx is not None else torch.is_anomaly_enabled()
+        layer_hooks_safe = True if (mctx is not None and mctx.layer_hooks_safe) else has_only_chaining_safe_hooks(self)
+        post_norm_fusable = _can_fuse_gpt_oss_norm(post_norm, residual, residual)
         can_post_norm_fuse = (
             cache is None
             and not use_cache
-            and _can_fuse_gpt_oss_norm(post_norm, residual, residual)
-            and has_only_chaining_safe_hooks(self)
+            and post_norm_fusable
+            and layer_hooks_safe
             and _has_no_hooks(self.self_attn)
-            and not torch.compiler.is_compiling()
-            and not torch.is_inference_mode_enabled()
-            and not torch.is_anomaly_enabled()
+            and not is_compiling
+            and not is_inference
+            and not is_anomaly
         )
         can_replay_post_norm = (
             can_post_norm_fuse
@@ -2464,7 +2588,14 @@ def patch_gpt_oss_decoder_layer() -> None:
         )
         if deferred_bias is not None and not bias_ok:
             hidden_states = hidden_states + (deferred_bias - deferred_bias.detach())
-        if saved_post_res is not None and _can_fuse_gpt_oss_norm(post_norm, residual, hidden_states):
+        post_norm_ok = (
+            post_norm_fusable
+            and type(hidden_states) is torch.Tensor
+            and hidden_states.shape == residual.shape
+            and hidden_states.dtype == residual.dtype
+            and hidden_states.device == residual.device
+        ) or _can_fuse_gpt_oss_norm(post_norm, residual, hidden_states)
+        if saved_post_res is not None and post_norm_ok:
             residual, hidden_states = replay_residual_add_rms_norm(
                 residual,
                 hidden_states,
@@ -2474,7 +2605,7 @@ def patch_gpt_oss_decoder_layer() -> None:
                 casting_mode="gemma",
                 delta_bias=deferred_bias if bias_ok else None,
             )
-        elif post_pass1 and _can_fuse_gpt_oss_norm(post_norm, residual, hidden_states):
+        elif post_pass1 and post_norm_ok:
             prev_post = post_slot.pop("post_attn_res_norm", None)
             if prev_post is not None and prev_post[-1] is not None:
                 prev_post[-1].release()
@@ -2494,7 +2625,7 @@ def patch_gpt_oss_decoder_layer() -> None:
                 stale_h = scope.slot(self.self_attn, "gpt_oss_o_proj_replay").pop("o_proj_lora_h", None)
                 if stale_h is not None:
                     stale_h[1].release()
-        elif _can_fuse_gpt_oss_norm(post_norm, residual, hidden_states):
+        elif post_norm_ok:
             if post_pass1 and scope is not None:
                 stale_h = scope.slot(self.self_attn, "gpt_oss_o_proj_replay").pop("o_proj_lora_h", None)
                 if stale_h is not None:
@@ -2778,71 +2909,100 @@ def patch_gpt_oss_model() -> None:
 
         prev_mlp_out: torch.Tensor | None = None
         ckpt_chained = 0
-        for i, decoder_layer in enumerate(self.layers):
-            if grad_enabled and getattr(decoder_layer, "gradient_checkpointing", False):
-                install_rng_free_ckpt(decoder_layer)
-            layer_mask = causal_mask_mapping[self.config.layer_types[i]]
-            is_last = i == num_layers - 1
-            if is_last:
-                return_pair = can_fuse_final
-            elif can_chain:
-                next_is_ckpt = grad_enabled and getattr(self.layers[i + 1], "gradient_checkpointing", False)
-                return_pair = (not next_is_ckpt) or (ckpt_chained < max_ckpt_chains)
-                if return_pair and next_is_ckpt:
-                    ckpt_chained += 1
-            else:
-                return_pair = False
-            if prev_mlp_out is not None:
-                # Pass prev_mlp_out as a top-level positional tensor so reentrant CheckpointFunction saves both
-                # residual inputs and propagates gradients through both branches.
-                out = decoder_layer(
-                    hidden_states,
-                    layer_mask,
-                    position_ids,
-                    cache,
-                    use_cache,
-                    position_embeddings,
-                    prev_mlp_out,
-                    _defer_residual_add=return_pair,
-                    **kwargs,
-                )
-            elif return_pair:
-                out = decoder_layer(
-                    hidden_states,
-                    attention_mask=layer_mask,
-                    position_embeddings=position_embeddings,
-                    position_ids=position_ids,
-                    cache=cache,
-                    use_cache=use_cache,
-                    _defer_residual_add=True,
-                    **kwargs,
-                )
-            else:
-                out = decoder_layer(
-                    hidden_states,
-                    attention_mask=layer_mask,
-                    position_embeddings=position_embeddings,
-                    position_ids=position_ids,
-                    cache=cache,
-                    use_cache=use_cache,
-                    **kwargs,
-                )
-            if return_pair:
-                hidden_states, prev_mlp_out = out
-            else:
-                hidden_states = out
-                prev_mlp_out = None
+        attn_impl = self.config._attn_implementation
+        bsz_model = hidden_states.shape[0] if hidden_states.ndim >= 2 else 0
+        seq_model = hidden_states.shape[1] if hidden_states.ndim >= 2 else 0
+        flash_step_backend = (
+            _prevalidate_direct_flash_step(attn_impl, kwargs, position_ids, bsz_model, seq_model)
+            if bsz_model > 0 and seq_model > 0
+            else None
+        )
+        step_mctx = _ModelFwdCtx(
+            res_norm_on=uses_gptoss_residual_norm(),
+            fused_router_on=uses_gptoss_fused_router(),
+            is_compiling=torch.compiler.is_compiling(),
+            is_inference=torch.is_inference_mode_enabled(),
+            is_anomaly=torch.is_anomaly_enabled(),
+            layer_hooks_safe=can_chain,
+            attn_impl=attn_impl,
+            flash_step_backend=flash_step_backend,
+            flash_deterministic=flash_attention_deterministic() if flash_step_backend is not None else False,
+            batch_size=bsz_model,
+            seq_length=seq_model,
+            position_ids=position_ids,
+        )
+        prev_mctx = getattr(_model_fwd_tls, "ctx", None)
+        cap_owned = begin_cuda_capture_scope(hidden_states.is_cuda)
+        _model_fwd_tls.ctx = step_mctx
+        try:
+            for i, decoder_layer in enumerate(self.layers):
+                if grad_enabled and getattr(decoder_layer, "gradient_checkpointing", False):
+                    install_rng_free_ckpt(decoder_layer)
+                layer_mask = causal_mask_mapping[self.config.layer_types[i]]
+                is_last = i == num_layers - 1
+                if is_last:
+                    return_pair = can_fuse_final
+                elif can_chain:
+                    next_is_ckpt = grad_enabled and getattr(self.layers[i + 1], "gradient_checkpointing", False)
+                    return_pair = (not next_is_ckpt) or (ckpt_chained < max_ckpt_chains)
+                    if return_pair and next_is_ckpt:
+                        ckpt_chained += 1
+                else:
+                    return_pair = False
+                if prev_mlp_out is not None:
+                    # Pass prev_mlp_out as a top-level positional tensor so reentrant CheckpointFunction saves both
+                    # residual inputs and propagates gradients through both branches.
+                    out = decoder_layer(
+                        hidden_states,
+                        layer_mask,
+                        position_ids,
+                        cache,
+                        use_cache,
+                        position_embeddings,
+                        prev_mlp_out,
+                        _defer_residual_add=return_pair,
+                        **kwargs,
+                    )
+                elif return_pair:
+                    out = decoder_layer(
+                        hidden_states,
+                        attention_mask=layer_mask,
+                        position_embeddings=position_embeddings,
+                        position_ids=position_ids,
+                        cache=cache,
+                        use_cache=use_cache,
+                        _defer_residual_add=True,
+                        **kwargs,
+                    )
+                else:
+                    out = decoder_layer(
+                        hidden_states,
+                        attention_mask=layer_mask,
+                        position_embeddings=position_embeddings,
+                        position_ids=position_ids,
+                        cache=cache,
+                        use_cache=use_cache,
+                        **kwargs,
+                    )
+                if return_pair:
+                    hidden_states, prev_mlp_out = out
+                else:
+                    hidden_states = out
+                    prev_mlp_out = None
 
-        if prev_mlp_out is not None:
-            if _can_fuse_gpt_oss_norm(self.norm, hidden_states, prev_mlp_out):
-                eps = getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6))
-                _, hidden_states = residual_add_rms_norm(
-                    hidden_states, prev_mlp_out, self.norm.weight, eps, casting_mode="gemma"
-                )
+            if prev_mlp_out is not None:
+                if _can_fuse_gpt_oss_norm(self.norm, hidden_states, prev_mlp_out):
+                    eps = getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6))
+                    _, hidden_states = residual_add_rms_norm(
+                        hidden_states, prev_mlp_out, self.norm.weight, eps, casting_mode="gemma"
+                    )
+                else:
+                    hidden_states = self.norm(hidden_states + prev_mlp_out)
             else:
-                hidden_states = self.norm(hidden_states + prev_mlp_out)
-        else:
-            hidden_states = self.norm(hidden_states)
+                hidden_states = self.norm(hidden_states)
+        finally:
+            _model_fwd_tls.ctx = prev_mctx
+            end_cuda_capture_scope(cap_owned)
         return gpt_oss_modeling.MoeModelOutputWithPast(
             last_hidden_state=hidden_states,
             cache=cache,
@@ -2864,10 +3024,9 @@ def patch_gpt_oss_topk_router() -> None:
 
     @functools.wraps(original_forward)
     def forward(self, hidden_states: torch.Tensor):
-        if (
-            hidden_states.numel() // hidden_states.shape[-1] < _MIN_FUSED_ROUTER_TOKENS
-            or not uses_gptoss_fused_router()
-        ):
+        mctx = getattr(_model_fwd_tls, "ctx", None)
+        fused_router_on = mctx.fused_router_on if mctx is not None else uses_gptoss_fused_router()
+        if hidden_states.numel() // hidden_states.shape[-1] < _MIN_FUSED_ROUTER_TOKENS or not fused_router_on:
             return original_forward(self, hidden_states)
         flat = hidden_states if hidden_states.ndim == 2 else hidden_states.reshape(-1, hidden_states.shape[-1])
         router_logits = F.linear(flat, self.weight, self.bias)
@@ -2966,6 +3125,8 @@ def _warm_gpt_oss_kernels(model: nn.Module) -> None:
                 sw = torch.zeros((b_warm, s_warm, hd // 2), device=device, dtype=dtype)
                 with torch.no_grad():
                     fused_rotary_pos_emb_half(qw, kw, cw, sw, unsqueeze_dim=2, inplace=True)
+                    qkv_w = torch.zeros((b_warm, s_warm, (n_q + 2 * n_kv) * hd), device=device, dtype=dtype)
+                    fused_rotary_qkv_half_fwd(qkv_w, cw, sw, n_q * hd, n_kv * hd, hd)
                 for need_db_w in (True, False):
                     packed_qkv_half_rope_bwd(
                         qw,
@@ -3020,6 +3181,9 @@ def _warm_gpt_oss_kernels(model: nn.Module) -> None:
                 fused_topk_softmax(logits, top_k)
             _, weights = fused_topk_softmax(logits, top_k)
             torch.autograd.grad(weights.sum(), (logits,))
+        if supports_fused_load_balancing_loss((logits,), n_exp, top_k):
+            aux_loss = fused_load_balancing_loss((logits,), top_k)
+            torch.autograd.grad(aux_loss, (logits,))
 
 
 def apply_gpt_oss_patches() -> None:

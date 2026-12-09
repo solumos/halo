@@ -464,60 +464,116 @@ def _causal_conv1d_bwd_kernel(
             dx_m2 = dx_m1
             dx_m1 = dx_0
     else:
-        for t in range(t_warm_end, t_end):
-            t64 = tl.zeros((), dtype=tl.int64) + t
-            if EVEN_D:
-                x_0 = tl.load(x_row_ptr + t64 * stride_x_l, eviction_policy="evict_first").to(tl.float32)
-                dy_0 = tl.load(dy_row_ptr + t64 * stride_dy_l, eviction_policy="evict_first").to(tl.float32)
-            else:
-                x_0 = tl.load(x_row_ptr + t64 * stride_x_l, mask=mask_d, other=0.0, eviction_policy="evict_first").to(
-                    tl.float32
-                )
-                dy_0 = tl.load(
-                    dy_row_ptr + t64 * stride_dy_l, mask=mask_d, other=0.0, eviction_policy="evict_first"
-                ).to(tl.float32)
-            s_0 = tl.load(seq_idx_ptr + row_base + t64)
-            v1 = s_m1 == s_0
-            v2 = v1 & (s_m2 == s_0)
-            v3 = v2 & (s_m3 == s_0)
-            xm1_m = tl.where(v1, x_m1, 0.0)
-            xm2_m = tl.where(v2, x_m2, 0.0)
-            xm3_m = tl.where(v3, x_m3, 0.0)
-            s_m3 = s_m2
-            s_m2 = s_m1
-            s_m1 = s_0
+        # Check once whether [t_warm_end - 3, t_end) all share one document id so ~96% of packed 8k tiles run
+        # the mask-free interior loop while preserving s_m3==s_m2==s_m1 for the 3-token lookahead epilogue.
+        is_interior = (t_warm_end >= 3) & (s_m3 == s_m1) & (s_m2 == s_m1)
+        if is_interior:
+            offs_64 = tl.arange(0, 64)
+            for t_chk in range(t_warm_end, t_end, 64):
+                t_main = t_chk + offs_64
+                in_main = t_main < t_end
+                s_main = tl.load(seq_idx_ptr + row_base + t_main, mask=in_main, other=s_m1)
+                is_interior = is_interior & (tl.min(s_main, axis=0) == s_m1) & (tl.max(s_main, axis=0) == s_m1)
+        if is_interior:
+            for t in range(t_warm_end, t_end):
+                t64 = tl.zeros((), dtype=tl.int64) + t
+                if EVEN_D:
+                    x_0 = tl.load(x_row_ptr + t64 * stride_x_l, eviction_policy="evict_first").to(tl.float32)
+                    dy_0 = tl.load(dy_row_ptr + t64 * stride_dy_l, eviction_policy="evict_first").to(tl.float32)
+                else:
+                    x_0 = tl.load(
+                        x_row_ptr + t64 * stride_x_l, mask=mask_d, other=0.0, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                    dy_0 = tl.load(
+                        dy_row_ptr + t64 * stride_dy_l, mask=mask_d, other=0.0, eviction_policy="evict_first"
+                    ).to(tl.float32)
 
-            if HAS_SILU:
-                z = bias + w3 * x_0 + w2 * xm1_m + w1 * xm2_m + w0 * xm3_m
-                sig = tl.sigmoid(z)
-                dz = dy_0 * sig * (1.0 + z * (1.0 - sig))
-            else:
-                dz = dy_0
+                if HAS_SILU:
+                    z = bias + w3 * x_0 + w2 * x_m1 + w1 * x_m2 + w0 * x_m3
+                    sig = tl.sigmoid(z)
+                    dz = dy_0 * sig * (1.0 + z * (1.0 - sig))
+                else:
+                    dz = dy_0
 
-            if NEEDS_DW:
-                dw0 += dz * xm3_m
-                dw1 += dz * xm2_m
-                dw2 += dz * xm1_m
-                dw3 += dz * x_0
-            if NEEDS_DB:
-                db += dz
+                if NEEDS_DW:
+                    dw0 += dz * x_m3
+                    dw1 += dz * x_m2
+                    dw2 += dz * x_m1
+                    dw3 += dz * x_0
+                if NEEDS_DB:
+                    db += dz
 
-            dx_m3 += tl.where(v3, w0 * dz, 0.0)
-            dx_m2 += tl.where(v2, w1 * dz, 0.0)
-            dx_m1 += tl.where(v1, w2 * dz, 0.0)
-            dx_0 = w3 * dz
+                dx_m3 += w0 * dz
+                dx_m2 += w1 * dz
+                dx_m1 += w2 * dz
+                dx_0 = w3 * dz
 
-            if EVEN_D:
-                tl.store(dx_row_ptr + (t64 - 3) * stride_dx_l, dx_m3.to(dx_ptr.dtype.element_ty))
-            else:
-                tl.store(dx_row_ptr + (t64 - 3) * stride_dx_l, dx_m3.to(dx_ptr.dtype.element_ty), mask=mask_d)
+                if EVEN_D:
+                    tl.store(dx_row_ptr + (t64 - 3) * stride_dx_l, dx_m3.to(dx_ptr.dtype.element_ty))
+                else:
+                    tl.store(dx_row_ptr + (t64 - 3) * stride_dx_l, dx_m3.to(dx_ptr.dtype.element_ty), mask=mask_d)
 
-            x_m3 = x_m2
-            x_m2 = x_m1
-            x_m1 = x_0
-            dx_m3 = dx_m2
-            dx_m2 = dx_m1
-            dx_m1 = dx_0
+                x_m3 = x_m2
+                x_m2 = x_m1
+                x_m1 = x_0
+                dx_m3 = dx_m2
+                dx_m2 = dx_m1
+                dx_m1 = dx_0
+        else:
+            for t in range(t_warm_end, t_end):
+                t64 = tl.zeros((), dtype=tl.int64) + t
+                if EVEN_D:
+                    x_0 = tl.load(x_row_ptr + t64 * stride_x_l, eviction_policy="evict_first").to(tl.float32)
+                    dy_0 = tl.load(dy_row_ptr + t64 * stride_dy_l, eviction_policy="evict_first").to(tl.float32)
+                else:
+                    x_0 = tl.load(
+                        x_row_ptr + t64 * stride_x_l, mask=mask_d, other=0.0, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                    dy_0 = tl.load(
+                        dy_row_ptr + t64 * stride_dy_l, mask=mask_d, other=0.0, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                s_0 = tl.load(seq_idx_ptr + row_base + t64)
+                v1 = s_m1 == s_0
+                v2 = v1 & (s_m2 == s_0)
+                v3 = v2 & (s_m3 == s_0)
+                xm1_m = tl.where(v1, x_m1, 0.0)
+                xm2_m = tl.where(v2, x_m2, 0.0)
+                xm3_m = tl.where(v3, x_m3, 0.0)
+                s_m3 = s_m2
+                s_m2 = s_m1
+                s_m1 = s_0
+
+                if HAS_SILU:
+                    z = bias + w3 * x_0 + w2 * xm1_m + w1 * xm2_m + w0 * xm3_m
+                    sig = tl.sigmoid(z)
+                    dz = dy_0 * sig * (1.0 + z * (1.0 - sig))
+                else:
+                    dz = dy_0
+
+                if NEEDS_DW:
+                    dw0 += dz * xm3_m
+                    dw1 += dz * xm2_m
+                    dw2 += dz * xm1_m
+                    dw3 += dz * x_0
+                if NEEDS_DB:
+                    db += dz
+
+                dx_m3 += tl.where(v3, w0 * dz, 0.0)
+                dx_m2 += tl.where(v2, w1 * dz, 0.0)
+                dx_m1 += tl.where(v1, w2 * dz, 0.0)
+                dx_0 = w3 * dz
+
+                if EVEN_D:
+                    tl.store(dx_row_ptr + (t64 - 3) * stride_dx_l, dx_m3.to(dx_ptr.dtype.element_ty))
+                else:
+                    tl.store(dx_row_ptr + (t64 - 3) * stride_dx_l, dx_m3.to(dx_ptr.dtype.element_ty), mask=mask_d)
+
+                x_m3 = x_m2
+                x_m2 = x_m1
+                x_m1 = x_0
+                dx_m3 = dx_m2
+                dx_m2 = dx_m1
+                dx_m1 = dx_0
 
     # 3-token lookahead epilogue: propagates tail dx contributions into [t_end-3..t_end-1] without touching dw/db.
     for e in tl.static_range(3):
@@ -684,17 +740,14 @@ def _causal_conv1d_reduce_dw_db_kernel(
                 ab += tl.load(part_ptr + 4 * row_stride + col_off, mask=mask_d, other=0.0)
     if NEEDS_DW:
         dw_dtype = dw_ptr.dtype.element_ty
-        base_dw = offs_d * 4
+        dw_01 = tl.join(a0.to(dw_dtype), a1.to(dw_dtype))
+        dw_23 = tl.join(a2.to(dw_dtype), a3.to(dw_dtype))
+        dw_flat = tl.reshape(tl.permute(tl.join(dw_01, dw_23), (0, 2, 1)), (4 * BLOCK_D,))
+        dw_offs = pid_d * (4 * BLOCK_D) + tl.arange(0, 4 * BLOCK_D)
         if EVEN_D:
-            tl.store(dw_ptr + base_dw + 0, a0.to(dw_dtype))
-            tl.store(dw_ptr + base_dw + 1, a1.to(dw_dtype))
-            tl.store(dw_ptr + base_dw + 2, a2.to(dw_dtype))
-            tl.store(dw_ptr + base_dw + 3, a3.to(dw_dtype))
+            tl.store(dw_ptr + dw_offs, dw_flat)
         else:
-            tl.store(dw_ptr + base_dw + 0, a0.to(dw_dtype), mask=mask_d)
-            tl.store(dw_ptr + base_dw + 1, a1.to(dw_dtype), mask=mask_d)
-            tl.store(dw_ptr + base_dw + 2, a2.to(dw_dtype), mask=mask_d)
-            tl.store(dw_ptr + base_dw + 3, a3.to(dw_dtype), mask=mask_d)
+            tl.store(dw_ptr + dw_offs, dw_flat, mask=dw_offs < dim * 4)
     if NEEDS_DB:
         db_dtype = db_ptr.dtype.element_ty
         if EVEN_D:

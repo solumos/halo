@@ -469,8 +469,13 @@ def _resolve_direct_flash(
         return None
     if mistral4_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(impl, None) is not flash_attention_forward:
         return None
-    flash_kwargs = dict(kwargs)
-    flash_kwargs.setdefault("position_ids", position_ids)
+    if "position_ids" in kwargs:
+        flash_kwargs = kwargs
+    elif not kwargs:
+        flash_kwargs = {"position_ids": position_ids}
+    else:
+        flash_kwargs = dict(kwargs)
+        flash_kwargs["position_ids"] = position_ids
     return resolve_direct_flash_call(module, impl, attention_mask, batch_size, seq_length, query_states, flash_kwargs)
 
 
@@ -1888,27 +1893,47 @@ def _build_model_forward(original):
         num_heads_cfg = int(getattr(cfg, "num_attention_heads", 0) or 0)
         d_qk_cfg = int(getattr(cfg, "qk_nope_head_dim", 0) or 0) + d_rope
         shared_b_full = n_tokens_model * elem_b * 2 * shared_inter
+        if n_layers > 0:
+            last_mlp = getattr(layers[-1], "mlp", None)
+            topo_key = (
+                n_layers,
+                id(layers[0]),
+                id(layers[-1]),
+                id(getattr(layers[0], "mlp", None)),
+                id(last_mlp),
+                getattr(last_mlp, "ep_size", 1),
+                bool(getattr(last_mlp, "_use_grouped_mm", False)),
+            )
+        else:
+            topo_key = (0,)
+        cached_topo = getattr(self, "_halo_mistral4_layer_topo", None)
+        if cached_topo is None or cached_topo[0] != topo_key:
+            topo_entries = []
+            for dec in layers:
+                mlp_mod = getattr(dec, "mlp", None)
+                has_shared = getattr(mlp_mod, "shared_experts", None) is not None or hasattr(mlp_mod, "gate_proj")
+                has_gmm = bool(getattr(mlp_mod, "ep_size", 1) > 1 and getattr(mlp_mod, "_use_grouped_mm", False))
+                etp = max(1, int(getattr(mlp_mod, "expert_tp_size", 1) or 1)) if has_gmm else 1
+                attn_mod = getattr(dec, "self_attn", None)
+                q_proj_m = getattr(attn_mod, "q_b_proj", None) or getattr(attn_mod, "q_proj", None)
+                q_proj_w = getattr(q_proj_m, "weight", None)
+                q_out_dim = int(q_proj_w.shape[0]) if q_proj_w is not None else num_heads_cfg * d_qk_cfg
+                local_heads = q_out_dim // max(1, d_qk_cfg) if d_qk_cfg > 0 else num_heads_cfg
+                topo_entries.append((has_shared, has_gmm, etp, q_out_dim, local_heads))
+            cached_topo = (topo_key, tuple(topo_entries))
+            self._halo_mistral4_layer_topo = cached_topo
         shared_b_per_layer: list[int] = []
         gmm_gu_b_per_layer: list[int] = []
         gmm_dn_b_per_layer: list[int] = []
         mla_q_b_per_layer: list[int] = []
         fa_b_per_layer: list[int] = []
         seq_len_eff = int(hidden_states.shape[1]) if hidden_states.ndim >= 2 else 0
-        for dec in layers:
-            mlp_mod = getattr(dec, "mlp", None)
-            has_shared = getattr(mlp_mod, "shared_experts", None) is not None or hasattr(mlp_mod, "gate_proj")
+        for has_shared, has_gmm, etp, q_out_dim, local_heads in cached_topo[1]:
             shared_b_per_layer.append(shared_b_full if has_shared else 0)
-            has_gmm = bool(getattr(mlp_mod, "ep_size", 1) > 1 and getattr(mlp_mod, "_use_grouped_mm", False))
-            etp = max(1, int(getattr(mlp_mod, "expert_tp_size", 1) or 1)) if has_gmm else 1
             gmm_gu_b_per_layer.append(n_tokens_model * elem_b * top_k * ((2 * moe_inter) // etp) if has_gmm else 0)
             gmm_dn_b_per_layer.append(n_tokens_model * elem_b * top_k * h_dim if has_gmm else 0)
-            attn_mod = getattr(dec, "self_attn", None)
-            q_proj_m = getattr(attn_mod, "q_b_proj", None) or getattr(attn_mod, "q_proj", None)
-            q_proj_w = getattr(q_proj_m, "weight", None)
-            q_out_dim = int(q_proj_w.shape[0]) if q_proj_w is not None else num_heads_cfg * d_qk_cfg
             q_bytes = n_tokens_model * elem_b * q_out_dim
             mla_q_b_per_layer.append(q_bytes)
-            local_heads = q_out_dim // max(1, d_qk_cfg) if d_qk_cfg > 0 else num_heads_cfg
             fa_b_per_layer.append(q_bytes + n_tokens_model * 4 * local_heads if seq_len_eff >= 1024 else 0)
         # Precompute per-layer byte footprints for exact suffix ROI margins, placing FlashAttention dynamically by
         # sequence length (S>=8k -> Tier 0 8k..32k FLOP/B; 4k<=S<8k -> Tier 1 ~4k FLOP/B; 2k<=S<4k -> Tier 2 ~2k;

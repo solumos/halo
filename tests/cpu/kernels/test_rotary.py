@@ -9,13 +9,17 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import triton
 from transformers.models.glm4_moe_lite import modeling_glm4_moe_lite
 from transformers.models.mistral4 import modeling_mistral4
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 from transformers.models.muse_spark import modeling_muse_spark
 from transformers.models.step3p7 import modeling_step3p7
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 
 from halo.kernels.rotary import (
+    _rotary_qkv_half_fwd_kernel,
     fused_rotary_pos_emb,
     fused_rotary_pos_emb_half,
     fused_rotary_pos_emb_interleave,
@@ -247,6 +251,67 @@ def test_apply_fused_rotary_patches_installs_interleaved_and_muse_families():
 
 def test_fused_rotary_matches_upstream_interpreted():
     assert probe_findings(_PROBE, _MARKER) == []
+
+
+@pytest.mark.parametrize("capability", [90, 100, 103])
+@pytest.mark.parametrize(("block_half", "even_h", "num_warps"), [(32, True, 1), (32, False, 1), (64, True, 2)])
+def test_rotary_qkv_half_fwd_kernel_zero_spills(capability, block_half, even_h, num_warps):
+    """Fused QKV half-cos forward kernel compiles with zero .local spills and keeps all shape/stride args unspecialized."""
+    params = {p.name: p for p in _rotary_qkv_half_fwd_kernel.params}
+    for name in (
+        "n_tokens",
+        "seq_len",
+        "rows_per_cta",
+        "q_blocks",
+        "kv_blocks",
+        "h_q",
+        "h_k",
+        "dq_dim",
+        "dk_dim",
+        "qkv_dim",
+        "cos_sb",
+        "cos_ss",
+        "sin_sb",
+        "sin_ss",
+    ):
+        assert params[name].do_not_specialize, f"_rotary_qkv_half_fwd_kernel.{name} must be unspecialized"
+    src = ASTSource(
+        fn=_rotary_qkv_half_fwd_kernel,
+        signature={
+            "qkv_ptr": "*bf16",
+            "cos_ptr": "*bf16",
+            "sin_ptr": "*bf16",
+            "out_q_ptr": "*bf16",
+            "out_k_ptr": "*bf16",
+            "out_v_ptr": "*bf16",
+            "n_tokens": "i32",
+            "seq_len": "i32",
+            "seq_shift": "i32",
+            "seq_mask": "i32",
+            "rows_per_cta": "i32",
+            "q_blocks": "i32",
+            "kv_blocks": "i32",
+            "h_q": "i32",
+            "h_k": "i32",
+            "dq_dim": "i32",
+            "dk_dim": "i32",
+            "qkv_dim": "i32",
+            "cos_sb": "i32",
+            "cos_ss": "i32",
+            "sin_sb": "i32",
+            "sin_ss": "i32",
+        },
+        constexprs={
+            "BLOCK_HALF": block_half,
+            "HEADS_PER_CTA": 8,
+            "EVEN_H": even_h,
+            "SINGLE_BATCH": True,
+            "POW2_SEQ": False,
+        },
+    )
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": num_warps})
+    assert ".local" not in compiled.asm["ptx"], f"SM{capability} rotary_qkv_half_fwd spilled"
+    assert compiled.metadata.shared == 0
 
 
 if __name__ == "__main__":

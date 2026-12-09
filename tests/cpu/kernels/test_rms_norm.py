@@ -17,8 +17,11 @@ from halo.kernels.rms_norm import (
     _dual_llama_rms_norm_split_bwd_kernel,
     _dual_llama_rms_norm_split_fwd_kernel,
     _residual_add_rms_norm_fwd_kernel,
+    _residual_add_rms_norm_scale_with_rstd_split_fwd_kernel,
+    _residual_add_rms_norm_split_fwd_kernel,
     _rms_norm_bwd_1d_kernel,
     _rms_norm_bwd_2d_kernel,
+    _rms_norm_bwd_split_1d_kernel,
     _rms_norm_fwd_2d_kernel,
     fused_rms_norm,
     is_narrow_rms_norm,
@@ -671,6 +674,95 @@ def test_dual_rms_norm_rstd_pair_keeps_16byte_alignment_for_unaligned_rows(monke
     assert captured["align_or"] == 0
     assert (captured["rstd_q"].data_ptr() & 15) == 0
     assert (captured["rstd_kv"].data_ptr() & 15) == 0
+
+
+@pytest.mark.parametrize("capability", [90, 100, 103])
+@pytest.mark.parametrize("compute_db", [False, True])
+def test_split_tile_rms_norm_kernels_zero_spills(capability, compute_db):
+    """Split-tile (2048+1024) forward and backward kernels compile with zero .local register spills on SM90/100/103."""
+    target = GPUTarget("cuda", capability, 32)
+    bwd_src = ASTSource(
+        fn=_rms_norm_bwd_split_1d_kernel,
+        signature={
+            "dy_ptr": "*bf16",
+            "dres_ptr": "*bf16",
+            "x_ptr": "*bf16",
+            "w_ptr": "*bf16",
+            "rstd_ptr": "*fp32",
+            "dx_ptr": "*bf16",
+            "dw_part_ptr": "*fp32",
+            "db_part_ptr": "*fp32",
+            "n_rows": "i32",
+            "dy_row_stride": "i32",
+            "dres_row_stride": "i32",
+            "x_row_stride": "i32",
+            "hidden": "i32",
+            "rows_per_cta": "i32",
+        },
+        constexprs={
+            "BLOCK_0": 2048,
+            "BLOCK_1": 1024,
+            "EVEN_1": False,
+            "LLAMA_CAST": False,
+            "OFFSET_ONE": False,
+            "HAS_D_RES": True,
+            "COMPUTE_DX": True,
+            "COMPUTE_DW": True,
+            "COMPUTE_DB": compute_db,
+            "FUSED_DW_DB": compute_db,
+        },
+    )
+    compiled = triton.compile(bwd_src, target=target, options={"num_warps": 8})
+    assert ".local" not in compiled.asm["ptx"], f"SM{capability} split bwd (compute_db={compute_db}) spilled"
+    if not compute_db:
+        fwd_src = ASTSource(
+            fn=_residual_add_rms_norm_split_fwd_kernel,
+            signature={
+                "res_ptr": "*bf16",
+                "delta_ptr": "*bf16",
+                "w_ptr": "*bf16",
+                "res_out_ptr": "*bf16",
+                "norm_out_ptr": "*bf16",
+                "rstd_ptr": "*fp32",
+                "n_rows": "i32",
+                "hidden": "i32",
+                "rows_per_cta": "i32",
+                "eps": "fp32",
+            },
+            constexprs={
+                "BLOCK_0": 2048,
+                "BLOCK_1": 1024,
+                "EVEN_1": False,
+                "LLAMA_CAST": False,
+                "OFFSET_ONE": False,
+                "SAVE_RSTD": True,
+            },
+        )
+        compiled_fwd = triton.compile(fwd_src, target=target, options={"num_warps": 8})
+        assert ".local" not in compiled_fwd.asm["ptx"], f"SM{capability} split fwd spilled"
+        scale_src = ASTSource(
+            fn=_residual_add_rms_norm_scale_with_rstd_split_fwd_kernel,
+            signature={
+                "res_ptr": "*bf16",
+                "delta_ptr": "*bf16",
+                "w_ptr": "*bf16",
+                "rstd_ptr": "*fp32",
+                "res_out_ptr": "*bf16",
+                "norm_out_ptr": "*bf16",
+                "n_rows": "i32",
+                "hidden": "i32",
+                "rows_per_cta": "i32",
+            },
+            constexprs={
+                "BLOCK_0": 2048,
+                "BLOCK_1": 1024,
+                "EVEN_1": False,
+                "LLAMA_CAST": False,
+                "OFFSET_ONE": False,
+            },
+        )
+        compiled_scale = triton.compile(scale_src, target=target, options={"num_warps": 4})
+        assert ".local" not in compiled_scale.asm["ptx"], f"SM{capability} split scale fwd spilled"
 
 
 if __name__ == "__main__":

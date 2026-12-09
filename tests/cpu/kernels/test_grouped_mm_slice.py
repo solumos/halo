@@ -157,8 +157,11 @@ class TestSliceGroupedMM(unittest.TestCase):
             self.assertFalse(
                 _can_use_slice_mm(_FakeCudaTensor((49152, 2688)), _FakeCudaTensor((32, 2688, 1856)), (1536,) * 32)
             )
-            self.assertTrue(
+            self.assertFalse(
                 _can_use_slice_mm(_FakeCudaTensor((65536, 2688)), _FakeCudaTensor((32, 2688, 1856)), (2048,) * 32)
+            )
+            self.assertTrue(
+                _can_use_slice_mm(_FakeCudaTensor((98304, 2688)), _FakeCudaTensor((32, 2688, 1856)), (3072,) * 32)
             )
             # Narrow E=16 experts (e.g. Gemma 4 H=2816, M=704 gate_up=(2816, 1408) / down=(704, 2816)) stay on
             # F.grouped_mm, while wide E=16 and E=32 experts (e.g. Nemotron-H H=4096, M=1856) use slice_mm.

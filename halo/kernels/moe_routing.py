@@ -842,12 +842,80 @@ def _aux_loss_fwd_kernel(
         tl.store(mask_partials_ptr + pid_m, mask_sum)
 
 
+@triton.jit(do_not_specialize=["total_ctas", "n_mask_ctas", "num_layers_f", "total_rows_unmasked", "num_experts_f"])
+def _aux_loss_reduce_tail_kernel(
+    partials_ptr,
+    mask_partials_ptr,
+    loss_out_ptr,
+    c_base_ptr,
+    total_ctas,
+    n_mask_ctas,
+    num_layers_f,
+    total_rows_unmasked,
+    num_experts_f,
+    num_experts,
+    E_PAD: tl.constexpr,
+    EVEN_E: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    """1-CTA reduction finishing Switch aux-loss forward and writing ``(loss, c_base)`` without eager tail ops."""
+    cols = tl.arange(0, E_PAD)
+    row_stride = E_PAD if EVEN_E else num_experts
+    if not EVEN_E:
+        col_mask = cols < num_experts
+
+    if HAS_MASK:
+        mask_acc = tl.zeros([1], dtype=tl.float32)
+        m_offs = tl.arange(0, BLOCK_R).to(tl.int64)
+        for m_start in range(0, n_mask_ctas, BLOCK_R):
+            m_idx = m_start + m_offs
+            m_vals = tl.load(mask_partials_ptr + m_idx, mask=m_idx < n_mask_ctas, other=0.0)
+            mask_acc += tl.sum(m_vals, axis=0)
+        total_rows = tl.sum(mask_acc, axis=0) * num_layers_f
+    else:
+        total_rows = total_rows_unmasked
+
+    cnt_acc = tl.zeros([E_PAD], dtype=tl.float32)
+    prob_acc = tl.zeros([E_PAD], dtype=tl.float32)
+    r_offs = tl.arange(0, BLOCK_R).to(tl.int64)
+    for r_start in range(0, total_ctas, BLOCK_R):
+        rows = r_start + r_offs
+        row_mask = rows < total_ctas
+        base_offs = rows[:, None] * (2 * row_stride) + cols[None, :]
+        if EVEN_E:
+            cnt_tile = tl.load(partials_ptr + base_offs, mask=row_mask[:, None], other=0.0)
+        else:
+            tile_mask = row_mask[:, None] & col_mask[None, :]
+            cnt_tile = tl.load(partials_ptr + base_offs, mask=tile_mask, other=0.0)
+        cnt_acc += tl.sum(cnt_tile, axis=0)
+        if EVEN_E:
+            prob_tile = tl.load(partials_ptr + base_offs + row_stride, mask=row_mask[:, None], other=0.0)
+        else:
+            prob_tile = tl.load(partials_ptr + base_offs + row_stride, mask=tile_mask, other=0.0)
+        prob_acc += tl.sum(prob_tile, axis=0)
+
+    tokens_per_expert = cnt_acc / total_rows
+    router_prob_per_expert = prob_acc / total_rows
+    prod = tokens_per_expert * router_prob_per_expert
+    if not EVEN_E:
+        prod = tl.where(col_mask, prod, 0.0)
+    loss = tl.sum(prod, axis=0) * num_experts_f
+    tl.store(loss_out_ptr, loss)
+    c_base = (tokens_per_expert / total_rows) * num_experts_f
+    if EVEN_E:
+        tl.store(c_base_ptr + cols, c_base)
+    else:
+        tl.store(c_base_ptr + cols, c_base, mask=col_mask)
+
+
 @triton.jit(do_not_specialize=["n_tokens", "rows_per_cta"])
 def _aux_loss_bwd_kernel(
     base_ptr,
     layer_offs_ptr,
     mask_ptr,
-    c_vec_ptr,
+    c_base_ptr,
+    grad_output_ptr,
     grad_all_ptr,
     n_tokens,
     rows_per_cta,
@@ -863,11 +931,12 @@ def _aux_loss_bwd_kernel(
     layer_off = tl.load(layer_offs_ptr + pid_l)
     row_stride = E_PAD if EVEN_E else num_experts
     cols = tl.arange(0, E_PAD)
+    g_out = tl.load(grad_output_ptr).to(tl.float32)
     if EVEN_E:
-        c_vec = tl.load(c_vec_ptr + cols)
+        c_vec = tl.load(c_base_ptr + cols) * g_out
     else:
         col_mask = cols < num_experts
-        c_vec = tl.load(c_vec_ptr + cols, mask=col_mask, other=0.0)
+        c_vec = tl.load(c_base_ptr + cols, mask=col_mask, other=0.0) * g_out
 
     start_row = pid_m * rows_per_cta
     end_row = tl.minimum(start_row + rows_per_cta, n_tokens)
@@ -995,17 +1064,42 @@ class _FusedLoadBalancingLoss(torch.autograd.Function):
                 },
             )
 
-        reduced = partials.sum(dim=0)
-        tokens_per_expert_sum = reduced[0]
-        router_prob_sum = reduced[1]
-        total_rows: float | torch.Tensor = (
-            mask_partials.sum() * float(num_layers) if has_mask else float(num_layers * n_tokens)
+        loss = torch.empty((), dtype=torch.float32, device=device)
+        c_base = torch.empty((num_experts,), dtype=torch.float32, device=device)
+        tail_block_r = max(4, 2048 // e_pad)
+        tail_warps = 4 if e_pad <= 128 else 8
+        tail_align_or = (
+            (partials.data_ptr() | mask_partials.data_ptr() | loss.data_ptr() | c_base.data_ptr()) & 15
+        ) | ((total_ctas | n_ctas_per_layer | num_experts) >> 31)
+        tail_key = (_aux_loss_reduce_tail_kernel, dev_idx, num_experts, has_mask, tail_block_r, tail_warps)
+        tail_args = (
+            partials,
+            mask_partials,
+            loss,
+            c_base,
+            total_ctas,
+            n_ctas_per_layer,
+            float(num_layers),
+            float(num_layers * n_tokens),
+            float(num_experts),
+            num_experts,
         )
-        tokens_per_expert = tokens_per_expert_sum / total_rows
-        router_prob_per_expert = router_prob_sum / total_rows
-        loss = torch.sum(tokens_per_expert * router_prob_per_expert) * float(num_experts)
-
-        c_base = (tokens_per_expert / total_rows) * float(num_experts)
+        if not try_direct_launch(_aux_loss_reduce_tail_kernel, 1, 1, 1, tail_key, dev_idx, tail_align_or, tail_args):
+            launch_triton_kernel(
+                _aux_loss_reduce_tail_kernel,
+                (1,),
+                tail_key,
+                dev_idx,
+                tail_align_or,
+                tail_args,
+                {
+                    "E_PAD": e_pad,
+                    "EVEN_E": num_experts == e_pad,
+                    "HAS_MASK": has_mask,
+                    "BLOCK_R": tail_block_r,
+                    "num_warps": tail_warps,
+                },
+            )
         ctx.save_for_backward(c_base, layer_offs, mask_c if has_mask else None, base, *contig)
         ctx.saved_base_ptr = base_addr
         ctx.saved_ptrs = tuple(t.data_ptr() for t in contig)
@@ -1035,15 +1129,21 @@ class _FusedLoadBalancingLoss(torch.autograd.Function):
         num_experts = ctx.num_experts
         has_mask = ctx.has_mask
         mask_c = mask_saved if has_mask else base
-        c_vec = c_base * grad_output.to(dtype=torch.float32)
-
+        grad_out_scalar = grad_output.reshape(())
+        if grad_out_scalar.device != device:
+            grad_out_scalar = grad_out_scalar.to(device=device)
         grad_all = torch.empty((num_layers, n_tokens, num_experts), dtype=base.dtype, device=device)
         rows_per_cta, n_ctas_per_layer = _aux_loss_bwd_grid(n_tokens, num_experts)
         e_pad = max(16, triton.next_power_of_2(num_experts))
         num_warps = _routing_num_warps(e_pad)
         dev_idx = (device.index or 0) if device.type == "cuda" else -1
         align_or = (
-            base.data_ptr() | layer_offs.data_ptr() | mask_c.data_ptr() | c_vec.data_ptr() | grad_all.data_ptr()
+            base.data_ptr()
+            | layer_offs.data_ptr()
+            | mask_c.data_ptr()
+            | c_base.data_ptr()
+            | grad_out_scalar.data_ptr()
+            | grad_all.data_ptr()
         ) & 15
         for t in contig:
             align_or |= t.data_ptr() & 15
@@ -1052,11 +1152,12 @@ class _FusedLoadBalancingLoss(torch.autograd.Function):
             dev_idx,
             base.dtype,
             mask_c.dtype if has_mask else None,
+            grad_out_scalar.dtype,
             num_experts,
             has_mask,
             ctx.is_float_mask,
         )
-        args = (base, layer_offs, mask_c, c_vec, grad_all, n_tokens, rows_per_cta, num_experts)
+        args = (base, layer_offs, mask_c, c_base, grad_out_scalar, grad_all, n_tokens, rows_per_cta, num_experts)
         if not try_direct_launch(
             _aux_loss_bwd_kernel, n_ctas_per_layer, num_layers, 1, cache_key, dev_idx, align_or, args
         ):

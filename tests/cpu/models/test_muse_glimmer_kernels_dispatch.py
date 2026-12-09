@@ -1543,15 +1543,21 @@ def test_muse_glimmer_non_reentrant_same_arity_proj_replay(monkeypatch):
     torch.testing.assert_close(wb_p.grad, wb_r.grad, rtol=1e-5, atol=1e-5)
 
 
-def test_tiny_kv_pair_fusion_contig_and_lora_parity():
-    """Fusing adjacent tiny (k, v) projections matches independent F.linear + LoRA and returns contiguous outputs."""
+def test_tiny_kv_pair_fusion_contig_and_lora_parity(monkeypatch):
+    """Fusing adjacent tiny (k, v) projections matches independent F.linear + LoRA and returns contiguous outputs,
+    while skipping non-aliased weight cat below the L2-spill floor."""
     torch.manual_seed(29)
-    # 4 * (16 + 16) = 128 <= 256 and T=96 gives x.nbytes = 96*256*4 >= 2 * (16+16)*256*4.
     bsz, seq, hidden = 2, 48, 256
     dq, dk, dv, dg = 128, 16, 16, 128
     x0 = torch.randn(bsz, seq, hidden, dtype=torch.float32)
     ws = [torch.randn(d, hidden, dtype=torch.float32) for d in (dq, dk, dv, dg)]
     cs = [torch.randn(bsz, seq, d, dtype=torch.float32) for d in (dq, dk, dv, dg)]
+
+    # Below the 32 MiB L2-spill floor, non-aliased tiny pair weights must not pay torch.cat copy.
+    assert family._try_fuse_tiny_pair_w(ws[1], ws[2], x0.nbytes) is None
+    # Exercise the fused pair path explicitly for Full-SFT & LoRA parity.
+    monkeypatch.setattr(family, "_TINY_PAIR_CAT_MIN_X_BYTES", 0)
+    assert family._try_fuse_tiny_pair_w(ws[1], ws[2], x0.nbytes * 2) is not None
 
     # 1. Full-SFT _FusedContigMultiProjLinear
     x_ref = x0.clone().requires_grad_(True)

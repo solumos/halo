@@ -554,6 +554,10 @@ class _FusedMultiProjLinear(torch.autograd.Function):
         return (dx, *d_weights)
 
 
+# L2-spill floor before paying a non-aliased torch.cat weight copy; zero-copy FSDP2 aliasing always fuses.
+_TINY_PAIR_CAT_MIN_X_BYTES = 32 * 1024 * 1024
+
+
 def _try_fuse_tiny_pair_w(w0: torch.Tensor, w1: torch.Tensor, x_nbytes: int) -> torch.Tensor | None:
     """Return a contiguous ``[n0 + n1, in_dim]`` weight for adjacent tiny projections when fusing saves HBM traffic."""
     if (
@@ -568,7 +572,7 @@ def _try_fuse_tiny_pair_w(w0: torch.Tensor, w1: torch.Tensor, x_nbytes: int) -> 
     w_cat = _try_alias_cat_dim0_no_grad(w0, w1)
     if w_cat is not None:
         return w_cat
-    if x_nbytes >= 2 * (w0.nbytes + w1.nbytes):
+    if x_nbytes >= _TINY_PAIR_CAT_MIN_X_BYTES and x_nbytes >= 4 * (w0.nbytes + w1.nbytes):
         return torch.cat((w0, w1), dim=0)
     return None
 
@@ -717,11 +721,6 @@ class _FusedMultiProjLoRA(torch.autograd.Function):
         compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
         x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
         ranks = tuple(a.shape[0] for a in lora_a)
-        if a_param_dtype != compute_dtype:
-            a_cat = torch.empty((sum(ranks), lora_a[0].shape[1]), device=lora_a[0].device, dtype=compute_dtype)
-            torch.cat(lora_a, dim=0, out=a_cat)
-        else:
-            a_cat = torch.cat(lora_a, dim=0)
         out_prefix = x_shape[:-1]
         all_w = (*base_w, *frozen_w)
         if spec is not None and spec[0] == "replay":
@@ -744,10 +743,45 @@ class _FusedMultiProjLoRA(torch.autograd.Function):
                     for o, w in zip(saved_outs, all_w, strict=True)
                 )
             ):
-                b_cast = [b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype) for b_w in lora_b]
+                cur_stream = torch.cuda.current_stream(x.device) if x.is_cuda else None
+                saved_a_cat = stash.get("a_cat")
+                if (
+                    saved_a_cat is not None
+                    and saved_a_cat.shape == (sum(ranks), lora_a[0].shape[1])
+                    and saved_a_cat.dtype == compute_dtype
+                    and saved_a_cat.device == lora_a[0].device
+                ):
+                    a_cat = saved_a_cat.detach()
+                    if cur_stream is not None:
+                        a_cat.record_stream(cur_stream)
+                elif a_param_dtype != compute_dtype:
+                    a_cat = torch.empty((sum(ranks), lora_a[0].shape[1]), device=lora_a[0].device, dtype=compute_dtype)
+                    torch.cat(lora_a, dim=0, out=a_cat)
+                else:
+                    a_cat = torch.cat(lora_a, dim=0)
+                saved_b_cast = stash.get("b_cast")
+                b_cast = []
+                for idx_b, bw in enumerate(lora_b):
+                    if bw.dtype == compute_dtype:
+                        # Always bind live Pass-2 bw when no cast is needed (safe under FSDP2 reshard).
+                        b_cast.append(bw)
+                    elif (
+                        saved_b_cast is not None
+                        and idx_b < len(saved_b_cast)
+                        and saved_b_cast[idx_b] is not None
+                        and saved_b_cast[idx_b].shape == bw.shape
+                        and saved_b_cast[idx_b].dtype == compute_dtype
+                        and saved_b_cast[idx_b].device == bw.device
+                    ):
+                        bc = saved_b_cast[idx_b].detach()
+                        if cur_stream is not None:
+                            bc.record_stream(cur_stream)
+                        b_cast.append(bc)
+                    else:
+                        b_cast.append(bw.to(compute_dtype))
                 h_rep = saved_h_all.detach()
-                if h_rep.is_cuda:
-                    h_rep.record_stream(torch.cuda.current_stream(h_rep.device))
+                if cur_stream is not None:
+                    h_rep.record_stream(cur_stream)
                 ctx.save_for_backward(x_lora, h_rep, a_cat, *base_w, *b_cast, *frozen_w)
                 ctx.k = k
                 ctx.n_frozen = n_frozen
@@ -762,6 +796,11 @@ class _FusedMultiProjLoRA(torch.autograd.Function):
                     _zero_stub(x.device, out_dtype, (*out_prefix, w.shape[0])) if o is None else _detach_replay_view(o)
                     for o, w in zip(saved_outs, all_w, strict=True)
                 )
+        if a_param_dtype != compute_dtype:
+            a_cat = torch.empty((sum(ranks), lora_a[0].shape[1]), device=lora_a[0].device, dtype=compute_dtype)
+            torch.cat(lora_a, dim=0, out=a_cat)
+        else:
+            a_cat = torch.cat(lora_a, dim=0)
         h_all = F.linear(x_lora, a_cat)
         h_parts = h_all.split(ranks, dim=-1)
 
@@ -1696,8 +1735,10 @@ def _project_multi_lora(
         use_lora_first = x_2d.shape[0] >= _LORA_FIRST_MIN_ROWS
         zero_1 = _cached_zero_1(x_2d.device, x_2d.dtype) if use_lora_first else None
         outs = []
+        b_casts = []
         for w_base, h_i, b_w, scale_i in zip(base_w, h_parts, lora_b, scales, strict=True):
             b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
+            b_casts.append(b_c)
             if use_lora_first and b_c.dtype == x_2d.dtype == w_base.dtype:
                 out_i = (
                     torch.mm(h_i, b_c.t())
@@ -1722,6 +1763,9 @@ def _project_multi_lora(
             stash["k"] = len(base_w)
             stash["n_frozen"] = len(frozen_w)
             stash["h_all"] = h_all.detach()
+            stash["a_cat"] = a_cat.detach()
+            # Only stash freshly allocated cast copies; never alias live FSDP2 parameter storage across reshard.
+            stash["b_cast"] = tuple(None if bc is bw else bc.detach() for bc, bw in zip(b_casts, lora_b, strict=True))
             stash["outs"] = tuple(None if m else o.detach() for m, o in zip(stub_mask, result, strict=True))
         return result
     with _scoped_proj_replay(replay_spec):
