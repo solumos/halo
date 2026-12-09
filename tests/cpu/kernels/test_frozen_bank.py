@@ -1880,7 +1880,8 @@ def test_persistent_budget_carves_out_replay_reserve_and_preserves_matching_pref
     dev = torch.device("cuda:0")
     clear_persistent_bank_cache()
     try:
-        # Register 120 banks (60 MoE layers, 2 GiB each) with max_act = 80 MiB (like Inkling-2 1024x1).
+        # Register 120 banks (60 MoE layers, 2 GiB each) with max_act = 80 MiB (like Inkling-2 1024x1): below
+        # _PERSISTENT_REPLAY_MIN_ACT_BYTES (160 MiB), replay carve-out stays 0 so small batches pin all banks.
         for idx in range(120):
             key = (0, idx + 1, idx + 1001, 0, "nvfp4", (96, 4608, 2304), torch.bfloat16)
             frozen_bank._bank_registered_bytes[key] = 2 * gib
@@ -1892,11 +1893,24 @@ def test_persistent_budget_carves_out_replay_reserve_and_preserves_matching_pref
         monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _d: 108 * gib)
         budget_1k, headroom_1k = frozen_bank._resolve_persistent_budget(dev)
         raw_1k = frozen_bank._persistent_device_raw_budget[0]
-        # raw_1k ≈ 29.2 GiB; target_replay = 1.25 * 60 * 80 MiB = 5.86 GiB + 1 GiB cushion_extra -> leaves ~22.3 GiB
-        # for persistent banks AND leaves >5 GiB replay spare once persistent banks pin.
         assert raw_1k > 25 * gib
-        assert 18 * gib <= budget_1k < raw_1k - 5 * gib
+        assert budget_1k == raw_1k
         assert headroom_1k < 4 * gib
+
+        # Medium-activation case (max_act = 170 MiB >= 160 MiB): partial replay carve-out leaves persistent banks AND
+        # post-pinning replay spare.
+        frozen_bank._persistent_device_budget.clear()
+        frozen_bank._persistent_device_raw_budget.clear()
+        frozen_bank._persistent_device_peak_allocated[0] = 95 * gib
+        frozen_bank._persistent_device_max_act_bytes[0] = 170 * mib
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (46 * gib, 141 * gib))
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 95 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 95 * gib)
+        monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _d: 95 * gib)
+        budget_2k, _ = frozen_bank._resolve_persistent_budget(dev)
+        raw_2k = frozen_bank._persistent_device_raw_budget[0]
+        assert raw_2k > 35 * gib
+        assert 4 * gib <= budget_2k < raw_2k - 20 * gib
 
         # Explicit HALO_FROZEN_BANK_REPLAY=1 ("on") already includes replay peaks in warmup, so must NOT double-count.
         monkeypatch.setenv("HALO_FROZEN_BANK_REPLAY", "1")

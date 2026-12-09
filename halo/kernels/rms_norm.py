@@ -1512,6 +1512,201 @@ class _ReplayFusedRMSNorm(torch.autograd.Function):
         return _FusedRMSNorm.backward(ctx, grad_out)
 
 
+class _ReplayFusedRMSNormWithRes(torch.autograd.Function):
+    """Pass-2 reduction-free replay for standalone RMSNorm returning ``(norm_out, residual_passthrough)`` so
+    backward folds ``d_residual`` directly into ``_rms_norm_bwd_1d_kernel`` (eliminating standalone ``aten::add``)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        saved_rstd: torch.Tensor,
+        llama_cast: bool,
+        offset_one: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        rstd_d = saved_rstd.detach()
+        if rstd_d.is_cuda:
+            rstd_d.record_stream(torch.cuda.current_stream(rstd_d.device))
+        rstd_c = (
+            rstd_d
+            if (rstd_d.is_contiguous() and rstd_d.dtype == torch.float32)
+            else rstd_d.to(torch.float32).contiguous()
+        )
+        y, x2d, w = _rms_norm_scale_with_rstd_fwd(x, weight, rstd_c, llama_cast, offset_one, None)
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(x2d, w, rstd_c)
+        ctx.llama_cast = llama_cast
+        ctx.offset_one = offset_one
+        ctx.in_shape = x.shape
+        res = x.view_as(x)
+        if not ctx.needs_input_grad[0]:
+            ctx.mark_non_differentiable(res)
+        return y, res
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_norm: torch.Tensor | None, grad_res: torch.Tensor | None):
+        compute_dx, compute_dw = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        if grad_norm is None:
+            d_x = None
+            if grad_res is not None and compute_dx:
+                x2d = ctx.saved_tensors[0]
+                d_x = grad_res if grad_res.dtype == x2d.dtype else grad_res.to(x2d.dtype)
+            return d_x, None, None, None, None
+        if grad_res is None:
+            dx, dw, *_ = _FusedRMSNorm.backward(ctx, grad_norm)
+            return dx, dw, None, None, None
+        x2d, w, rstd = ctx.saved_tensors
+        n_rows, hidden = x2d.shape
+        if n_rows == 0 or hidden == 0 or not (compute_dx or compute_dw):
+            dx = torch.zeros(ctx.in_shape, device=x2d.device, dtype=x2d.dtype) if compute_dx else None
+            dw = torch.zeros_like(w) if compute_dw else None
+            return dx, dw, None, None, None
+        block_m, block_h, base_warps = _launch_shape(hidden)
+        if block_m != 1:
+            dx, dw, *_ = _FusedRMSNorm.backward(ctx, grad_norm)
+            if dx is not None:
+                dx = dx + (grad_res if grad_res.dtype == dx.dtype else grad_res.to(dx.dtype))
+            return dx, dw, None, None, None
+        dy2d, dy_row_stride = _as_strided_2d(grad_norm)
+        dres2d, dres_row_stride = _as_strided_2d(grad_res)
+        x2d, x_row_stride = _as_strided_2d(x2d)
+        use_split = _uses_split_tile(hidden)
+        bwd_warps = 8 if use_split else (16 if block_h >= 4096 else base_warps)
+        max_ctas = 4 if (use_split and n_rows >= 16384) else 2
+        rows_per_cta, n_ctas = _bwd_grid(x2d.device, n_rows, 1, bwd_warps, compute_dw, max_ctas_per_sm=max_ctas)
+        dx = torch.empty(ctx.in_shape, device=x2d.device, dtype=x2d.dtype) if compute_dx else x2d
+        dw_part = torch.empty((n_ctas, hidden), device=x2d.device, dtype=torch.float32) if compute_dw else x2d
+        dev_idx = (x2d.device.index or 0) if x2d.device.type == "cuda" else -1
+        align_or = (
+            (
+                dy2d.data_ptr()
+                | dres2d.data_ptr()
+                | x2d.data_ptr()
+                | w.data_ptr()
+                | rstd.data_ptr()
+                | dx.data_ptr()
+                | dw_part.data_ptr()
+            )
+            & 15
+        ) | ((n_rows | dy_row_stride | dres_row_stride | x_row_stride | hidden | rows_per_cta) >> 31)
+        runtime_args = (
+            dy2d,
+            dres2d,
+            x2d,
+            w,
+            rstd,
+            dx,
+            dw_part,
+            x2d,
+            n_rows,
+            dy_row_stride,
+            dres_row_stride,
+            x_row_stride,
+            hidden,
+            rows_per_cta,
+        )
+        if use_split:
+            cache_key = (
+                _rms_norm_bwd_split_1d_kernel,
+                dev_idx,
+                dy2d.dtype,
+                dres2d.dtype,
+                x2d.dtype,
+                w.dtype,
+                dx.dtype,
+                dw_part.dtype,
+                x2d.dtype,
+                dy_row_stride,
+                dres_row_stride,
+                x_row_stride,
+                hidden,
+                ctx.llama_cast,
+                ctx.offset_one,
+                True,
+                compute_dx,
+                compute_dw,
+                False,
+                False,
+                bwd_warps,
+            )
+            if not try_direct_launch(
+                _rms_norm_bwd_split_1d_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args
+            ):
+                launch_triton_kernel(
+                    _rms_norm_bwd_split_1d_kernel,
+                    (n_ctas,),
+                    cache_key,
+                    dev_idx,
+                    align_or,
+                    runtime_args,
+                    {
+                        "BLOCK_0": _SPLIT_TILE_BLOCK_0,
+                        "BLOCK_1": _SPLIT_TILE_BLOCK_1,
+                        "EVEN_1": (hidden - _SPLIT_TILE_BLOCK_0) == _SPLIT_TILE_BLOCK_1,
+                        "LLAMA_CAST": ctx.llama_cast,
+                        "OFFSET_ONE": ctx.offset_one,
+                        "HAS_D_RES": True,
+                        "COMPUTE_DX": compute_dx,
+                        "COMPUTE_DW": compute_dw,
+                        "COMPUTE_DB": False,
+                        "FUSED_DW_DB": False,
+                        "num_warps": bwd_warps,
+                    },
+                )
+        else:
+            cache_key = (
+                _rms_norm_bwd_1d_kernel,
+                dev_idx,
+                dy2d.dtype,
+                dres2d.dtype,
+                x2d.dtype,
+                w.dtype,
+                dx.dtype,
+                dw_part.dtype,
+                x2d.dtype,
+                dy_row_stride,
+                dres_row_stride,
+                x_row_stride,
+                hidden,
+                ctx.llama_cast,
+                ctx.offset_one,
+                True,
+                compute_dx,
+                compute_dw,
+                False,
+                False,
+                bwd_warps,
+            )
+            if not try_direct_launch(
+                _rms_norm_bwd_1d_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args
+            ):
+                launch_triton_kernel(
+                    _rms_norm_bwd_1d_kernel,
+                    (n_ctas,),
+                    cache_key,
+                    dev_idx,
+                    align_or,
+                    runtime_args,
+                    {
+                        "BLOCK_H": block_h,
+                        "EVEN_H": hidden == block_h,
+                        "LLAMA_CAST": ctx.llama_cast,
+                        "OFFSET_ONE": ctx.offset_one,
+                        "HAS_D_RES": True,
+                        "COMPUTE_DX": compute_dx,
+                        "COMPUTE_DW": compute_dw,
+                        "COMPUTE_DB": False,
+                        "FUSED_DW_DB": False,
+                        "num_warps": bwd_warps,
+                    },
+                )
+        out_dx = dx if compute_dx else None
+        out_dw = reduce_dw_part(dw_part, w.dtype) if compute_dw else None
+        return out_dx, out_dw, None, None, None
+
+
 def _residual_add_rms_norm_fwd(
     residual: torch.Tensor,
     delta: torch.Tensor,
@@ -2572,8 +2767,11 @@ def supports_fused_rms_norm(hidden_states: torch.Tensor, weight: torch.Tensor) -
     return (
         hidden_states.is_cuda
         and weight.is_cuda
+        and hidden_states.device == weight.device
         and type(hidden_states) is torch.Tensor
         and type(weight) in (torch.Tensor, torch.nn.Parameter)
+        and type(weight.data) is torch.Tensor
+        and not hasattr(weight, "_local_tensor")
         and hidden_states.dtype in _TRITON_DTYPES
         and weight.dtype in _TRITON_DTYPES
         and 0 < hidden_states.shape[-1] <= _MAX_FUSED_HIDDEN
@@ -2679,6 +2877,36 @@ def llama_rms_norm_with_rstd(x: torch.Tensor, weight: torch.Tensor, eps: float) 
 def replay_llama_rms_norm(x: torch.Tensor, weight: torch.Tensor, saved_rstd: torch.Tensor) -> torch.Tensor:
     """Pass-2 reduction-free replay for Llama-mode RMSNorm reusing Pass-1 ``saved_rstd``."""
     return _ReplayFusedRMSNorm.apply(x, weight, saved_rstd, True, False, None)
+
+
+def fused_rms_norm_with_rstd(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    casting_mode: str = "gemma",
+    offset: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pass-1 no-grad helper: RMSNorm returning ``(y, rstd)`` for reduction-free Pass-2 replay."""
+    if torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad):
+        raise RuntimeError("fused_rms_norm_with_rstd is a Pass-1 no-grad helper; use fused_rms_norm under grad")
+    y, _, _, rstd, _ = _rms_norm_fwd(
+        x, weight, eps, llama_cast=casting_mode == "llama", offset_one=offset == 1.0, save_rstd=True
+    )
+    assert rstd is not None
+    return y, rstd
+
+
+def replay_fused_rms_norm_with_residual(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    saved_rstd: torch.Tensor,
+    *,
+    casting_mode: str = "gemma",
+    offset: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pass-2 reduction-free replay returning ``(norm_out, residual_passthrough)`` with fused ``d_residual`` backward."""
+    return _ReplayFusedRMSNormWithRes.apply(x, weight, saved_rstd, casting_mode == "llama", offset == 1.0)
 
 
 def residual_add_rms_norm(

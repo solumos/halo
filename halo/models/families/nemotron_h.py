@@ -53,6 +53,8 @@ from halo.kernels.mamba2_ssd import (
 from halo.kernels.relu2 import fused_relu2, is_relu2_activation, uses_fused_relu2_kernel, warm_relu2_kernels
 from halo.kernels.rms_norm import (
     fused_rms_norm,
+    fused_rms_norm_with_rstd,
+    replay_fused_rms_norm_with_residual,
     replay_residual_add_rms_norm,
     residual_add_rms_norm,
     residual_add_rms_norm_with_rstd,
@@ -2922,11 +2924,61 @@ def _patch_block_and_model() -> None:
                         residual if residual.dtype == norm_dtype else residual.to(dtype=norm_dtype)
                     )
             else:
-                residual = hidden_states
                 norm_dtype = self.norm.weight.dtype
-                hidden_states = self.norm(
-                    hidden_states if hidden_states.dtype == norm_dtype else hidden_states.to(dtype=norm_dtype)
+                norm_in = hidden_states if hidden_states.dtype == norm_dtype else hidden_states.to(dtype=norm_dtype)
+                n_tokens_norm = (
+                    norm_in.numel() // norm_in.shape[-1] if norm_in.ndim >= 2 and norm_in.shape[-1] > 0 else 0
                 )
+                can_unchained_replay = (
+                    scope is not None
+                    and scope.is_reentrant
+                    and scope.grad_enabled
+                    and uses_mamba2_replay()
+                    and n_tokens_norm >= _NEMOTRON_LINEAR_REPLAY_MIN_TOKENS
+                    and hidden_states.dtype == norm_dtype
+                    and isinstance(self.norm, nemotron_modeling.NemotronHRMSNorm)
+                    and "forward" not in vars(self.norm)
+                    and not _has_module_hooks(self.norm)
+                    and self.norm.weight.shape == (norm_in.shape[-1],)
+                    and supports_fused_rms_norm(norm_in, self.norm.weight)
+                    and not torch.compiler.is_compiling()
+                    and not torch.is_inference_mode_enabled()
+                    and not torch.is_anomaly_enabled()
+                    and not (norm_in.is_cuda and torch.cuda.is_current_stream_capturing())
+                )
+                u_slot = scope.slot(self, "nemotron_unchained_norm_replay") if can_unchained_replay else None
+                replayed_u = False
+                if u_slot is not None and scope.is_recompute and torch.is_grad_enabled():
+                    u_entry = u_slot.pop("unchained_rstd", None)
+                    if u_entry is not None:
+                        saved_rstd, u_lease = u_entry
+                        if u_lease is not None:
+                            u_lease.release()
+                        if (
+                            saved_rstd.shape == (n_tokens_norm,)
+                            and saved_rstd.dtype == torch.float32
+                            and saved_rstd.device == norm_in.device
+                            and (norm_in.requires_grad or self.norm.weight.requires_grad)
+                        ):
+                            hidden_states, residual = replay_fused_rms_norm_with_residual(
+                                norm_in, self.norm.weight, saved_rstd, casting_mode="gemma"
+                            )
+                            replayed_u = True
+                if not replayed_u:
+                    if u_slot is not None and not scope.is_recompute and not torch.is_grad_enabled():
+                        prev_u = u_slot.pop("unchained_rstd", None)
+                        if prev_u is not None and prev_u[-1] is not None:
+                            prev_u[-1].release()
+                        residual = hidden_states
+                        hidden_states, u_rstd = fused_rms_norm_with_rstd(
+                            norm_in, self.norm.weight, self.norm.variance_epsilon, casting_mode="gemma"
+                        )
+                        u_lease = _reserve_nemotron_replay_bytes(norm_in.device, u_rstd.nbytes, reserve_margin_bytes=0)
+                        if u_lease is not None:
+                            u_slot["unchained_rstd"] = (u_rstd.detach(), u_lease)
+                    else:
+                        residual = hidden_states
+                        hidden_states = self.norm(norm_in)
             skip_terminal, skip_linear_id = (
                 _can_skip_recompute_terminal(self, cache, use_cache, kwargs, scope=scope)
                 if (scope is not None and scope.is_recompute)
@@ -3390,8 +3442,11 @@ def _warm_nemotron_h_kernels(model: nn.Module) -> None:
         if supports_fused_rms_norm(x, w):
             with torch.no_grad():
                 fused_rms_norm(x, w, eps, casting_mode="gemma")
+                _, rstd_u = fused_rms_norm_with_rstd(x, w, eps, casting_mode="gemma")
             out = fused_rms_norm(x, w, eps, casting_mode="gemma")
             torch.autograd.grad(out, (x, w), torch.ones_like(out))
+            out_u, res_u = replay_fused_rms_norm_with_residual(x, w, rstd_u, casting_mode="gemma")
+            torch.autograd.grad(out_u.sum() + res_u.sum(), (x, w))
             if x_dtype == w_dtype:
                 r = torch.zeros((32, hidden), device=dev, dtype=x_dtype, requires_grad=True)
                 d = torch.zeros((32, hidden), device=dev, dtype=x_dtype, requires_grad=True)

@@ -33,6 +33,7 @@ from halo.kernels.gemma4_norms import (
     QKV_ROTARY_DTYPES,
     QKV_ROTARY_MAX_HEAD_DIM,
     QKV_ROTARY_MIN_HEAD_DIM,
+    TRIPLE_NORM_REPLAY_MIN_ROWS,
     fused_geglu,
     fused_geglu_packed,
     fused_kv_packed_rmsnorm,
@@ -62,6 +63,11 @@ from halo.kernels.gemma4_norms import (
     warm_gemma4_norm_kernels,
 )
 from halo.kernels.grouped_mm import grouped_mm_output_replay
+from halo.kernels.rms_norm import (
+    fused_rms_norm_with_rstd,
+    replay_fused_rms_norm_with_residual,
+    supports_fused_rms_norm,
+)
 from halo.models.attention.backend_setup import (
     is_memoized_all_ones_mask,
     mark_unpacked_position_ids,
@@ -2253,8 +2259,8 @@ def _run_post_ffn_norm_res_scale_with_replay(
     )
 
 
-def _can_fuse_triple_rmsnorm(layer, residual: torch.Tensor, *, fused_layer: bool) -> bool:
-    if not fused_layer or not layer.enable_moe_block or not supports_triple_rmsnorm_input(residual):
+def _can_fuse_triple_rmsnorm(layer, residual: torch.Tensor, *, fused_layer: bool, min_rows: int | None = None) -> bool:
+    if not fused_layer or not layer.enable_moe_block or not supports_triple_rmsnorm_input(residual, min_rows=min_rows):
         return False
     ln1, router, ln2 = layer.pre_feedforward_layernorm, layer.router, layer.pre_feedforward_layernorm_2
     if (
@@ -2279,6 +2285,7 @@ def _can_fuse_triple_rmsnorm(layer, residual: torch.Tensor, *, fused_layer: bool
         getattr(ln2, "weight", None),
         getattr(router, "scale", None),
         getattr(router, "scalar_root_size", None),
+        min_rows=min_rows,
     )
 
 
@@ -2365,8 +2372,64 @@ def _gemma4_decoder_layer_forward(
         install_rng_free_ckpt(self)
     fused_layer = uses_gemma4_fused_layer()
     scope = active_recompute_scope() if getattr(self, "gradient_checkpointing", False) else None
-    residual = hidden_states
-    hidden_states = self.input_layernorm(hidden_states)
+    in_norm = self.input_layernorm
+    in_eps = _rmsnorm_eps(in_norm) if fused_layer else None
+    in_w = getattr(in_norm, "weight", None)
+    n_tok_in = (
+        hidden_states.numel() // hidden_states.shape[-1]
+        if hidden_states.ndim >= 2 and hidden_states.shape[-1] > 0
+        else 0
+    )
+    can_replay_in_norm = (
+        fused_layer
+        and in_eps is not None
+        and in_w is not None
+        and in_w.shape == (hidden_states.shape[-1],)
+        and hidden_states.dtype == in_w.dtype
+        and supports_fused_rms_norm(hidden_states, in_w)
+        and scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and uses_direct_flash_replay()
+        and cache is None
+        and not kwargs.get("use_cache")
+        and has_only_chaining_safe_hooks(self)
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and not torch.is_anomaly_enabled()
+        and not (hidden_states.is_cuda and torch.cuda.is_current_stream_capturing())
+    )
+    in_slot = scope.slot(self, "gemma4_input_ln_replay") if (can_replay_in_norm and scope is not None) else None
+    replayed_in = False
+    if in_slot is not None and scope is not None and scope.is_recompute and torch.is_grad_enabled():
+        in_entry = in_slot.pop("in_rstd", None)
+        if in_entry is not None:
+            saved_in_rstd, in_lease = in_entry
+            if in_lease is not None:
+                in_lease.release()
+            if (
+                saved_in_rstd.shape == (n_tok_in,)
+                and saved_in_rstd.dtype == torch.float32
+                and saved_in_rstd.device == hidden_states.device
+                and (hidden_states.requires_grad or in_w.requires_grad)
+            ):
+                hidden_states, residual = replay_fused_rms_norm_with_residual(
+                    hidden_states, in_w, saved_in_rstd, casting_mode="gemma"
+                )
+                replayed_in = True
+    if not replayed_in:
+        if in_slot is not None and scope is not None and not scope.is_recompute and not torch.is_grad_enabled():
+            prev_in = in_slot.pop("in_rstd", None)
+            if prev_in is not None and prev_in[-1] is not None:
+                prev_in[-1].release()
+            residual = hidden_states
+            hidden_states, in_rstd = fused_rms_norm_with_rstd(hidden_states, in_w, in_eps, casting_mode="gemma")
+            in_lease = reserve_recompute_replay_bytes(hidden_states.device, in_rstd.nbytes, reserve_margin_bytes=0)
+            if in_lease is not None:
+                in_slot["in_rstd"] = (in_rstd.detach(), in_lease)
+        else:
+            residual = hidden_states
+            hidden_states = in_norm(hidden_states)
 
     post_attn_norm = self.post_attention_layernorm
     post_attn_eps = _rmsnorm_eps(post_attn_norm) if fused_layer else None
@@ -2523,22 +2586,23 @@ def _gemma4_decoder_layer_forward(
             and has_only_chaining_safe_hooks(self)
         )
     post_ffn_eps = _resolve_post_ffn_fusion_eps(self, residual, fused_layer=fused_layer)
-    if _can_fuse_triple_rmsnorm(self, residual, fused_layer=fused_layer):
+    can_triple_replay = (
+        scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and uses_direct_flash_replay()
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and not torch.is_anomaly_enabled()
+        and not (residual.is_cuda and torch.cuda.is_current_stream_capturing())
+    )
+    triple_min_rows = TRIPLE_NORM_REPLAY_MIN_ROWS if can_triple_replay else None
+    if _can_fuse_triple_rmsnorm(self, residual, fused_layer=fused_layer, min_rows=triple_min_rows):
         w_pre1 = self.pre_feedforward_layernorm.weight
         w_pre2 = self.pre_feedforward_layernorm_2.weight
         r_scale = self.router.scale
         r_root = self.router.scalar_root_size
         r_eps = self.router.eps
-        can_triple_replay = (
-            scope is not None
-            and scope.is_reentrant
-            and scope.grad_enabled
-            and uses_direct_flash_replay()
-            and not torch.compiler.is_compiling()
-            and not torch.is_inference_mode_enabled()
-            and not torch.is_anomaly_enabled()
-            and not torch.cuda.is_current_stream_capturing()
-        )
         triple_sig = (
             residual.shape,
             residual.dtype,
@@ -3262,6 +3326,13 @@ def _warm_gemma4_kernels(model: torch.nn.Module) -> None:
                 warm_gemma4_norm_kernels(hidden_size, dtype=dtype, device=device, kv_shared_head_dim=extra_d)
             for extra_d in sorted_packed[1:]:
                 warm_gemma4_norm_kernels(hidden_size, dtype=dtype, device=device, kv_packed_head_dim=extra_d)
+            x_w = torch.zeros((32, hidden_size), device=device, dtype=dtype, requires_grad=True)
+            w_w = torch.ones((hidden_size,), device=device, dtype=dtype, requires_grad=True)
+            if supports_fused_rms_norm(x_w, w_w):
+                with torch.no_grad():
+                    _, rstd_w = fused_rms_norm_with_rstd(x_w, w_w, 1e-6, casting_mode="gemma")
+                y_w, r_w = replay_fused_rms_norm_with_residual(x_w, w_w, rstd_w, casting_mode="gemma")
+                torch.autograd.grad(y_w.sum() + r_w.sum(), (x_w, w_w))
 
 
 def apply_gemma4_patches() -> None:

@@ -67,8 +67,10 @@ _PERSISTENT_CACHE_EVICT_RATIO = 0.75
 _PERSISTENT_MEM_POLL_FAST_RATIO = 0.90
 _PERSISTENT_MEM_POLL_INTERVAL = 64
 # Carve out steady-state Pass-1 replay headroom (attention + attn projections + gate_up/down outputs, ~5-35 ms/GiB)
-# ahead of persistent dequantized bank pinning (~0.65 ms/GiB) without starving persistent banks on small 1024x1 batches.
-_PERSISTENT_REPLAY_RESERVE_ACT_MULT = 1.25
+# ahead of persistent dequantized bank pinning (~0.65 ms/GiB) only at >=160 MiB activations (2k+/4k+ batches where
+# Pass-2 replay beats bank pinning; small 1024x1 batches keep full persistent pinning with zero replay carve-out).
+_PERSISTENT_REPLAY_RESERVE_ACT_MULT = 2.75
+_PERSISTENT_REPLAY_MIN_ACT_BYTES = 160 << 20
 # Trust cached device usable total in recompute/prefetch headroom checks only with >=1 GiB cushion above required.
 _HEADROOM_CACHED_USABLE_MARGIN_BYTES = 1 << 30
 # Pre-allocated CUDA event ring per device to eliminate per-prefetch cudaEventCreate/Destroy churn (dual-bank uses 3).
@@ -642,7 +644,12 @@ def _resolve_persistent_budget(device: torch.device) -> tuple[int, int]:
     cached_bytes = _persistent_cache_bytes.get(dev, 0)
     raw_budget = max(0, usable_total - max(0, peak - cached_bytes) - headroom)
     n_layers = sum(1 for k in _bank_registered_bytes if k[0] == dev) // 2
-    if raw_budget > 0 and max_act > 0 and n_layers > 0 and _frozen_bank_replay_mode() == "auto":
+    if (
+        raw_budget > 0
+        and max_act >= _PERSISTENT_REPLAY_MIN_ACT_BYTES
+        and n_layers > 0
+        and _frozen_bank_replay_mode() == "auto"
+    ):
         target_replay = int(_PERSISTENT_REPLAY_RESERVE_ACT_MULT * n_layers * max_act)
         cushion_extra = max(0, _OUTPUT_REPLAY_POST_PERSIST_CUSHION_BYTES - slack)
         replay_reserve = min(raw_budget, target_replay + cushion_extra)
@@ -1819,7 +1826,11 @@ def resolve_post_budget_replay_spare_bytes(device: torch.device) -> int | None:
 
 
 def reserve_post_budget_replay_bytes(
-    device: torch.device, extra_bytes: int, *, reserve_margin_bytes: int = 0
+    device: torch.device,
+    extra_bytes: int,
+    *,
+    reserve_margin_bytes: int = 0,
+    spare_bytes: int | None = None,
 ) -> _AutoReplayLease | None:
     """Reserve ``extra_bytes`` from the shared post-Step-5 persistent-bank spare VRAM pool on ``device``.
 
@@ -1827,7 +1838,7 @@ def reserve_post_budget_replay_bytes(
     attention) share this single pool so cumulative live stashes never exceed the settled cushion or evict banks."""
     if device.type != "cuda" or extra_bytes <= 0:
         return None
-    spare = resolve_post_budget_replay_spare_bytes(device)
+    spare = resolve_post_budget_replay_spare_bytes(device) if spare_bytes is None else spare_bytes
     if spare is None or spare < extra_bytes + reserve_margin_bytes:
         return None
     if not _has_output_replay_headroom(device, extra_bytes, post_persist=True):

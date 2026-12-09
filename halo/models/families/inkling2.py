@@ -106,6 +106,9 @@ _TINY_PROJ_MAX_OUT = 128
 # At >=4096 tokens, start attention LoRA / shared-proj outputs from the write-only bandwidth-bound LoRA GEMM so the
 # compute-bound base addmm_ hides the read-modify-write in its TensorCore epilogue.
 _LORA_FIRST_MIN_TOKENS = 4096
+# Pass-2 replay is net-regressive below 2048 tokens on CUDA (adds per-layer lease/stats/record_stream overhead and
+# breaks Pass-2 bank-prefetch overlap on 1024x1 while winning strongly on 4k/8k/16k).
+_MIN_REPLAY_TOKENS = 2048
 # Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _doc_positions_tls = threading.local()
@@ -1403,7 +1406,11 @@ def _reserve_inkling2_proj_replay_bytes(device: torch.device, extra_bytes: int, 
     spare = resolve_post_budget_replay_spare_bytes(device)
     if spare is None:
         return reserve_recompute_replay_bytes(device, extra_bytes, reserve_margin_bytes=reserve_margin_bytes)
-    return reserve_post_budget_replay_bytes(device, extra_bytes, reserve_margin_bytes=reserve_margin_bytes)
+    if spare < extra_bytes + reserve_margin_bytes:
+        return None
+    return reserve_post_budget_replay_bytes(
+        device, extra_bytes, reserve_margin_bytes=reserve_margin_bytes, spare_bytes=spare
+    )
 
 
 def _release_inkling2_proj_replay_slot(slot: dict | None) -> None:
@@ -1417,13 +1424,14 @@ def _release_inkling2_proj_replay_slot(slot: dict | None) -> None:
 
 
 @contextlib.contextmanager
-def _inkling2_proj_replay_scope(attn_mod: nn.Module, *, is_cuda: bool = False):
+def _inkling2_proj_replay_scope(attn_mod: nn.Module, *, is_cuda: bool = False, n_tokens: int = _MIN_REPLAY_TOKENS):
     scope = active_recompute_scope()
     if (
         scope is None
         or not scope.is_reentrant
         or not scope.grad_enabled
         or not uses_direct_flash_replay()
+        or (is_cuda and n_tokens < _MIN_REPLAY_TOKENS)
         or torch.compiler.is_compiling()
         or torch.is_inference_mode_enabled()
         or (is_cuda and torch.cuda.is_current_stream_capturing())
@@ -2597,8 +2605,10 @@ def _decoder_layer_blocks_forward(
     retry_banks: tuple[object, ...] = ()
     scope = active_recompute_scope()
     replay_slot: dict | None = None
+    replay_tokens_ok = not hidden_states.is_cuda or n_tokens >= _MIN_REPLAY_TOKENS
     if (
         cache is None
+        and replay_tokens_ok
         and scope is not None
         and scope.is_reentrant
         and scope.grad_enabled
@@ -2630,6 +2640,7 @@ def _decoder_layer_blocks_forward(
     if (
         cache is None
         and messages is None
+        and replay_tokens_ok
         and scope is not None
         and scope.is_reentrant
         and scope.grad_enabled
@@ -2905,6 +2916,8 @@ def _decoder_layer_blocks_forward(
                 reserve_margin_bytes=res_replay_margin,
             )
         mlp_in_needs_grad = mlp_in.requires_grad
+        prev_mlp_live = prev_mlp_ref() if prev_mlp_ref is not None else None
+        prev_flags = _active_mlp_gu_replayed.get(prev_mlp_live) if prev_mlp_live is not None else None
         if (
             cache is None
             and scope is not None
@@ -2913,6 +2926,7 @@ def _decoder_layer_blocks_forward(
             and grad_enabled
             and mlp_in_needs_grad
             and prev_mlp_ref is not None
+            and bool(prev_flags and prev_flags[-1])
         ):
             # Register backward prefetch cleanup once in the outer backward graph task (T_outer) rather than inside
             # the hook (which runs in T_inner_i and would clear prev_mlp's prefetch before prev_layer starts).
@@ -5312,7 +5326,11 @@ def _run_fused_gated_attention(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Fuse shared-input attention projections (packed LoRA A + in-place ``grad_x.addmm_``) and ``o_proj.gate_proj``
     sigmoid gating into the Triton attention epilogue."""
-    with _inkling2_proj_replay_scope(attn_mod, is_cuda=hidden_states.is_cuda) as (attn_replay_slot, is_recompute):
+    n_tokens_attn = hidden_states.shape[0] * hidden_states.shape[1] if hidden_states.ndim >= 2 else 0
+    with _inkling2_proj_replay_scope(attn_mod, is_cuda=hidden_states.is_cuda, n_tokens=n_tokens_attn) as (
+        attn_replay_slot,
+        is_recompute,
+    ):
         return _run_fused_gated_attention_body(
             attn_mod,
             hidden_states,

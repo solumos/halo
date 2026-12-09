@@ -62,6 +62,7 @@ _MAX_STATIC_TRITON_SCHEDULES = 32
 # Keep at least 8 GiB free above allocated CUDA memory; wait until persistent frozen-bank calibration settles so
 # Pass-1 attention replay never inflates warmup peak or shrinks the persistent bf16 expert cache on H200/B300.
 _INKLING2_REPLAY_MIN_FREE_BYTES = 8 * 1024**3
+_MIN_INKLING2_ATTN_REPLAY_TOKENS = 2048
 _static_triton_schedules_lock = threading.Lock()
 _static_triton_schedules: OrderedDict[
     tuple[torch.device, int | None, int, int, int], tuple[torch.Tensor, torch.Tensor]
@@ -271,7 +272,9 @@ def _reserve_inkling2_replay_bytes(device: torch.device, extra_bytes: int) -> _I
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     spare = resolve_post_budget_replay_spare_bytes(device)
     if spare is not None:
-        return reserve_post_budget_replay_bytes(device, extra_bytes)
+        return (
+            None if spare < extra_bytes else reserve_post_budget_replay_bytes(device, extra_bytes, spare_bytes=spare)
+        )
     try:
         total_mem = _inkling2_device_total_memory(dev_idx)
         allocated = torch.cuda.memory_allocated(dev_idx)
@@ -323,6 +326,7 @@ def run_triton_inkling2_attention(
         and scope.grad_enabled
         and uses_direct_flash_replay()
         and query.is_cuda
+        and batch * length >= _MIN_INKLING2_ATTN_REPLAY_TOKENS
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
     ):
