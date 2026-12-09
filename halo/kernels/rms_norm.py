@@ -3063,6 +3063,216 @@ class _ReplayDualLlamaRmsNormSplitFull(torch.autograd.Function):
         return dx, dw_q, dw_kv, None, None, None, None, None, None, None
 
 
+def dual_llama_rms_norm_split_fwd(
+    qkv_a: torch.Tensor,
+    w_q: torch.Tensor,
+    w_kv: torch.Tensor,
+    d_q: int,
+    d_kv: int,
+    d_rot: int,
+    eps_q: float,
+    eps_kv: float,
+    *,
+    save_rstd: bool = True,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+]:
+    """Run fused split + dual Llama-mode RMSNorm forward on packed ``[q_a | kv_pass | k_rot]`` and return
+    ``(x2d, w_q_c, w_kv_c, y_q, y_kv, y_rot, rstd_pair)`` for callers fusing downstream autograd nodes."""
+    lead = qkv_a.shape[:-1]
+    x2d, x_row_stride = _as_strided_2d(qkv_a)
+    wq = w_q if w_q.is_contiguous() else w_q.contiguous()
+    wkv = w_kv if w_kv.is_contiguous() else w_kv.contiguous()
+    y_q, y_kv, y_rot, rstd_pair = _dual_llama_rms_norm_split_fwd(
+        x2d, x_row_stride, lead, wq, wkv, d_q, d_kv, d_rot, eps_q, eps_kv, save_rstd=save_rstd
+    )
+    return x2d, wq, wkv, y_q, y_kv, y_rot, rstd_pair
+
+
+def dual_llama_rms_norm_split_scale_with_rstd(
+    x2d: torch.Tensor,
+    lead: tuple[int, ...],
+    w_q: torch.Tensor,
+    w_kv: torch.Tensor,
+    rstd_pair: torch.Tensor,
+    d_q: int,
+    d_kv: int,
+    d_rot: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reduction-free split + dual Llama-mode RMSNorm scaling from saved ``(x2d, w_q, w_kv, rstd_pair)``."""
+    x2d_strided, x_row_stride = _as_strided_2d(x2d)
+    wq = w_q if w_q.is_contiguous() else w_q.contiguous()
+    wkv = w_kv if w_kv.is_contiguous() else w_kv.contiguous()
+    rstd_c = rstd_pair if rstd_pair.is_contiguous() else rstd_pair.contiguous()
+    return _dual_llama_rms_norm_split_scale_with_rstd_fwd(
+        x2d_strided, x_row_stride, lead, wq, wkv, rstd_c, d_q, d_kv, d_rot
+    )
+
+
+def dual_llama_rms_norm_split_bwd(
+    x2d: torch.Tensor,
+    in_shape: tuple[int, ...],
+    wq: torch.Tensor,
+    wkv: torch.Tensor,
+    rstd_pair: torch.Tensor,
+    d_q: int,
+    d_kv: int,
+    d_rot: int,
+    grad_q: torch.Tensor | None,
+    grad_kv: torch.Tensor | None,
+    grad_rot: torch.Tensor | None,
+    *,
+    compute_dx: bool,
+    compute_dw_q: bool,
+    compute_dw_kv: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Fused backward for split + dual Llama-mode RMSNorm returning ``(dx, dw_q, dw_kv)``."""
+    has_dq = grad_q is not None
+    has_dkv = grad_kv is not None
+    has_drot = grad_rot is not None
+    compute_dw_q = compute_dw_q and has_dq
+    compute_dw_kv = compute_dw_kv and has_dkv
+    n_rows = x2d.shape[0]
+    if not (has_dq or has_dkv or has_drot) or not (compute_dx or compute_dw_q or compute_dw_kv):
+        return None, None, None
+    if n_rows == 0:
+        dx = torch.zeros(in_shape, device=x2d.device, dtype=x2d.dtype) if compute_dx else None
+        dw_q = torch.zeros_like(wq) if compute_dw_q else None
+        dw_kv = torch.zeros_like(wkv) if compute_dw_kv else None
+        return dx, dw_q, dw_kv
+
+    wq = wq if wq.is_contiguous() else wq.contiguous()
+    wkv = wkv if wkv.is_contiguous() else wkv.contiguous()
+    rstd_c = rstd_pair if rstd_pair.is_contiguous() else rstd_pair.contiguous()
+    rstd_q = rstd_c[0]
+    rstd_kv = rstd_c[1]
+    x2d, x_row_stride = _as_strided_2d(x2d)
+    dy_q2d, dy_q_stride = _as_strided_2d(grad_q) if has_dq else (x2d, x_row_stride)
+    dy_kv2d, dy_kv_stride = _as_strided_2d(grad_kv) if has_dkv else (x2d, x_row_stride)
+    dy_rot2d, dy_rot_stride = _as_strided_2d(grad_rot) if has_drot else (x2d, x_row_stride)
+    block_q, block_kv, block_rot, num_warps = _dual_split_launch_shape(d_q, d_kv, d_rot)
+    compute_any_dw = compute_dw_q or compute_dw_kv
+    # Scale CTA occupancy with n_rows (and 2-warp CTAs) so dual_rms saturates HBM bandwidth while dw_part fits L2.
+    if num_warps <= 2:
+        max_ctas = 12 if n_rows >= 16384 else (8 if n_rows >= 4096 else 4)
+    else:
+        max_ctas = 8 if n_rows >= 16384 else (4 if n_rows >= 4096 else 2)
+    rows_per_cta, n_ctas = _bwd_grid(x2d.device, n_rows, 1, num_warps, compute_any_dw, max_ctas_per_sm=max_ctas)
+    dx = torch.empty(in_shape, device=x2d.device, dtype=x2d.dtype) if compute_dx else x2d
+    dw_part = torch.empty((n_ctas, d_q + d_kv), device=x2d.device, dtype=torch.float32) if compute_any_dw else x2d
+    dev_idx = (x2d.device.index or 0) if x2d.device.type == "cuda" else -1
+    align_or = (
+        (
+            dy_q2d.data_ptr()
+            | dy_kv2d.data_ptr()
+            | dy_rot2d.data_ptr()
+            | x2d.data_ptr()
+            | wq.data_ptr()
+            | wkv.data_ptr()
+            | rstd_q.data_ptr()
+            | rstd_kv.data_ptr()
+            | dx.data_ptr()
+            | dw_part.data_ptr()
+        )
+        & 15
+    ) | (
+        (n_rows | dy_q_stride | dy_kv_stride | dy_rot_stride | x_row_stride | d_q | d_kv | d_rot | rows_per_cta) >> 31
+    )
+    cache_key = (
+        _dual_llama_rms_norm_split_bwd_kernel,
+        dev_idx,
+        dy_q2d.dtype,
+        dy_kv2d.dtype,
+        dy_rot2d.dtype,
+        x2d.dtype,
+        wq.dtype,
+        wkv.dtype,
+        dx.dtype,
+        dw_part.dtype,
+        dy_q_stride,
+        dy_kv_stride,
+        dy_rot_stride,
+        x_row_stride,
+        d_q,
+        d_kv,
+        d_rot,
+        has_dq,
+        has_dkv,
+        has_drot,
+        compute_dx,
+        compute_dw_q,
+        compute_dw_kv,
+    )
+    runtime_args = (
+        dy_q2d,
+        dy_kv2d,
+        dy_rot2d,
+        x2d,
+        wq,
+        wkv,
+        rstd_q,
+        rstd_kv,
+        dx,
+        dw_part,
+        n_rows,
+        dy_q_stride,
+        dy_kv_stride,
+        dy_rot_stride,
+        x_row_stride,
+        d_q,
+        d_kv,
+        d_rot,
+        rows_per_cta,
+    )
+    if not try_direct_launch(
+        _dual_llama_rms_norm_split_bwd_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args
+    ):
+        launch_triton_kernel(
+            _dual_llama_rms_norm_split_bwd_kernel,
+            (n_ctas,),
+            cache_key,
+            dev_idx,
+            align_or,
+            runtime_args,
+            {
+                "BLOCK_Q": block_q,
+                "BLOCK_KV": block_kv,
+                "BLOCK_ROT": block_rot,
+                "EVEN_Q": d_q == block_q,
+                "EVEN_KV": d_kv == block_kv,
+                "EVEN_ROT": d_rot == block_rot,
+                "HAS_DQ": has_dq,
+                "HAS_DKV": has_dkv,
+                "HAS_DROT": has_drot,
+                "COMPUTE_DX": compute_dx,
+                "COMPUTE_DW_Q": compute_dw_q,
+                "COMPUTE_DW_KV": compute_dw_kv,
+                "num_warps": num_warps,
+            },
+        )
+    out_dx = dx if compute_dx else None
+    out_dw_q: torch.Tensor | None = None
+    out_dw_kv: torch.Tensor | None = None
+    if compute_any_dw:
+        if compute_dw_q and compute_dw_kv and wq.dtype == wkv.dtype:
+            dw_sum = reduce_dw_part(dw_part, wq.dtype)
+            out_dw_q = dw_sum[:d_q]
+            out_dw_kv = dw_sum[d_q:]
+        else:
+            dw_sum = reduce_dw_part(dw_part, torch.float32)
+            if compute_dw_q:
+                out_dw_q = dw_sum[:d_q] if wq.dtype == torch.float32 else dw_sum[:d_q].to(wq.dtype)
+            if compute_dw_kv:
+                out_dw_kv = dw_sum[d_q:] if wkv.dtype == torch.float32 else dw_sum[d_q:].to(wkv.dtype)
+    return out_dx, out_dw_q, out_dw_kv
+
+
 class _DualLlamaRmsNormSplit(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -3076,12 +3286,8 @@ class _DualLlamaRmsNormSplit(torch.autograd.Function):
         eps_q: float,
         eps_kv: float,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        lead = qkv_a.shape[:-1]
-        x2d, x_row_stride = _as_strided_2d(qkv_a)
-        wq = w_q if w_q.is_contiguous() else w_q.contiguous()
-        wkv = w_kv if w_kv.is_contiguous() else w_kv.contiguous()
-        y_q, y_kv, y_rot, rstd_pair = _dual_llama_rms_norm_split_fwd(
-            x2d, x_row_stride, lead, wq, wkv, d_q, d_kv, d_rot, eps_q, eps_kv, save_rstd=True
+        x2d, wq, wkv, y_q, y_kv, y_rot, rstd_pair = dual_llama_rms_norm_split_fwd(
+            qkv_a, w_q, w_kv, d_q, d_kv, d_rot, eps_q, eps_kv, save_rstd=True
         )
         ctx.set_materialize_grads(False)
         ctx.save_for_backward(x2d, wq, wkv, rstd_pair)
@@ -3094,142 +3300,22 @@ class _DualLlamaRmsNormSplit(torch.autograd.Function):
     def backward(ctx, grad_q: torch.Tensor | None, grad_kv: torch.Tensor | None, grad_rot: torch.Tensor | None):
         x2d, wq, wkv, rstd_pair = ctx.saved_tensors
         d_q, d_kv, d_rot = ctx.dims
-        has_dq = grad_q is not None
-        has_dkv = grad_kv is not None
-        has_drot = grad_rot is not None
-        compute_dx = ctx.needs_input_grad[0]
-        compute_dw_q = ctx.needs_input_grad[1] and has_dq
-        compute_dw_kv = ctx.needs_input_grad[2] and has_dkv
-        n_rows = x2d.shape[0]
-        if not (has_dq or has_dkv or has_drot) or not (compute_dx or compute_dw_q or compute_dw_kv):
-            return None, None, None, None, None, None, None, None
-        if n_rows == 0:
-            dx = torch.zeros(ctx.in_shape, device=x2d.device, dtype=x2d.dtype) if compute_dx else None
-            dw_q = torch.zeros_like(wq) if compute_dw_q else None
-            dw_kv = torch.zeros_like(wkv) if compute_dw_kv else None
-            return dx, dw_q, dw_kv, None, None, None, None, None
-
-        rstd_q = rstd_pair[0]
-        rstd_kv = rstd_pair[1]
-        x2d, x_row_stride = _as_strided_2d(x2d)
-        dy_q2d, dy_q_stride = _as_strided_2d(grad_q) if has_dq else (x2d, x_row_stride)
-        dy_kv2d, dy_kv_stride = _as_strided_2d(grad_kv) if has_dkv else (x2d, x_row_stride)
-        dy_rot2d, dy_rot_stride = _as_strided_2d(grad_rot) if has_drot else (x2d, x_row_stride)
-        block_q, block_kv, block_rot, num_warps = _dual_split_launch_shape(d_q, d_kv, d_rot)
-        compute_any_dw = compute_dw_q or compute_dw_kv
-        # Scale CTA occupancy with n_rows (and 2-warp CTAs) so dual_rms saturates HBM bandwidth while dw_part fits L2.
-        if num_warps <= 2:
-            max_ctas = 12 if n_rows >= 16384 else (8 if n_rows >= 4096 else 4)
-        else:
-            max_ctas = 8 if n_rows >= 16384 else (4 if n_rows >= 4096 else 2)
-        rows_per_cta, n_ctas = _bwd_grid(x2d.device, n_rows, 1, num_warps, compute_any_dw, max_ctas_per_sm=max_ctas)
-        dx = torch.empty(ctx.in_shape, device=x2d.device, dtype=x2d.dtype) if compute_dx else x2d
-        dw_part = torch.empty((n_ctas, d_q + d_kv), device=x2d.device, dtype=torch.float32) if compute_any_dw else x2d
-        dev_idx = (x2d.device.index or 0) if x2d.device.type == "cuda" else -1
-        align_or = (
-            (
-                dy_q2d.data_ptr()
-                | dy_kv2d.data_ptr()
-                | dy_rot2d.data_ptr()
-                | x2d.data_ptr()
-                | wq.data_ptr()
-                | wkv.data_ptr()
-                | rstd_q.data_ptr()
-                | rstd_kv.data_ptr()
-                | dx.data_ptr()
-                | dw_part.data_ptr()
-            )
-            & 15
-        ) | (
-            (n_rows | dy_q_stride | dy_kv_stride | dy_rot_stride | x_row_stride | d_q | d_kv | d_rot | rows_per_cta)
-            >> 31
-        )
-        cache_key = (
-            _dual_llama_rms_norm_split_bwd_kernel,
-            dev_idx,
-            dy_q2d.dtype,
-            dy_kv2d.dtype,
-            dy_rot2d.dtype,
-            x2d.dtype,
-            wq.dtype,
-            wkv.dtype,
-            dx.dtype,
-            dw_part.dtype,
-            dy_q_stride,
-            dy_kv_stride,
-            dy_rot_stride,
-            x_row_stride,
-            d_q,
-            d_kv,
-            d_rot,
-            has_dq,
-            has_dkv,
-            has_drot,
-            compute_dx,
-            compute_dw_q,
-            compute_dw_kv,
-        )
-        runtime_args = (
-            dy_q2d,
-            dy_kv2d,
-            dy_rot2d,
+        out_dx, out_dw_q, out_dw_kv = dual_llama_rms_norm_split_bwd(
             x2d,
+            ctx.in_shape,
             wq,
             wkv,
-            rstd_q,
-            rstd_kv,
-            dx,
-            dw_part,
-            n_rows,
-            dy_q_stride,
-            dy_kv_stride,
-            dy_rot_stride,
-            x_row_stride,
+            rstd_pair,
             d_q,
             d_kv,
             d_rot,
-            rows_per_cta,
+            grad_q,
+            grad_kv,
+            grad_rot,
+            compute_dx=ctx.needs_input_grad[0],
+            compute_dw_q=ctx.needs_input_grad[1],
+            compute_dw_kv=ctx.needs_input_grad[2],
         )
-        if not try_direct_launch(
-            _dual_llama_rms_norm_split_bwd_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args
-        ):
-            launch_triton_kernel(
-                _dual_llama_rms_norm_split_bwd_kernel,
-                (n_ctas,),
-                cache_key,
-                dev_idx,
-                align_or,
-                runtime_args,
-                {
-                    "BLOCK_Q": block_q,
-                    "BLOCK_KV": block_kv,
-                    "BLOCK_ROT": block_rot,
-                    "EVEN_Q": d_q == block_q,
-                    "EVEN_KV": d_kv == block_kv,
-                    "EVEN_ROT": d_rot == block_rot,
-                    "HAS_DQ": has_dq,
-                    "HAS_DKV": has_dkv,
-                    "HAS_DROT": has_drot,
-                    "COMPUTE_DX": compute_dx,
-                    "COMPUTE_DW_Q": compute_dw_q,
-                    "COMPUTE_DW_KV": compute_dw_kv,
-                    "num_warps": num_warps,
-                },
-            )
-        out_dx = dx if compute_dx else None
-        out_dw_q: torch.Tensor | None = None
-        out_dw_kv: torch.Tensor | None = None
-        if compute_any_dw:
-            if compute_dw_q and compute_dw_kv and wq.dtype == wkv.dtype:
-                dw_sum = reduce_dw_part(dw_part, wq.dtype)
-                out_dw_q = dw_sum[:d_q]
-                out_dw_kv = dw_sum[d_q:]
-            else:
-                dw_sum = reduce_dw_part(dw_part, torch.float32)
-                if compute_dw_q:
-                    out_dw_q = dw_sum[:d_q] if wq.dtype == torch.float32 else dw_sum[:d_q].to(wq.dtype)
-                if compute_dw_kv:
-                    out_dw_kv = dw_sum[d_q:] if wkv.dtype == torch.float32 else dw_sum[d_q:].to(wkv.dtype)
         return out_dx, out_dw_q, out_dw_kv, None, None, None, None, None
 
 
@@ -3475,10 +3561,15 @@ def residual_add_rms_norm(
 
 
 def residual_add_llama_rms_norm(
-    residual: torch.Tensor, delta: torch.Tensor, weight: torch.Tensor, eps: float
+    residual: torch.Tensor,
+    delta: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    rstd_slot: dict[str, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused ``res = residual + delta`` and Llama-mode RMSNorm of ``res`` in one pass; returns ``(res, norm)``."""
-    return residual_add_rms_norm(residual, delta, weight, eps, casting_mode="llama")
+    return residual_add_rms_norm(residual, delta, weight, eps, casting_mode="llama", rstd_slot=rstd_slot)
 
 
 def residual_add_rms_norm_with_rstd(

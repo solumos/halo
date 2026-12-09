@@ -15,6 +15,7 @@ from torch.autograd.function import once_differentiable
 
 from halo.env import uses_ep_async_dw
 from halo.hardware import is_cuda_stream_capturing
+from halo.kernels.rms_norm import rms_norm_scale_with_rstd
 from halo.models.adaptive_checkpointing import is_adaptive_probe_active
 
 NO_RNG_CKPT_ATTR = "_halo_no_rng_ckpt"
@@ -34,6 +35,80 @@ _shared_overlap_stream_lock = threading.Lock()
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 _shared_sync_queued_tasks: set[tuple[int, int]] = set()
 _shared_overlap_tls = threading.local()
+# Per-thread RMSNorm source handoff so uncheckpointed dual-linear MLP projections drop saving normed ``x``.
+_rms_norm_src_tls = threading.local()
+
+
+@contextlib.contextmanager
+def scoped_rms_norm_source(
+    norm_out: torch.Tensor | None,
+    residual: torch.Tensor | None,
+    weight: torch.Tensor | None,
+    rstd: torch.Tensor | None,
+    *,
+    casting_mode: str = "llama",
+    offset: float = 0.0,
+):
+    """Expose ``(residual, weight, rstd)`` in TLS so a downstream :class:`FusedPackedDualLinear` or
+    :class:`FusedDualLinear` can drop saving ``norm_out`` and recompute it via ``rms_norm_scale_with_rstd``."""
+    if (
+        norm_out is None
+        or residual is None
+        or weight is None
+        or rstd is None
+        or not torch.is_grad_enabled()
+        or not norm_out.is_cuda
+        or residual.device != norm_out.device
+        or weight.device != norm_out.device
+        or rstd.device != norm_out.device
+        or not norm_out.is_contiguous()
+        or not residual.is_contiguous()
+        or not weight.is_contiguous()
+        or not rstd.is_contiguous()
+        or hasattr(weight, "_local_tensor")
+        or type(weight.data) is not torch.Tensor
+        or torch.compiler.is_compiling()
+        or torch.is_anomaly_enabled()
+        or is_cuda_stream_capturing()
+    ):
+        yield
+        return
+    prev = getattr(_rms_norm_src_tls, "src", None)
+    _rms_norm_src_tls.src = (
+        norm_out.data_ptr(),
+        norm_out._version,
+        norm_out.shape,
+        norm_out.dtype,
+        residual.detach(),
+        weight,
+        rstd.detach(),
+        casting_mode,
+        float(offset),
+    )
+    try:
+        yield
+    finally:
+        _rms_norm_src_tls.src = prev
+
+
+def _pop_rms_norm_source(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, str, float] | None:
+    src = getattr(_rms_norm_src_tls, "src", None)
+    if src is None:
+        return None
+    norm_ptr, norm_ver, norm_shape, norm_dtype, res, weight, rstd, casting_mode, offset = src
+    if (
+        x.data_ptr() != norm_ptr
+        or x._version != norm_ver
+        or x.shape != norm_shape
+        or x.dtype != norm_dtype
+        or x.device != res.device
+        or not x.is_contiguous()
+    ):
+        return None
+    _rms_norm_src_tls.src = None
+    return res, weight, rstd, casting_mode, offset
 
 
 def get_glu_replay_reserve_fn() -> Callable | None:
@@ -482,6 +557,66 @@ class ReplayBiasedLinear(torch.autograd.Function):
         return dx, dw, db, None
 
 
+def _dual_linear_backward_impl(
+    x: torch.Tensor | None,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    g1: torch.Tensor | None,
+    g2: torch.Tensor | None,
+    needs_x: bool,
+    needs_w1: bool,
+    needs_w2: bool,
+    *,
+    x_shape: tuple[int, ...] | None = None,
+    x_dtype: torch.dtype | None = None,
+    x_numel: int | None = None,
+    x_device: torch.device | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    if (g1 is None and g2 is None) or not (needs_x or needs_w1 or needs_w2):
+        return None, None, None
+    numel = x.numel() if x is not None else int(x_numel or 0)
+    shape = x.shape if x is not None else x_shape
+    dtype = x.dtype if x is not None else x_dtype
+    device = x.device if x is not None else x_device
+    assert shape is not None and dtype is not None and device is not None
+    if numel == 0:
+        return (
+            torch.empty(shape, dtype=dtype, device=device) if needs_x else None,
+            torch.zeros_like(w1) if needs_w1 else None,
+            torch.zeros_like(w2) if needs_w2 else None,
+        )
+    with torch.amp.autocast(w1.device.type, enabled=False):
+        g1_2d = (g1.to(w1.dtype) if g1.dtype != w1.dtype else g1).reshape(-1, w1.shape[0]) if g1 is not None else None
+        if g1_2d is not None and 0 in g1_2d.stride():
+            g1_2d = g1_2d.contiguous()
+        g2_2d = (g2.to(w2.dtype) if g2.dtype != w2.dtype else g2).reshape(-1, w2.shape[0]) if g2 is not None else None
+        if g2_2d is not None and 0 in g2_2d.stride():
+            g2_2d = g2_2d.contiguous()
+        dx: torch.Tensor | None = None
+        if needs_x:
+            if g1_2d is not None:
+                dx = torch.mm(g1_2d, w1)
+            if g2_2d is not None:
+                if dx is None:
+                    dx = torch.mm(g2_2d, w2)
+                else:
+                    torch.addmm(dx, g2_2d, w2, out=dx)
+            if dx is not None:
+                dx = dx.view(shape)
+                if dx.dtype != dtype:
+                    dx = dx.to(dtype)
+        x2d: torch.Tensor | None = None
+        if needs_w1 or needs_w2:
+            assert x is not None
+            x_c = x.to(w1.dtype) if x.dtype != w1.dtype else x
+            x2d = x_c.reshape(-1, x_c.shape[-1])
+            if 0 in x2d.stride():
+                x2d = x2d.contiguous()
+        dw1 = torch.mm(g1_2d.t(), x2d) if (needs_w1 and g1_2d is not None and x2d is not None) else None
+        dw2 = torch.mm(g2_2d.t(), x2d) if (needs_w2 and g2_2d is not None and x2d is not None) else None
+    return dx, dw1, dw2
+
+
 class FusedDualLinear(torch.autograd.Function):
     """Fused forward+backward for two bias-free linears sharing ``x`` (single ``mm`` + in-place ``addmm`` ``dx`` and
     L2-hot back-to-back ``dW`` on live FSDP2 weights, avoiding duplicate ``dx`` allocation and add)."""
@@ -489,15 +624,69 @@ class FusedDualLinear(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(x, w1, w2)
+        norm_src = _pop_rms_norm_source(x) if torch.is_grad_enabled() else None
+        ctx.has_norm_src = norm_src is not None
+        if norm_src is not None:
+            res, norm_w, rstd, casting_mode, offset = norm_src
+            if res.is_cuda:
+                cur_stream = torch.cuda.current_stream(res.device)
+                res.record_stream(cur_stream)
+                rstd.record_stream(cur_stream)
+                norm_w.record_stream(cur_stream)
+            ctx.x_shape = x.shape
+            ctx.x_dtype = x.dtype
+            ctx.x_numel = x.numel()
+            ctx.x_device = x.device
+            ctx.norm_casting_mode = casting_mode
+            ctx.norm_offset = offset
+            ctx.save_for_backward(res, norm_w, rstd, w1, w2)
+        else:
+            ctx.save_for_backward(x, w1, w2)
         with torch.amp.autocast(w1.device.type, enabled=False):
             return torch.nn.functional.linear(x, w1), torch.nn.functional.linear(x, w2)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, g1: torch.Tensor | None, g2: torch.Tensor | None):
-        dx, dw1, dw2, _, _ = ReplayDualLinear.backward(ctx, g1, g2)
-        return dx, dw1, dw2
+        needs_x, needs_w1, needs_w2 = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
+        if not ctx.has_norm_src:
+            x, w1, w2 = ctx.saved_tensors
+            return _dual_linear_backward_impl(x, w1, w2, g1, g2, needs_x, needs_w1, needs_w2)
+        res, norm_w, rstd, w1, w2 = ctx.saved_tensors
+        if res.is_cuda:
+            bwd_stream = torch.cuda.current_stream(res.device)
+            res.record_stream(bwd_stream)
+            rstd.record_stream(bwd_stream)
+            norm_w.record_stream(bwd_stream)
+        if not (needs_x or needs_w1 or needs_w2) or (g1 is None and g2 is None):
+            return None, None, None
+        x_rec: torch.Tensor | None = None
+        if (needs_w1 or needs_w2) and ctx.x_numel > 0:
+            x_rec = rms_norm_scale_with_rstd(
+                res,
+                norm_w,
+                rstd,
+                casting_mode=ctx.norm_casting_mode,
+                offset=ctx.norm_offset,
+                out_dtype=ctx.x_dtype,
+            )
+        try:
+            return _dual_linear_backward_impl(
+                x_rec,
+                w1,
+                w2,
+                g1,
+                g2,
+                needs_x,
+                needs_w1,
+                needs_w2,
+                x_shape=ctx.x_shape,
+                x_dtype=ctx.x_dtype,
+                x_numel=ctx.x_numel,
+                x_device=ctx.x_device,
+            )
+        finally:
+            del x_rec
 
 
 def can_alias_cat_dim0(*tensors: torch.Tensor) -> bool:
@@ -557,19 +746,31 @@ def try_alias_cat_dim0_no_grad(*tensors: torch.Tensor) -> torch.Tensor | None:
 
 
 def _packed_dual_linear_backward(
-    x: torch.Tensor,
+    x: torch.Tensor | None,
     w1: torch.Tensor,
     w2: torch.Tensor,
     grad_out: torch.Tensor | None,
     needs_x: bool,
     needs_w1: bool,
     needs_w2: bool,
+    *,
+    x_shape: tuple[int, ...] | None = None,
+    x_dtype: torch.dtype | None = None,
+    x_numel: int | None = None,
+    x_nbytes: int | None = None,
+    x_device: torch.device | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     if grad_out is None or not (needs_x or needs_w1 or needs_w2):
         return None, None, None
-    if x.numel() == 0:
+    numel = x.numel() if x is not None else int(x_numel or 0)
+    shape = x.shape if x is not None else x_shape
+    dtype = x.dtype if x is not None else x_dtype
+    nbytes = x.nbytes if x is not None else int(x_nbytes or 0)
+    device = x.device if x is not None else x_device
+    assert shape is not None and dtype is not None and device is not None
+    if numel == 0:
         return (
-            torch.empty_like(x) if needs_x else None,
+            torch.empty(shape, dtype=dtype, device=device) if needs_x else None,
             torch.zeros_like(w1) if needs_w1 else None,
             torch.zeros_like(w2) if needs_w2 else None,
         )
@@ -581,19 +782,22 @@ def _packed_dual_linear_backward(
         dx: torch.Tensor | None = None
         if needs_x:
             w_cat = try_alias_cat_dim0_no_grad(w1, w2)
-            if w_cat is None and x.nbytes > 2 * (w1.nbytes + w2.nbytes):
+            if w_cat is None and nbytes > 2 * (w1.nbytes + w2.nbytes):
                 w_cat = torch.cat((w1, w2), dim=0)
             if w_cat is not None:
-                dx = torch.mm(go_2d, w_cat).view_as(x)
+                dx = torch.mm(go_2d, w_cat).view(shape)
                 del w_cat
             else:
                 g1, g2 = go_2d.split((d1, d2), dim=-1)
                 dx_2d = torch.mm(g1, w1)
                 torch.addmm(dx_2d, g2, w2, out=dx_2d)
-                dx = dx_2d.view_as(x)
+                dx = dx_2d.view(shape)
+            if dx.dtype != dtype:
+                dx = dx.to(dtype)
         dw1: torch.Tensor | None = None
         dw2: torch.Tensor | None = None
         if needs_w1 or needs_w2:
+            assert x is not None
             x_c = x.to(w1.dtype) if x.dtype != w1.dtype else x
             x2d = x_c.reshape(-1, x_c.shape[-1])
             if 0 in x2d.stride():
@@ -615,7 +819,25 @@ class FusedPackedDualLinear(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor) -> torch.Tensor:
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(x, w1, w2)
+        norm_src = _pop_rms_norm_source(x) if torch.is_grad_enabled() else None
+        ctx.has_norm_src = norm_src is not None
+        if norm_src is not None:
+            res, norm_w, rstd, casting_mode, offset = norm_src
+            if res.is_cuda:
+                cur_stream = torch.cuda.current_stream(res.device)
+                res.record_stream(cur_stream)
+                rstd.record_stream(cur_stream)
+                norm_w.record_stream(cur_stream)
+            ctx.x_shape = x.shape
+            ctx.x_dtype = x.dtype
+            ctx.x_numel = x.numel()
+            ctx.x_nbytes = x.nbytes
+            ctx.x_device = x.device
+            ctx.norm_casting_mode = casting_mode
+            ctx.norm_offset = offset
+            ctx.save_for_backward(res, norm_w, rstd, w1, w2)
+        else:
+            ctx.save_for_backward(x, w1, w2)
         m1, m2 = w1.shape[0], w2.shape[0]
         if x.numel() == 0:
             return x.new_empty((*x.shape[:-1], m1 + m2))
@@ -647,10 +869,45 @@ class FusedPackedDualLinear(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor | None):
-        x, w1, w2 = ctx.saved_tensors
-        return _packed_dual_linear_backward(
-            x, w1, w2, grad_out, ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
-        )
+        needs_x, needs_w1, needs_w2 = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
+        if not ctx.has_norm_src:
+            x, w1, w2 = ctx.saved_tensors
+            return _packed_dual_linear_backward(x, w1, w2, grad_out, needs_x, needs_w1, needs_w2)
+        res, norm_w, rstd, w1, w2 = ctx.saved_tensors
+        if res.is_cuda:
+            bwd_stream = torch.cuda.current_stream(res.device)
+            res.record_stream(bwd_stream)
+            rstd.record_stream(bwd_stream)
+            norm_w.record_stream(bwd_stream)
+        if grad_out is None or not (needs_x or needs_w1 or needs_w2):
+            return None, None, None
+        x_rec: torch.Tensor | None = None
+        if (needs_w1 or needs_w2) and ctx.x_numel > 0:
+            x_rec = rms_norm_scale_with_rstd(
+                res,
+                norm_w,
+                rstd,
+                casting_mode=ctx.norm_casting_mode,
+                offset=ctx.norm_offset,
+                out_dtype=ctx.x_dtype,
+            )
+        try:
+            return _packed_dual_linear_backward(
+                x_rec,
+                w1,
+                w2,
+                grad_out,
+                needs_x,
+                needs_w1,
+                needs_w2,
+                x_shape=ctx.x_shape,
+                x_dtype=ctx.x_dtype,
+                x_numel=ctx.x_numel,
+                x_nbytes=ctx.x_nbytes,
+                x_device=ctx.x_device,
+            )
+        finally:
+            del x_rec
 
 
 class ReplayPackedDualLinear(torch.autograd.Function):
@@ -702,42 +959,9 @@ class ReplayDualLinear(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, g1: torch.Tensor | None, g2: torch.Tensor | None):
         x, w1, w2 = ctx.saved_tensors
-        needs_x, needs_w1, needs_w2 = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
-        if x.numel() == 0:
-            return (
-                torch.empty_like(x) if needs_x else None,
-                torch.zeros_like(w1) if needs_w1 else None,
-                torch.zeros_like(w2) if needs_w2 else None,
-                None,
-                None,
-            )
-        with torch.amp.autocast(w1.device.type, enabled=False):
-            g1_2d = (
-                (g1.to(w1.dtype) if g1.dtype != w1.dtype else g1).reshape(-1, w1.shape[0]) if g1 is not None else None
-            )
-            if g1_2d is not None and 0 in g1_2d.stride():
-                g1_2d = g1_2d.contiguous()
-            g2_2d = (
-                (g2.to(w2.dtype) if g2.dtype != w2.dtype else g2).reshape(-1, w2.shape[0]) if g2 is not None else None
-            )
-            if g2_2d is not None and 0 in g2_2d.stride():
-                g2_2d = g2_2d.contiguous()
-            dx: torch.Tensor | None = None
-            if needs_x:
-                if g1_2d is not None:
-                    dx = torch.mm(g1_2d, w1)
-                if g2_2d is not None:
-                    if dx is None:
-                        dx = torch.mm(g2_2d, w2)
-                    else:
-                        torch.addmm(dx, g2_2d, w2, out=dx)
-                if dx is not None:
-                    dx = dx.view_as(x)
-            x2d = x.reshape(-1, x.shape[-1]) if (needs_w1 or needs_w2) else None
-            if x2d is not None and 0 in x2d.stride():
-                x2d = x2d.contiguous()
-            dw1 = torch.mm(g1_2d.t(), x2d) if (needs_w1 and g1_2d is not None) else None
-            dw2 = torch.mm(g2_2d.t(), x2d) if (needs_w2 and g2_2d is not None) else None
+        dx, dw1, dw2 = _dual_linear_backward_impl(
+            x, w1, w2, g1, g2, ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
+        )
         return dx, dw1, dw2, None, None
 
 

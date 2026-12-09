@@ -57,6 +57,7 @@ from halo.kernels.muse_spark import (
     replay_centered_rms_norm,
 )
 from halo.kernels.selective_log_softmax import build_true_indices_sync_free
+from halo.models.adaptive_checkpointing import is_adaptive_probe_active
 from halo.models.attention.backend_setup import (
     USES_UNPAD_STATS_ATTR,
     WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO,
@@ -118,6 +119,8 @@ _MIN_PROJ_REPLAY_TOKENS = 2048
 _MIN_TP_ROWWISE_REPLAY_TOKENS = 1024
 _glimmer_replay_tls = threading.local()
 _norm_src_tls = threading.local()
+# Per-thread o_proj source handoff so uncheckpointed post_attention_sandwich drops saving o_proj_out [T, 6656].
+_o_proj_src_tls = threading.local()
 
 
 def _pop_norm_src(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool] | None:
@@ -1563,6 +1566,24 @@ class _FusedSigmoidGateProjLoRA(torch.autograd.Function):
             stash["kind"] = "sigmoid_gate_lora"
             stash["h"] = h.detach()
             stash["out"] = out_view.detach()
+        if (
+            getattr(_o_proj_src_tls, "capture_active", False)
+            and torch.is_grad_enabled()
+            and (x.requires_grad or gate.requires_grad or w_a.requires_grad or w_b.requires_grad)
+        ):
+            _o_proj_src_tls.entry = {
+                "kind": "sigmoid_gate_lora",
+                "out_ptr": out_view.data_ptr(),
+                "out_ver": out_view._version,
+                "out_shape": out_view.shape,
+                "out_dtype": out_view.dtype,
+                "attn_x_2d": x_2d,
+                "attn_g_2d": g_2d,
+                "w_base": w_base,
+                "h": h,
+                "b_c": b_c,
+                "scale": scale,
+            }
         ctx.save_for_backward(x_2d, g_2d, h, a_c, w_base, b_c)
         return out_view
 
@@ -2163,6 +2184,7 @@ class _FusedSigmoidGateProjFull(torch.autograd.Function):
         ctx.save_for_backward(x_2d, g_2d, w_local)
         ctx.x_shape = x_shape
         ctx.w_dtype = w_local.dtype
+        ctx.recomp_gated_box = None
         out_shape = (*x_shape[:-1], w_local.shape[0])
         if replay_out is not None:
             return _detach_replay_view(replay_out)
@@ -2173,14 +2195,40 @@ class _FusedSigmoidGateProjFull(torch.autograd.Function):
             del gated
             if dist_mod is not None and tp_group is not None:
                 dist_mod.all_reduce(out, group=tp_group)
+        if (
+            dist_mod is None
+            and tp_group is None
+            and getattr(_o_proj_src_tls, "capture_active", False)
+            and torch.is_grad_enabled()
+            and (x.requires_grad or gate.requires_grad or w_local.requires_grad)
+        ):
+            gated_box: list[torch.Tensor | None] = [None]
+            ctx.recomp_gated_box = gated_box
+            _o_proj_src_tls.entry = {
+                "kind": "sigmoid_gate_full",
+                "out_ptr": out.data_ptr(),
+                "out_ver": out._version,
+                "out_shape": out.shape,
+                "out_dtype": out.dtype,
+                "attn_x_2d": x_2d,
+                "attn_g_2d": g_2d,
+                "w_local": w_local,
+                "gated_box": gated_box,
+                "need_o_proj_w": bool(w_local.requires_grad),
+            }
         return out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
+        cached_gated: torch.Tensor | None = None
+        if ctx.recomp_gated_box is not None:
+            cached_gated = ctx.recomp_gated_box[0]
+            ctx.recomp_gated_box[0] = None
         x_2d, g_2d, w_local = ctx.saved_tensors
         need_x, need_g, need_w = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
         if not (need_x or need_g or need_w):
+            del cached_gated
             return None, None, None, None, None, None
         go_2d = grad_out.reshape(-1, w_local.shape[0])
         if 0 in go_2d.stride():
@@ -2190,19 +2238,21 @@ class _FusedSigmoidGateProjFull(torch.autograd.Function):
         fp32_out = _supports_fp32_out_mm(x_2d.device, x_2d.dtype, ctx.w_dtype)
         with torch.amp.autocast(x_2d.device.type, enabled=False):
             dgated = torch.mm(go_c, w_c) if (need_x or need_g) else None
+            want_write_gated = need_w and cached_gated is None
             dx_2d, dg_2d, gated_tmp = sigmoid_gate_mul_bwd_with_gated(
-                x_2d, g_2d, dgated, write_x=need_x, write_gate=need_g, write_gated=need_w
+                x_2d, g_2d, dgated, write_x=need_x, write_gate=need_g, write_gated=want_write_gated
             )
             del dgated
+            gated_for_dw = cached_gated if cached_gated is not None else gated_tmp
             dw = None
-            if need_w and gated_tmp is not None:
+            if need_w and gated_for_dw is not None:
                 if fp32_out:
-                    dw = torch.mm(go_c.t(), gated_tmp, out_dtype=torch.float32)
+                    dw = torch.mm(go_c.t(), gated_for_dw, out_dtype=torch.float32)
                 else:
-                    dw = torch.mm(go_c.t(), gated_tmp)
+                    dw = torch.mm(go_c.t(), gated_for_dw)
                     if dw.dtype != ctx.w_dtype:
                         dw = dw.to(ctx.w_dtype)
-            del gated_tmp
+            del gated_tmp, cached_gated, gated_for_dw
         dx = dx_2d.view(ctx.x_shape) if dx_2d is not None else None
         dg = dg_2d.view(ctx.x_shape) if dg_2d is not None else None
         return dx, dg, dw, None, None, None
@@ -3417,6 +3467,8 @@ def _run_sandwich_with_replay(
     norm1: nn.Module,
     norm2: nn.Module,
     cache,
+    *,
+    x_recomp_spec: dict | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     width = norm1.weight.numel()
     res_2d = residual.reshape(-1, width)
@@ -3489,8 +3541,18 @@ def _run_sandwich_with_replay(
         stats_slot_live: list[tuple[torch.Tensor, torch.Tensor] | None] | None = (
             [None] if torch.is_grad_enabled() else None
         )
+        use_x_recomp = x_recomp_spec is not None and (
+            sw_slot is None or (is_adaptive_probe_active() and layer_scope is not None and layer_scope.is_reentrant)
+        )
         res_out, norm_out = centered_rms_norm_residual_add_centered_rms_norm(
-            res_2d, x_2d, w1, w2, eps1, eps2, stats_slot=stats_slot_live
+            res_2d,
+            x_2d,
+            w1,
+            w2,
+            eps1,
+            eps2,
+            stats_slot=stats_slot_live,
+            x_recomp_spec=x_recomp_spec if use_x_recomp else None,
         )
         if stats_slot_live is not None and stats_slot_live[0] is not None:
             rstd2_live = stats_slot_live[0][1]
@@ -3661,8 +3723,27 @@ def _decoder_layer_forward_impl(
             "rstd": in_rstd_live.detach(),
             "add_in_weight_dtype": in_add_in_w_dtype,
         }
+    post_attn = self.post_attention_layernorm
+    pre_ffn = self.pre_feedforward_layernorm
+    capture_o_proj = (
+        torch.is_grad_enabled()
+        and (layer_scope is None or (is_adaptive_probe_active() and layer_scope.is_reentrant))
+        and cache is None
+        and isinstance(post_attn, modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm)
+        and isinstance(pre_ffn, modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm)
+        and not _has_any_hooks(self.self_attn)
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and not torch.is_anomaly_enabled()
+        and not (residual.is_cuda and is_cuda_stream_capturing())
+    )
     prev_nctx = getattr(_norm_src_tls, "ctx", None)
+    prev_o_active = getattr(_o_proj_src_tls, "capture_active", False)
+    prev_o_entry = getattr(_o_proj_src_tls, "entry", None)
     _norm_src_tls.ctx = in_nctx
+    _o_proj_src_tls.capture_active = capture_o_proj
+    _o_proj_src_tls.entry = None
+    o_proj_entry = None
     try:
         hidden_states, _ = self.self_attn(
             hidden_states=hidden_states,
@@ -3672,10 +3753,23 @@ def _decoder_layer_forward_impl(
             cache=cache,
             **kwargs,
         )
+        if capture_o_proj:
+            o_proj_entry = getattr(_o_proj_src_tls, "entry", None)
     finally:
         _norm_src_tls.ctx = prev_nctx
-    post_attn = self.post_attention_layernorm
-    pre_ffn = self.pre_feedforward_layernorm
+        _o_proj_src_tls.capture_active = prev_o_active
+        _o_proj_src_tls.entry = prev_o_entry
+    o_recomp_spec: dict | None = None
+    if (
+        o_proj_entry is not None
+        and hidden_states.data_ptr() == o_proj_entry["out_ptr"]
+        and hidden_states._version == o_proj_entry["out_ver"]
+        and hidden_states.shape == o_proj_entry["out_shape"]
+        and hidden_states.dtype == o_proj_entry["out_dtype"]
+        and hidden_states.device == o_proj_entry["attn_x_2d"].device
+        and hidden_states.is_contiguous()
+    ):
+        o_recomp_spec = o_proj_entry
     pre_ffn_rstd_live: torch.Tensor | None = None
     if (
         isinstance(post_attn, modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm)
@@ -3695,6 +3789,7 @@ def _decoder_layer_forward_impl(
             post_attn,
             pre_ffn,
             cache,
+            x_recomp_spec=o_recomp_spec,
         )
     else:
         hidden_states = post_attn(hidden_states)

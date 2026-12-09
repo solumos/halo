@@ -30,6 +30,9 @@ from halo.kernels.mla_rotary import (
     warm_mla_rotary_kernels,
 )
 from halo.kernels.rms_norm import (
+    dual_llama_rms_norm_split_bwd,
+    dual_llama_rms_norm_split_fwd,
+    dual_llama_rms_norm_split_scale_with_rstd,
     fused_dual_llama_rms_norm_split,
     fused_dual_llama_rms_norm_split_with_rstd,
     fused_residual_add_rms_norm_stacked_linear,
@@ -76,6 +79,7 @@ from halo.models.recompute_terminal import (
     linear_or_skip_recompute,
     run_with_shared_overlap,
     scoped_glu_replay_reserve,
+    scoped_rms_norm_source,
     scoped_shared_overlap,
     set_recompute_skip_target_id,
     supports_shared_experts_overlap,
@@ -688,6 +692,215 @@ class _LeanUnckptMlaAttention(torch.autograd.Function):
         return (d_q_in, d_w_q, d_kv_normed, d_w_kv_b, d_k_rot) + (None,) * 16
 
 
+class _LeanUnckptDualNormMlaAttention(torch.autograd.Function):
+    """Uncheckpointed MLA attention fusing ``_DualLlamaRmsNormSplit`` + ``_LeanUnckptMlaAttention``: drops expanded
+    ``(Q, K, V)`` AND intermediate ``(q_in, kv_normed, k_rot)`` across backward (``-138.5 MiB/L @4k``,
+    ``-554 MiB/L @16k``) while keeping ``(qkv_a, rstd_pair, attn_out, lse)`` so FlashAttention forward is never
+    recomputed."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        qkv_a: torch.Tensor,
+        w_q_norm: torch.Tensor,
+        w_kv_norm: torch.Tensor,
+        w_q: torch.Tensor,
+        w_kv_b: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        position_ids: torch.Tensor,
+        impl: str,
+        flash_fn,
+        call_kwargs: dict,
+        lse_spec: tuple,
+        is_varlen: bool,
+        d_q: int,
+        d_kv: int,
+        d_nope: int,
+        d_rope: int,
+        d_v: int,
+        eps_q: float,
+        eps_kv: float,
+        beta: float,
+        orig_max_pe: int,
+        interleave: bool,
+        zero_copy_v: bool,
+        unit_scale: bool,
+    ) -> torch.Tensor:
+        batch_size, seq_len = qkv_a.shape[0], qkv_a.shape[1]
+        qkv_a_2d, _wq_n, _wkv_n, q_in, kv_normed, k_rot, rstd_pair = dual_llama_rms_norm_split_fwd(
+            qkv_a, w_q_norm, w_kv_norm, d_q, d_kv, d_rope, eps_q, eps_kv, save_rstd=True
+        )
+        assert rstd_pair is not None
+        q_out, k_out, v_out, cos_t, sin_t, pos_t, strides = mla_pre_attn_forward_no_grad(
+            q_in,
+            w_q,
+            kv_normed,
+            w_kv_b,
+            k_rot,
+            cos,
+            sin,
+            position_ids,
+            d_nope=d_nope,
+            d_rope=d_rope,
+            d_v=d_v,
+            beta=beta,
+            orig_max_pe=orig_max_pe,
+            interleave=interleave,
+            zero_copy_v=zero_copy_v,
+            unit_scale=unit_scale,
+        )
+        k_rot_shape = k_rot.shape
+        del q_in, kv_normed, k_rot
+        if is_varlen:
+            q_fa = q_out.view(batch_size * seq_len, -1, d_nope + d_rope)
+            k_fa = k_out.view(batch_size * seq_len, -1, d_nope + d_rope)
+            v_fa = v_out.squeeze(0) if batch_size == 1 else v_out.reshape(batch_size * seq_len, -1, d_v)
+        else:
+            q_fa, k_fa, v_fa = q_out, k_out, v_out
+        lse_key, win_l, win_r, cu_q, cu_k, max_q, max_k = lse_spec
+        lse_kwargs = dict(call_kwargs)
+        lse_kwargs[lse_key] = True
+        if cu_q is not None:
+            lse_kwargs["cu_seqlens_q"] = cu_q
+            lse_kwargs["cu_seqlens_k"] = cu_k
+        with torch.no_grad():
+            res = flash_fn(q_fa, k_fa, v_fa, **lse_kwargs)
+        del q_out, k_out, v_out, q_fa, k_fa, v_fa
+        attn_out, lse = res[0], res[1]
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(
+            qkv_a_2d, w_q_norm, w_kv_norm, rstd_pair, w_q, w_kv_b, cos_t, sin_t, pos_t, attn_out, lse, cu_q, cu_k
+        )
+        ctx.qkv_a_shape = qkv_a.shape
+        ctx.norm_dims = (d_q, d_kv, d_rope)
+        ctx.strides = strides
+        ctx.dims = (d_nope, d_rope, d_v, float(beta), float(orig_max_pe), interleave)
+        ctx.k_rot_shape = k_rot_shape
+        ctx.impl = impl
+        ctx.is_varlen = is_varlen
+        ctx.zero_copy_v = zero_copy_v
+        ctx.unit_scale = unit_scale
+        ctx.softmax_scale = float(call_kwargs["softmax_scale"])
+        ctx.causal = bool(call_kwargs["causal"])
+        ctx.win_l = win_l
+        ctx.win_r = win_r
+        ctx.deterministic = bool(call_kwargs.get("deterministic", False))
+        ctx.max_q = max_q
+        ctx.max_k = max_k
+        ctx.batch_size = batch_size
+        ctx.seq_len = seq_len
+        return attn_out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor | None):
+        if grad_out is None or not any(ctx.needs_input_grad[:5]):
+            return (None,) * 25
+        qkv_a_2d, w_q_norm, w_kv_norm, rstd_pair, w_q, w_kv_b, cos_t, sin_t, pos_t, attn_out, lse, cu_q, cu_k = (
+            ctx.saved_tensors
+        )
+        d_q, d_kv, d_rot = ctx.norm_dims
+        d_nope, d_rope, d_v, beta, orig_max_pe, interleave = ctx.dims
+        q_in, kv_normed, k_rot = dual_llama_rms_norm_split_scale_with_rstd(
+            qkv_a_2d, (ctx.batch_size, ctx.seq_len), w_q_norm, w_kv_norm, rstd_pair, d_q, d_kv, d_rot
+        )
+        q_out, k_out, v_out, *_ = mla_pre_attn_forward_no_grad(
+            q_in,
+            w_q,
+            kv_normed,
+            w_kv_b,
+            k_rot,
+            cos_t,
+            sin_t,
+            pos_t,
+            d_nope=d_nope,
+            d_rope=d_rope,
+            d_v=d_v,
+            beta=beta,
+            orig_max_pe=int(orig_max_pe),
+            interleave=interleave,
+            zero_copy_v=ctx.zero_copy_v,
+            unit_scale=ctx.unit_scale,
+        )
+        del k_rot
+        if ctx.is_varlen:
+            q_fa = q_out.view(ctx.batch_size * ctx.seq_len, -1, d_nope + d_rope)
+            k_fa = k_out.view(ctx.batch_size * ctx.seq_len, -1, d_nope + d_rope)
+            v_fa = v_out.squeeze(0) if ctx.batch_size == 1 else v_out.reshape(ctx.batch_size * ctx.seq_len, -1, d_v)
+            dout_fa = grad_out.reshape(ctx.batch_size * ctx.seq_len, -1, d_v)
+        else:
+            q_fa, k_fa, v_fa = q_out, k_out, v_out
+            dout_fa = grad_out
+        dq_fa, dk_fa, dv_fa = run_direct_flash_backward(
+            ctx.impl,
+            dout_fa,
+            q_fa,
+            k_fa,
+            v_fa,
+            attn_out,
+            lse,
+            softmax_scale=ctx.softmax_scale,
+            causal=ctx.causal,
+            window_left=ctx.win_l,
+            window_right=ctx.win_r,
+            deterministic=ctx.deterministic,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=ctx.max_q,
+            max_seqlen_k=ctx.max_k,
+        )
+        del q_out, k_out, v_out, q_fa, k_fa, v_fa
+        if ctx.is_varlen:
+            num_heads = dq_fa.shape[1]
+            grad_q = dq_fa.view(ctx.batch_size, ctx.seq_len, num_heads, d_nope + d_rope)
+            grad_k = dk_fa.view(ctx.batch_size, ctx.seq_len, num_heads, d_nope + d_rope)
+            grad_v = dv_fa.view(ctx.batch_size, ctx.seq_len, num_heads, d_v)
+        else:
+            grad_q, grad_k, grad_v = dq_fa, dk_fa, dv_fa
+        need_qkv_a, need_w_q_norm, need_w_kv_norm, need_w_q, need_w_kv_b = ctx.needs_input_grad[:5]
+        d_q_in, d_w_q, d_kv_normed, d_w_kv_b, d_k_rot = mla_pre_attn_backward_from_dqkv(
+            q_in,
+            w_q,
+            kv_normed,
+            w_kv_b,
+            cos_t,
+            sin_t,
+            pos_t,
+            ctx.strides,
+            ctx.dims,
+            ctx.k_rot_shape,
+            grad_q,
+            grad_k,
+            grad_v,
+            need_q_in=need_qkv_a or need_w_q_norm,
+            need_w_q=need_w_q,
+            need_kv_in=need_qkv_a or need_w_kv_norm,
+            need_w_kv=need_w_kv_b,
+            need_k_rot=need_qkv_a,
+            in_place_dq=True,
+            unit_scale=ctx.unit_scale,
+        )
+        del q_in, kv_normed
+        d_qkv_a, d_w_q_norm, d_w_kv_norm = dual_llama_rms_norm_split_bwd(
+            qkv_a_2d,
+            ctx.qkv_a_shape,
+            w_q_norm,
+            w_kv_norm,
+            rstd_pair,
+            d_q,
+            d_kv,
+            d_rot,
+            d_q_in,
+            d_kv_normed,
+            d_k_rot,
+            compute_dx=need_qkv_a,
+            compute_dw_q=need_w_q_norm,
+            compute_dw_kv=need_w_kv_norm,
+        )
+        return (d_qkv_a, d_w_q_norm, d_w_kv_norm, d_w_q, d_w_kv_b) + (None,) * 20
+
+
 def _build_forward(original):
     @takes_legacy_cache_names
     @functools.wraps(original)
@@ -730,6 +943,16 @@ def _build_forward(original):
             and not torch.is_inference_mode_enabled()
         )
         slot = scope.slot(self, "mla_replay") if replay_active else None
+
+        cos, sin = position_embeddings
+        beta, orig_max_pe = scale_params
+        unit_scale = _is_unit_mla_scale(position_ids, seq_length, orig_max_pe, beta)
+        interleave = bool(self.config.rope_interleave)
+        unckpt_for_bwd = torch.is_grad_enabled() and (scope is None or is_adaptive_probe_active())
+        lean_unckpt_ran = False
+        direct_flash = None
+        can_zero_copy_v = False
+        can_in_place_dq = False
 
         if self.q_lora_rank is None:
             q_proj_mod = self.q_proj
@@ -774,126 +997,208 @@ def _build_forward(original):
                         if qkv_a_lease is not None:
                             slot["qkv_a"] = (qkv_a.detach(), qkv_a_lease)
             if _can_fuse_qkv_a_norms(self, qkv_a):
-                replayed_dual_norm = False
-                if slot is not None and scope.is_recompute and torch.is_grad_enabled():
-                    rstd_entry = slot.pop("qkv_a_rstd", None)
-                    if rstd_entry is not None:
-                        saved_rstd_pair, saved_dual_outs, rstd_lease, full_lease = rstd_entry
-                        if rstd_lease is not None:
-                            rstd_lease.release()
-                        if full_lease is not None:
-                            full_lease.release()
-                        n_rows_qkv = batch_size * seq_length
-                        if (
-                            saved_rstd_pair.ndim == 2
-                            and saved_rstd_pair.shape[0] == 2
-                            and saved_rstd_pair.shape[1] == ((n_rows_qkv + 3) & ~3)
-                            and saved_rstd_pair.dtype == torch.float32
-                            and saved_rstd_pair.device == qkv_a.device
-                            and (
-                                qkv_a.requires_grad
-                                or self.q_a_layernorm.weight.requires_grad
-                                or self.kv_a_layernorm.weight.requires_grad
-                            )
-                        ):
-                            out_q_dt = (
-                                qkv_a.dtype
-                                if qkv_a.dtype == self.q_a_layernorm.weight.dtype
-                                else torch.promote_types(qkv_a.dtype, self.q_a_layernorm.weight.dtype)
-                            )
-                            out_kv_dt = (
-                                qkv_a.dtype
-                                if qkv_a.dtype == self.kv_a_layernorm.weight.dtype
-                                else torch.promote_types(qkv_a.dtype, self.kv_a_layernorm.weight.dtype)
-                            )
-                            if (
-                                saved_dual_outs is not None
-                                and saved_dual_outs[0].shape == (batch_size, seq_length, self.q_lora_rank)
-                                and saved_dual_outs[1].shape == (batch_size, seq_length, self.kv_lora_rank)
-                                and saved_dual_outs[2].shape == (batch_size, seq_length, self.qk_rope_head_dim)
-                                and saved_dual_outs[0].dtype == out_q_dt
-                                and saved_dual_outs[1].dtype == out_kv_dt
-                                and saved_dual_outs[2].dtype == qkv_a.dtype
-                                and saved_dual_outs[0].device == qkv_a.device
-                                and saved_dual_outs[1].device == qkv_a.device
-                                and saved_dual_outs[2].device == qkv_a.device
-                            ):
-                                q_in, kv_normed, k_rot = replay_dual_llama_rms_norm_split_full(
-                                    qkv_a,
-                                    self.q_a_layernorm.weight,
-                                    self.kv_a_layernorm.weight,
-                                    saved_dual_outs[0],
-                                    saved_dual_outs[1],
-                                    saved_dual_outs[2],
-                                    saved_rstd_pair,
-                                    self.q_lora_rank,
-                                    self.kv_lora_rank,
-                                    self.qk_rope_head_dim,
-                                )
-                            else:
-                                q_in, kv_normed, k_rot = replay_dual_llama_rms_norm_split(
-                                    qkv_a,
-                                    self.q_a_layernorm.weight,
-                                    self.kv_a_layernorm.weight,
-                                    saved_rstd_pair,
-                                    self.q_lora_rank,
-                                    self.kv_lora_rank,
-                                    self.qk_rope_head_dim,
-                                )
-                            replayed_dual_norm = True
-                if not replayed_dual_norm:
-                    if slot is not None and not scope.is_recompute and not torch.is_grad_enabled():
-                        prev_rstd = slot.pop("qkv_a_rstd", None)
-                        if prev_rstd is not None:
-                            if prev_rstd[2] is not None:
-                                prev_rstd[2].release()
-                            if prev_rstd[3] is not None:
-                                prev_rstd[3].release()
-                        q_in, kv_normed, k_rot, rstd_pair = fused_dual_llama_rms_norm_split_with_rstd(
-                            qkv_a,
-                            self.q_a_layernorm.weight,
-                            self.kv_a_layernorm.weight,
-                            self.q_lora_rank,
-                            self.kv_lora_rank,
-                            self.qk_rope_head_dim,
-                            _norm_eps(self.q_a_layernorm),
-                            _norm_eps(self.kv_a_layernorm),
+                if (
+                    unckpt_for_bwd
+                    and (slot is None or "qkv_a_rstd" not in slot)
+                    and not torch.is_anomaly_enabled()
+                    and not (qkv_a.is_cuda and is_cuda_stream_capturing())
+                    and _is_plain_replay_linear(q_proj_mod, qkv_a)
+                    and _is_plain_replay_linear(self.kv_b_proj, qkv_a)
+                    and (
+                        qkv_a.dtype == self.q_a_layernorm.weight.dtype
+                        or torch.promote_types(qkv_a.dtype, self.q_a_layernorm.weight.dtype) == qkv_a.dtype
+                    )
+                    and (
+                        qkv_a.dtype == self.kv_a_layernorm.weight.dtype
+                        or torch.promote_types(qkv_a.dtype, self.kv_a_layernorm.weight.dtype) == qkv_a.dtype
+                    )
+                    and (
+                        qkv_a.requires_grad
+                        or self.q_a_layernorm.weight.requires_grad
+                        or self.kv_a_layernorm.weight.requires_grad
+                        or q_proj_mod.weight.requires_grad
+                        or self.kv_b_proj.weight.requires_grad
+                    )
+                ):
+                    num_heads_lean = q_proj_mod.weight.shape[0] // self.qk_head_dim
+                    if (
+                        q_proj_mod.weight.shape[0] == num_heads_lean * self.qk_head_dim
+                        and q_proj_mod.weight.shape[1] == self.q_lora_rank
+                        and self.kv_b_proj.weight.shape[0]
+                        == num_heads_lean * (self.qk_nope_head_dim + self.v_head_dim)
+                        and self.kv_b_proj.weight.shape[1] == self.kv_lora_rank
+                    ):
+                        direct_flash = _resolve_direct_flash(
+                            self, attention_mask, position_ids, batch_size, seq_length, qkv_a, kwargs
                         )
-                        rstd_lease = _reserve_mistral4_tier1_replay_bytes(qkv_a.device, rstd_pair.nbytes)
-                        if rstd_lease is not None:
-                            full_lease = None
-                            try:
-                                if batch_size * seq_length >= _MIN_FULL_NORM_REPLAY_TOKENS:
-                                    margins_dn = getattr(_mistral4_replay_tls, "margins", None)
-                                    t2_margin = _MLA_Q_FALLBACK_MARGIN_BYTES if margins_dn is None else margins_dn[1]
-                                    full_lease = reserve_recompute_replay_bytes(
-                                        qkv_a.device,
-                                        q_in.nbytes + kv_normed.nbytes + k_rot.nbytes,
-                                        reserve_margin_bytes=t2_margin,
-                                        max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO,
-                                    )
-                                saved_outs = (
-                                    (q_in.detach(), kv_normed.detach(), k_rot.detach())
-                                    if full_lease is not None
-                                    else None
+                        if direct_flash is not None:
+                            flash_fn, call_kwargs, is_varlen = direct_flash
+                            lse_spec = resolve_direct_flash_lse_backward_spec(
+                                self.config._attn_implementation, call_kwargs, is_varlen=is_varlen
+                            )
+                            if lse_spec is not None:
+                                can_zero_copy_v = (
+                                    (not is_varlen or batch_size == 1)
+                                    and self.qk_nope_head_dim % 8 == 0
+                                    and self.v_head_dim % 8 == 0
                                 )
-                                slot["qkv_a_rstd"] = (rstd_pair.detach(), saved_outs, rstd_lease, full_lease)
-                            except BaseException:
+                                attn_output = _LeanUnckptDualNormMlaAttention.apply(
+                                    qkv_a,
+                                    self.q_a_layernorm.weight,
+                                    self.kv_a_layernorm.weight,
+                                    q_proj_mod.weight,
+                                    self.kv_b_proj.weight,
+                                    cos,
+                                    sin,
+                                    position_ids,
+                                    self.config._attn_implementation,
+                                    flash_fn,
+                                    call_kwargs,
+                                    lse_spec,
+                                    is_varlen,
+                                    self.q_lora_rank,
+                                    self.kv_lora_rank,
+                                    self.qk_nope_head_dim,
+                                    self.qk_rope_head_dim,
+                                    self.v_head_dim,
+                                    _norm_eps(self.q_a_layernorm),
+                                    _norm_eps(self.kv_a_layernorm),
+                                    beta,
+                                    orig_max_pe,
+                                    interleave,
+                                    can_zero_copy_v,
+                                    unit_scale,
+                                )
+                                attn_weights = None
+                                attn_output = (
+                                    attn_output.view(batch_size, seq_length, -1)
+                                    if attn_output.is_contiguous()
+                                    else attn_output.reshape(batch_size, seq_length, -1).contiguous()
+                                )
+                                lean_unckpt_ran = True
+                if not lean_unckpt_ran:
+                    replayed_dual_norm = False
+                    if slot is not None and scope.is_recompute and torch.is_grad_enabled():
+                        rstd_entry = slot.pop("qkv_a_rstd", None)
+                        if rstd_entry is not None:
+                            saved_rstd_pair, saved_dual_outs, rstd_lease, full_lease = rstd_entry
+                            if rstd_lease is not None:
                                 rstd_lease.release()
-                                if full_lease is not None:
-                                    full_lease.release()
-                                raise
-                    else:
-                        q_in, kv_normed, k_rot = fused_dual_llama_rms_norm_split(
-                            qkv_a,
-                            self.q_a_layernorm.weight,
-                            self.kv_a_layernorm.weight,
-                            self.q_lora_rank,
-                            self.kv_lora_rank,
-                            self.qk_rope_head_dim,
-                            _norm_eps(self.q_a_layernorm),
-                            _norm_eps(self.kv_a_layernorm),
-                        )
+                            if full_lease is not None:
+                                full_lease.release()
+                            n_rows_qkv = batch_size * seq_length
+                            if (
+                                saved_rstd_pair.ndim == 2
+                                and saved_rstd_pair.shape[0] == 2
+                                and saved_rstd_pair.shape[1] == ((n_rows_qkv + 3) & ~3)
+                                and saved_rstd_pair.dtype == torch.float32
+                                and saved_rstd_pair.device == qkv_a.device
+                                and (
+                                    qkv_a.requires_grad
+                                    or self.q_a_layernorm.weight.requires_grad
+                                    or self.kv_a_layernorm.weight.requires_grad
+                                )
+                            ):
+                                out_q_dt = (
+                                    qkv_a.dtype
+                                    if qkv_a.dtype == self.q_a_layernorm.weight.dtype
+                                    else torch.promote_types(qkv_a.dtype, self.q_a_layernorm.weight.dtype)
+                                )
+                                out_kv_dt = (
+                                    qkv_a.dtype
+                                    if qkv_a.dtype == self.kv_a_layernorm.weight.dtype
+                                    else torch.promote_types(qkv_a.dtype, self.kv_a_layernorm.weight.dtype)
+                                )
+                                if (
+                                    saved_dual_outs is not None
+                                    and saved_dual_outs[0].shape == (batch_size, seq_length, self.q_lora_rank)
+                                    and saved_dual_outs[1].shape == (batch_size, seq_length, self.kv_lora_rank)
+                                    and saved_dual_outs[2].shape == (batch_size, seq_length, self.qk_rope_head_dim)
+                                    and saved_dual_outs[0].dtype == out_q_dt
+                                    and saved_dual_outs[1].dtype == out_kv_dt
+                                    and saved_dual_outs[2].dtype == qkv_a.dtype
+                                    and saved_dual_outs[0].device == qkv_a.device
+                                    and saved_dual_outs[1].device == qkv_a.device
+                                    and saved_dual_outs[2].device == qkv_a.device
+                                ):
+                                    q_in, kv_normed, k_rot = replay_dual_llama_rms_norm_split_full(
+                                        qkv_a,
+                                        self.q_a_layernorm.weight,
+                                        self.kv_a_layernorm.weight,
+                                        saved_dual_outs[0],
+                                        saved_dual_outs[1],
+                                        saved_dual_outs[2],
+                                        saved_rstd_pair,
+                                        self.q_lora_rank,
+                                        self.kv_lora_rank,
+                                        self.qk_rope_head_dim,
+                                    )
+                                else:
+                                    q_in, kv_normed, k_rot = replay_dual_llama_rms_norm_split(
+                                        qkv_a,
+                                        self.q_a_layernorm.weight,
+                                        self.kv_a_layernorm.weight,
+                                        saved_rstd_pair,
+                                        self.q_lora_rank,
+                                        self.kv_lora_rank,
+                                        self.qk_rope_head_dim,
+                                    )
+                                replayed_dual_norm = True
+                    if not replayed_dual_norm:
+                        if slot is not None and not scope.is_recompute and not torch.is_grad_enabled():
+                            prev_rstd = slot.pop("qkv_a_rstd", None)
+                            if prev_rstd is not None:
+                                if prev_rstd[2] is not None:
+                                    prev_rstd[2].release()
+                                if prev_rstd[3] is not None:
+                                    prev_rstd[3].release()
+                            q_in, kv_normed, k_rot, rstd_pair = fused_dual_llama_rms_norm_split_with_rstd(
+                                qkv_a,
+                                self.q_a_layernorm.weight,
+                                self.kv_a_layernorm.weight,
+                                self.q_lora_rank,
+                                self.kv_lora_rank,
+                                self.qk_rope_head_dim,
+                                _norm_eps(self.q_a_layernorm),
+                                _norm_eps(self.kv_a_layernorm),
+                            )
+                            rstd_lease = _reserve_mistral4_tier1_replay_bytes(qkv_a.device, rstd_pair.nbytes)
+                            if rstd_lease is not None:
+                                full_lease = None
+                                try:
+                                    if batch_size * seq_length >= _MIN_FULL_NORM_REPLAY_TOKENS:
+                                        margins_dn = getattr(_mistral4_replay_tls, "margins", None)
+                                        t2_margin = (
+                                            _MLA_Q_FALLBACK_MARGIN_BYTES if margins_dn is None else margins_dn[1]
+                                        )
+                                        full_lease = reserve_recompute_replay_bytes(
+                                            qkv_a.device,
+                                            q_in.nbytes + kv_normed.nbytes + k_rot.nbytes,
+                                            reserve_margin_bytes=t2_margin,
+                                            max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO,
+                                        )
+                                    saved_outs = (
+                                        (q_in.detach(), kv_normed.detach(), k_rot.detach())
+                                        if full_lease is not None
+                                        else None
+                                    )
+                                    slot["qkv_a_rstd"] = (rstd_pair.detach(), saved_outs, rstd_lease, full_lease)
+                                except BaseException:
+                                    rstd_lease.release()
+                                    if full_lease is not None:
+                                        full_lease.release()
+                                    raise
+                        else:
+                            q_in, kv_normed, k_rot = fused_dual_llama_rms_norm_split(
+                                qkv_a,
+                                self.q_a_layernorm.weight,
+                                self.kv_a_layernorm.weight,
+                                self.q_lora_rank,
+                                self.kv_lora_rank,
+                                self.qk_rope_head_dim,
+                                _norm_eps(self.q_a_layernorm),
+                                _norm_eps(self.kv_a_layernorm),
+                            )
             else:
                 q_a, kv_pass, k_rot = torch.split(
                     qkv_a, [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
@@ -907,23 +1212,22 @@ def _build_forward(original):
             kv_pass, k_rot = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
             kv_normed = self.kv_a_layernorm(kv_pass)
 
-        cos, sin = position_embeddings
-        beta, orig_max_pe = scale_params
-        unit_scale = _is_unit_mla_scale(position_ids, seq_length, orig_max_pe, beta)
-        interleave = bool(self.config.rope_interleave)
-        direct_flash = _resolve_direct_flash(self, attention_mask, position_ids, batch_size, seq_length, q_in, kwargs)
-        is_varlen = direct_flash is not None and direct_flash[2]
-        can_in_place_dq = direct_flash is not None and not torch.is_anomaly_enabled()
-        can_zero_copy_v = (
-            direct_flash is not None
-            and (not is_varlen or batch_size == 1)
-            and self.qk_nope_head_dim % 8 == 0
-            and self.v_head_dim % 8 == 0
-        )
-
         mla_qkv_replayed = False
+        if not lean_unckpt_ran:
+            direct_flash = _resolve_direct_flash(
+                self, attention_mask, position_ids, batch_size, seq_length, q_in, kwargs
+            )
+            is_varlen = direct_flash is not None and direct_flash[2]
+            can_in_place_dq = direct_flash is not None and not torch.is_anomaly_enabled()
+            can_zero_copy_v = (
+                direct_flash is not None
+                and (not is_varlen or batch_size == 1)
+                and self.qk_nope_head_dim % 8 == 0
+                and self.v_head_dim % 8 == 0
+            )
         if (
-            slot is not None
+            not lean_unckpt_ran
+            and slot is not None
             and scope.is_recompute
             and torch.is_grad_enabled()
             and _can_replay_mla_pre_attn(self, q_proj_mod, q_in, kv_normed)
@@ -1012,10 +1316,9 @@ def _build_forward(original):
                     )
                     mla_qkv_replayed = True
 
-        lean_unckpt_ran = False
-        unckpt_for_bwd = torch.is_grad_enabled() and (scope is None or is_adaptive_probe_active())
         if (
-            not mla_qkv_replayed
+            not lean_unckpt_ran
+            and not mla_qkv_replayed
             and unckpt_for_bwd
             and direct_flash is not None
             and not torch.is_anomaly_enabled()
@@ -1892,6 +2195,7 @@ def _build_decoder_forward(original):
                 _mistral4_replay_tls.zero_alloc_o_proj_attn_id = prev_zero_o
             if precomp_qkv_a is not None:
                 _mistral4_replay_tls.precomputed_qkv_a = prev_precomp_qkv_a
+        post_rstd_live: torch.Tensor | None = None
         if saved_post_res is not None and saved_post_rstd is not None:
             if saved_post_norm is not None:
                 residual, hidden_states = replay_residual_add_rms_norm_full(
@@ -1949,9 +2253,12 @@ def _build_decoder_forward(original):
                         norm_lease.release()
                     raise
             else:
+                post_rstd_box: dict[str, torch.Tensor] | None = {} if unckpt_for_bwd else None
                 residual, hidden_states = residual_add_llama_rms_norm(
-                    residual, hidden_states, post_norm.weight, _norm_eps(post_norm)
+                    residual, hidden_states, post_norm.weight, _norm_eps(post_norm), rstd_slot=post_rstd_box
                 )
+                if post_rstd_box is not None:
+                    post_rstd_live = post_rstd_box.get("rstd")
         else:
             hidden_states = residual + hidden_states
             residual = hidden_states
@@ -1994,8 +2301,23 @@ def _build_decoder_forward(original):
         )
         is_prelaunch_fwd = can_overlap_shared and (scope is None or (scope.is_reentrant and not scope.is_recompute))
         sync_t = layer_in if layer_in.requires_grad else (residual if residual.requires_grad else hidden_states)
+        use_post_norm_src = (
+            unckpt_for_bwd
+            and post_rstd_live is not None
+            and getattr(post_norm, "offset", 0.0) == 0.0
+            and has_only_chaining_safe_hooks(self)
+            and has_only_chaining_safe_hooks(self.mlp)
+        )
         try:
             with (
+                scoped_rms_norm_source(
+                    hidden_states if use_post_norm_src else None,
+                    residual,
+                    post_norm.weight,
+                    post_rstd_live,
+                    casting_mode="llama",
+                    offset=0.0,
+                ),
                 scoped_glu_replay_reserve(_reserve_mistral4_tier1_replay_bytes),
                 scoped_shared_overlap(
                     shared_mod if can_overlap_shared else None,

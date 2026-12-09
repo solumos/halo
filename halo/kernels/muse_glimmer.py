@@ -1756,6 +1756,7 @@ class _CenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
         norm1_eps: float,
         norm2_eps: float,
         stats_slot: list[tuple[torch.Tensor, torch.Tensor] | None] | None = None,
+        x_recomp_spec: dict | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         x_2d, w1_1d, w2_1d, res_out_2d, res_out, norm_out, rstd1, rstd2 = (
             _centered_norm_res_add_centered_norm_fwd_impl(
@@ -1764,8 +1765,46 @@ class _CenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
         )
         if stats_slot is not None and rstd1 is not None and rstd2 is not None:
             stats_slot[0] = (rstd1.detach(), rstd2.detach())
-        ctx.save_for_backward(x_2d, res_out_2d, w1_1d, w2_1d, rstd1, rstd2)
+        if x_recomp_spec is not None:
+            kind = x_recomp_spec["kind"]
+            ctx.x_recomp_kind = kind
+            if kind == "sigmoid_gate_lora":
+                ctx.x_recomp_scale = float(x_recomp_spec["scale"])
+                ctx.recomp_gated_box = None
+                ctx.need_o_proj_w = False
+                ctx.save_for_backward(
+                    res_out_2d,
+                    w1_1d,
+                    w2_1d,
+                    rstd1,
+                    rstd2,
+                    x_recomp_spec["attn_x_2d"],
+                    x_recomp_spec["attn_g_2d"],
+                    x_recomp_spec["w_base"],
+                    x_recomp_spec["h"],
+                    x_recomp_spec["b_c"],
+                )
+            elif kind == "sigmoid_gate_full":
+                ctx.x_recomp_scale = 1.0
+                ctx.recomp_gated_box = x_recomp_spec["gated_box"]
+                ctx.need_o_proj_w = bool(x_recomp_spec["need_o_proj_w"])
+                ctx.save_for_backward(
+                    res_out_2d,
+                    w1_1d,
+                    w2_1d,
+                    rstd1,
+                    rstd2,
+                    x_recomp_spec["attn_x_2d"],
+                    x_recomp_spec["attn_g_2d"],
+                    x_recomp_spec["w_local"],
+                )
+            else:
+                raise ValueError(f"Unsupported x_recomp_spec kind {kind!r} in _CenteredRMSNormResidualAddCenteredNorm")
+        else:
+            ctx.x_recomp_kind = None
+            ctx.save_for_backward(x_2d, res_out_2d, w1_1d, w2_1d, rstd1, rstd2)
         ctx.x_shape = x.shape
+        ctx.x_dtype = x.dtype
         ctx.res_dtype = residual.dtype
         ctx.w1_dtype = post_weight.dtype
         ctx.w2_dtype = pre_weight.dtype
@@ -1774,18 +1813,72 @@ class _CenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_res_out: torch.Tensor | None, grad_norm_out: torch.Tensor | None):
-        x_2d, res_out_2d, w1_1d, w2_1d, rstd1, rstd2 = ctx.saved_tensors
-        hidden = x_2d.shape[-1]
-        n_rows = x_2d.shape[0]
+        recomp_kind = getattr(ctx, "x_recomp_kind", None)
+        if recomp_kind is None:
+            x_2d, res_out_2d, w1_1d, w2_1d, rstd1, rstd2 = ctx.saved_tensors
+            recomp_tensors: tuple[torch.Tensor, ...] = ()
+        else:
+            res_out_2d, w1_1d, w2_1d, rstd1, rstd2, *recomp_list = ctx.saved_tensors
+            recomp_tensors = tuple(recomp_list)
+            x_2d = None
+        hidden = res_out_2d.shape[-1]
+        n_rows = res_out_2d.shape[0]
         need_res, need_x, need_w1, need_w2 = ctx.needs_input_grad[:4]
         has_dres = grad_res_out is not None
         has_dnorm = grad_norm_out is not None
         if not (need_res or need_x or need_w1 or need_w2) or not (has_dres or has_dnorm):
-            return None, None, None, None, None, None, None
-        dres_o_2d = grad_res_out.contiguous().view(n_rows, hidden) if has_dres else x_2d
-        dnorm_o_2d = grad_norm_out.contiguous().view(n_rows, hidden) if has_dnorm else x_2d
-        dres = torch.empty((n_rows, hidden), device=x_2d.device, dtype=ctx.res_dtype) if need_res else x_2d
-        dx = torch.empty_like(x_2d) if need_x else x_2d
+            return None, None, None, None, None, None, None, None
+        x_dtype = getattr(ctx, "x_dtype", x_2d.dtype if x_2d is not None else res_out_2d.dtype)
+        recomputed_x = False
+        if recomp_kind is not None:
+            if n_rows > 0 and (need_x or need_w1):
+                if recomp_kind == "sigmoid_gate_lora":
+                    attn_x_2d, attn_g_2d, w_base, h, b_c = recomp_tensors
+                    scale = ctx.x_recomp_scale
+                    _, _, gated = sigmoid_gate_mul_bwd_with_gated(
+                        attn_x_2d, attn_g_2d, None, write_x=False, write_gate=False, write_gated=True
+                    )
+                    assert gated is not None
+                    with torch.amp.autocast(attn_x_2d.device.type, enabled=False):
+                        if gated.shape[0] >= 4096 and b_c.dtype == gated.dtype == w_base.dtype:
+                            x_2d = torch.mm(h, b_c.t())
+                            if scale != 1.0:
+                                x_2d.mul_(scale)
+                            x_2d.addmm_(gated, w_base.t())
+                        else:
+                            w_base_c = w_base if w_base.dtype == gated.dtype else w_base.to(gated.dtype)
+                            x_2d = torch.nn.functional.linear(gated, w_base_c)
+                            if b_c.dtype == x_2d.dtype:
+                                x_2d.addmm_(h, b_c.t(), beta=1.0, alpha=scale)
+                            else:
+                                x_2d = x_2d + (torch.nn.functional.linear(h, b_c) * scale).to(x_2d.dtype)
+                        if x_2d.dtype != x_dtype:
+                            x_2d = x_2d.to(x_dtype)
+                    del gated
+                    recomputed_x = True
+                else:
+                    attn_x_2d, attn_g_2d, w_local = recomp_tensors
+                    _, _, gated = sigmoid_gate_mul_bwd_with_gated(
+                        attn_x_2d, attn_g_2d, None, write_x=False, write_gate=False, write_gated=True
+                    )
+                    assert gated is not None
+                    with torch.amp.autocast(attn_x_2d.device.type, enabled=False):
+                        w_c = w_local if w_local.dtype == gated.dtype else w_local.to(gated.dtype)
+                        x_2d = torch.mm(gated, w_c.t())
+                        if x_2d.dtype != x_dtype:
+                            x_2d = x_2d.to(x_dtype)
+                    if ctx.recomp_gated_box is not None and ctx.need_o_proj_w and need_x:
+                        ctx.recomp_gated_box[0] = gated
+                    else:
+                        del gated
+                    recomputed_x = True
+            else:
+                x_2d = res_out_2d
+        assert x_2d is not None
+        dres_o_2d = grad_res_out.contiguous().view(n_rows, hidden) if has_dres else res_out_2d
+        dnorm_o_2d = grad_norm_out.contiguous().view(n_rows, hidden) if has_dnorm else res_out_2d
+        dres = torch.empty((n_rows, hidden), device=res_out_2d.device, dtype=ctx.res_dtype) if need_res else res_out_2d
+        dx = torch.empty((n_rows, hidden), device=res_out_2d.device, dtype=x_dtype) if need_x else res_out_2d
         dw1: torch.Tensor | None = None
         dw2: torch.Tensor | None = None
         if n_rows > 0:
@@ -1807,6 +1900,8 @@ class _CenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
                 need_w1=need_w1,
                 need_w2=need_w2,
             )
+            if recomputed_x:
+                del x_2d
             if dw1_part is not None:
                 dw1 = reduce_dw_part(dw1_part, ctx.w1_dtype)
             if dw2_part is not None:
@@ -1821,6 +1916,7 @@ class _CenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
             dx.view(ctx.x_shape) if need_x else None,
             dw1,
             dw2,
+            None,
             None,
             None,
             None,
@@ -1858,6 +1954,7 @@ class _ReplayCenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
         res_out_2d = r_view.contiguous().view(-1, hidden)
         ctx.save_for_backward(x_2d, res_out_2d, w1_1d, w2_1d, rstd1, rstd2)
         ctx.x_shape = x.shape
+        ctx.x_dtype = x.dtype
         ctx.res_dtype = residual.dtype
         ctx.w1_dtype = post_weight.dtype
         ctx.w2_dtype = pre_weight.dtype
@@ -1866,9 +1963,7 @@ class _ReplayCenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_res_out: torch.Tensor | None, grad_norm_out: torch.Tensor | None):
-        dres, dx, dw1, dw2, _, _, _ = _CenteredRMSNormResidualAddCenteredNorm.backward(
-            ctx, grad_res_out, grad_norm_out
-        )
+        dres, dx, dw1, dw2, *_ = _CenteredRMSNormResidualAddCenteredNorm.backward(ctx, grad_res_out, grad_norm_out)
         return dres, dx, dw1, dw2, None, None, None, None
 
 
@@ -1972,6 +2067,7 @@ def centered_rms_norm_residual_add_centered_rms_norm(
     norm2_eps: float,
     *,
     stats_slot: list[tuple[torch.Tensor, torch.Tensor] | None] | None = None,
+    x_recomp_spec: dict | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused ``post_attention_layernorm`` + residual add + ``pre_feedforward_layernorm`` returning
     ``(residual_out, normed_out)`` in a single HBM pass for ``hidden <= 8192``."""
@@ -1983,7 +2079,7 @@ def centered_rms_norm_residual_add_centered_rms_norm(
             stats_slot[0] = (rstd1.detach(), rstd2.detach())
         return res_out, norm_out
     return _CenteredRMSNormResidualAddCenteredNorm.apply(
-        residual, x, post_weight, pre_weight, norm1_eps, norm2_eps, stats_slot
+        residual, x, post_weight, pre_weight, norm1_eps, norm2_eps, stats_slot, x_recomp_spec
     )
 
 
@@ -2854,9 +2950,21 @@ def build_muse_glimmer_warmup_units(
                 sigmoid_gate_mul_bwd_lora(
                     x, g, x, dh, write_x=True, write_gate=True, write_a=True, a_param_dtype=ad, rank=r
                 )
+                sigmoid_gate_mul_bwd_with_gated(x, g, None, write_x=False, write_gate=False, write_gated=True)
 
             _warm_sigmoid_gate_lora._halo_warmup_weight = 6
             units.append(_warm_sigmoid_gate_lora)
+
+    if warm_trainable:
+
+        def _warm_sigmoid_gate_full():
+            x = torch.zeros(32, 64, device=device, dtype=dtype)
+            g = torch.zeros(32, 64, device=device, dtype=dtype)
+            sigmoid_gate_mul_bwd_with_gated(x, g, None, write_x=False, write_gate=False, write_gated=True)
+            sigmoid_gate_mul_bwd_with_gated(x, g, x, write_x=True, write_gate=True, write_gated=False)
+
+        _warm_sigmoid_gate_full._halo_warmup_weight = 4
+        units.append(_warm_sigmoid_gate_full)
 
     return units
 
