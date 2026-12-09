@@ -2916,17 +2916,15 @@ def _decoder_layer_blocks_forward(
                 reserve_margin_bytes=res_replay_margin,
             )
         mlp_in_needs_grad = mlp_in.requires_grad
-        prev_mlp_live = prev_mlp_ref() if prev_mlp_ref is not None else None
-        prev_flags = _active_mlp_gu_replayed.get(prev_mlp_live) if prev_mlp_live is not None else None
         if (
             cache is None
+            and replay_tokens_ok
             and scope is not None
             and scope.is_recompute
             and scope.is_reentrant
             and grad_enabled
             and mlp_in_needs_grad
             and prev_mlp_ref is not None
-            and bool(prev_flags and prev_flags[-1])
         ):
             # Register backward prefetch cleanup once in the outer backward graph task (T_outer) rather than inside
             # the hook (which runs in T_inner_i and would clear prev_mlp's prefetch before prev_layer starts).

@@ -39,13 +39,16 @@ from halo.kernels.muse_spark import (
     MAX_SINGLE_PASS_NORM,
     build_muse_spark_warmup_units,
     centered_rms_norm,
+    centered_rms_norm_with_res,
     input_scaled_rms_norm,
     input_scaled_rms_norm_residual_gate,
     qk_rms_norm_rope_bthd,
-    replay_centered_rms_norm,
+    replay_centered_rms_norm_from_rstd_with_res,
+    replay_centered_rms_norm_with_res,
     replay_input_scaled_rms_norm_residual_gate,
     replay_qk_rms_norm_rope_bthd,
     replay_rms_norm_residual_gate_centered_norm,
+    replay_rms_norm_residual_gate_centered_norm_from_rstd,
     replay_rms_norm_sigmoid_gate,
     replay_weighted_rms_norm,
     residual_gate_mix,
@@ -145,6 +148,80 @@ def _supports_fp32_out_mm(device: torch.device, compute_dtype: torch.dtype, targ
     )
 
 
+def _can_alias_cat_dim0(*tensors: torch.Tensor) -> bool:
+    if len(tensors) < 2 or torch.compiler.is_compiling():
+        return False
+    first = tensors[0]
+    if not (
+        _is_plain_tensor(first)
+        and type(first.data) is torch.Tensor
+        and first.is_contiguous()
+        and first.ndim == 2
+        and first.numel() > 0
+    ):
+        return False
+    storage_ptr = first.untyped_storage().data_ptr()
+    if storage_ptr == 0:
+        return False
+    expected_off = first.storage_offset() + first.numel()
+    cols = first.shape[1]
+    for tensor in tensors[1:]:
+        if (
+            not (
+                _is_plain_tensor(tensor)
+                and type(tensor.data) is torch.Tensor
+                and tensor.is_contiguous()
+                and tensor.ndim == 2
+                and tensor.numel() > 0
+            )
+            or tensor.device != first.device
+            or tensor.dtype != first.dtype
+            or tensor.shape[1] != cols
+            or tensor.untyped_storage().data_ptr() != storage_ptr
+            or tensor.storage_offset() != expected_off
+        ):
+            return False
+        expected_off += tensor.numel()
+    return True
+
+
+def _try_alias_cat_dim0_no_grad(*tensors: torch.Tensor) -> torch.Tensor | None:
+    if not _can_alias_cat_dim0(*tensors):
+        return None
+    first = tensors[0]
+    total_rows = sum(t.shape[0] for t in tensors)
+    with torch.no_grad():
+        return torch.empty(0, dtype=first.dtype, device=first.device).set_(
+            first.untyped_storage(), first.storage_offset(), (total_rows, first.shape[1]), (first.shape[1], 1)
+        )
+
+
+def _project_qkv_gate_plain_fwd(
+    x: torch.Tensor,
+    wq: torch.Tensor,
+    wk: torch.Tensor,
+    wv: torch.Tensor,
+    wg: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    dq, dk, dv = wq.shape[0], wk.shape[0], wv.shape[0]
+    w_qkv = _try_alias_cat_dim0_no_grad(wq, wk, wv)
+    if w_qkv is not None:
+        qkv = F.linear(x, w_qkv)
+        del w_qkv
+        q_out = qkv[..., :dq]
+        k_out = qkv[..., dq : dq + dk]
+        # Copy v_out (~8 MiB at T=4096) so FA4/replay never pin dead q/k storage across layers.
+        v_out = qkv[..., dq + dk : dq + dk + dv].contiguous()
+        g_out = F.linear(x, wg)
+        return q_out, k_out, v_out, g_out
+    w_qk = _try_alias_cat_dim0_no_grad(wq, wk)
+    if w_qk is not None:
+        qk = F.linear(x, w_qk)
+        del w_qk
+        return qk[..., :dq], qk[..., dq : dq + dk], F.linear(x, wv), F.linear(x, wg)
+    return F.linear(x, wq), F.linear(x, wk), F.linear(x, wv), F.linear(x, wg)
+
+
 def _fused_attn_proj_lora_fwd_impl(
     x: torch.Tensor,
     wq: torch.Tensor,
@@ -179,16 +256,94 @@ def _fused_attn_proj_lora_fwd_impl(
     h_all = F.linear(x_lora, a_cat)
     h_parts = h_all.split(ranks, dim=-1)
 
-    outs = []
-    b_cast = []
+    w_bases = (wq, wk, wv, wg)
+    b_bases = (bq, bk, bv, bg)
+    b_cast = [b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype) for b_w in (qb, kb, vb, gb)]
+    outs: list[torch.Tensor | None] = [None, None, None, None]
     out_prefix = x_shape[:-1]
-    use_lora_first = x_2d.shape[0] >= 4096
+    n_rows = x_2d.shape[0]
+    use_lora_first = n_rows >= 4096
     zero_1 = _cached_zero_1(x_2d.device, x_2d.dtype) if use_lora_first else None
-    for w_base, b_base, h_i, b_w, scale_i in zip(
-        (wq, wk, wv, wg), (bq, bk, bv, bg), h_parts, (qb, kb, vb, gb), scales, strict=True
-    ):
-        b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
-        b_cast.append(b_c)
+
+    if use_lora_first:
+        can_qkv = (
+            x_2d.is_cuda
+            and bq is None
+            and bk is None
+            and bv is None
+            and b_cast[0].dtype == b_cast[1].dtype == b_cast[2].dtype == x_2d.dtype == wq.dtype
+        )
+        w_qkv = _try_alias_cat_dim0_no_grad(wq, wk, wv) if can_qkv else None
+        if w_qkv is not None:
+            dq, dk, dv = wq.shape[0], wk.shape[0], wv.shape[0]
+            out_qkv = torch.empty((n_rows, dq + dk + dv), device=x_2d.device, dtype=x_2d.dtype)
+            col_slices = (out_qkv[:, :dq], out_qkv[:, dq : dq + dk], out_qkv[:, dq + dk :])
+            for sl, h_i, b_c, scale_i in zip(col_slices, h_parts[:3], b_cast[:3], scales[:3], strict=True):
+                if scale_i == 1.0:
+                    torch.mm(h_i, b_c.t(), out=sl)
+                else:
+                    torch.addmm(zero_1, h_i, b_c.t(), beta=0.0, alpha=scale_i, out=sl)
+            out_qkv.addmm_(x_2d, w_qkv.t())
+            del w_qkv
+            outs[0] = out_qkv[:, :dq].view(*out_prefix, dq)
+            outs[1] = out_qkv[:, dq : dq + dk].view(*out_prefix, dk)
+            outs[2] = out_qkv[:, dq + dk :].contiguous().view(*out_prefix, dv)
+        else:
+            can_qk = (
+                x_2d.is_cuda
+                and bq is None
+                and bk is None
+                and b_cast[0].dtype == b_cast[1].dtype == x_2d.dtype == wq.dtype
+            )
+            w_qk = _try_alias_cat_dim0_no_grad(wq, wk) if can_qk else None
+            if w_qk is not None:
+                dq, dk = wq.shape[0], wk.shape[0]
+                out_qk = torch.empty((n_rows, dq + dk), device=x_2d.device, dtype=x_2d.dtype)
+                for sl, h_i, b_c, scale_i in zip(
+                    (out_qk[:, :dq], out_qk[:, dq:]), h_parts[:2], b_cast[:2], scales[:2], strict=True
+                ):
+                    if scale_i == 1.0:
+                        torch.mm(h_i, b_c.t(), out=sl)
+                    else:
+                        torch.addmm(zero_1, h_i, b_c.t(), beta=0.0, alpha=scale_i, out=sl)
+                out_qk.addmm_(x_2d, w_qk.t())
+                del w_qk
+                outs[0] = out_qk[:, :dq].view(*out_prefix, dq)
+                outs[1] = out_qk[:, dq:].view(*out_prefix, dk)
+    else:
+        idx = 0
+        while idx < 4:
+            if b_bases[idx] is None and b_cast[idx].dtype == x_2d.dtype == w_bases[idx].dtype:
+                end_idx = idx + 1
+                while (
+                    end_idx < 4
+                    and b_bases[end_idx] is None
+                    and b_cast[end_idx].dtype == x_2d.dtype == w_bases[end_idx].dtype
+                    and _can_alias_cat_dim0(*w_bases[idx : end_idx + 1])
+                ):
+                    end_idx += 1
+                if end_idx - idx >= 2:
+                    w_run = _try_alias_cat_dim0_no_grad(*w_bases[idx:end_idx])
+                    if w_run is not None:
+                        base_cat = F.linear(x_2d, w_run)
+                        del w_run
+                        col = 0
+                        for j in range(idx, end_idx):
+                            d_j = w_bases[j].shape[0]
+                            out_j = torch.addmm(
+                                base_cat[:, col : col + d_j], h_parts[j], b_cast[j].t(), beta=1.0, alpha=scales[j]
+                            )
+                            outs[j] = out_j.view(*out_prefix, d_j)
+                            col += d_j
+                        del base_cat
+                        idx = end_idx
+                        continue
+            idx += 1
+
+    for idx in range(4):
+        if outs[idx] is not None:
+            continue
+        w_base, b_base, h_i, b_c, scale_i = w_bases[idx], b_bases[idx], h_parts[idx], b_cast[idx], scales[idx]
         if use_lora_first and b_base is None and b_c.dtype == x_2d.dtype == w_base.dtype:
             # Start out from write-only low-rank GEMM so the compute-bound base addmm_ epilogue hides the read.
             out_i = (
@@ -203,7 +358,7 @@ def _fused_attn_proj_lora_fwd_impl(
                 out_i.addmm_(h_i, b_c.t(), beta=1.0, alpha=scale_i)
             else:
                 out_i = out_i + (F.linear(h_i, b_c) * scale_i).to(out_i.dtype)
-        outs.append(out_i.view(*out_prefix, w_base.shape[0]))
+        outs[idx] = out_i.view(*out_prefix, w_base.shape[0])
     return (
         (outs[0], outs[1], outs[2], outs[3]),
         x_lora,
@@ -479,7 +634,7 @@ class _FusedAttnProjPlain(torch.autograd.Function):
         ctx.set_materialize_grads(False)
         ctx.save_for_backward(x, wq, wk, wv, wg)
         with torch.amp.autocast(x.device.type, enabled=False):
-            return F.linear(x, wq), F.linear(x, wk), F.linear(x, wv), F.linear(x, wg)
+            return _project_qkv_gate_plain_fwd(x, wq, wk, wv, wg)
 
     @staticmethod
     @once_differentiable
@@ -1780,26 +1935,29 @@ def _decoder_layer_forward(
                     prefetched = launched > 0
         residual = hidden_states
         in_norm = self.input_layernorm
-        if (
-            scope is not None
-            and scope.is_reentrant
-            and scope.grad_enabled
-            and uses_direct_flash_replay()
-            and cache is None
-            and not torch.compiler.is_compiling()
-            and not torch.is_inference_mode_enabled()
-            and not (hidden_states.is_cuda and torch.cuda.is_current_stream_capturing())
-            and isinstance(in_norm, modeling_muse_spark.MuseSparkTextCenteredRMSNorm)
-            and _is_norm_fusable(in_norm, hidden_states)
+        orig_shape = hidden_states.shape
+        if isinstance(in_norm, modeling_muse_spark.MuseSparkTextCenteredRMSNorm) and _is_norm_fusable(
+            in_norm, hidden_states
         ):
             in_width = in_norm.weight.numel()
             in_2d = hidden_states.reshape(-1, in_width)
             in_w = in_norm.weight
             in_eps = float(in_norm.eps)
-            in_slot = scope.slot(self, "input_ln_replay")
+            can_in_replay = (
+                scope is not None
+                and scope.is_reentrant
+                and scope.grad_enabled
+                and uses_direct_flash_replay()
+                and cache is None
+                and not torch.compiler.is_compiling()
+                and not torch.is_inference_mode_enabled()
+                and not (hidden_states.is_cuda and torch.cuda.is_current_stream_capturing())
+            )
+            in_slot = scope.slot(self, "input_ln_replay") if can_in_replay else None
             in_sig = (in_2d.shape, in_2d.dtype, in_2d.device, in_w.shape, in_w.dtype, in_w._version, in_eps)
             in_out: torch.Tensor | None = None
-            if not torch.is_grad_enabled() and not scope.is_recompute:
+            res_out: torch.Tensor | None = None
+            if in_slot is not None and not torch.is_grad_enabled() and not scope.is_recompute:
                 prev_in = in_slot.pop("entry", None)
                 if prev_in is not None and prev_in[-1] is not None:
                     prev_in[-1].release()
@@ -1812,25 +1970,48 @@ def _decoder_layer_forward(
                             in_out.device, in_out.nbytes + in_rstd.nbytes, reserve_margin_bytes=norm_margin
                         )
                         if in_lease is not None:
-                            in_slot["entry"] = (in_out.detach(), in_rstd, in_sig, in_lease)
-            elif torch.is_grad_enabled() and scope.is_recompute:
+                            in_slot["entry"] = ("full", in_out.detach(), in_rstd, in_sig, in_lease)
+                        else:
+                            in_slot["entry"] = ("rstd_only", in_rstd.detach(), in_sig, None)
+            elif in_slot is not None and torch.is_grad_enabled() and scope.is_recompute:
                 in_entry = in_slot.pop("entry", None)
                 if in_entry is not None:
-                    saved_in, saved_in_rstd, saved_in_sig, in_lease = in_entry
+                    in_kind = in_entry[0]
+                    in_lease = in_entry[-1]
                     if in_lease is not None:
                         in_lease.release()
-                    if (
-                        not torch.is_anomaly_enabled()
-                        and saved_in_sig == in_sig
-                        and saved_in.device == in_2d.device
-                        and saved_in.dtype == in_2d.dtype
-                        and saved_in_rstd.device == in_2d.device
-                        and saved_in_rstd.dtype == torch.float32
-                    ):
-                        in_out = replay_centered_rms_norm(in_2d, in_w, saved_in, saved_in_rstd)
+                    if not torch.is_anomaly_enabled():
+                        if in_kind == "full":
+                            _, saved_in, saved_in_rstd, saved_in_sig, _ = in_entry
+                            if (
+                                saved_in_sig == in_sig
+                                and saved_in.device == in_2d.device
+                                and saved_in.dtype == in_2d.dtype
+                                and saved_in_rstd.device == in_2d.device
+                                and saved_in_rstd.dtype == torch.float32
+                            ):
+                                in_out, res_out = replay_centered_rms_norm_with_res(
+                                    in_2d, in_w, saved_in, saved_in_rstd
+                                )
+                        elif in_kind == "rstd_only":
+                            _, saved_in_rstd, saved_in_sig, _ = in_entry
+                            if (
+                                saved_in_sig == in_sig
+                                and saved_in_rstd.device == in_2d.device
+                                and saved_in_rstd.dtype == torch.float32
+                                and saved_in_rstd.numel() == in_2d.shape[0]
+                            ):
+                                in_out, res_out = replay_centered_rms_norm_from_rstd_with_res(
+                                    in_2d, in_w, saved_in_rstd
+                                )
             if in_out is None:
-                in_out = centered_rms_norm(in_2d, in_w, in_eps)
-            hidden_states = in_out.view(hidden_states.shape)
+                if torch.is_grad_enabled():
+                    in_out, res_out = centered_rms_norm_with_res(in_2d, in_w, in_eps)
+                else:
+                    in_out = centered_rms_norm(in_2d, in_w, in_eps)
+            if res_out is not None:
+                residual = res_out.view(orig_shape)
+            hidden_states = in_out.view(orig_shape)
         else:
             hidden_states = in_norm(hidden_states)
         prev_o_margin = getattr(_latent_replay_tls, "o_proj_margin", 0)
@@ -1903,24 +2084,51 @@ def _decoder_layer_forward(
                         residual_out.device, stash_bytes, reserve_margin_bytes=norm_margin
                     )
                     if ar_lease is not None:
-                        ar_slot["entry"] = (residual_out.detach(), normed_out.detach(), rstd1, rstd2, ar_sig, ar_lease)
+                        ar_slot["entry"] = (
+                            "full",
+                            residual_out.detach(),
+                            normed_out.detach(),
+                            rstd1,
+                            rstd2,
+                            ar_sig,
+                            ar_lease,
+                        )
+                    else:
+                        ar_slot["entry"] = ("rstd_only", rstd1.detach(), rstd2.detach(), ar_sig, None)
             elif ar_slot is not None and torch.is_grad_enabled() and scope.is_recompute:
                 entry = ar_slot.pop("entry", None)
                 if entry is not None:
-                    saved_res, saved_norm, rstd1, rstd2, saved_sig, ar_lease = entry
+                    ar_kind = entry[0]
+                    ar_lease = entry[-1]
                     if ar_lease is not None:
                         ar_lease.release()
-                    if (
-                        not torch.is_anomaly_enabled()
-                        and saved_sig == ar_sig
-                        and saved_res.device == res_2d.device
-                        and saved_res.dtype == res_2d.dtype
-                        and saved_norm.device == res_2d.device
-                        and saved_norm.dtype == res_2d.dtype
-                    ):
-                        residual_out, normed_out = replay_rms_norm_residual_gate_centered_norm(
-                            res_2d, x_2d, gate_p, pre_w, temp, g_eps, saved_res, saved_norm, rstd1, rstd2
-                        )
+                    if not torch.is_anomaly_enabled():
+                        if ar_kind == "full":
+                            _, saved_res, saved_norm, rstd1, rstd2, saved_sig, _ = entry
+                            if (
+                                saved_sig == ar_sig
+                                and saved_res.device == res_2d.device
+                                and saved_res.dtype == res_2d.dtype
+                                and saved_norm.device == res_2d.device
+                                and saved_norm.dtype == res_2d.dtype
+                            ):
+                                residual_out, normed_out = replay_rms_norm_residual_gate_centered_norm(
+                                    res_2d, x_2d, gate_p, pre_w, temp, g_eps, saved_res, saved_norm, rstd1, rstd2
+                                )
+                        elif ar_kind == "rstd_only":
+                            _, rstd1, rstd2, saved_sig, _ = entry
+                            if (
+                                saved_sig == ar_sig
+                                and rstd1.device == res_2d.device
+                                and rstd2.device == res_2d.device
+                                and rstd1.dtype == torch.float32
+                                and rstd2.dtype == torch.float32
+                                and rstd1.numel() == res_2d.shape[0]
+                                and rstd2.numel() == res_2d.shape[0]
+                            ):
+                                residual_out, normed_out = replay_rms_norm_residual_gate_centered_norm_from_rstd(
+                                    res_2d, x_2d, gate_p, pre_w, temp, g_eps, rstd1, rstd2
+                                )
             if residual_out is None or normed_out is None:
                 residual_out, normed_out = rms_norm_residual_gate_centered_norm(
                     res_2d, x_2d, gate_p, pre_w, temp, g_eps, n1_eps, n2_eps
@@ -2304,7 +2512,7 @@ def _attention_forward(
             if plain_ws is not None:
                 if not scope.is_recompute and not torch.is_grad_enabled():
                     with torch.amp.autocast(hidden_states.device.type, enabled=False):
-                        q_raw, k_raw, v_raw, gate_logits = (F.linear(hidden_states, w) for w in plain_ws)
+                        q_raw, k_raw, v_raw, gate_logits = _project_qkv_gate_plain_fwd(hidden_states, *plain_ws)
                     q_4d = q_raw.view(hidden_shape)
                     k_4d = k_raw.view(hidden_shape)
                     rstd_box = {}

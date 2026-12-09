@@ -28,6 +28,8 @@ from halo.hardware import supports_flash_attention
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.muse_glimmer import (
     MAX_SINGLE_PASS_NORM,
+    MAX_SWIGLU_LORA_RANK,
+    SWIGLU_LORA_K_ALIGN,
     build_muse_glimmer_warmup_units,
     centered_rms_norm_residual_add,
     centered_rms_norm_residual_add_centered_rms_norm,
@@ -953,8 +955,9 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
 
 class _FusedSwiGLUDownProjLoRA(torch.autograd.Function):
     """Unified ``down_proj(silu(gate) * up)`` with single-adapter frozen-base LoRA: fuses ``silu_mul + lora_A`` in
-    forward at ``T >= 2048``, drops saving ``act [T, M]`` for backward, keeps ``g_c @ w_base`` as a pure ``beta=0``
-    cuBLAS GEMM, and fuses ``d_act_lora + d_a + silu_mul_bwd`` in one Triton pass."""
+    forward at ``T >= 2048`` (and skips ``act`` allocation/writes completely when ``skip_fwd=True``), supports Pass-1->2
+    replay, drops saving ``act [T, M]`` for backward, keeps ``g_c @ w_base`` as a pure ``beta=0`` cuBLAS GEMM, and
+    fuses ``d_act_lora + d_a + silu_mul_bwd`` in one Triton pass."""
 
     @staticmethod
     def forward(
@@ -965,7 +968,9 @@ class _FusedSwiGLUDownProjLoRA(torch.autograd.Function):
         w_a: torch.Tensor,
         w_b: torch.Tensor,
         scale: float,
+        skip_fwd: bool = False,
     ) -> torch.Tensor:
+        replay_spec = _pop_proj_replay_spec()
         g_shape = gate.shape
         cols = g_shape[-1]
         a_param_dtype = w_a.dtype
@@ -979,8 +984,42 @@ class _FusedSwiGLUDownProjLoRA(torch.autograd.Function):
         u_2d = up.reshape(-1, cols).contiguous()
         a_c = (w_a if w_a.dtype == compute_dtype else w_a.to(compute_dtype)).contiguous()
         b_c = w_b if w_b.dtype == compute_dtype else w_b.to(compute_dtype)
+        ctx.g_shape = g_shape
+        ctx.a_param_dtype = a_param_dtype
+        ctx.compute_dtype = compute_dtype
+        ctx.scale = scale
+        if (
+            not skip_fwd
+            and replay_spec is not None
+            and replay_spec[0] == "replay"
+            and replay_spec[1].get("kind") == "swiglu_down_lora"
+        ):
+            stash = replay_spec[1]
+            saved_h = stash.get("h")
+            saved_out = stash.get("out")
+            expected_out_shape = (*g_shape[:-1], w_base.shape[0])
+            if (
+                saved_h is not None
+                and saved_out is not None
+                and saved_h.shape == (g_2d.shape[0], a_c.shape[0])
+                and saved_h.dtype == compute_dtype
+                and saved_h.device == g_2d.device
+                and saved_out.shape == expected_out_shape
+                and saved_out.dtype == gate.dtype
+                and saved_out.device == gate.device
+            ):
+                stash["used"] = True
+                out_view = _detach_replay_view(saved_out)
+                if g_2d.is_cuda:
+                    saved_h.record_stream(torch.cuda.current_stream(g_2d.device))
+                ctx.save_for_backward(g_2d, u_2d, saved_h, a_c, w_base, b_c)
+                return out_view
+        if skip_fwd:
+            _, h = silu_mul_lora_a_fwd(g_2d, u_2d, a_c, write_act=False)
+            ctx.save_for_backward(g_2d, u_2d, h, a_c, w_base, b_c)
+            return torch.empty((*g_shape[:-1], w_base.shape[0]), dtype=gate.dtype, device=gate.device)
         if g_2d.shape[0] >= _SWIGLU_LORA_FWD_MIN_ROWS:
-            act, h = silu_mul_lora_a_fwd(g_2d, u_2d, a_c)
+            act, h = silu_mul_lora_a_fwd(g_2d, u_2d, a_c, write_act=True)
         else:
             act = _SILU_MUL(g_2d, u_2d)
             h = F.linear(act, a_c)
@@ -996,12 +1035,14 @@ class _FusedSwiGLUDownProjLoRA(torch.autograd.Function):
                 out.addmm_(h, b_c.t(), beta=1.0, alpha=scale)
             else:
                 out = out + (F.linear(h, b_c) * scale).to(out.dtype)
+        out_view = out.view(*g_shape[:-1], w_base.shape[0])
+        if replay_spec is not None and replay_spec[0] == "stash":
+            stash = replay_spec[1]
+            stash["kind"] = "swiglu_down_lora"
+            stash["h"] = h.detach()
+            stash["out"] = out_view.detach()
         ctx.save_for_backward(g_2d, u_2d, h, a_c, w_base, b_c)
-        ctx.g_shape = g_shape
-        ctx.a_param_dtype = a_param_dtype
-        ctx.compute_dtype = compute_dtype
-        ctx.scale = scale
-        return out.view(*g_shape[:-1], w_base.shape[0])
+        return out_view
 
     @staticmethod
     @once_differentiable
@@ -1010,9 +1051,10 @@ class _FusedSwiGLUDownProjLoRA(torch.autograd.Function):
         compute_dtype = ctx.compute_dtype
         a_param_dtype = ctx.a_param_dtype
         scale = ctx.scale
-        need_g, need_u, _, need_a, need_b, _ = ctx.needs_input_grad
+        n_args = len(ctx.needs_input_grad)
+        need_g, need_u, _, need_a, need_b = ctx.needs_input_grad[:5]
         if not (need_g or need_u or need_a or need_b):
-            return None, None, None, None, None, None
+            return (None,) * n_args
 
         go_2d = grad_out.reshape(-1, w_base.shape[0])
         if 0 in go_2d.stride():
@@ -1064,7 +1106,34 @@ class _FusedSwiGLUDownProjLoRA(torch.autograd.Function):
                 dg = dg_2d.view(ctx.g_shape)
             if du_2d is not None:
                 du = du_2d.view(ctx.g_shape)
-        return dg, du, None, d_a, d_b, None
+        if n_args == 6:
+            return dg, du, None, d_a, d_b, None
+        return dg, du, None, d_a, d_b, None, None
+
+
+def _extract_fusable_swiglu_down_lora(
+    gate: torch.Tensor, up: torch.Tensor, down_proj: nn.Module
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float] | None:
+    if (
+        not gate.is_cuda
+        or gate.numel() == 0
+        or gate.dtype not in (torch.bfloat16, torch.float16)
+        or gate.dtype != up.dtype
+    ):
+        return None
+    cols = gate.shape[-1]
+    if cols <= 0 or cols % SWIGLU_LORA_K_ALIGN != 0:
+        return None
+    info = _extract_fusable_lora_proj(down_proj)
+    if info is None or info[1] is not None:
+        return None
+    w_base, _, w_a, w_b, scale = info
+    rank = w_a.shape[0]
+    if rank < 1 or rank > MAX_SWIGLU_LORA_RANK:
+        return None
+    if _resolve_lora_dtype(gate, w_a.dtype) != gate.dtype:
+        return None
+    return w_base, w_a, w_b, scale
 
 
 def _can_use_glimmer_replay(
@@ -1652,6 +1721,38 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
             and (scope.is_reentrant or lora_outs[0].requires_grad or lora_outs[1].requires_grad)
         ):
             _commit_stash_to_slot(mlp_slot, "gate_up", gu_stash, x.device, reserve_margin_bytes=gate_up_margin)
+        swiglu_down = _extract_fusable_swiglu_down_lora(lora_outs[0], lora_outs[1], self.down_proj)
+        if swiglu_down is not None:
+            w_base, w_a, w_b, scale = swiglu_down
+            if is_chained_down:
+                return _FusedSwiGLUDownProjLoRA.apply(
+                    lora_outs[0], lora_outs[1], w_base, w_a, w_b, scale, skip_lora_fwd
+                )
+            down_spec: tuple | None = None
+            down_stash: dict | None = None
+            if can_gu_replay and mlp_slot is not None and scope is not None:
+                if not scope.is_recompute:
+                    down_stash = {}
+                    down_spec = ("stash", down_stash, (False,))
+                elif torch.is_grad_enabled():
+                    down_entry = mlp_slot.pop("down", None)
+                    if down_entry is not None:
+                        down_stash, down_lease = down_entry
+                        down_lease.release()
+                        down_spec = ("replay", down_stash)
+            with _scoped_proj_replay(down_spec):
+                out = _FusedSwiGLUDownProjLoRA.apply(lora_outs[0], lora_outs[1], w_base, w_a, w_b, scale, False)
+            if (
+                can_gu_replay
+                and mlp_slot is not None
+                and scope is not None
+                and down_stash is not None
+                and down_spec is not None
+                and down_spec[0] == "stash"
+                and (scope.is_reentrant or out.requires_grad)
+            ):
+                _commit_stash_to_slot(mlp_slot, "down", down_stash, x.device)
+            return out
         act = _SILU_MUL(lora_outs[0], lora_outs[1])
         if is_chained_down:
             return _project_single_lora(self.down_proj, act, skip_fwd=skip_lora_fwd)
@@ -3316,10 +3417,10 @@ def _collect_muse_glimmer_warmup_units(model: nn.Module) -> list[Callable[[], No
         or hints.needs_full_logits is not None
     )
     default_dev: torch.device | None = None
-    by_device: dict[tuple[torch.device, torch.dtype], tuple[set, set, set, set, list[bool]]] = {}
+    by_device: dict[tuple[torch.device, torch.dtype], tuple[set, set, set, set, list[bool], set]] = {}
 
     def _bucket(device: torch.device, dtype: torch.dtype):
-        return by_device.setdefault((device, dtype), (set(), set(), set(), set(), [False, False]))
+        return by_device.setdefault((device, dtype), (set(), set(), set(), set(), [False, False], set()))
 
     def _target_dev(tensor: torch.Tensor) -> torch.device | None:
         nonlocal default_dev
@@ -3399,13 +3500,30 @@ def _collect_muse_glimmer_warmup_units(model: nn.Module) -> list[Callable[[], No
                     n_k = k_w.shape[0] // (attn_mod.head_dim * tp_size)
                     if n_q > 0 and n_k > 0:
                         _bucket(dev, q_w.dtype)[3].add((n_q, n_k, attn_mod.head_dim, float(attn_mod.qk_norm.eps)))
+            mlp_mod = getattr(module, "mlp", None)
+            down_mod = getattr(mlp_mod, "down_proj", None)
+            if down_mod is not None:
+                down_info = _extract_fusable_lora_proj(down_mod)
+                if (
+                    down_info is not None
+                    and down_info[1] is None
+                    and down_info[0].dtype in _SUPPORTED_DTYPES
+                    and (dev := _target_dev(down_info[0])) is not None
+                ):
+                    w_base, _, w_a, _, _ = down_info
+                    cols = w_base.shape[1]
+                    rank = w_a.shape[0]
+                    if cols > 0 and cols % SWIGLU_LORA_K_ALIGN == 0 and 1 <= rank <= MAX_SWIGLU_LORA_RANK:
+                        _bucket(dev, w_base.dtype)[5].add((cols, rank, w_a.dtype))
 
     warm_no_grad = hints.needs_no_grad is not False
     # Under run-scoped WarmupHints, warm_softcap_ce_kernels already warms fused_scale_softcap when needed; skip the
     # duplicate compile here while keeping standalone warm_muse_glimmer calls self-contained.
     warm_softcap = hints.needs_full_logits is None
     units = []
-    for (device, dtype), (sandwich, post_res, centered, attn_heads, flags) in sorted(by_device.items(), key=str):
+    for (device, dtype), (sandwich, post_res, centered, attn_heads, flags, swiglu_lora) in sorted(
+        by_device.items(), key=str
+    ):
         if hints.use_peft is True:
             warm_train, warm_frozen = False, True
         elif hints.use_peft is False:
@@ -3426,6 +3544,7 @@ def _collect_muse_glimmer_warmup_units(model: nn.Module) -> list[Callable[[], No
                 warm_frozen_l0=hints.input_requires_grad is not True,
                 warm_softcap=warm_softcap,
                 warm_no_grad=warm_no_grad,
+                swiglu_lora_layouts=swiglu_lora,
             )
         )
         centered_single_pass = {(h, e) for (h, e) in centered if h <= MAX_SINGLE_PASS_NORM}

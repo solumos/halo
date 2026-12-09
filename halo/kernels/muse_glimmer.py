@@ -11,16 +11,27 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.rms_norm import reduce_dw_part
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 MAX_SINGLE_PASS_NORM = 8192
 MAX_SWIGLU_LORA_RANK = 128
 SWIGLU_LORA_K_ALIGN = 64
 _MAX_WEIGHT_GRAD_BLOCKS = 256
+_NORM_ROWS_PER_CTA = 4
+_SPLIT3_BLOCK_0 = 4096
+_SPLIT3_BLOCK_1 = 2048
+_SPLIT3_BLOCK_2 = 512
+_SPLIT3_HIDDEN = _SPLIT3_BLOCK_0 + _SPLIT3_BLOCK_1 + _SPLIT3_BLOCK_2
+_SPLIT3_NUM_WARPS = 16
 _SOFTCAP_BLOCK = 4096
 _SCATTER_ROWS_BLOCK = 4096
 # Verified against upstream MuseGlimmerTextCenteredRMSNorm: `output * (1.0 + self.weight.float())`.
 _CENTERED_ADD_IN_WEIGHT_DTYPE = False
+
+
+def _is_glimmer_split3(hidden: int) -> bool:
+    return hidden == _SPLIT3_HIDDEN
 
 
 def _norm_launch(hidden: int) -> tuple[int, bool, int]:
@@ -71,7 +82,7 @@ def _fast_tanh(x):
     )
 
 
-@triton.jit(do_not_specialize=["n_rows"])
+@triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
 def _centered_norm_res_add_fwd_kernel(
     res_ptr,
     x_ptr,
@@ -82,34 +93,40 @@ def _centered_norm_res_add_fwd_kernel(
     hidden,
     inv_hidden,
     eps,
+    rows_per_cta,
     WRITE_RSTD: tl.constexpr,
     EVEN_H: tl.constexpr,
     ADD_IN_WEIGHT_DTYPE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    if row >= n_rows:
+    pid = tl.program_id(0).to(tl.int64)
+    row_start = pid * rows_per_cta
+    if row_start >= n_rows:
         return
+    row_end = tl.minimum(row_start + rows_per_cta, n_rows)
     cols = tl.arange(0, BLOCK)
     mask = cols < hidden
-    row_base = row * hidden
-    if EVEN_H:
-        res = tl.load(res_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
-        x = tl.load(x_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
-    else:
-        res = tl.load(res_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        x = tl.load(x_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     s = _load_centered_scale(w_ptr, cols, mask, EVEN_H, ADD_IN_WEIGHT_DTYPE)
-    rstd = tl.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + eps)
-    if WRITE_RSTD:
-        tl.store(rstd_ptr + row, rstd, eviction_policy="evict_first")
     out_dtype = out_ptr.dtype.element_ty
-    normed = (x * rstd * s).to(out_dtype).to(tl.float32)
-    out = (res + normed).to(out_dtype)
-    if EVEN_H:
-        tl.store(out_ptr + row_base + cols, out, eviction_policy="evict_first")
-    else:
-        tl.store(out_ptr + row_base + cols, out, mask=mask, eviction_policy="evict_first")
+    for row in range(row_start, row_end):
+        row_base = row * hidden
+        if EVEN_H:
+            res = tl.load(res_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
+            x = tl.load(x_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
+        else:
+            res = tl.load(res_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            x = tl.load(x_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        rstd = tl.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + eps)
+        if WRITE_RSTD:
+            tl.store(rstd_ptr + row, rstd, eviction_policy="evict_first")
+        normed = (x * rstd * s).to(out_dtype).to(tl.float32)
+        out = (res + normed).to(out_dtype)
+        if EVEN_H:
+            tl.store(out_ptr + row_base + cols, out, eviction_policy="evict_first")
+        else:
+            tl.store(out_ptr + row_base + cols, out, mask=mask, eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["n_rows", "rows_per_block"])
@@ -167,26 +184,32 @@ def _centered_norm_res_add_bwd_kernel(
             tl.store(dw_part_ptr + pid * hidden + cols, dw_acc, mask=mask, eviction_policy="evict_first")
         return
 
-    if pid >= n_rows or not WRITE_X:
+    if not WRITE_X:
         return
-    row_base = pid * hidden
-    if EVEN_H:
-        dy = tl.load(dy_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
-        x = tl.load(x_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
-    else:
-        dy = tl.load(dy_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        x = tl.load(x_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-    rstd = tl.load(rstd_ptr + pid, eviction_policy="evict_first")
-    dys = dy * s
-    c = tl.sum(dys * x, axis=0) * inv_hidden * rstd * rstd
-    dx = ((dys - x * c) * rstd).to(dx_ptr.dtype.element_ty)
-    if EVEN_H:
-        tl.store(dx_ptr + row_base + cols, dx, eviction_policy="evict_first")
-    else:
-        tl.store(dx_ptr + row_base + cols, dx, mask=mask, eviction_policy="evict_first")
+    row_start = pid * rows_per_block
+    if row_start >= n_rows:
+        return
+    row_end = tl.minimum(row_start + rows_per_block, n_rows)
+    dx_dtype = dx_ptr.dtype.element_ty
+    for row in range(row_start, row_end):
+        row_base = row * hidden
+        if EVEN_H:
+            dy = tl.load(dy_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
+            x = tl.load(x_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
+        else:
+            dy = tl.load(dy_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            x = tl.load(x_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        rstd = tl.load(rstd_ptr + row, eviction_policy="evict_first")
+        dys = dy * s
+        c = tl.sum(dys * x, axis=0) * inv_hidden * rstd * rstd
+        dx = ((dys - x * c) * rstd).to(dx_dtype)
+        if EVEN_H:
+            tl.store(dx_ptr + row_base + cols, dx, eviction_policy="evict_first")
+        else:
+            tl.store(dx_ptr + row_base + cols, dx, mask=mask, eviction_policy="evict_first")
 
 
-@triton.jit(do_not_specialize=["n_rows"])
+@triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
 def _centered_norm_res_add_centered_norm_fwd_kernel(
     res_ptr,
     x_ptr,
@@ -201,43 +224,47 @@ def _centered_norm_res_add_centered_norm_fwd_kernel(
     inv_hidden,
     eps1,
     eps2,
+    rows_per_cta,
     WRITE_RSTD: tl.constexpr,
     EVEN_H: tl.constexpr,
     ADD_IN_WEIGHT_DTYPE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    if row >= n_rows:
+    pid = tl.program_id(0).to(tl.int64)
+    row_start = pid * rows_per_cta
+    if row_start >= n_rows:
         return
+    row_end = tl.minimum(row_start + rows_per_cta, n_rows)
     cols = tl.arange(0, BLOCK)
     mask = cols < hidden
-    row_base = row * hidden
-    if EVEN_H:
-        res = tl.load(res_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
-        x = tl.load(x_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
-    else:
-        res = tl.load(res_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        x = tl.load(x_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     s1 = _load_centered_scale(w1_ptr, cols, mask, EVEN_H, ADD_IN_WEIGHT_DTYPE)
     s2 = _load_centered_scale(w2_ptr, cols, mask, EVEN_H, ADD_IN_WEIGHT_DTYPE)
-
     out_dtype = res_out_ptr.dtype.element_ty
-    rstd1 = tl.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + eps1)
-    norm1 = (x * rstd1 * s1).to(out_dtype).to(tl.float32)
-    res_out = (res + norm1).to(out_dtype)
-    res_f = res_out.to(tl.float32)
-    rstd2 = tl.rsqrt(tl.sum(res_f * res_f, axis=0) * inv_hidden + eps2)
-    norm2 = (res_f * rstd2 * s2).to(out_dtype)
-
-    if WRITE_RSTD:
-        tl.store(rstd1_ptr + row, rstd1, eviction_policy="evict_first")
-        tl.store(rstd2_ptr + row, rstd2, eviction_policy="evict_first")
-    if EVEN_H:
-        tl.store(res_out_ptr + row_base + cols, res_out, eviction_policy="evict_first")
-        tl.store(norm_out_ptr + row_base + cols, norm2, eviction_policy="evict_first")
-    else:
-        tl.store(res_out_ptr + row_base + cols, res_out, mask=mask, eviction_policy="evict_first")
-        tl.store(norm_out_ptr + row_base + cols, norm2, mask=mask, eviction_policy="evict_first")
+    for row in range(row_start, row_end):
+        row_base = row * hidden
+        if EVEN_H:
+            res = tl.load(res_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
+            x = tl.load(x_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
+        else:
+            res = tl.load(res_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            x = tl.load(x_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        rstd1 = tl.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + eps1)
+        norm1 = (x * rstd1 * s1).to(out_dtype).to(tl.float32)
+        res_out = (res + norm1).to(out_dtype)
+        res_f = res_out.to(tl.float32)
+        rstd2 = tl.rsqrt(tl.sum(res_f * res_f, axis=0) * inv_hidden + eps2)
+        norm2 = (res_f * rstd2 * s2).to(out_dtype)
+        if WRITE_RSTD:
+            tl.store(rstd1_ptr + row, rstd1, eviction_policy="evict_first")
+            tl.store(rstd2_ptr + row, rstd2, eviction_policy="evict_first")
+        if EVEN_H:
+            tl.store(res_out_ptr + row_base + cols, res_out, eviction_policy="evict_first")
+            tl.store(norm_out_ptr + row_base + cols, norm2, eviction_policy="evict_first")
+        else:
+            tl.store(res_out_ptr + row_base + cols, res_out, mask=mask, eviction_policy="evict_first")
+            tl.store(norm_out_ptr + row_base + cols, norm2, mask=mask, eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["n_rows", "rows_per_block"])
@@ -359,60 +386,365 @@ def _centered_norm_res_add_centered_norm_bwd_kernel(
                 tl.store(dw2_part_ptr + pid * hidden + cols, dw2_acc, mask=mask, eviction_policy="evict_first")
         return
 
-    if pid >= n_rows:
+    row_start = pid * rows_per_block
+    if row_start >= n_rows:
         return
-    row_base = pid * hidden
-    if EVEN_H:
-        x = tl.load(x_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
-        res_f = tl.load(res_out_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
-        dres_o = (
-            tl.load(dres_out_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
-            if HAS_DRES_OUT
-            else tl.zeros([BLOCK], dtype=tl.float32)
-        )
-        dnorm_o = (
-            tl.load(dnorm_out_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
-            if HAS_DNORM_OUT
-            else tl.zeros([BLOCK], dtype=tl.float32)
-        )
-    else:
-        x = tl.load(x_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        res_f = tl.load(res_out_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
-            tl.float32
-        )
-        dres_o = (
-            tl.load(dres_out_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            if HAS_DRES_OUT
-            else tl.zeros([BLOCK], dtype=tl.float32)
-        )
-        dnorm_o = (
-            tl.load(dnorm_out_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+    row_end = tl.minimum(row_start + rows_per_block, n_rows)
+    for row in range(row_start, row_end):
+        row_base = row * hidden
+        if EVEN_H:
+            x = tl.load(x_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
+            res_f = tl.load(res_out_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
+            dres_o = (
+                tl.load(dres_out_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
+                if HAS_DRES_OUT
+                else tl.zeros([BLOCK], dtype=tl.float32)
+            )
+            dnorm_o = (
+                tl.load(dnorm_out_ptr + row_base + cols, eviction_policy="evict_first").to(tl.float32)
+                if HAS_DNORM_OUT
+                else tl.zeros([BLOCK], dtype=tl.float32)
+            )
+        else:
+            x = tl.load(x_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            res_f = tl.load(res_out_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
                 tl.float32
             )
-            if HAS_DNORM_OUT
-            else tl.zeros([BLOCK], dtype=tl.float32)
+            dres_o = (
+                tl.load(dres_out_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                if HAS_DRES_OUT
+                else tl.zeros([BLOCK], dtype=tl.float32)
+            )
+            dnorm_o = (
+                tl.load(dnorm_out_ptr + row_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                if HAS_DNORM_OUT
+                else tl.zeros([BLOCK], dtype=tl.float32)
+            )
+        rstd1 = tl.load(rstd1_ptr + row, eviction_policy="evict_first")
+        rstd2 = tl.load(rstd2_ptr + row, eviction_policy="evict_first")
+        if HAS_DNORM_OUT:
+            g2s2 = dnorm_o * s2
+            c2 = tl.sum(g2s2 * res_f, axis=0) * inv_hidden * rstd2 * rstd2
+            d_res_total = dres_o + (g2s2 - res_f * c2) * rstd2
+        else:
+            d_res_total = dres_o
+        if WRITE_RES:
+            if EVEN_H:
+                tl.store(dres_ptr + row_base + cols, d_res_total.to(dres_dtype), eviction_policy="evict_first")
+            else:
+                tl.store(
+                    dres_ptr + row_base + cols, d_res_total.to(dres_dtype), mask=mask, eviction_policy="evict_first"
+                )
+        if WRITE_X:
+            g1s1 = d_res_total * s1
+            c1 = tl.sum(g1s1 * x, axis=0) * inv_hidden * rstd1 * rstd1
+            dx = ((g1s1 - x * c1) * rstd1).to(dx_dtype)
+            if EVEN_H:
+                tl.store(dx_ptr + row_base + cols, dx, eviction_policy="evict_first")
+            else:
+                tl.store(dx_ptr + row_base + cols, dx, mask=mask, eviction_policy="evict_first")
+
+
+@triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
+def _centered_norm_res_add_split3_fwd_kernel(
+    res_ptr,
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    rstd_ptr,
+    n_rows,
+    hidden,
+    inv_hidden,
+    eps,
+    rows_per_cta,
+    WRITE_RSTD: tl.constexpr,
+    ADD_IN_WEIGHT_DTYPE: tl.constexpr,
+    BLOCK_0: tl.constexpr,
+    BLOCK_1: tl.constexpr,
+    BLOCK_2: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    row_start = pid * rows_per_cta
+    if row_start >= n_rows:
+        return
+    row_end = tl.minimum(row_start + rows_per_cta, n_rows)
+    c0 = tl.arange(0, BLOCK_0)
+    c1 = BLOCK_0 + tl.arange(0, BLOCK_1)
+    c2 = BLOCK_0 + BLOCK_1 + tl.arange(0, BLOCK_2)
+    s0 = _load_centered_scale(w_ptr, c0, None, True, ADD_IN_WEIGHT_DTYPE)
+    s1 = _load_centered_scale(w_ptr, c1, None, True, ADD_IN_WEIGHT_DTYPE)
+    s2 = _load_centered_scale(w_ptr, c2, None, True, ADD_IN_WEIGHT_DTYPE)
+    out_dtype = out_ptr.dtype.element_ty
+    for row in range(row_start, row_end):
+        row_base = row * hidden
+        r0 = tl.load(res_ptr + row_base + c0, eviction_policy="evict_first").to(tl.float32)
+        r1 = tl.load(res_ptr + row_base + c1, eviction_policy="evict_first").to(tl.float32)
+        r2 = tl.load(res_ptr + row_base + c2, eviction_policy="evict_first").to(tl.float32)
+        x0 = tl.load(x_ptr + row_base + c0, eviction_policy="evict_first").to(tl.float32)
+        x1 = tl.load(x_ptr + row_base + c1, eviction_policy="evict_first").to(tl.float32)
+        x2 = tl.load(x_ptr + row_base + c2, eviction_policy="evict_first").to(tl.float32)
+        sum_sq = tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0) + tl.sum(x2 * x2, axis=0)
+        rstd = tl.rsqrt(sum_sq * inv_hidden + eps)
+        if WRITE_RSTD:
+            tl.store(rstd_ptr + row, rstd, eviction_policy="evict_first")
+        tl.store(
+            out_ptr + row_base + c0,
+            (r0 + (x0 * rstd * s0).to(out_dtype).to(tl.float32)).to(out_dtype),
+            eviction_policy="evict_first",
         )
-    rstd1 = tl.load(rstd1_ptr + pid, eviction_policy="evict_first")
-    rstd2 = tl.load(rstd2_ptr + pid, eviction_policy="evict_first")
-    if HAS_DNORM_OUT:
-        g2s2 = dnorm_o * s2
-        c2 = tl.sum(g2s2 * res_f, axis=0) * inv_hidden * rstd2 * rstd2
-        d_res_total = dres_o + (g2s2 - res_f * c2) * rstd2
-    else:
-        d_res_total = dres_o
-    if WRITE_RES:
-        if EVEN_H:
-            tl.store(dres_ptr + row_base + cols, d_res_total.to(dres_dtype), eviction_policy="evict_first")
+        tl.store(
+            out_ptr + row_base + c1,
+            (r1 + (x1 * rstd * s1).to(out_dtype).to(tl.float32)).to(out_dtype),
+            eviction_policy="evict_first",
+        )
+        tl.store(
+            out_ptr + row_base + c2,
+            (r2 + (x2 * rstd * s2).to(out_dtype).to(tl.float32)).to(out_dtype),
+            eviction_policy="evict_first",
+        )
+
+
+@triton.jit(do_not_specialize=["n_rows", "rows_per_block"])
+def _centered_norm_res_add_split3_bwd_kernel(
+    dy_ptr,
+    x_ptr,
+    w_ptr,
+    rstd_ptr,
+    dx_ptr,
+    dw_part_ptr,
+    n_rows,
+    hidden,
+    inv_hidden,
+    rows_per_block,
+    WRITE_X: tl.constexpr,
+    WRITE_W: tl.constexpr,
+    ADD_IN_WEIGHT_DTYPE: tl.constexpr,
+    BLOCK_0: tl.constexpr,
+    BLOCK_1: tl.constexpr,
+    BLOCK_2: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    c0 = tl.arange(0, BLOCK_0)
+    c1 = BLOCK_0 + tl.arange(0, BLOCK_1)
+    c2 = BLOCK_0 + BLOCK_1 + tl.arange(0, BLOCK_2)
+    s0 = _load_centered_scale(w_ptr, c0, None, True, ADD_IN_WEIGHT_DTYPE)
+    s1 = _load_centered_scale(w_ptr, c1, None, True, ADD_IN_WEIGHT_DTYPE)
+    s2 = _load_centered_scale(w_ptr, c2, None, True, ADD_IN_WEIGHT_DTYPE)
+    dx_dtype = dx_ptr.dtype.element_ty
+    if WRITE_W:
+        row_start = pid * rows_per_block
+        row_end = tl.minimum(row_start + rows_per_block, n_rows)
+        dw0 = tl.zeros([BLOCK_0], dtype=tl.float32)
+        dw1 = tl.zeros([BLOCK_1], dtype=tl.float32)
+        dw2 = tl.zeros([BLOCK_2], dtype=tl.float32)
+        for row in range(row_start, row_end):
+            row_base = row * hidden
+            dy0 = tl.load(dy_ptr + row_base + c0, eviction_policy="evict_first").to(tl.float32)
+            dy1 = tl.load(dy_ptr + row_base + c1, eviction_policy="evict_first").to(tl.float32)
+            dy2 = tl.load(dy_ptr + row_base + c2, eviction_policy="evict_first").to(tl.float32)
+            x0 = tl.load(x_ptr + row_base + c0, eviction_policy="evict_first").to(tl.float32)
+            x1 = tl.load(x_ptr + row_base + c1, eviction_policy="evict_first").to(tl.float32)
+            x2 = tl.load(x_ptr + row_base + c2, eviction_policy="evict_first").to(tl.float32)
+            rstd = tl.load(rstd_ptr + row, eviction_policy="evict_first")
+            dw0 += dy0 * (x0 * rstd)
+            dw1 += dy1 * (x1 * rstd)
+            dw2 += dy2 * (x2 * rstd)
+            if WRITE_X:
+                dys0 = dy0 * s0
+                dys1 = dy1 * s1
+                dys2 = dy2 * s2
+                dot = tl.sum(dys0 * x0, axis=0) + tl.sum(dys1 * x1, axis=0) + tl.sum(dys2 * x2, axis=0)
+                c = dot * inv_hidden * rstd * rstd
+                tl.store(dx_ptr + row_base + c0, ((dys0 - x0 * c) * rstd).to(dx_dtype), eviction_policy="evict_first")
+                tl.store(dx_ptr + row_base + c1, ((dys1 - x1 * c) * rstd).to(dx_dtype), eviction_policy="evict_first")
+                tl.store(dx_ptr + row_base + c2, ((dys2 - x2 * c) * rstd).to(dx_dtype), eviction_policy="evict_first")
+        dw_base = pid * hidden
+        tl.store(dw_part_ptr + dw_base + c0, dw0, eviction_policy="evict_first")
+        tl.store(dw_part_ptr + dw_base + c1, dw1, eviction_policy="evict_first")
+        tl.store(dw_part_ptr + dw_base + c2, dw2, eviction_policy="evict_first")
+        return
+
+    if not WRITE_X:
+        return
+    row_start = pid * rows_per_block
+    if row_start >= n_rows:
+        return
+    row_end = tl.minimum(row_start + rows_per_block, n_rows)
+    for row in range(row_start, row_end):
+        row_base = row * hidden
+        dy0 = tl.load(dy_ptr + row_base + c0, eviction_policy="evict_first").to(tl.float32)
+        dy1 = tl.load(dy_ptr + row_base + c1, eviction_policy="evict_first").to(tl.float32)
+        dy2 = tl.load(dy_ptr + row_base + c2, eviction_policy="evict_first").to(tl.float32)
+        x0 = tl.load(x_ptr + row_base + c0, eviction_policy="evict_first").to(tl.float32)
+        x1 = tl.load(x_ptr + row_base + c1, eviction_policy="evict_first").to(tl.float32)
+        x2 = tl.load(x_ptr + row_base + c2, eviction_policy="evict_first").to(tl.float32)
+        rstd = tl.load(rstd_ptr + row, eviction_policy="evict_first")
+        dys0 = dy0 * s0
+        dys1 = dy1 * s1
+        dys2 = dy2 * s2
+        dot = tl.sum(dys0 * x0, axis=0) + tl.sum(dys1 * x1, axis=0) + tl.sum(dys2 * x2, axis=0)
+        c = dot * inv_hidden * rstd * rstd
+        tl.store(dx_ptr + row_base + c0, ((dys0 - x0 * c) * rstd).to(dx_dtype), eviction_policy="evict_first")
+        tl.store(dx_ptr + row_base + c1, ((dys1 - x1 * c) * rstd).to(dx_dtype), eviction_policy="evict_first")
+        tl.store(dx_ptr + row_base + c2, ((dys2 - x2 * c) * rstd).to(dx_dtype), eviction_policy="evict_first")
+
+
+@triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
+def _centered_norm_res_add_centered_norm_split3_fwd_kernel(
+    res_ptr,
+    x_ptr,
+    w1_ptr,
+    w2_ptr,
+    res_out_ptr,
+    norm_out_ptr,
+    rstd1_ptr,
+    rstd2_ptr,
+    n_rows,
+    hidden,
+    inv_hidden,
+    eps1,
+    eps2,
+    rows_per_cta,
+    WRITE_RSTD: tl.constexpr,
+    ADD_IN_WEIGHT_DTYPE: tl.constexpr,
+    BLOCK_0: tl.constexpr,
+    BLOCK_1: tl.constexpr,
+    BLOCK_2: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    row_start = pid * rows_per_cta
+    if row_start >= n_rows:
+        return
+    row_end = tl.minimum(row_start + rows_per_cta, n_rows)
+    c0 = tl.arange(0, BLOCK_0)
+    c1 = BLOCK_0 + tl.arange(0, BLOCK_1)
+    c2 = BLOCK_0 + BLOCK_1 + tl.arange(0, BLOCK_2)
+    s1_0 = _load_centered_scale(w1_ptr, c0, None, True, ADD_IN_WEIGHT_DTYPE)
+    s1_1 = _load_centered_scale(w1_ptr, c1, None, True, ADD_IN_WEIGHT_DTYPE)
+    s1_2 = _load_centered_scale(w1_ptr, c2, None, True, ADD_IN_WEIGHT_DTYPE)
+    s2_0 = _load_centered_scale(w2_ptr, c0, None, True, ADD_IN_WEIGHT_DTYPE)
+    s2_1 = _load_centered_scale(w2_ptr, c1, None, True, ADD_IN_WEIGHT_DTYPE)
+    s2_2 = _load_centered_scale(w2_ptr, c2, None, True, ADD_IN_WEIGHT_DTYPE)
+    out_dtype = res_out_ptr.dtype.element_ty
+    for row in range(row_start, row_end):
+        row_base = row * hidden
+        r0 = tl.load(res_ptr + row_base + c0, eviction_policy="evict_first").to(tl.float32)
+        r1 = tl.load(res_ptr + row_base + c1, eviction_policy="evict_first").to(tl.float32)
+        r2 = tl.load(res_ptr + row_base + c2, eviction_policy="evict_first").to(tl.float32)
+        x0 = tl.load(x_ptr + row_base + c0, eviction_policy="evict_first").to(tl.float32)
+        x1 = tl.load(x_ptr + row_base + c1, eviction_policy="evict_first").to(tl.float32)
+        x2 = tl.load(x_ptr + row_base + c2, eviction_policy="evict_first").to(tl.float32)
+        sum1 = tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0) + tl.sum(x2 * x2, axis=0)
+        rstd1 = tl.rsqrt(sum1 * inv_hidden + eps1)
+        ro0 = (r0 + (x0 * rstd1 * s1_0).to(out_dtype).to(tl.float32)).to(out_dtype)
+        ro1 = (r1 + (x1 * rstd1 * s1_1).to(out_dtype).to(tl.float32)).to(out_dtype)
+        ro2 = (r2 + (x2 * rstd1 * s1_2).to(out_dtype).to(tl.float32)).to(out_dtype)
+        rf0 = ro0.to(tl.float32)
+        rf1 = ro1.to(tl.float32)
+        rf2 = ro2.to(tl.float32)
+        sum2 = tl.sum(rf0 * rf0, axis=0) + tl.sum(rf1 * rf1, axis=0) + tl.sum(rf2 * rf2, axis=0)
+        rstd2 = tl.rsqrt(sum2 * inv_hidden + eps2)
+        if WRITE_RSTD:
+            tl.store(rstd1_ptr + row, rstd1, eviction_policy="evict_first")
+            tl.store(rstd2_ptr + row, rstd2, eviction_policy="evict_first")
+        tl.store(res_out_ptr + row_base + c0, ro0, eviction_policy="evict_first")
+        tl.store(res_out_ptr + row_base + c1, ro1, eviction_policy="evict_first")
+        tl.store(res_out_ptr + row_base + c2, ro2, eviction_policy="evict_first")
+        tl.store(norm_out_ptr + row_base + c0, (rf0 * rstd2 * s2_0).to(out_dtype), eviction_policy="evict_first")
+        tl.store(norm_out_ptr + row_base + c1, (rf1 * rstd2 * s2_1).to(out_dtype), eviction_policy="evict_first")
+        tl.store(norm_out_ptr + row_base + c2, (rf2 * rstd2 * s2_2).to(out_dtype), eviction_policy="evict_first")
+
+
+@triton.jit(do_not_specialize=["n_rows", "rows_per_block"])
+def _centered_norm_res_add_centered_norm_split3_bwd_kernel(
+    dres_out_ptr,
+    dnorm_out_ptr,
+    x_ptr,
+    res_out_ptr,
+    w1_ptr,
+    w2_ptr,
+    rstd1_ptr,
+    rstd2_ptr,
+    dres_ptr,
+    dx_ptr,
+    n_rows,
+    hidden,
+    inv_hidden,
+    rows_per_block,
+    HAS_DRES_OUT: tl.constexpr,
+    HAS_DNORM_OUT: tl.constexpr,
+    WRITE_RES: tl.constexpr,
+    WRITE_X: tl.constexpr,
+    ADD_IN_WEIGHT_DTYPE: tl.constexpr,
+    BLOCK_0: tl.constexpr,
+    BLOCK_1: tl.constexpr,
+    BLOCK_2: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    row_start = pid * rows_per_block
+    if row_start >= n_rows:
+        return
+    row_end = tl.minimum(row_start + rows_per_block, n_rows)
+    c0 = tl.arange(0, BLOCK_0)
+    c1 = BLOCK_0 + tl.arange(0, BLOCK_1)
+    c2 = BLOCK_0 + BLOCK_1 + tl.arange(0, BLOCK_2)
+    s1_0 = _load_centered_scale(w1_ptr, c0, None, True, ADD_IN_WEIGHT_DTYPE)
+    s1_1 = _load_centered_scale(w1_ptr, c1, None, True, ADD_IN_WEIGHT_DTYPE)
+    s1_2 = _load_centered_scale(w1_ptr, c2, None, True, ADD_IN_WEIGHT_DTYPE)
+    s2_0 = _load_centered_scale(w2_ptr, c0, None, True, ADD_IN_WEIGHT_DTYPE)
+    s2_1 = _load_centered_scale(w2_ptr, c1, None, True, ADD_IN_WEIGHT_DTYPE)
+    s2_2 = _load_centered_scale(w2_ptr, c2, None, True, ADD_IN_WEIGHT_DTYPE)
+    dres_dtype = dres_ptr.dtype.element_ty
+    dx_dtype = dx_ptr.dtype.element_ty
+    for row in range(row_start, row_end):
+        row_base = row * hidden
+        if HAS_DRES_OUT:
+            dr0 = tl.load(dres_out_ptr + row_base + c0, eviction_policy="evict_first").to(tl.float32)
+            dr1 = tl.load(dres_out_ptr + row_base + c1, eviction_policy="evict_first").to(tl.float32)
+            dr2 = tl.load(dres_out_ptr + row_base + c2, eviction_policy="evict_first").to(tl.float32)
         else:
-            tl.store(dres_ptr + row_base + cols, d_res_total.to(dres_dtype), mask=mask, eviction_policy="evict_first")
-    if WRITE_X:
-        g1s1 = d_res_total * s1
-        c1 = tl.sum(g1s1 * x, axis=0) * inv_hidden * rstd1 * rstd1
-        dx = ((g1s1 - x * c1) * rstd1).to(dx_dtype)
-        if EVEN_H:
-            tl.store(dx_ptr + row_base + cols, dx, eviction_policy="evict_first")
+            dr0 = tl.zeros([BLOCK_0], dtype=tl.float32)
+            dr1 = tl.zeros([BLOCK_1], dtype=tl.float32)
+            dr2 = tl.zeros([BLOCK_2], dtype=tl.float32)
+        if HAS_DNORM_OUT:
+            rstd2 = tl.load(rstd2_ptr + row, eviction_policy="evict_first")
+            rf0 = tl.load(res_out_ptr + row_base + c0, eviction_policy="evict_first").to(tl.float32)
+            rf1 = tl.load(res_out_ptr + row_base + c1, eviction_policy="evict_first").to(tl.float32)
+            rf2 = tl.load(res_out_ptr + row_base + c2, eviction_policy="evict_first").to(tl.float32)
+            dn0 = tl.load(dnorm_out_ptr + row_base + c0, eviction_policy="evict_first").to(tl.float32)
+            dn1 = tl.load(dnorm_out_ptr + row_base + c1, eviction_policy="evict_first").to(tl.float32)
+            dn2 = tl.load(dnorm_out_ptr + row_base + c2, eviction_policy="evict_first").to(tl.float32)
+            g20 = dn0 * s2_0
+            g21 = dn1 * s2_1
+            g22 = dn2 * s2_2
+            dot2 = tl.sum(g20 * rf0, axis=0) + tl.sum(g21 * rf1, axis=0) + tl.sum(g22 * rf2, axis=0)
+            c2_val = dot2 * inv_hidden * rstd2 * rstd2
+            drt0 = dr0 + (g20 - rf0 * c2_val) * rstd2
+            drt1 = dr1 + (g21 - rf1 * c2_val) * rstd2
+            drt2 = dr2 + (g22 - rf2 * c2_val) * rstd2
         else:
-            tl.store(dx_ptr + row_base + cols, dx, mask=mask, eviction_policy="evict_first")
+            drt0, drt1, drt2 = dr0, dr1, dr2
+        if WRITE_RES:
+            tl.store(dres_ptr + row_base + c0, drt0.to(dres_dtype), eviction_policy="evict_first")
+            tl.store(dres_ptr + row_base + c1, drt1.to(dres_dtype), eviction_policy="evict_first")
+            tl.store(dres_ptr + row_base + c2, drt2.to(dres_dtype), eviction_policy="evict_first")
+        if WRITE_X:
+            rstd1 = tl.load(rstd1_ptr + row, eviction_policy="evict_first")
+            x0 = tl.load(x_ptr + row_base + c0, eviction_policy="evict_first").to(tl.float32)
+            x1 = tl.load(x_ptr + row_base + c1, eviction_policy="evict_first").to(tl.float32)
+            x2 = tl.load(x_ptr + row_base + c2, eviction_policy="evict_first").to(tl.float32)
+            g10 = drt0 * s1_0
+            g11 = drt1 * s1_1
+            g12 = drt2 * s1_2
+            dot1 = tl.sum(g10 * x0, axis=0) + tl.sum(g11 * x1, axis=0) + tl.sum(g12 * x2, axis=0)
+            c1_val = dot1 * inv_hidden * rstd1 * rstd1
+            tl.store(dx_ptr + row_base + c0, ((g10 - x0 * c1_val) * rstd1).to(dx_dtype), eviction_policy="evict_first")
+            tl.store(dx_ptr + row_base + c1, ((g11 - x1 * c1_val) * rstd1).to(dx_dtype), eviction_policy="evict_first")
+            tl.store(dx_ptr + row_base + c2, ((g12 - x2 * c1_val) * rstd1).to(dx_dtype), eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["n_elem"])
@@ -449,6 +781,7 @@ def _silu_mul_lora_a_fwd_kernel(
     n_k_tiles,
     SPLIT_K: tl.constexpr,
     EVEN_R: tl.constexpr,
+    WRITE_ACT: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_R: tl.constexpr,
@@ -461,7 +794,7 @@ def _silu_mul_lora_a_fwd_kernel(
     r_mask = r_offs < rank
     k_start = pid_k * k_tiles_per_split
     k_end = tl.minimum(k_start + k_tiles_per_split, n_k_tiles)
-    act_dtype = act_ptr.dtype.element_ty
+    act_dtype = g_ptr.dtype.element_ty
     h_acc = tl.zeros((BLOCK_M, BLOCK_R), dtype=tl.float32)
     row_base = m_offs[:, None] * cols
     for k_tile in range(k_start, k_end):
@@ -470,7 +803,8 @@ def _silu_mul_lora_a_fwd_kernel(
         g = tl.load(g_ptr + ptrs, mask=m_mask[:, None], other=0.0, eviction_policy="evict_first").to(tl.float32)
         u = tl.load(u_ptr + ptrs, mask=m_mask[:, None], other=0.0, eviction_policy="evict_first").to(tl.float32)
         act_low = ((g * tl.sigmoid(g)) * u).to(act_dtype)
-        tl.store(act_ptr + ptrs, act_low, mask=m_mask[:, None], eviction_policy="evict_first")
+        if WRITE_ACT:
+            tl.store(act_ptr + ptrs, act_low, mask=m_mask[:, None], eviction_policy="evict_first")
         a_ptrs = r_offs[:, None] * cols + k_offs[None, :]
         a_tile = (tl.load(a_ptr + a_ptrs) if EVEN_R else tl.load(a_ptr + a_ptrs, mask=r_mask[:, None], other=0.0)).to(
             act_dtype
@@ -514,10 +848,11 @@ def _silu_mul_bwd_lora_kernel(
     r_offs = tl.arange(0, BLOCK_R).to(tl.int64)
     r_mask = r_offs < rank
     act_dtype = g_ptr.dtype.element_ty
-    a_ptrs = r_offs[:, None] * cols + k_offs[None, :]
-    a_tile = (tl.load(a_ptr + a_ptrs) if EVEN_R else tl.load(a_ptr + a_ptrs, mask=r_mask[:, None], other=0.0)).to(
-        act_dtype
-    )
+    if WRITE_GATE or WRITE_UP:
+        a_ptrs = r_offs[:, None] * cols + k_offs[None, :]
+        a_tile = (tl.load(a_ptr + a_ptrs) if EVEN_R else tl.load(a_ptr + a_ptrs, mask=r_mask[:, None], other=0.0)).to(
+            act_dtype
+        )
     t_start = pid_t * rows_per_split
     t_end = tl.minimum(t_start + rows_per_split, n_rows)
     da_acc = tl.zeros((BLOCK_R, BLOCK_K), dtype=tl.float32)
@@ -584,43 +919,82 @@ def _centered_norm_res_add_fwd_impl(
     out = torch.empty_like(x_2d)
     rstd = torch.empty(n_rows, device=x.device, dtype=torch.float32) if write_rstd else None
     if n_rows > 0:
-        block, even_h, num_warps = _norm_launch(hidden)
         dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
         rstd_arg = rstd if rstd is not None else x_2d
+        rows_per_cta = _NORM_ROWS_PER_CTA
+        grid_x = triton.cdiv(n_rows, rows_per_cta)
         align_or = (
             (res_2d.data_ptr() | x_2d.data_ptr() | w_1d.data_ptr() | out.data_ptr() | rstd_arg.data_ptr()) & 15
-        ) | ((n_rows | hidden) >> 31)
-        key = (
-            _centered_norm_res_add_fwd_kernel,
-            dev_idx,
-            res_2d.dtype,
-            x_2d.dtype,
-            w_1d.dtype,
-            rstd_arg.dtype,
-            hidden,
-            write_rstd,
-            even_h,
-            _CENTERED_ADD_IN_WEIGHT_DTYPE,
-            block,
-            num_warps,
-        )
-        args = (res_2d, x_2d, w_1d, out, rstd_arg, n_rows, hidden, 1.0 / hidden, eps)
-        if not try_direct_launch(_centered_norm_res_add_fwd_kernel, n_rows, 1, 1, key, dev_idx, align_or, args):
-            launch_triton_kernel(
-                _centered_norm_res_add_fwd_kernel,
-                (n_rows,),
-                key,
+        ) | ((n_rows | hidden | rows_per_cta) >> 31)
+        if _is_glimmer_split3(hidden):
+            key = (
+                _centered_norm_res_add_split3_fwd_kernel,
                 dev_idx,
-                align_or,
-                args,
-                {
-                    "WRITE_RSTD": write_rstd,
-                    "EVEN_H": even_h,
-                    "ADD_IN_WEIGHT_DTYPE": _CENTERED_ADD_IN_WEIGHT_DTYPE,
-                    "BLOCK": block,
-                    "num_warps": num_warps,
-                },
+                res_2d.dtype,
+                x_2d.dtype,
+                w_1d.dtype,
+                rstd_arg.dtype,
+                hidden,
+                write_rstd,
+                _CENTERED_ADD_IN_WEIGHT_DTYPE,
+                _SPLIT3_BLOCK_0,
+                _SPLIT3_BLOCK_1,
+                _SPLIT3_BLOCK_2,
+                _SPLIT3_NUM_WARPS,
             )
+            args = (res_2d, x_2d, w_1d, out, rstd_arg, n_rows, hidden, 1.0 / hidden, eps, rows_per_cta)
+            if not try_direct_launch(
+                _centered_norm_res_add_split3_fwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args
+            ):
+                launch_triton_kernel(
+                    _centered_norm_res_add_split3_fwd_kernel,
+                    (grid_x,),
+                    key,
+                    dev_idx,
+                    align_or,
+                    args,
+                    {
+                        "WRITE_RSTD": write_rstd,
+                        "ADD_IN_WEIGHT_DTYPE": _CENTERED_ADD_IN_WEIGHT_DTYPE,
+                        "BLOCK_0": _SPLIT3_BLOCK_0,
+                        "BLOCK_1": _SPLIT3_BLOCK_1,
+                        "BLOCK_2": _SPLIT3_BLOCK_2,
+                        "num_warps": _SPLIT3_NUM_WARPS,
+                    },
+                )
+        else:
+            block, even_h, num_warps = _norm_launch(hidden)
+            key = (
+                _centered_norm_res_add_fwd_kernel,
+                dev_idx,
+                res_2d.dtype,
+                x_2d.dtype,
+                w_1d.dtype,
+                rstd_arg.dtype,
+                hidden,
+                write_rstd,
+                even_h,
+                _CENTERED_ADD_IN_WEIGHT_DTYPE,
+                block,
+                num_warps,
+            )
+            args = (res_2d, x_2d, w_1d, out, rstd_arg, n_rows, hidden, 1.0 / hidden, eps, rows_per_cta)
+            if not try_direct_launch(_centered_norm_res_add_fwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args):
+                launch_triton_kernel(
+                    _centered_norm_res_add_fwd_kernel,
+                    (grid_x,),
+                    key,
+                    dev_idx,
+                    align_or,
+                    args,
+                    {
+                        "WRITE_RSTD": write_rstd,
+                        "EVEN_H": even_h,
+                        "ADD_IN_WEIGHT_DTYPE": _CENTERED_ADD_IN_WEIGHT_DTYPE,
+                        "BLOCK": block,
+                        "num_warps": num_warps,
+                    },
+                )
     return x_2d, w_1d, out.view(x_shape), rstd
 
 
@@ -635,7 +1009,6 @@ def _launch_centered_norm_res_add_bwd(
     need_w: bool,
 ) -> torch.Tensor | None:
     n_rows, hidden = x_2d.shape
-    block, even_h, num_warps = _norm_launch(hidden)
     dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
     if need_w:
         n_blocks = max(1, min(triton.cdiv(n_rows, 16), _MAX_WEIGHT_GRAD_BLOCKS, n_rows))
@@ -644,46 +1017,83 @@ def _launch_centered_norm_res_add_bwd(
         dw_part = torch.empty((n_blocks, hidden), device=x_2d.device, dtype=torch.float32)
         grid_x = n_blocks
     else:
-        rows_per_block = 1
+        rows_per_block = _NORM_ROWS_PER_CTA
         dw_part = x_2d
-        grid_x = n_rows
+        grid_x = triton.cdiv(n_rows, rows_per_block)
     align_or = (
         (dy_2d.data_ptr() | x_2d.data_ptr() | w_1d.data_ptr() | rstd.data_ptr() | dx.data_ptr() | dw_part.data_ptr())
         & 15
     ) | ((n_rows | hidden | rows_per_block) >> 31)
-    key = (
-        _centered_norm_res_add_bwd_kernel,
-        dev_idx,
-        dy_2d.dtype,
-        x_2d.dtype,
-        w_1d.dtype,
-        dw_part.dtype,
-        hidden,
-        need_x,
-        need_w,
-        even_h,
-        _CENTERED_ADD_IN_WEIGHT_DTYPE,
-        block,
-        num_warps,
-    )
     args = (dy_2d, x_2d, w_1d, rstd, dx, dw_part, n_rows, hidden, 1.0 / hidden, rows_per_block)
-    if not try_direct_launch(_centered_norm_res_add_bwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args):
-        launch_triton_kernel(
-            _centered_norm_res_add_bwd_kernel,
-            (grid_x,),
-            key,
+    if _is_glimmer_split3(hidden):
+        key = (
+            _centered_norm_res_add_split3_bwd_kernel,
             dev_idx,
-            align_or,
-            args,
-            {
-                "WRITE_X": need_x,
-                "WRITE_W": need_w,
-                "EVEN_H": even_h,
-                "ADD_IN_WEIGHT_DTYPE": _CENTERED_ADD_IN_WEIGHT_DTYPE,
-                "BLOCK": block,
-                "num_warps": num_warps,
-            },
+            dy_2d.dtype,
+            x_2d.dtype,
+            w_1d.dtype,
+            dw_part.dtype,
+            hidden,
+            need_x,
+            need_w,
+            _CENTERED_ADD_IN_WEIGHT_DTYPE,
+            _SPLIT3_BLOCK_0,
+            _SPLIT3_BLOCK_1,
+            _SPLIT3_BLOCK_2,
+            _SPLIT3_NUM_WARPS,
         )
+        if not try_direct_launch(_centered_norm_res_add_split3_bwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _centered_norm_res_add_split3_bwd_kernel,
+                (grid_x,),
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {
+                    "WRITE_X": need_x,
+                    "WRITE_W": need_w,
+                    "ADD_IN_WEIGHT_DTYPE": _CENTERED_ADD_IN_WEIGHT_DTYPE,
+                    "BLOCK_0": _SPLIT3_BLOCK_0,
+                    "BLOCK_1": _SPLIT3_BLOCK_1,
+                    "BLOCK_2": _SPLIT3_BLOCK_2,
+                    "num_warps": _SPLIT3_NUM_WARPS,
+                },
+            )
+    else:
+        block, even_h, num_warps = _norm_launch(hidden)
+        key = (
+            _centered_norm_res_add_bwd_kernel,
+            dev_idx,
+            dy_2d.dtype,
+            x_2d.dtype,
+            w_1d.dtype,
+            dw_part.dtype,
+            hidden,
+            need_x,
+            need_w,
+            even_h,
+            _CENTERED_ADD_IN_WEIGHT_DTYPE,
+            block,
+            num_warps,
+        )
+        if not try_direct_launch(_centered_norm_res_add_bwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _centered_norm_res_add_bwd_kernel,
+                (grid_x,),
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {
+                    "WRITE_X": need_x,
+                    "WRITE_W": need_w,
+                    "EVEN_H": even_h,
+                    "ADD_IN_WEIGHT_DTYPE": _CENTERED_ADD_IN_WEIGHT_DTYPE,
+                    "BLOCK": block,
+                    "num_warps": num_warps,
+                },
+            )
     return dw_part if need_w else None
 
 
@@ -722,7 +1132,7 @@ class _CenteredRMSNormResidualAdd(torch.autograd.Function):
         if n_rows > 0:
             dw_part = _launch_centered_norm_res_add_bwd(dy_2d, x_2d, w_1d, rstd, dx, need_x=need_x, need_w=need_w)
             if dw_part is not None:
-                dw = dw_part.sum(dim=0).to(ctx.w_dtype)
+                dw = reduce_dw_part(dw_part, ctx.w_dtype)
         elif need_w:
             dw = torch.zeros_like(w_1d, dtype=ctx.w_dtype)
         return dres, dx.view(ctx.x_shape) if need_x else None, dw, None, None
@@ -783,10 +1193,11 @@ def _centered_norm_res_add_centered_norm_fwd_impl(
     rstd1 = torch.empty(n_rows, device=x.device, dtype=torch.float32) if write_rstd else None
     rstd2 = torch.empty(n_rows, device=x.device, dtype=torch.float32) if write_rstd else None
     if n_rows > 0:
-        block, even_h, num_warps = _norm_launch(hidden)
         dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
         r1_arg = rstd1 if rstd1 is not None else x_2d
         r2_arg = rstd2 if rstd2 is not None else x_2d
+        rows_per_cta = _NORM_ROWS_PER_CTA
+        grid_x = triton.cdiv(n_rows, rows_per_cta)
         align_or = (
             (
                 res_2d.data_ptr()
@@ -799,22 +1210,7 @@ def _centered_norm_res_add_centered_norm_fwd_impl(
                 | r2_arg.data_ptr()
             )
             & 15
-        ) | ((n_rows | hidden) >> 31)
-        key = (
-            _centered_norm_res_add_centered_norm_fwd_kernel,
-            dev_idx,
-            res_2d.dtype,
-            x_2d.dtype,
-            w1_1d.dtype,
-            w2_1d.dtype,
-            r1_arg.dtype,
-            hidden,
-            write_rstd,
-            even_h,
-            _CENTERED_ADD_IN_WEIGHT_DTYPE,
-            block,
-            num_warps,
-        )
+        ) | ((n_rows | hidden | rows_per_cta) >> 31)
         args = (
             res_2d,
             x_2d,
@@ -829,25 +1225,79 @@ def _centered_norm_res_add_centered_norm_fwd_impl(
             1.0 / hidden,
             norm1_eps,
             norm2_eps,
+            rows_per_cta,
         )
-        if not try_direct_launch(
-            _centered_norm_res_add_centered_norm_fwd_kernel, n_rows, 1, 1, key, dev_idx, align_or, args
-        ):
-            launch_triton_kernel(
-                _centered_norm_res_add_centered_norm_fwd_kernel,
-                (n_rows,),
-                key,
+        if _is_glimmer_split3(hidden):
+            key = (
+                _centered_norm_res_add_centered_norm_split3_fwd_kernel,
                 dev_idx,
-                align_or,
-                args,
-                {
-                    "WRITE_RSTD": write_rstd,
-                    "EVEN_H": even_h,
-                    "ADD_IN_WEIGHT_DTYPE": _CENTERED_ADD_IN_WEIGHT_DTYPE,
-                    "BLOCK": block,
-                    "num_warps": num_warps,
-                },
+                res_2d.dtype,
+                x_2d.dtype,
+                w1_1d.dtype,
+                w2_1d.dtype,
+                r1_arg.dtype,
+                hidden,
+                write_rstd,
+                _CENTERED_ADD_IN_WEIGHT_DTYPE,
+                _SPLIT3_BLOCK_0,
+                _SPLIT3_BLOCK_1,
+                _SPLIT3_BLOCK_2,
+                _SPLIT3_NUM_WARPS,
             )
+            if not try_direct_launch(
+                _centered_norm_res_add_centered_norm_split3_fwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args
+            ):
+                launch_triton_kernel(
+                    _centered_norm_res_add_centered_norm_split3_fwd_kernel,
+                    (grid_x,),
+                    key,
+                    dev_idx,
+                    align_or,
+                    args,
+                    {
+                        "WRITE_RSTD": write_rstd,
+                        "ADD_IN_WEIGHT_DTYPE": _CENTERED_ADD_IN_WEIGHT_DTYPE,
+                        "BLOCK_0": _SPLIT3_BLOCK_0,
+                        "BLOCK_1": _SPLIT3_BLOCK_1,
+                        "BLOCK_2": _SPLIT3_BLOCK_2,
+                        "num_warps": _SPLIT3_NUM_WARPS,
+                    },
+                )
+        else:
+            block, even_h, num_warps = _norm_launch(hidden)
+            key = (
+                _centered_norm_res_add_centered_norm_fwd_kernel,
+                dev_idx,
+                res_2d.dtype,
+                x_2d.dtype,
+                w1_1d.dtype,
+                w2_1d.dtype,
+                r1_arg.dtype,
+                hidden,
+                write_rstd,
+                even_h,
+                _CENTERED_ADD_IN_WEIGHT_DTYPE,
+                block,
+                num_warps,
+            )
+            if not try_direct_launch(
+                _centered_norm_res_add_centered_norm_fwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args
+            ):
+                launch_triton_kernel(
+                    _centered_norm_res_add_centered_norm_fwd_kernel,
+                    (grid_x,),
+                    key,
+                    dev_idx,
+                    align_or,
+                    args,
+                    {
+                        "WRITE_RSTD": write_rstd,
+                        "EVEN_H": even_h,
+                        "ADD_IN_WEIGHT_DTYPE": _CENTERED_ADD_IN_WEIGHT_DTYPE,
+                        "BLOCK": block,
+                        "num_warps": num_warps,
+                    },
+                )
     return x_2d, w1_1d, w2_1d, res_out, res_out.view(x_shape), norm_out.view(x_shape), rstd1, rstd2
 
 
@@ -871,8 +1321,85 @@ def _launch_centered_norm_res_add_centered_norm_bwd(
     need_w2: bool,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     n_rows, hidden = x_2d.shape
-    block, even_h, num_warps = _norm_launch(hidden)
     dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
+    if not (need_w1 or need_w2) and _is_glimmer_split3(hidden):
+        rows_per_block = _NORM_ROWS_PER_CTA
+        grid_x = triton.cdiv(n_rows, rows_per_block)
+        align_or = (
+            (
+                dres_o_2d.data_ptr()
+                | dnorm_o_2d.data_ptr()
+                | x_2d.data_ptr()
+                | res_out_2d.data_ptr()
+                | w1_1d.data_ptr()
+                | w2_1d.data_ptr()
+                | rstd1.data_ptr()
+                | rstd2.data_ptr()
+                | dres.data_ptr()
+                | dx.data_ptr()
+            )
+            & 15
+        ) | ((n_rows | hidden | rows_per_block) >> 31)
+        key = (
+            _centered_norm_res_add_centered_norm_split3_bwd_kernel,
+            dev_idx,
+            dres_o_2d.dtype,
+            dnorm_o_2d.dtype,
+            x_2d.dtype,
+            w1_1d.dtype,
+            w2_1d.dtype,
+            dres.dtype,
+            hidden,
+            has_dres,
+            has_dnorm,
+            need_res,
+            need_x,
+            _CENTERED_ADD_IN_WEIGHT_DTYPE,
+            _SPLIT3_BLOCK_0,
+            _SPLIT3_BLOCK_1,
+            _SPLIT3_BLOCK_2,
+            _SPLIT3_NUM_WARPS,
+        )
+        args = (
+            dres_o_2d,
+            dnorm_o_2d,
+            x_2d,
+            res_out_2d,
+            w1_1d,
+            w2_1d,
+            rstd1,
+            rstd2,
+            dres,
+            dx,
+            n_rows,
+            hidden,
+            1.0 / hidden,
+            rows_per_block,
+        )
+        if not try_direct_launch(
+            _centered_norm_res_add_centered_norm_split3_bwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args
+        ):
+            launch_triton_kernel(
+                _centered_norm_res_add_centered_norm_split3_bwd_kernel,
+                (grid_x,),
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {
+                    "HAS_DRES_OUT": has_dres,
+                    "HAS_DNORM_OUT": has_dnorm,
+                    "WRITE_RES": need_res,
+                    "WRITE_X": need_x,
+                    "ADD_IN_WEIGHT_DTYPE": _CENTERED_ADD_IN_WEIGHT_DTYPE,
+                    "BLOCK_0": _SPLIT3_BLOCK_0,
+                    "BLOCK_1": _SPLIT3_BLOCK_1,
+                    "BLOCK_2": _SPLIT3_BLOCK_2,
+                    "num_warps": _SPLIT3_NUM_WARPS,
+                },
+            )
+        return None, None
+    block, even_h, num_warps = _norm_launch(hidden)
     if need_w1 or need_w2:
         n_blocks = max(1, min(triton.cdiv(n_rows, 16), _MAX_WEIGHT_GRAD_BLOCKS, n_rows))
         rows_per_block = triton.cdiv(n_rows, n_blocks)
@@ -881,10 +1408,10 @@ def _launch_centered_norm_res_add_centered_norm_bwd(
         dw2_part = torch.empty((n_blocks, hidden), device=x_2d.device, dtype=torch.float32) if need_w2 else x_2d
         grid_x = n_blocks
     else:
-        rows_per_block = 1
+        rows_per_block = _NORM_ROWS_PER_CTA
         dw1_part = x_2d
         dw2_part = x_2d
-        grid_x = n_rows
+        grid_x = triton.cdiv(n_rows, rows_per_block)
     align_or = (
         (
             dres_o_2d.data_ptr()
@@ -1032,9 +1559,9 @@ class _CenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
                 need_w2=need_w2,
             )
             if dw1_part is not None:
-                dw1 = dw1_part.sum(dim=0).to(ctx.w1_dtype)
+                dw1 = reduce_dw_part(dw1_part, ctx.w1_dtype)
             if dw2_part is not None:
-                dw2 = dw2_part.sum(dim=0).to(ctx.w2_dtype)
+                dw2 = reduce_dw_part(dw2_part, ctx.w2_dtype)
         else:
             if need_w1:
                 dw1 = torch.zeros_like(w1_1d, dtype=ctx.w1_dtype)
@@ -1329,8 +1856,8 @@ def fused_scale_softcap(
 
 
 def silu_mul_lora_a_fwd(
-    gate_2d: torch.Tensor, up_2d: torch.Tensor, a_w: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
+    gate_2d: torch.Tensor, up_2d: torch.Tensor, a_w: torch.Tensor, *, write_act: bool = True
+) -> tuple[torch.Tensor | None, torch.Tensor]:
     """Fused ``act = silu(gate) * up`` and ``h = act @ a_w.T`` in one HBM pass over ``[T, M]`` (``M % 64 == 0``)."""
     gate_2d = gate_2d.contiguous()
     up_2d = up_2d.contiguous()
@@ -1342,7 +1869,7 @@ def silu_mul_lora_a_fwd(
             f"silu_mul_lora_a_fwd requires cols > 0 divisible by {SWIGLU_LORA_K_ALIGN} and "
             f"1 <= rank <= {MAX_SWIGLU_LORA_RANK}, got cols={cols}, rank={rank}"
         )
-    act = torch.empty_like(gate_2d)
+    act = torch.empty_like(gate_2d) if write_act else None
     if n_rows == 0:
         return act, torch.empty((0, rank), device=gate_2d.device, dtype=gate_2d.dtype)
     block_m = 32 if n_rows <= 2048 else 64
@@ -1360,10 +1887,11 @@ def silu_mul_lora_a_fwd(
         if split_k == 1
         else torch.empty((split_k, n_rows, rank), device=gate_2d.device, dtype=torch.float32)
     )
+    act_arg = act if act is not None else gate_2d
     dev_idx = (gate_2d.device.index or 0) if gate_2d.is_cuda else -1
-    align_or = ((gate_2d.data_ptr() | up_2d.data_ptr() | a_w.data_ptr() | act.data_ptr() | h_buf.data_ptr()) & 15) | (
-        (n_rows | cols | rank | k_tiles_per_split | n_k_tiles) >> 31
-    )
+    align_or = (
+        (gate_2d.data_ptr() | up_2d.data_ptr() | a_w.data_ptr() | act_arg.data_ptr() | h_buf.data_ptr()) & 15
+    ) | ((n_rows | cols | rank | k_tiles_per_split | n_k_tiles) >> 31)
     key = (
         _silu_mul_lora_a_fwd_kernel,
         dev_idx,
@@ -1375,12 +1903,13 @@ def silu_mul_lora_a_fwd(
         rank,
         split_k,
         even_r,
+        write_act,
         block_m,
         block_k,
         block_r,
         num_warps,
     )
-    args = (gate_2d, up_2d, a_w, act, h_buf, n_rows, cols, rank, k_tiles_per_split, n_k_tiles)
+    args = (gate_2d, up_2d, a_w, act_arg, h_buf, n_rows, cols, rank, k_tiles_per_split, n_k_tiles)
     if not try_direct_launch(_silu_mul_lora_a_fwd_kernel, m_blocks, split_k, 1, key, dev_idx, align_or, args):
         launch_triton_kernel(
             _silu_mul_lora_a_fwd_kernel,
@@ -1392,6 +1921,7 @@ def silu_mul_lora_a_fwd(
             {
                 "SPLIT_K": split_k,
                 "EVEN_R": even_r,
+                "WRITE_ACT": write_act,
                 "BLOCK_M": block_m,
                 "BLOCK_K": block_k,
                 "BLOCK_R": block_r,
@@ -1533,6 +2063,7 @@ def build_muse_glimmer_warmup_units(
     warm_frozen_l0: bool = True,
     warm_softcap: bool = True,
     warm_no_grad: bool = True,
+    swiglu_lora_layouts: set[tuple[int, int, torch.dtype]] | None = None,
 ) -> list:
     """Return rank-local warm-up callables for Muse Glimmer's Triton kernels (caller may combine & rotate)."""
     units = []
@@ -1705,6 +2236,23 @@ def build_muse_glimmer_warmup_units(
 
         _warm_sc._halo_warmup_weight = 4
         units.append(_warm_sc)
+
+    if swiglu_lora_layouts:
+        for cols, rank, a_dtype in sorted(swiglu_lora_layouts, key=lambda x: (x[0], x[1], str(x[2]))):
+            if cols <= 0 or cols % SWIGLU_LORA_K_ALIGN != 0 or rank < 1 or rank > MAX_SWIGLU_LORA_RANK:
+                continue
+
+            def _warm_swiglu_lora(c=cols, r=rank, ad=a_dtype):
+                g = torch.zeros(32, c, device=device, dtype=dtype)
+                u = torch.zeros(32, c, device=device, dtype=dtype)
+                a = torch.zeros(r, c, device=device, dtype=dtype)
+                dh = torch.zeros(32, r, device=device, dtype=dtype)
+                silu_mul_lora_a_fwd(g, u, a, write_act=True)
+                silu_mul_lora_a_fwd(g, u, a, write_act=False)
+                silu_mul_bwd_lora(g, u, g, dh, a, write_gate=True, write_up=True, write_a=True, a_param_dtype=ad)
+
+            _warm_swiglu_lora._halo_warmup_weight = 7
+            units.append(_warm_swiglu_lora)
 
     return units
 
