@@ -84,16 +84,20 @@ int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32
 static BpeWorkerCache *bpe_cache_create_with_slot_mem(uint8_t *ext_slot_mem) {
     BpeWorkerCache *c = (BpeWorkerCache *)calloc(1, sizeof(BpeWorkerCache));
     if (!c) return NULL;
-    size_t fast_bytes = FAST_CACHE_SLOTS * sizeof(FastWordSlot);
+    size_t fast_bytes = FAST_CACHE_SETS * sizeof(FastWordSet);
     size_t slots_bytes = WORD_CACHE_SLOTS * sizeof(WordCacheSlot);
-    uint8_t *slot_mem;
+    uint8_t *slot_mem = NULL;
     int owns_slot_mem;
     if (ext_slot_mem != NULL) {
         slot_mem = ext_slot_mem;
         memset(slot_mem, 0, fast_bytes + slots_bytes);
         owns_slot_mem = 0;
     } else {
-        slot_mem = (uint8_t *)calloc(1, fast_bytes + slots_bytes);
+        void *aligned = NULL;
+        if (posix_memalign(&aligned, 64u, fast_bytes + slots_bytes) == 0) {
+            slot_mem = (uint8_t *)aligned;
+            memset(slot_mem, 0, fast_bytes + slots_bytes);
+        }
         owns_slot_mem = 1;
     }
     uint8_t *arena_mem = (uint8_t *)malloc(WORD_CACHE_KEY_CAP + WORD_CACHE_VAL_CAP * sizeof(int32_t));
@@ -103,7 +107,7 @@ static BpeWorkerCache *bpe_cache_create_with_slot_mem(uint8_t *ext_slot_mem) {
         free(c);
         return NULL;
     }
-    c->fast = (FastWordSlot *)slot_mem;
+    c->fast = (FastWordSet *)slot_mem;
     c->slots = (WordCacheSlot *)(slot_mem + fast_bytes);
     c->key_arena = arena_mem;
     c->val_arena = (int32_t *)(arena_mem + WORD_CACHE_KEY_CAP);
@@ -154,7 +158,7 @@ int32_t *bpe_slab_alloc_ids(BpeWorkerSlab *slab, int64_t count, int *out_from_sl
 }
 
 void bpe_cache_reset(BpeWorkerCache *c) {
-    /* FastWordSlot stores keys and values inline with no arena pointers, so arena resets leave c->fast intact. */
+    /* FastWordSet stores keys and values inline with no arena pointers, so arena resets leave c->fast intact. */
     memset(c->slots, 0, WORD_CACHE_SLOTS * sizeof(WordCacheSlot));
     c->key_used = 0;
     c->val_used = 0;
@@ -1371,7 +1375,7 @@ static BpeBatchesResult *bpe_encode_batches_mt_impl(
     }
     free(sched_idx);
 
-    size_t slot_stride = (FAST_CACHE_SLOTS * sizeof(FastWordSlot) + WORD_CACHE_SLOTS * sizeof(WordCacheSlot) + 63u) & ~(size_t)63u;
+    size_t slot_stride = (FAST_CACHE_SETS * sizeof(FastWordSet) + WORD_CACHE_SLOTS * sizeof(WordCacheSlot) + 63u) & ~(size_t)63u;
     uint8_t *slot_pool = (workers >= 3) ? (uint8_t *)alloc_batch_ids((size_t)workers * slot_stride) : NULL;
     BatchEncodeCtx ctx = {
         m, chunks, num_chunks, total_rows, batch_size, encode_flags, res,

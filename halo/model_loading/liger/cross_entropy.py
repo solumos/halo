@@ -43,7 +43,16 @@ from transformers.loss import loss_utils
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 from transformers.models.muse_spark import modeling_muse_spark
 
+from halo.env import uses_ep_async_dw
 from halo.hardware import is_cuda_stream_capturing, read_cuda_memory_watermarks
+from halo.kernels.grouped_mm import (
+    clear_tied_embed_sync_armed,
+    consume_tied_embed_sync_armed,
+    get_ep_overlap_stream,
+    record_ep_async_dw_event,
+    sync_ep_async_dw_events,
+    sync_ep_overlap_stream_on_backward_exit,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.kernels.lowp.frozen_bank import evict_persistent_for_headroom
 from halo.kernels.muse_glimmer import fused_scale_softcap, scatter_active_rows
@@ -88,6 +97,7 @@ from halo.models.kernel_warmups import (
     rotate_units_for_local_rank,
 )
 from halo.models.moe.config_fields import has_routed_experts
+from halo.models.mtp.head import find_mtp_head
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
@@ -159,6 +169,62 @@ _mask_probe_rings: dict[int, list[tuple[torch.Tensor, torch.cuda.Event, bool]]] 
 _mask_probe_cursor: dict[int, int] = {}
 _flce_budget_cache: dict[tuple, tuple[int, int, int]] = {}
 _flce_budget_probe_count: dict[tuple, int] = {}
+_async_lm_head_dw_tls = threading.local()
+
+
+def _ensure_root_fsdp_lm_head_dw_sync(model: nn.Module, weight: torch.Tensor) -> bool:
+    """Verify ``weight`` is owned by ``model``'s root FSDP2 group and wrap ``post_backward`` once before reduce-scatter.
+    Returns ``True`` when safe to overlap ``dW_lm_head``, ``False`` under DDP, inner PeftModel, or child-sharded head."""
+    get_state = getattr(model, "_get_fsdp_state", None)
+    if not callable(get_state):
+        return not (
+            torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
+        )
+    state = get_state()
+    group = getattr(state, "_fsdp_param_group", None)
+    if group is None:
+        return False
+    if not any(getattr(fp, "_unsharded_param", None) is weight for fp in getattr(group, "fsdp_params", ())):
+        return False
+    if not getattr(group, "_halo_lm_head_dw_sync", False):
+        orig_post_backward = group.post_backward
+
+        @functools.wraps(orig_post_backward)
+        def _synced_post_backward(*args, **kwargs):
+            sync_ep_async_dw_events(group.device)
+            return orig_post_backward(*args, **kwargs)
+
+        group.post_backward = _synced_post_backward
+        group._halo_lm_head_dw_sync = True
+    return True
+
+
+def _allow_model_async_lm_head_dw(model: nn.Module | None, weight: torch.Tensor) -> bool:
+    if model is None or not weight.is_cuda or not uses_ep_async_dw():
+        return False
+    if not _ensure_root_fsdp_lm_head_dw_sync(model, weight):
+        return False
+    base = base_transformers_model(model)
+    if find_mtp_head(model) is not None or (base is not model and find_mtp_head(base) is not None):
+        return False
+    get_emb = getattr(base, "get_input_embeddings", None)
+    embed = get_emb() if callable(get_emb) else None
+    is_tied = getattr(embed, "weight", None) is weight
+    tied_armed = consume_tied_embed_sync_armed(weight.get_device(), weight)
+    return (not is_tied) or tied_armed
+
+
+@contextlib.contextmanager
+def _async_lm_head_dw_scope(model: nn.Module) -> Iterator[None]:
+    prev = getattr(_async_lm_head_dw_tls, "model_ref", None)
+    _async_lm_head_dw_tls.model_ref = weakref.ref(model)
+    try:
+        yield
+    finally:
+        _async_lm_head_dw_tls.model_ref = prev
+        clear_tied_embed_sync_armed()
 
 
 _ASYNC_MASK_PROBE_IMPLS = frozenset({INKLING2_RELATIVE_FLEX, SDPA_FLEX_SLIDING})
@@ -1787,6 +1853,37 @@ def _expected_loss_grad_output(has_loss_divisor: bool) -> float:
     return float(ws) if ws > 1 else 1.0
 
 
+def _finish_lm_head_grad_weight(ctx, grad_weight: torch.Tensor, scale: torch.Tensor) -> None:
+    """Scale ``grad_weight`` in-place, staying on ``get_ep_overlap_stream`` when forward overlapped ``dW_lm_head``."""
+    if not getattr(ctx, "async_dw", False):
+        _scale_flat_or_2d(grad_weight, scale)
+        return
+    dev = ctx.async_dw_device
+    overlap_stream = get_ep_overlap_stream(dev)
+    default_stream = torch.cuda.current_stream(dev)
+    overlap_stream.wait_stream(default_stream)
+    scale.record_stream(overlap_stream)
+    with torch.cuda.stream(overlap_stream):
+        _scale_flat_or_2d(grad_weight, scale)
+        dw_done_ev = torch.cuda.Event()
+        dw_done_ev.record(overlap_stream)
+    grad_weight.record_stream(default_stream)
+    w_ref = ctx.async_dw_weight_ref() if ctx.async_dw_weight_ref is not None else None
+    zero_kernel_accum = (
+        w_ref is not None
+        and w_ref.grad is None
+        and grad_weight.dtype == w_ref.dtype
+        and grad_weight.is_contiguous()
+        and not w_ref._backward_hooks
+        and not getattr(w_ref, "_post_accumulate_grad_hooks", None)
+    )
+    if zero_kernel_accum:
+        record_ep_async_dw_event(dev, dw_done_ev)
+        sync_ep_overlap_stream_on_backward_exit(dev)
+    else:
+        default_stream.wait_event(dw_done_ev)
+
+
 class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
     """Chunked linear + Liger cross-entropy with zero CUDA→host syncs (no ``target_mask.sum().item()`` in forward and
     no ``torch.equal(grad_output, 1.0)`` in backward), Blackwell ``num_warps=8`` for bf16/fp16 CE, and HBM-bounded
@@ -1810,6 +1907,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         valid_vocab: int | None = None,
         precomputed_active: tuple[torch.Tensor, int] | None = None,
         loss_divisor: int | float | torch.Tensor | None = None,
+        allow_async_dw: bool = False,
     ):
         device = hidden.device
         device_idx = device.index or 0
@@ -2210,6 +2308,25 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             else None
         )
 
+        can_async_dw = (
+            allow_async_dw
+            and grad_weight is not None
+            and grad_bias is None
+            and device.type == "cuda"
+            and active_rows > 0
+            and uses_ep_async_dw()
+            and weight.is_leaf
+            and type(weight) is nn.Parameter
+            and not hasattr(weight, "_local_tensor")
+            and not weight._backward_hooks
+            and not getattr(weight, "_post_accumulate_grad_hooks", None)
+            and not torch.compiler.is_compiling()
+            and not is_cuda_stream_capturing()
+            and not torch.are_deterministic_algorithms_enabled()
+            and not torch.is_anomaly_enabled()
+        )
+        async_dw = False
+
         for start_idx in range(0, active_rows, chunk_size):
             end_idx = min(start_idx + chunk_size, active_rows)
             chunk_rows = end_idx - start_idx
@@ -2479,68 +2596,94 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 use_padded_dw = pad_rows > chunk_rows and not single_pass_unnorm
                 grad_logits_t = logits_mm.t() if use_padded_dw else logits_chunk.t()
                 is_first = start_idx == 0
-                if single_pass_unnorm:
-                    h_unpadded = hidden_chunk[:chunk_rows] if pad_rows > chunk_rows else hidden_chunk
-                    h_scaled_chunk = h_scaled_storage[:chunk_rows]
-                    h_target_chunk = h_target_storage[:chunk_rows] if h_target_storage is not None else None
-                    _scale_hidden_for_single_pass_dw(
-                        h_unpadded,
-                        h_scaled_chunk,
-                        h_target_chunk,
-                        target_chunk,
-                        inv_d_slice,
-                        dy_coeff_slice,
-                        ignore_index,
-                        no_ignore=(valid_idx is not None),
-                    )
-                    h_for_mm = h_scaled_chunk
+                run_dw_async = can_async_dw and (end_idx == active_rows)
+                if run_dw_async:
+                    overlap_stream = get_ep_overlap_stream(device)
+                    default_stream = torch.cuda.current_stream(device)
+                    overlap_stream.wait_stream(default_stream)
+                    grad_logits_t.record_stream(overlap_stream)
+                    hidden_chunk.record_stream(overlap_stream)
+                    target_chunk.record_stream(overlap_stream)
+                    if inv_d_slice is not None:
+                        inv_d_slice.record_stream(overlap_stream)
+                    if dy_coeff_slice is not None:
+                        dy_coeff_slice.record_stream(overlap_stream)
+                    if h_scaled_storage is not None:
+                        h_scaled_storage.record_stream(overlap_stream)
+                    if h_target_storage is not None:
+                        h_target_storage.record_stream(overlap_stream)
+                    grad_weight.record_stream(overlap_stream)
+                    dw_ctx = torch.cuda.stream(overlap_stream)
                 else:
-                    h_for_mm = hidden_chunk if use_padded_dw else hidden_chunk[:chunk_rows]
-                if (
-                    sm_major >= 8
-                    and grad_weight.dtype == torch.float32
-                    and grad_logits_t.dtype in (torch.float16, torch.bfloat16)
-                ):
-                    h_in = h_for_mm if h_for_mm.dtype == grad_logits_t.dtype else h_for_mm.to(grad_logits_t.dtype)
-                    if is_first:
-                        torch.mm(grad_logits_t, h_in, out_dtype=torch.float32, out=grad_weight)
-                    else:
-                        torch.addmm(grad_weight, grad_logits_t, h_in, out_dtype=torch.float32, out=grad_weight)
-                elif (
-                    sm_major >= 8
-                    and grad_logits_t.dtype in (torch.float16, torch.bfloat16)
-                    and grad_weight.dtype == grad_logits_t.dtype
-                ):
-                    h_in = h_for_mm if h_for_mm.dtype == grad_logits_t.dtype else h_for_mm.to(grad_logits_t.dtype)
-                    if is_first:
-                        torch.mm(grad_logits_t, h_in, out=grad_weight)
-                    else:
-                        torch.addmm(grad_weight, grad_logits_t, h_in, out=grad_weight)
-                else:
-                    prod = torch.mm(grad_logits_t, h_for_mm).to(grad_weight.dtype)
-                    if is_first:
-                        grad_weight.copy_(prod)
-                    else:
-                        grad_weight.add_(prod)
-                if single_pass_unnorm:
-                    if use_segmented_bf16_dw:
-                        _segmented_target_add_grad_weight(
-                            grad_weight,
-                            hidden_chunk[:chunk_rows] if pad_rows > chunk_rows else hidden_chunk,
+                    dw_ctx = contextlib.nullcontext()
+                with dw_ctx:
+                    if single_pass_unnorm:
+                        h_unpadded = hidden_chunk[:chunk_rows] if pad_rows > chunk_rows else hidden_chunk
+                        h_scaled_chunk = h_scaled_storage[:chunk_rows]
+                        h_target_chunk = h_target_storage[:chunk_rows] if h_target_storage is not None else None
+                        _scale_hidden_for_single_pass_dw(
+                            h_unpadded,
+                            h_scaled_chunk,
+                            h_target_chunk,
                             target_chunk,
+                            inv_d_slice,
                             dy_coeff_slice,
                             ignore_index,
                             no_ignore=(valid_idx is not None),
                         )
+                        h_for_mm = h_scaled_chunk
                     else:
-                        target_idx = (
-                            target_chunk
-                            if valid_idx is not None
-                            else torch.where(target_chunk == ignore_index, 0, target_chunk)
-                        )
-                        if target_idx.dtype != torch.int64:
-                            target_idx = target_idx.to(torch.int64)
-                        grad_weight.index_add_(0, target_idx, h_target_chunk)
+                        h_for_mm = hidden_chunk if use_padded_dw else hidden_chunk[:chunk_rows]
+                    if (
+                        sm_major >= 8
+                        and grad_weight.dtype == torch.float32
+                        and grad_logits_t.dtype in (torch.float16, torch.bfloat16)
+                    ):
+                        h_in = h_for_mm if h_for_mm.dtype == grad_logits_t.dtype else h_for_mm.to(grad_logits_t.dtype)
+                        if is_first:
+                            torch.mm(grad_logits_t, h_in, out_dtype=torch.float32, out=grad_weight)
+                        else:
+                            torch.addmm(grad_weight, grad_logits_t, h_in, out_dtype=torch.float32, out=grad_weight)
+                    elif (
+                        sm_major >= 8
+                        and grad_logits_t.dtype in (torch.float16, torch.bfloat16)
+                        and grad_weight.dtype == grad_logits_t.dtype
+                    ):
+                        h_in = h_for_mm if h_for_mm.dtype == grad_logits_t.dtype else h_for_mm.to(grad_logits_t.dtype)
+                        if is_first:
+                            torch.mm(grad_logits_t, h_in, out=grad_weight)
+                        else:
+                            torch.addmm(grad_weight, grad_logits_t, h_in, out=grad_weight)
+                    else:
+                        prod = torch.mm(grad_logits_t, h_for_mm).to(grad_weight.dtype)
+                        if is_first:
+                            grad_weight.copy_(prod)
+                        else:
+                            grad_weight.add_(prod)
+                    if single_pass_unnorm:
+                        if use_segmented_bf16_dw:
+                            _segmented_target_add_grad_weight(
+                                grad_weight,
+                                hidden_chunk[:chunk_rows] if pad_rows > chunk_rows else hidden_chunk,
+                                target_chunk,
+                                dy_coeff_slice,
+                                ignore_index,
+                                no_ignore=(valid_idx is not None),
+                            )
+                        else:
+                            target_idx = (
+                                target_chunk
+                                if valid_idx is not None
+                                else torch.where(target_chunk == ignore_index, 0, target_chunk)
+                            )
+                            if target_idx.dtype != torch.int64:
+                                target_idx = target_idx.to(torch.int64)
+                            grad_weight.index_add_(0, target_idx, h_target_chunk)
+                    if run_dw_async:
+                        if grad_weight.dtype != weight.dtype:
+                            grad_weight = grad_weight.to(weight.dtype)
+                        grad_weight.record_stream(default_stream)
+                        async_dw = True
 
             if grad_bias is not None:
                 if start_idx == 0:
@@ -2599,7 +2742,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             saved_idx = target if grad_input is not None else None
             ctx.compact_meta = None
 
-        if grad_weight is not None and grad_weight.dtype != weight.dtype:
+        if grad_weight is not None and not async_dw and grad_weight.dtype != weight.dtype:
             grad_weight = grad_weight.to(weight.dtype)
         if grad_bias is not None and grad_bias.dtype != bias.dtype:
             grad_bias = grad_bias.to(bias.dtype)
@@ -2616,6 +2759,9 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         ctx.logit_scale = logit_scale
         ctx.folded_pre_scale = folded_pre_scale
         ctx.grad_out_guess = grad_out_guess if folded_pre_scale else 1.0
+        ctx.async_dw = async_dw
+        ctx.async_dw_weight_ref = weakref.ref(weight) if async_dw else None
+        ctx.async_dw_device = device if async_dw else None
         return loss, token_accuracy, predicted_tokens
 
     @staticmethod
@@ -2674,6 +2820,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     None,
                     None,
                     None,
+                    None,
                 )
             if grad_input is not None and target_or_idx is not None:
                 if (
@@ -2689,10 +2836,26 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 _scatter_or_zero_rows(grad_input, full_grad_input, target_or_idx, scale, row_scale=inv_d_1d)
                 grad_input = full_grad_input
             if grad_weight is not None:
-                _scale_flat_or_2d(grad_weight, scale)
+                _finish_lm_head_grad_weight(ctx, grad_weight, scale)
             if grad_bias is not None:
                 _scale_flat_or_2d(grad_bias, scale)
-            return grad_input, grad_weight, None, grad_bias, None, None, None, None, None, None, None, None, None, None
+            return (
+                grad_input,
+                grad_weight,
+                None,
+                grad_bias,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
 
         if ctx.folded_pre_scale:
             scale = grad_output.float() if ctx.grad_out_guess == 1.0 else (grad_output.float() / ctx.grad_out_guess)
@@ -2703,10 +2866,26 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         if grad_input is not None:
             _scale_rows_skip_ignored(grad_input, target_or_idx, scale, ctx.ignore_index, row_scale=inv_d_1d)
         if grad_weight is not None:
-            _scale_flat_or_2d(grad_weight, scale)
+            _finish_lm_head_grad_weight(ctx, grad_weight, scale)
         if grad_bias is not None:
             _scale_flat_or_2d(grad_bias, scale)
-        return grad_input, grad_weight, None, grad_bias, None, None, None, None, None, None, None, None, None, None
+        return (
+            grad_input,
+            grad_weight,
+            None,
+            grad_bias,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 def _select_active_rows(target: torch.Tensor, ignore_index: int) -> tuple[torch.Tensor | None, int | None]:
@@ -2778,6 +2957,9 @@ def liger_fused_linear_cross_entropy(
         hidden = input if torch.is_grad_enabled() else input.detach()
         w = weight if torch.is_grad_enabled() else weight.detach()
         b = bias if (bias is None or torch.is_grad_enabled()) else bias.detach()
+        scope_model_ref = getattr(_async_lm_head_dw_tls, "model_ref", None)
+        scope_model = scope_model_ref() if scope_model_ref is not None else None
+        allow_async_dw = torch.is_grad_enabled() and _allow_model_async_lm_head_dw(scope_model, w)
         loss, token_accuracy, predicted_tokens = _SyncFreeFusedLinearCrossEntropy.apply(
             hidden,
             w,
@@ -2793,6 +2975,7 @@ def liger_fused_linear_cross_entropy(
             None,
             precomputed_active,
             loss_divisor,
+            allow_async_dw,
         )
         if return_token_accuracy or return_predicted_tokens:
             return CrossEntropyOutput(
@@ -3089,7 +3272,8 @@ def _wrap_upstream_lce_forward(orig_forward: Callable) -> Callable:
             if flat_targets.numel() >= _COMPACT_MIN_ROWS:
                 precompacted = _launch_async_label_compaction(shift_labels, ignore_index)
             if precompacted is None:
-                return orig_forward(*bound.args, **bound.kwargs)
+                with _async_lm_head_dw_scope(self):
+                    return orig_forward(*bound.args, **bound.kwargs)
             prev_stashed = _stashed_precomputed_active
             _stashed_precomputed_active = (
                 flat_targets.data_ptr(),
@@ -3099,7 +3283,8 @@ def _wrap_upstream_lce_forward(orig_forward: Callable) -> Callable:
                 None,
             )
             try:
-                return orig_forward(*bound.args, **bound.kwargs)
+                with _async_lm_head_dw_scope(self):
+                    return orig_forward(*bound.args, **bound.kwargs)
             finally:
                 _stashed_precomputed_active = prev_stashed
         flash_mask_check = resolve_flash_mask_check(attention_mask)
@@ -4405,6 +4590,7 @@ def _fused_transform_causal_lm_loss(
                 ):
                     denom_t = num_items_in_batch.to(device=flat_hidden.device, dtype=torch.float32)
                     fold_divisor = denom_t.clamp(min=1)
+                allow_async_dw = torch.is_grad_enabled() and _allow_model_async_lm_head_dw(model, w_in)
                 loss, token_accuracy, _ = _SyncFreeFusedLinearCrossEntropy.apply(
                     hidden_in,
                     w_in,
@@ -4420,6 +4606,7 @@ def _fused_transform_causal_lm_loss(
                     valid_vocab,
                     precomputed_active,
                     fold_divisor,
+                    allow_async_dw,
                 )
                 if denom_t is not None:
                     loss = torch.where(denom_t > 0, loss, loss * 0.0)
@@ -4516,16 +4703,17 @@ def _fused_causal_lm_loss(
         fused_hidden_states = transform.scale_hidden(hidden_states)
         if transform.logit_scale is not None:
             fused_hidden_states = fused_hidden_states * transform.logit_scale
-        result = LigerForCausalLMLoss(
-            hidden_states=fused_hidden_states,
-            lm_head_weight=model.lm_head.weight,
-            labels=labels,
-            shift_labels=shift_labels,
-            # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
-            hidden_size=model.lm_head.weight.shape[-1],
-            final_logit_softcapping=transform.softcap,
-            **kwargs,
-        )
+        with _async_lm_head_dw_scope(model):
+            result = LigerForCausalLMLoss(
+                hidden_states=fused_hidden_states,
+                lm_head_weight=model.lm_head.weight,
+                labels=labels,
+                shift_labels=shift_labels,
+                # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
+                hidden_size=model.lm_head.weight.shape[-1],
+                final_logit_softcapping=transform.softcap,
+                **kwargs,
+            )
         loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
         return loss, token_accuracy
 

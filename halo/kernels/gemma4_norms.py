@@ -2637,14 +2637,14 @@ def _post_attn_triple_rms_fwd_kernel(
         if ALIGNED_H:
             base = tl.multiple_of(base, 8)
         o_val = tl.load(o_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        rstd_post = tl.math.rsqrt(tl.sum(o_val * o_val, axis=0) * inv_h + eps_post)
+        rstd_post = 1.0 / tl.sqrt(tl.sum(o_val * o_val, axis=0) * inv_h + eps_post)
         tl.store(rstd_post_ptr + row, rstd_post)
         h_post = (o_val * rstd_post * w_post).to(out_ty)
         res_val = tl.load(res_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         r_mid_q = (res_val + h_post.to(tl.float32)).to(out_ty)
         tl.store(r_mid_ptr + base + cols, r_mid_q, mask=mask, eviction_policy="evict_first")
         x = r_mid_q.to(tl.float32)
-        rstd_t = tl.math.rsqrt(tl.sum(x * x, axis=0) * inv_h + eps_triple)
+        rstd_t = 1.0 / tl.sqrt(tl.sum(x * x, axis=0) * inv_h + eps_triple)
         tl.store(rstd_triple_ptr + row, rstd_t)
         xh = x * rstd_t
         tl.store(y1_ptr + base + cols, (xh * w_pre1).to(out_ty), mask=mask)
@@ -2689,6 +2689,12 @@ def _post_attn_triple_rms_split_fwd_kernel(
     inv_h = 1.0 / hidden.to(tl.float32)
     out_ty = y1_ptr.dtype.element_ty
     r_root = tl.load(r_root_ptr).to(tl.float32)
+    w_post_0_raw = tl.load(w_post_ptr + cols0)
+    w_post_1_raw = (
+        tl.load(w_post_ptr + BLOCK_0 + cols1)
+        if EVEN_1
+        else tl.load(w_post_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0)
+    )
 
     row_start = pid * rows_per_cta
     row_end = tl.minimum(row_start + rows_per_cta, n_rows)
@@ -2704,16 +2710,10 @@ def _post_attn_triple_rms_split_fwd_kernel(
                 tl.float32
             )
         )
-        rstd_post = tl.math.rsqrt((tl.sum(o0 * o0, axis=0) + tl.sum(o1 * o1, axis=0)) * inv_h + eps_post)
+        rstd_post = 1.0 / tl.sqrt((tl.sum(o0 * o0, axis=0) + tl.sum(o1 * o1, axis=0)) * inv_h + eps_post)
         tl.store(rstd_post_ptr + row, rstd_post)
-        w_post_0 = tl.load(w_post_ptr + cols0).to(tl.float32)
-        w_post_1 = (
-            tl.load(w_post_ptr + BLOCK_0 + cols1).to(tl.float32)
-            if EVEN_1
-            else tl.load(w_post_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
-        )
-        hp0 = (o0 * rstd_post * w_post_0).to(out_ty)
-        hp1 = (o1 * rstd_post * w_post_1).to(out_ty)
+        hp0 = (o0 * rstd_post * w_post_0_raw.to(tl.float32)).to(out_ty)
+        hp1 = (o1 * rstd_post * w_post_1_raw.to(tl.float32)).to(out_ty)
 
         res0 = tl.load(res_ptr + base + cols0, eviction_policy="evict_first").to(tl.float32)
         res1 = (
@@ -2733,7 +2733,7 @@ def _post_attn_triple_rms_split_fwd_kernel(
 
         x0 = rm0.to(tl.float32)
         x1 = rm1.to(tl.float32)
-        rstd_t = tl.math.rsqrt((tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)) * inv_h + eps_triple)
+        rstd_t = 1.0 / tl.sqrt((tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)) * inv_h + eps_triple)
         tl.store(rstd_triple_ptr + row, rstd_t)
         xh0 = x0 * rstd_t
         xh1 = x1 * rstd_t
@@ -2989,7 +2989,8 @@ def _launch_post_attn_triple_bwd(
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     use_split = _uses_split_tile(hidden)
     sm_count = device_sm_count(dev_idx)
-    cta_cap = sm_count * 2 if (use_split and n_rows >= 4096) else sm_count
+    bwd_split_warps = 16 if (use_split and n_rows >= 4096) else 8
+    cta_cap = sm_count
     min_rows = 8 if n_rows <= 4096 else 16
     n_ctas = max(1, min(cta_cap, triton.cdiv(n_rows, min_rows)))
     rows_per_cta = triton.cdiv(n_rows, n_ctas)
@@ -3081,6 +3082,7 @@ def _launch_post_attn_triple_bwd(
             needs_dr,
             aligned_h,
             even_1,
+            bwd_split_warps,
         )
         if not try_direct_launch(
             _post_attn_triple_rmsnorm_bwd_split_kernel, n_ctas, 1, 1, cache_key, dev_idx, ptr_align, runtime_args
@@ -3107,7 +3109,7 @@ def _launch_post_attn_triple_bwd(
                     "EVEN_1": even_1,
                     "BLOCK_0": _SPLIT_BLOCK_0,
                     "BLOCK_1": _SPLIT_BLOCK_1,
-                    "num_warps": 8,
+                    "num_warps": bwd_split_warps,
                 },
             )
     else:
@@ -7034,15 +7036,15 @@ def _post_ffn_norm_res_scale_fwd_kernel(
         if ALIGNED_H:
             base = tl.multiple_of(base, 8)
         m1 = tl.load(m1_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        rstd1 = tl.math.rsqrt(tl.sum(m1 * m1, axis=0) * inv_h + eps1)
+        rstd1 = 1.0 / tl.sqrt(tl.sum(m1 * m1, axis=0) * inv_h + eps1)
         h1 = (m1 * rstd1 * w1).to(out_ty)
 
         m2 = tl.load(m2_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        rstd2 = tl.math.rsqrt(tl.sum(m2 * m2, axis=0) * inv_h + eps2)
+        rstd2 = 1.0 / tl.sqrt(tl.sum(m2 * m2, axis=0) * inv_h + eps2)
         h2 = (m2 * rstd2 * w2).to(out_ty)
 
         s12 = (h1.to(tl.float32) + h2.to(tl.float32)).to(out_ty).to(tl.float32)
-        rstd3 = tl.math.rsqrt(tl.sum(s12 * s12, axis=0) * inv_h + eps3)
+        rstd3 = 1.0 / tl.sqrt(tl.sum(s12 * s12, axis=0) * inv_h + eps3)
         if not SKIP_TERMINAL:
             y3 = (s12 * rstd3 * w3).to(out_ty)
             res = tl.load(res_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
@@ -7121,7 +7123,7 @@ def _post_ffn_norm_res_scale_split_fwd_kernel(
                 tl.float32
             )
         )
-        rstd1 = tl.math.rsqrt((tl.sum(m1_0 * m1_0, axis=0) + tl.sum(m1_1 * m1_1, axis=0)) * inv_h + eps1)
+        rstd1 = 1.0 / tl.sqrt((tl.sum(m1_0 * m1_0, axis=0) + tl.sum(m1_1 * m1_1, axis=0)) * inv_h + eps1)
         h1_0 = (m1_0 * rstd1 * w1_0).to(out_ty)
         h1_1 = (m1_1 * rstd1 * w1_1).to(out_ty)
 
@@ -7133,13 +7135,13 @@ def _post_ffn_norm_res_scale_split_fwd_kernel(
                 tl.float32
             )
         )
-        rstd2 = tl.math.rsqrt((tl.sum(m2_0 * m2_0, axis=0) + tl.sum(m2_1 * m2_1, axis=0)) * inv_h + eps2)
+        rstd2 = 1.0 / tl.sqrt((tl.sum(m2_0 * m2_0, axis=0) + tl.sum(m2_1 * m2_1, axis=0)) * inv_h + eps2)
         h2_0 = (m2_0 * rstd2 * w2_0).to(out_ty)
         h2_1 = (m2_1 * rstd2 * w2_1).to(out_ty)
 
         s12_0 = (h1_0.to(tl.float32) + h2_0.to(tl.float32)).to(out_ty).to(tl.float32)
         s12_1 = (h1_1.to(tl.float32) + h2_1.to(tl.float32)).to(out_ty).to(tl.float32)
-        rstd3 = tl.math.rsqrt((tl.sum(s12_0 * s12_0, axis=0) + tl.sum(s12_1 * s12_1, axis=0)) * inv_h + eps3)
+        rstd3 = 1.0 / tl.sqrt((tl.sum(s12_0 * s12_0, axis=0) + tl.sum(s12_1 * s12_1, axis=0)) * inv_h + eps3)
         if not SKIP_TERMINAL:
             y3_0 = (s12_0 * rstd3 * w3_0).to(out_ty)
             y3_1 = (s12_1 * rstd3 * w3_1).to(out_ty)

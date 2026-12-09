@@ -185,6 +185,7 @@ int bpe_scan_document(
 #endif
     while (i < len) {
 #if defined(HALO_BPE_AVX512BW)
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY != 5
         if (!is_sp && n_starts == 1) {
             if (use_2b_prefix) {
                 while (i + 65 <= len) {
@@ -243,7 +244,10 @@ int bpe_scan_document(
                 }
                 i += 64;
             }
-        } else if (is_sp && n_starts == 1) {
+        } else
+#endif
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
+        if (is_sp && n_starts == 1) {
             if (use_2b_prefix) {
                 while (i + 65 <= len) {
                     bpe_v64c v0 = (bpe_v64c)bpe_v64u_loadu(s + i);
@@ -286,7 +290,9 @@ int bpe_scan_document(
                 }
                 i += 64;
             }
-        } else {
+        } else
+#endif
+        {
             /* Exact zero-false-positive ASCII bitset via AVX2 vpshufb for n_starts >= 3. */
             bpe_v32c mask0f = bpe_v32_splat(0x0F);
             bpe_v32c zero = bpe_v32_splat(0);

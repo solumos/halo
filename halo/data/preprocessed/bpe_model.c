@@ -57,6 +57,7 @@ void bpe_model_free(BpeModel *m) {
     free(m->direct_vocab);
     free(m->direct_arena);
     free(m->shared_fast);
+    free(m->shared_long);
     free(m->added_entries);
     free(m->added_arena);
     free(m);
@@ -645,7 +646,7 @@ BpeModel *bpe_model_create(
     if (m_segmented) {
         size_t max_seg = 0;
         for (int s = 0; s < 16; s++) if (m_seg_totals[s] > max_seg) max_seg = m_seg_totals[s];
-        uint32_t seg_sz = next_pow2_u32((max_seg * 4u) / 3u + 64u);
+        uint32_t seg_sz = next_pow2_u32((max_seg * 20u) / 13u + 64u);
         m->merges = (MergeSlot *)alloc_hash_table((size_t)seg_sz * 16u * sizeof(MergeSlot), 0);
         if (!m->merges) goto fail_all;
         m->merge_seg_mask = seg_sz - 1u;
@@ -688,6 +689,7 @@ BpeModel *bpe_model_create(
             vtasks[t].recs = NULL;
         }
         m->shared_fast = (FastWordSlot *)calloc(SHARED_FAST_SLOTS, sizeof(FastWordSlot));
+        m->shared_long = (WordCacheSlot *)calloc(SHARED_LONG_SLOTS, sizeof(WordCacheSlot));
     } else {
         DirectDecodeTask dtasks[16];
         memset(dtasks, 0, sizeof(dtasks));

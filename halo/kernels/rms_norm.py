@@ -36,7 +36,7 @@ _RES_NORM_ROWS_PER_CTA = 4
 _SPLIT_TILE_BLOCK_0 = 2048
 _SPLIT_TILE_BLOCK_1 = 1024
 _SPLIT_TILE_MAX_HIDDEN = _SPLIT_TILE_BLOCK_0 + _SPLIT_TILE_BLOCK_1
-_TRITON_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_TRITON_DTYPES = frozenset((torch.bfloat16, torch.float16, torch.float32))
 
 
 def _uses_split_tile(hidden: int) -> bool:
@@ -1292,6 +1292,8 @@ def _sm_count(device_index: int) -> int:
 def _as_strided_2d(x: torch.Tensor) -> tuple[torch.Tensor, int]:
     """View ``(*leading, hidden)`` as a 2-D ``(n_rows, hidden)`` tensor with uniform row stride and unit last-dim
     stride without copying (e.g. split/chunk outputs such as MLA ``compressed_kv`` or Qwen3.5 ``q_norm``)."""
+    if x.ndim == 2 and x.is_contiguous():
+        return x, x.shape[1]
     hidden = x.shape[-1]
     n_rows = x.numel() // hidden if hidden > 0 else 0
     if x.is_contiguous():
@@ -1973,21 +1975,25 @@ def _residual_add_rms_norm_fwd(
         rstd = res_c.new_empty((0,), dtype=torch.float32) if save_rstd else None
         return res_out, res_c.new_empty(res_c.shape, dtype=out_dtype), w, rstd
 
-    res_out = torch.empty(res_c.shape, device=res_c.device, dtype=res_dtype)
-    norm_out = torch.empty(res_c.shape, device=res_c.device, dtype=out_dtype)
-    rstd = torch.empty((n_rows,), device=res_c.device, dtype=torch.float32) if save_rstd else res_out
-    _, block_h, num_warps = _launch_shape(hidden)
-    dev_idx = (res_c.device.index or 0) if res_c.device.type == "cuda" else -1
+    dev = res_c.device
+    res_out = torch.empty(res_c.shape, device=dev, dtype=res_dtype)
+    norm_out = torch.empty(res_c.shape, device=dev, dtype=out_dtype)
+    rstd = torch.empty((n_rows,), device=dev, dtype=torch.float32) if save_rstd else res_out
+    dev_idx = res_c.get_device()
     rows_per_cta = _RES_NORM_ROWS_PER_CTA if n_rows >= _RES_NORM_MULTI_ROW_MIN_ROWS else 1
-    n_ctas = triton.cdiv(n_rows, rows_per_cta)
+    n_ctas = n_rows if rows_per_cta == 1 else (n_rows + rows_per_cta - 1) // rows_per_cta
     align_or = (
         (
-            res_c.data_ptr()
-            | delta_c.data_ptr()
-            | w.data_ptr()
-            | res_out.data_ptr()
-            | norm_out.data_ptr()
-            | rstd.data_ptr()
+            (res_c.data_ptr() | delta_c.data_ptr() | w.data_ptr())
+            if dev_idx >= 0
+            else (
+                res_c.data_ptr()
+                | delta_c.data_ptr()
+                | w.data_ptr()
+                | res_out.data_ptr()
+                | norm_out.data_ptr()
+                | rstd.data_ptr()
+            )
         )
         & 15
     ) | ((n_rows | hidden | rows_per_cta) >> 31)
@@ -2027,6 +2033,7 @@ def _residual_add_rms_norm_fwd(
                 },
             )
     else:
+        _, block_h, num_warps = _launch_shape(hidden)
         cache_key = (
             _residual_add_rms_norm_fwd_kernel,
             dev_idx,
@@ -2080,16 +2087,15 @@ def _rms_norm_scale_with_rstd_fwd(
     if n_rows == 0 or hidden == 0:
         return x2d.new_empty(res_out.shape, dtype=out_dtype), x2d, w
     norm_out = torch.empty(res_out.shape, device=x2d.device, dtype=out_dtype)
-    _, block_h, base_warps = _launch_shape(hidden)
-    num_warps = 4 if block_h >= 1024 else base_warps
-    dev_idx = (x2d.device.index or 0) if x2d.device.type == "cuda" else -1
+    dev_idx = x2d.get_device()
     rows_per_cta = _RES_NORM_ROWS_PER_CTA if n_rows >= _RES_NORM_MULTI_ROW_MIN_ROWS else 1
-    n_ctas = triton.cdiv(n_rows, rows_per_cta)
-    align_or = ((x2d.data_ptr() | w.data_ptr() | rstd_c.data_ptr() | norm_out.data_ptr()) & 15) | (
-        (n_rows | x_row_stride | hidden | rows_per_cta) >> 31
-    )
+    n_ctas = n_rows if rows_per_cta == 1 else (n_rows + rows_per_cta - 1) // rows_per_cta
+    align_or = (
+        (x2d.data_ptr() | w.data_ptr() | rstd_c.data_ptr() | (0 if dev_idx >= 0 else norm_out.data_ptr())) & 15
+    ) | ((n_rows | x_row_stride | hidden | rows_per_cta) >> 31)
     runtime_args = (x2d, w, rstd_c, norm_out, n_rows, x_row_stride, hidden, rows_per_cta)
     if _uses_split_tile(hidden):
+        num_warps = 4
         even_1 = (hidden - _SPLIT_TILE_BLOCK_0) == _SPLIT_TILE_BLOCK_1
         cache_key = (
             _rms_norm_scale_with_rstd_split_fwd_kernel,
@@ -2124,6 +2130,8 @@ def _rms_norm_scale_with_rstd_fwd(
                 },
             )
     else:
+        _, block_h, base_warps = _launch_shape(hidden)
+        num_warps = 4 if block_h >= 1024 else base_warps
         cache_key = (
             _rms_norm_scale_with_rstd_fwd_kernel,
             dev_idx,
@@ -2176,26 +2184,30 @@ def _residual_add_rms_norm_scale_with_rstd_fwd(
     out_dtype = res_dtype if (not llama_cast or res_dtype == w.dtype) else torch.promote_types(res_dtype, w.dtype)
     if n_rows == 0 or hidden == 0:
         return res_c.new_empty(res_c.shape, dtype=res_dtype), res_c.new_empty(res_c.shape, dtype=out_dtype), w
-    res_out = torch.empty(res_c.shape, device=res_c.device, dtype=res_dtype)
-    norm_out = torch.empty(res_c.shape, device=res_c.device, dtype=out_dtype)
-    _, block_h, base_warps = _launch_shape(hidden)
-    num_warps = 4 if block_h >= 1024 else base_warps
-    dev_idx = (res_c.device.index or 0) if res_c.device.type == "cuda" else -1
+    dev = res_c.device
+    res_out = torch.empty(res_c.shape, device=dev, dtype=res_dtype)
+    norm_out = torch.empty(res_c.shape, device=dev, dtype=out_dtype)
+    dev_idx = res_c.get_device()
     rows_per_cta = _RES_NORM_ROWS_PER_CTA if n_rows >= _RES_NORM_MULTI_ROW_MIN_ROWS else 1
-    n_ctas = triton.cdiv(n_rows, rows_per_cta)
+    n_ctas = n_rows if rows_per_cta == 1 else (n_rows + rows_per_cta - 1) // rows_per_cta
     align_or = (
         (
-            res_c.data_ptr()
-            | delta_c.data_ptr()
-            | w.data_ptr()
-            | rstd_c.data_ptr()
-            | res_out.data_ptr()
-            | norm_out.data_ptr()
+            (res_c.data_ptr() | delta_c.data_ptr() | w.data_ptr() | rstd_c.data_ptr())
+            if dev_idx >= 0
+            else (
+                res_c.data_ptr()
+                | delta_c.data_ptr()
+                | w.data_ptr()
+                | rstd_c.data_ptr()
+                | res_out.data_ptr()
+                | norm_out.data_ptr()
+            )
         )
         & 15
     ) | ((n_rows | hidden | rows_per_cta) >> 31)
     runtime_args = (res_c, delta_c, w, rstd_c, res_out, norm_out, n_rows, hidden, rows_per_cta)
     if _uses_split_tile(hidden):
+        num_warps = 4
         even_1 = (hidden - _SPLIT_TILE_BLOCK_0) == _SPLIT_TILE_BLOCK_1
         cache_key = (
             _residual_add_rms_norm_scale_with_rstd_split_fwd_kernel,
@@ -2237,6 +2249,8 @@ def _residual_add_rms_norm_scale_with_rstd_fwd(
                 },
             )
     else:
+        _, block_h, base_warps = _launch_shape(hidden)
+        num_warps = 4 if block_h >= 1024 else base_warps
         cache_key = (
             _residual_add_rms_norm_scale_with_rstd_fwd_kernel,
             dev_idx,
@@ -2313,34 +2327,41 @@ def _residual_add_rms_norm_bwd_core(
     else:
         dres2d, dres_row_stride = dy2d, dy_row_stride
     x2d = res_out
-    _, block_h, base_warps = _launch_shape(hidden)
     has_d_res = grad_res is not None
     use_split = _uses_split_tile(hidden)
     # Split-tile (2048+1024) cuts register footprint 25% with zero dead warps, restoring 8 warps and up to 4 CTAs/SM.
     # For full 4096-wide rows with HAS_D_RES=True, 16 warps halves per-thread elements (16 -> 8) for high occupancy.
-    bwd_warps = 8 if use_split else (16 if (has_d_res and block_h >= 4096) else base_warps)
+    if use_split:
+        block_h = 0
+        bwd_warps = 8
+    else:
+        _, block_h, base_warps = _launch_shape(hidden)
+        bwd_warps = 16 if (has_d_res and block_h >= 4096) else base_warps
     max_ctas = 4 if (use_split and n_rows >= 16384) else 2
     fuse_db = compute_db and ctx.delta_dtype == res_out.dtype
     fuse_dw_db = compute_dw and fuse_db and w.dtype == ctx.bias_dtype
     need_dx_val = compute_dx or compute_db
-    rows_per_cta, n_ctas = _bwd_grid(x2d.device, n_rows, 1, bwd_warps, compute_dw or fuse_db, max_ctas_per_sm=max_ctas)
-    dx = torch.empty(res_out.shape, device=x2d.device, dtype=x2d.dtype) if need_dx_val else x2d
+    dev = x2d.device
+    dev_idx = x2d.get_device()
+    rows_per_cta, n_ctas = _bwd_grid_cached(dev_idx, n_rows, 1, bwd_warps, compute_dw or fuse_db, max_ctas)
+    dx = torch.empty(res_out.shape, device=dev, dtype=x2d.dtype) if need_dx_val else x2d
     dw_width = 2 * hidden if fuse_dw_db else hidden
-    dw_part = torch.empty((n_ctas, dw_width), device=x2d.device, dtype=torch.float32) if compute_dw else x2d
-    db_part = (
-        torch.empty((n_ctas, hidden), device=x2d.device, dtype=torch.float32) if (fuse_db and not fuse_dw_db) else x2d
-    )
-    dev_idx = (x2d.device.index or 0) if x2d.device.type == "cuda" else -1
+    dw_part = torch.empty((n_ctas, dw_width), device=dev, dtype=torch.float32) if compute_dw else x2d
+    db_part = torch.empty((n_ctas, hidden), device=dev, dtype=torch.float32) if (fuse_db and not fuse_dw_db) else x2d
     align_or = (
         (
-            dy2d.data_ptr()
-            | dres2d.data_ptr()
-            | x2d.data_ptr()
-            | w.data_ptr()
-            | rstd.data_ptr()
-            | dx.data_ptr()
-            | dw_part.data_ptr()
-            | db_part.data_ptr()
+            (dy2d.data_ptr() | dres2d.data_ptr() | x2d.data_ptr() | w.data_ptr() | rstd.data_ptr())
+            if dev_idx >= 0
+            else (
+                dy2d.data_ptr()
+                | dres2d.data_ptr()
+                | x2d.data_ptr()
+                | w.data_ptr()
+                | rstd.data_ptr()
+                | dx.data_ptr()
+                | dw_part.data_ptr()
+                | db_part.data_ptr()
+            )
         )
         & 15
     ) | ((n_rows | dy_row_stride | dres_row_stride | dw_width | rows_per_cta) >> 31)
@@ -3188,10 +3209,11 @@ def supports_fused_rms_norm(hidden_states: torch.Tensor, weight: torch.Tensor) -
     return (
         hidden_states.is_cuda
         and weight.is_cuda
-        and hidden_states.device == weight.device
+        and hidden_states.get_device() == weight.get_device()
         and type(hidden_states) is torch.Tensor
-        and type(weight) in (torch.Tensor, torch.nn.Parameter)
-        and type(weight.data) is torch.Tensor
+        and (
+            type(weight) is torch.Tensor or (type(weight) is torch.nn.Parameter and type(weight.data) is torch.Tensor)
+        )
         and not hasattr(weight, "_local_tensor")
         and hidden_states.dtype in _TRITON_DTYPES
         and weight.dtype in _TRITON_DTYPES

@@ -38,18 +38,19 @@ _C_SHARED_STACK_UNIT: tuple[str, str] = ("bpe_stack_merge.c", "-O1")
 # Builder TUs link into a small builder .so first so bpe_model_create overlaps -O2 runtime encoder compiles.
 _C_BUILDER_ONLY_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_merges.c", "-O1"),
-    ("bpe_model.c", "-O1"),
+    ("bpe_model.c", "-O0"),
     ("bpe_tables.c", "-O1"),
     ("bpe_direct.c", "-O1"),
     ("bpe_json.c", "-O1"),
 )
 _C_BUILDER_UNITS: tuple[tuple[str, str], ...] = (*_C_BUILDER_ONLY_UNITS, _C_SHARED_STACK_UNIT)
 _C_RUNTIME_COMMON_UNITS: tuple[tuple[str, str], ...] = (
-    ("bpe_batches.c", "-O1"),
+    ("bpe_batches.c", "-O0"),
     ("bpe_scan.c", "-O2"),
     ("bpe_doc.c", "-O1"),
     ("bpe_word.c", "-O2"),
-    ("bpe_pack.c", "-O2"),
+    ("bpe_bfd_pack.c", "-O2"),
+    ("bpe_pack.c", "-O0"),
 )
 _BUILDER_H_FILES: tuple[str, ...] = (
     "bpe_types.h",
