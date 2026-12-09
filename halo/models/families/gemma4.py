@@ -53,6 +53,7 @@ from halo.kernels.gemma4_norms import (
     fused_qk_shared_rmsnorm_rotary_sep,
     fused_qkv_rmsnorm_rotary,
     fused_qkv_rmsnorm_rotary_q_and_kv,
+    fused_qkv_rmsnorm_rotary_qk_and_v,
     fused_qkv_rmsnorm_rotary_sep,
     fused_qkv_rmsnorm_rotary_sep_with_rstd,
     fused_qkv_rmsnorm_rotary_with_rstd,
@@ -86,6 +87,7 @@ from halo.kernels.rms_norm import (
     fused_rms_norm_with_residual,
     fused_rms_norm_with_rstd,
     replay_fused_rms_norm_with_residual,
+    rms_norm_scale_with_rstd,
     supports_fused_rms_norm,
 )
 from halo.models.adaptive_checkpointing import is_adaptive_probe_active
@@ -345,6 +347,193 @@ class _FusedStackedLinear(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         dx, d_weights = _stacked_linear_backward(ctx, grad_out, ctx.needs_input_grad[1:])
         return (dx, *d_weights)
+
+
+class _NormSourceStackedLinear(torch.autograd.Function):
+    """Fused multi-output linear for uncheckpointed Gemma 4 MLP dropping ``mlp_in`` (``-44/-88/-176 MiB/L``) and
+    recomputing it from saved ``(res_2d, norm_w, rstd)`` via ``rms_norm_scale_with_rstd`` only when ``dW`` is needed."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        res_2d: torch.Tensor,
+        norm_w: torch.Tensor,
+        rstd: torch.Tensor,
+        *weights: torch.Tensor,
+    ) -> torch.Tensor:
+        ctx.set_materialize_grads(False)
+        out_sizes = tuple(w.shape[0] for w in weights)
+        if res_2d.is_cuda:
+            cur_stream = torch.cuda.current_stream(res_2d.device)
+            res_2d.record_stream(cur_stream)
+            norm_w.record_stream(cur_stream)
+            rstd.record_stream(cur_stream)
+        ctx.save_for_backward(res_2d, norm_w, rstd, *weights)
+        ctx.out_sizes = out_sizes
+        ctx.x_shape = x.shape
+        ctx.x_dtype = x.dtype
+        ctx.x_numel = x.numel()
+        ctx.x_device = x.device
+        total_out = sum(out_sizes)
+        if x.numel() == 0:
+            out_dtype = (
+                torch.get_autocast_dtype(x.device.type) if torch.is_autocast_enabled(x.device.type) else x.dtype
+            )
+            return x.new_empty((*x.shape[:-1], total_out), dtype=out_dtype)
+        w_cat = _try_alias_cat_dim0_no_grad(*weights)
+        if w_cat is None:
+            weights_bytes = sum(w.nbytes for w in weights)
+            use_strided = (
+                x.is_cuda
+                and not (
+                    torch.is_autocast_enabled(x.device.type) and x.dtype != torch.get_autocast_dtype(x.device.type)
+                )
+                and x.nbytes < weights_bytes
+                and all(w.dtype == x.dtype and w.is_contiguous() and (w.shape[0] % 8) == 0 for w in weights)
+            )
+            if use_strided:
+                x_2d = x.reshape(-1, x.shape[-1])
+                if 0 in x_2d.stride():
+                    x_2d = x_2d.contiguous()
+                out_2d = x.new_empty((x_2d.shape[0], total_out))
+                col = 0
+                with torch.amp.autocast(x.device.type, enabled=False):
+                    for w, size in zip(weights, out_sizes, strict=True):
+                        torch.mm(x_2d, w.t(), out=out_2d[:, col : col + size])
+                        col += size
+                return out_2d.view(*x.shape[:-1], total_out)
+            w_cat = torch.cat(weights, dim=0)
+        out = F.linear(x, w_cat)
+        del w_cat
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor | None):
+        res_2d, norm_w, rstd, *weights_list = ctx.saved_tensors
+        weights = tuple(weights_list)
+        if res_2d.is_cuda:
+            bwd_stream = torch.cuda.current_stream(res_2d.device)
+            res_2d.record_stream(bwd_stream)
+            norm_w.record_stream(bwd_stream)
+            rstd.record_stream(bwd_stream)
+        needs_x = ctx.needs_input_grad[0]
+        needs_w = ctx.needs_input_grad[4:]
+        if grad_out is None or not (needs_x or any(needs_w)):
+            return (None,) * (4 + len(weights))
+        if ctx.x_numel == 0:
+            return (
+                torch.empty(ctx.x_shape, dtype=ctx.x_dtype, device=ctx.x_device) if needs_x else None,
+                None,
+                None,
+                None,
+                *(torch.zeros_like(w) if req else None for w, req in zip(weights, needs_w, strict=True)),
+            )
+        if grad_out.dtype != ctx.x_dtype:
+            grad_out = grad_out.to(ctx.x_dtype)
+        go_2d = grad_out.reshape(-1, grad_out.shape[-1])
+        if 0 in go_2d.stride():
+            go_2d = go_2d.contiguous()
+        with torch.amp.autocast(go_2d.device.type, enabled=False):
+            dx: torch.Tensor | None = None
+            if needs_x:
+                w_cat = _try_alias_cat_dim0_no_grad(*weights)
+                if w_cat is not None:
+                    dx = torch.mm(go_2d, w_cat).view(ctx.x_shape)
+                    del w_cat
+                else:
+                    go_parts = go_2d.split(ctx.out_sizes, dim=-1)
+                    dx_2d = torch.mm(go_parts[0], weights[0])
+                    for part, w in zip(go_parts[1:], weights[1:], strict=True):
+                        torch.addmm(dx_2d, part, w, out=dx_2d)
+                    dx = dx_2d.view(ctx.x_shape)
+            if any(needs_w):
+                x_2d = rms_norm_scale_with_rstd(
+                    res_2d, norm_w, rstd, casting_mode="gemma", out_dtype=ctx.x_dtype
+                ).reshape(-1, res_2d.shape[-1])
+                if all(needs_w):
+                    dw_cat = torch.mm(go_2d.T, x_2d)
+                    d_weights = dw_cat.split(ctx.out_sizes, dim=0)
+                else:
+                    go_parts = go_2d.split(ctx.out_sizes, dim=-1)
+                    d_weights = tuple(
+                        torch.mm(part.T, x_2d) if req else None for part, req in zip(go_parts, needs_w, strict=True)
+                    )
+                del x_2d
+            else:
+                d_weights = (None,) * len(weights)
+        return (dx, None, None, None, *d_weights)
+
+
+class _RouterNormSourceLinear(torch.autograd.Function):
+    """Uncheckpointed ``router.proj`` linear dropping ``router_scaled`` (``-44/-88/-176 MiB/L``) by folding
+    ``rstd_1d`` into ``[T, E]`` ``dscores`` and post-scaling ``dW`` by ``r_scale * r_root`` (zero temp ``[T, H]``)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w: torch.Tensor,
+        res_2d: torch.Tensor,
+        rstd_1d: torch.Tensor,
+        r_scale: torch.Tensor,
+        r_root: torch.Tensor | float,
+    ) -> torch.Tensor:
+        ctx.set_materialize_grads(False)
+        ctx.x_shape = x.shape
+        ctx.x_dtype = x.dtype
+        ctx.x_numel = x.numel()
+        ctx.x_device = x.device
+        if isinstance(r_root, torch.Tensor):
+            ctx.r_root_scalar = None
+            ctx.save_for_backward(w, res_2d, rstd_1d, r_scale, r_root)
+        else:
+            ctx.r_root_scalar = float(r_root)
+            ctx.save_for_backward(w, res_2d, rstd_1d, r_scale)
+        return F.linear(x, w)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor | None):
+        needs_x, needs_w = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        if grad_out is None or not (needs_x or needs_w):
+            return None, None, None, None, None, None
+        if ctx.r_root_scalar is None:
+            w, res_2d, rstd_1d, r_scale, r_root = ctx.saved_tensors
+        else:
+            w, res_2d, rstd_1d, r_scale = ctx.saved_tensors
+            r_root = ctx.r_root_scalar
+        if ctx.x_numel == 0:
+            return (
+                torch.empty(ctx.x_shape, dtype=ctx.x_dtype, device=ctx.x_device) if needs_x else None,
+                torch.zeros_like(w) if needs_w else None,
+                None,
+                None,
+                None,
+                None,
+            )
+        with torch.amp.autocast(w.device.type, enabled=False):
+            go_2d = (grad_out.to(w.dtype) if grad_out.dtype != w.dtype else grad_out).reshape(-1, w.shape[0])
+            if 0 in go_2d.stride():
+                go_2d = go_2d.contiguous()
+            dx: torch.Tensor | None = None
+            if needs_x:
+                dx = torch.mm(go_2d, w).view(ctx.x_shape)
+                if dx.dtype != ctx.x_dtype:
+                    dx = dx.to(ctx.x_dtype)
+            dw: torch.Tensor | None = None
+            if needs_w:
+                go_scaled = (go_2d.float() * rstd_1d[:, None]).to(res_2d.dtype)
+                dw_raw = torch.mm(go_scaled.t(), res_2d)
+                r_root_f = (
+                    r_root.to(device=r_scale.device, dtype=torch.float32).reshape(())
+                    if isinstance(r_root, torch.Tensor)
+                    else r_root
+                )
+                scale_vec = r_scale.float() * r_root_f
+                dw = (dw_raw.float() * scale_vec[None, :]).to(w.dtype)
+        return dx, dw, None, None, None, None
 
 
 class _ReplayStackedLinear(_FusedStackedLinear):
@@ -2034,7 +2223,7 @@ def _gemma4_attention_forward(
             attn_scope = active_recompute_scope()
             can_alias_qkv = qkv_order == (0, 1, 2)
             can_unckpt_permuted = (attn_scope is None and (qkv_order is not None or kv_order is not None)) or (
-                precomp is not None and precomp[1] in ("qkv_packed", "q_and_kv_packed")
+                precomp is not None and precomp[1] in ("qkv_packed", "q_and_kv_packed", "qk_and_v_packed")
             )
             qkv_norm_spec = (
                 _can_use_fused_qkv_norm_rotary(self, hidden_states, cos, sin)
@@ -2100,6 +2289,22 @@ def _gemma4_attention_forward(
                         self.head_dim,
                         layout=target_layout,
                         v_first=v_first,
+                    )
+                elif precomp is not None and precomp[1] == "qk_and_v_packed":
+                    qk_packed, v_raw, k_first = precomp[2], precomp[3], precomp[4]
+                    query_states, key_states, value_states = fused_qkv_rmsnorm_rotary_qk_and_v(
+                        qk_packed,
+                        v_raw,
+                        q_weight,
+                        k_weight,
+                        cos,
+                        sin,
+                        q_eps,
+                        q_heads,
+                        kv_heads,
+                        self.head_dim,
+                        layout=target_layout,
+                        k_first=k_first,
                     )
                 elif precomp is not None and precomp[1] == "multi":
                     q_raw, k_raw, v_raw = precomp[2]
@@ -2667,6 +2872,7 @@ def _run_gemma4_mlp(
     scope=None,
     scope_resolved: bool = False,
     can_replay: bool | None = None,
+    mlp_norm_src: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Run ``Gemma4TextMLP`` with direct C-launched bit-exact GeGLU, ROI-ordered Pass-2 replay, and fused
     ``[gate_proj; up_proj]`` at >=4k rows."""
@@ -2705,18 +2911,30 @@ def _run_gemma4_mlp(
                     or (gate.weight.shape[0] % 8) == 0
                 )
             ):
-                gu_packed = _stacked_linear_with_replay(
-                    mlp,
-                    "gemma4_mlp_gu_replay",
-                    x,
-                    (gate.weight, up.weight),
-                    scope=scope,
-                    margin_bytes=_GEMMA4_TIER2_REPLAY_MARGIN_BYTES,
-                )
+                unckpt_mlp = scope is None or (is_adaptive_probe_active() and scope.is_reentrant)
+                if (
+                    mlp_norm_src is not None
+                    and torch.is_grad_enabled()
+                    and unckpt_mlp
+                    and not torch.compiler.is_compiling()
+                    and not torch.is_anomaly_enabled()
+                    and not (x.is_cuda and is_cuda_stream_capturing())
+                ):
+                    res_2d, norm_w, rstd_t = mlp_norm_src
+                    gu_packed = _NormSourceStackedLinear.apply(x, res_2d, norm_w, rstd_t, gate.weight, up.weight)
+                else:
+                    gu_packed = _stacked_linear_with_replay(
+                        mlp,
+                        "gemma4_mlp_gu_replay",
+                        x,
+                        (gate.weight, up.weight),
+                        scope=scope,
+                        margin_bytes=_GEMMA4_TIER2_REPLAY_MARGIN_BYTES,
+                    )
                 skip_down = is_recompute_skip_target(mlp.down_proj)
                 if (
                     torch.is_grad_enabled()
-                    and (scope is None or skip_down)
+                    and (unckpt_mlp or skip_down)
                     and not torch.compiler.is_compiling()
                     and not torch.is_anomaly_enabled()
                     and is_plain_replay_linear(mlp.down_proj, x)
@@ -2800,7 +3018,13 @@ def _run_gemma4_mlp(
 
 
 def _router_project_and_select(
-    router, scaled_hidden: torch.Tensor, *, fused_layer: bool, scope=None, can_replay_runtime: bool | None = None
+    router,
+    scaled_hidden: torch.Tensor,
+    *,
+    fused_layer: bool,
+    scope=None,
+    can_replay_runtime: bool | None = None,
+    router_norm_src: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | float] | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
     """Exact upstream ``Gemma4TextRouter`` projection and top-k selection with zero-probs-save fused backward and
     Pass-1->Pass-2 zero-alloc ``router.proj`` replay under reentrant gradient checkpointing."""
@@ -2867,7 +3091,13 @@ def _router_project_and_select(
                             scores_stub, per_scale, saved_raw_w, saved_idx, saved_out_w
                         )
                         return None, top_k_weights, top_k_index
-    expert_scores = router.proj(scaled_hidden)
+    if router_norm_src is not None and torch.is_grad_enabled() and is_plain_replay_linear(router.proj, scaled_hidden):
+        res_2d, rstd_1d, r_scale, r_root = router_norm_src
+        expert_scores = _RouterNormSourceLinear.apply(
+            scaled_hidden, router.proj.weight, res_2d, rstd_1d, r_scale, r_root
+        )
+    else:
+        expert_scores = router.proj(scaled_hidden)
     if fused_layer and supports_fused_router_post_proj(expert_scores, per_scale, top_k):
         top_k_weights, top_k_index = fused_router_post_proj(expert_scores, per_scale, top_k)
         return None, top_k_weights, top_k_index
@@ -3198,13 +3428,23 @@ def _try_fuse_gemma4_input_norm_qkv(
         q_out, k_out, v_out = w_q.shape[0], w_k.shape[0], w_v.shape[0]
         qkv_ws = (w_q, w_k, w_v)
         qkv_order = _find_contiguous_weight_order(*qkv_ws)
-        kv_order = _find_contiguous_weight_order(w_k, w_v) if qkv_order is None else None
+        qk_order = _find_contiguous_weight_order(w_q, w_k)
+        kv_order = _find_contiguous_weight_order(w_k, w_v) if (qkv_order is None and qk_order is None) else None
         can_qkv_nr = (
             k_out == v_out
             and q_out % attn.head_dim == 0
             and k_out % attn.head_dim == 0
             and _can_use_fused_qkv_norm_rotary(attn, hidden_states, cos, sin) is not None
         )
+        if can_qkv_nr and qk_order is not None:
+            # Separate v_raw from packed [Q;K] so _FusedQKVNormRotaryQKAndV drops v_raw immediately via v_out
+            # (-32/-64/-128 MiB/L across all 25 sliding layers) while keeping zero-copy [Q;K] weight aliasing.
+            k_first = qk_order == (1, 0)
+            w_qk0, w_qk1 = (w_k, w_q) if k_first else (w_q, w_k)
+            res, v_raw, qk_packed = fused_rms_norm_q_and_stacked_kv_linear(
+                hidden_states, in_w, in_eps, w_v, w_qk0, w_qk1, casting_mode="gemma"
+            )
+            return res, (attn, "qk_and_v_packed", qk_packed, v_raw, k_first)
         if can_qkv_nr and qkv_order is not None:
             ordered_ws = tuple(qkv_ws[idx_p] for idx_p in qkv_order)
             res, qkv_packed = fused_rms_norm_stacked_linear(
@@ -3455,6 +3695,10 @@ def _gemma4_decoder_layer_forward_impl(
         and _can_fuse_triple_rmsnorm(self, residual, fused_layer=fused_layer, min_rows=triple_min_rows)
     )
     fused_mlp_in = fused_moe_in = fused_router_scaled = None
+    triple_rstd_live: torch.Tensor | None = None
+    unckpt_post_attn = torch.is_grad_enabled() and (
+        scope is None or (is_adaptive_probe_active() and scope.is_reentrant)
+    )
     if fused_pass1_triple:
         w_pre1 = self.pre_feedforward_layernorm.weight
         w_pre2 = self.pre_feedforward_layernorm_2.weight
@@ -3585,6 +3829,7 @@ def _gemma4_decoder_layer_forward_impl(
             and _can_fuse_triple_rmsnorm(self, residual, fused_layer=fused_layer, min_rows=triple_min_rows)
         )
         if can_fused_direct_triple:
+            triple_rstd_box: dict[str, torch.Tensor] | None = {} if unckpt_post_attn else None
             hidden_states, fused_mlp_in, fused_moe_in, fused_router_scaled = fused_post_attn_triple_rmsnorm(
                 hidden_states,
                 residual,
@@ -3595,7 +3840,10 @@ def _gemma4_decoder_layer_forward_impl(
                 self.router.eps,
                 router_scale=self.router.scale,
                 router_root_size=self.router.scalar_root_size,
+                rstd_slot=triple_rstd_box,
             )
+            if triple_rstd_box is not None:
+                triple_rstd_live = triple_rstd_box.get("rstd")
         else:
             hidden_states = self.post_attention_layernorm(hidden_states)
             hidden_states = residual + hidden_states
@@ -3757,6 +4005,7 @@ def _gemma4_decoder_layer_forward_impl(
                         )
                         replayed_triple = True
                 if not replayed_triple:
+                    t_rstd_box: dict[str, torch.Tensor] | None = {} if unckpt_post_attn else None
                     mlp_in, moe_in, router_scaled, residual = triple_rmsnorm(
                         residual,
                         w_pre1,
@@ -3765,8 +4014,12 @@ def _gemma4_decoder_layer_forward_impl(
                         router_scale=r_scale,
                         router_root_size=r_root,
                         return_residual=True,
+                        rstd_slot=t_rstd_box,
                     )
+                    if t_rstd_box is not None:
+                        triple_rstd_live = t_rstd_box.get("rstd")
             else:
+                t_rstd_box2: dict[str, torch.Tensor] | None = {} if unckpt_post_attn else None
                 mlp_in, moe_in, router_scaled, residual = triple_rmsnorm(
                     residual,
                     w_pre1,
@@ -3775,7 +4028,43 @@ def _gemma4_decoder_layer_forward_impl(
                     router_scale=r_scale,
                     router_root_size=r_root,
                     return_residual=True,
+                    rstd_slot=t_rstd_box2,
                 )
+                if t_rstd_box2 is not None:
+                    triple_rstd_live = t_rstd_box2.get("rstd")
+        mlp_norm_src: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        router_norm_src: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | float] | None = None
+        if (
+            unckpt_post_attn
+            and triple_rstd_live is not None
+            and residual.is_cuda
+            and residual.is_contiguous()
+            and not torch.compiler.is_compiling()
+            and not torch.is_anomaly_enabled()
+            and not is_cuda_stream_capturing()
+        ):
+            res_2d_src = residual.detach().view(-1, residual.shape[-1])
+            rstd_src = triple_rstd_live.detach()
+            w_pre1_src = self.pre_feedforward_layernorm.weight
+            if (
+                w_pre1_src.is_contiguous()
+                and w_pre1_src.device == residual.device
+                and _is_plain_tensor(w_pre1_src)
+                and not _has_module_hooks(self.pre_feedforward_layernorm)
+            ):
+                mlp_norm_src = (res_2d_src, w_pre1_src, rstd_src)
+            r_scale_src = self.router.scale
+            r_root_src = self.router.scalar_root_size
+            if (
+                r_scale_src is not None
+                and r_root_src is not None
+                and (not isinstance(r_root_src, torch.Tensor) or r_root_src.numel() == 1)
+                and r_scale_src.is_contiguous()
+                and r_scale_src.device == residual.device
+                and _is_plain_tensor(r_scale_src)
+                and not _has_module_hooks(self.router)
+            ):
+                router_norm_src = (res_2d_src, rstd_src, r_scale_src, r_root_src)
         sync_hook_tensor = layer_in if layer_in.requires_grad else residual
         can_overlap_mlp = (
             residual.is_cuda
@@ -3803,6 +4092,10 @@ def _gemma4_decoder_layer_forward_impl(
             current = torch.cuda.current_stream(mlp_in.device)
             side.wait_stream(current)
             mlp_in.record_stream(side)
+            if mlp_norm_src is not None:
+                mlp_norm_src[0].record_stream(side)
+                mlp_norm_src[1].record_stream(side)
+                mlp_norm_src[2].record_stream(side)
             for p in self.mlp.parameters():
                 if p.grad is not None:
                     p.grad.record_stream(side)
@@ -3818,6 +4111,7 @@ def _gemma4_decoder_layer_forward_impl(
                         scope=scope,
                         scope_resolved=True,
                         can_replay=can_replay_runtime,
+                        mlp_norm_src=mlp_norm_src,
                     )
                 _, top_k_weights, top_k_index = _router_project_and_select(
                     self.router,
@@ -3825,6 +4119,7 @@ def _gemma4_decoder_layer_forward_impl(
                     fused_layer=fused_layer,
                     scope=scope,
                     can_replay_runtime=can_replay_runtime,
+                    router_norm_src=router_norm_src,
                 )
                 moe_out = _run_gemma4_experts(
                     self,
@@ -3854,6 +4149,7 @@ def _gemma4_decoder_layer_forward_impl(
                 scope=scope,
                 scope_resolved=True,
                 can_replay=can_replay_runtime,
+                mlp_norm_src=mlp_norm_src,
             )
             _, top_k_weights, top_k_index = _router_project_and_select(
                 self.router,
@@ -3861,6 +4157,7 @@ def _gemma4_decoder_layer_forward_impl(
                 fused_layer=fused_layer,
                 scope=scope,
                 can_replay_runtime=can_replay_runtime,
+                router_norm_src=router_norm_src,
             )
             moe_out = _run_gemma4_experts(
                 self,
