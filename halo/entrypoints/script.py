@@ -13,6 +13,7 @@ import torch.distributed as dist
 from huggingface_hub import constants as hub_constants
 from transformers import TrainingArguments
 
+from halo.callbacks.adaptive_checkpointing import build_adaptive_checkpointing_callback
 from halo.callbacks.balancing import configure_moe_balancing
 from halo.callbacks.early_stop import StopsTrainingEarly
 from halo.callbacks.factory import build_run_callbacks, reorder_integration_callbacks_last
@@ -308,9 +309,19 @@ def run_trainer(
     )
     if gc_sync is not None:
         trainer.add_callback(gc_sync)
+    adaptive_ckpt = (
+        build_adaptive_checkpointing_callback(trainer, context, single_forward=(method_name == "SFT"))
+        if hasattr(trainer, "add_callback") and hasattr(trainer, "remove_callback")
+        else None
+    )
+    if adaptive_ckpt is not None:
+        trainer.add_callback(adaptive_ckpt)
     try:
         trainer.train(resume_from_checkpoint=context.resume_checkpoint)
     finally:
+        if adaptive_ckpt is not None:
+            adaptive_ckpt.restore()
+            trainer.remove_callback(adaptive_ckpt)
         if gc_sync is not None:
             gc_sync.restore()
             trainer.remove_callback(gc_sync)

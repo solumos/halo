@@ -968,6 +968,37 @@ _FA_REPLAY_VARLEN_ALLOWED_KWARGS = _FA_REPLAY_ALLOWED_KWARGS | frozenset(
     {"cu_seqlens_q", "cu_seqlens_k", "max_seqlen_q", "max_seqlen_k"}
 )
 _replay_budget_lock = threading.Lock()
+_replay_pause_count = 0
+
+
+@contextmanager
+def pause_recompute_replay():
+    """Temporarily suppress Pass-1 recompute-replay allocations (used during memory-probe measurement steps)."""
+    global _replay_pause_count
+    with _replay_budget_lock:
+        _replay_pause_count += 1
+    try:
+        yield
+    finally:
+        with _replay_budget_lock:
+            _replay_pause_count = max(0, _replay_pause_count - 1)
+
+
+def is_recompute_replay_paused() -> bool:
+    """Whether Pass-1 recompute-replay allocations are temporarily suppressed (during memory probing/re-baselining)."""
+    return _replay_pause_count > 0
+
+
+def reset_recompute_replay_watermark() -> None:
+    """Re-baseline Pass-1 replay watermarks after adaptive checkpointing changes activation memory."""
+    with _replay_budget_lock:
+        _replay_completed_peak_bytes.clear()
+        _replay_current_peak_bytes.clear()
+        _replay_mem_snapshot.clear()
+        for dev_idx, steps in list(_replay_completed_steps.items()):
+            _replay_completed_steps[dev_idx] = min(steps, 1)
+
+
 _replay_live_bytes: dict[int, int] = {}
 _replay_current_peak_bytes: dict[int, int] = {}
 _replay_completed_peak_bytes: dict[int, int] = {}
@@ -1032,7 +1063,7 @@ def _device_total_memory(device_index: int) -> int:
 
 def has_attention_replay_headroom(device: torch.device, extra_bytes: int) -> bool:
     """True when stashing one layer's Pass-1 ``(out, lse)`` keeps at least 16 GiB above allocated CUDA memory."""
-    if extra_bytes <= 0 or device.type != "cuda":
+    if _replay_pause_count > 0 or extra_bytes <= 0 or device.type != "cuda":
         return False
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     monkeypatched = is_cuda_memory_stats_monkeypatched()
@@ -1112,7 +1143,7 @@ def reserve_recompute_replay_bytes(
     Step-1 lazy AdamW optimizer-state creation (Steps 1–2 reject single-layer stashes above 1/128 VRAM and cap total
     replay at 1/16 VRAM until Step 2 finishes with live optimizer states; Step 3+ credits the prior completed-step
     replay peak against ``max(memory_reserved, max_memory_allocated)``), or return ``None``."""
-    if extra_bytes <= 0 or device.type != "cuda":
+    if _replay_pause_count > 0 or extra_bytes <= 0 or device.type != "cuda":
         return None
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     try:

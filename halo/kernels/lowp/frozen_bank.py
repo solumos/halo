@@ -99,6 +99,28 @@ _auto_replay_live_bytes: dict[int, int] = {}
 _auto_replay_high_water_bytes: dict[int, int] = {}
 _auto_replay_last_max_alloc: dict[int, int] = {}
 _persistent_evicted_devices: set[int] = set()
+_persistent_skip_replay_reserve: set[int] = set()
+_frozen_bank_cache_pause_count = 0
+
+
+@contextlib.contextmanager
+def pause_frozen_bank_caches():
+    """Temporarily pause persistent bank admission, backward prefetch, and output replay during memory probing."""
+    global _frozen_bank_cache_pause_count
+    with _persistent_cache_lock:
+        _frozen_bank_cache_pause_count += 1
+    clear_prefetched_frozen_bank()
+    try:
+        yield
+    finally:
+        with _persistent_cache_lock:
+            _frozen_bank_cache_pause_count = max(0, _frozen_bank_cache_pause_count - 1)
+
+
+def clear_persistent_skip_replay_reserve() -> None:
+    """Restore default persistent-bank replay carve-out state after training ends."""
+    with _persistent_cache_lock:
+        _persistent_skip_replay_reserve.clear()
 
 
 class _AutoReplayLease:
@@ -646,6 +668,7 @@ def _resolve_persistent_budget(device: torch.device) -> tuple[int, int]:
     n_layers = sum(1 for k in _bank_registered_bytes if k[0] == dev) // 2
     if (
         raw_budget > 0
+        and dev not in _persistent_skip_replay_reserve
         and max_act >= _PERSISTENT_REPLAY_MIN_ACT_BYTES
         and n_layers > 0
         and _frozen_bank_replay_mode() == "auto"
@@ -885,7 +908,7 @@ def _maybe_store_persistent_weight(
     allow_pin: bool = True,
 ) -> None:
     """Pin ``weight`` in the persistent bank cache once warmup transitions have completed and budget allows."""
-    if not _uses_persistent_bank_cache() or torch.compiler.is_compiling():
+    if _frozen_bank_cache_pause_count > 0 or not _uses_persistent_bank_cache() or torch.compiler.is_compiling():
         return
     if bank.data.is_cuda and torch.cuda.is_initialized() and is_cuda_stream_capturing():
         return
@@ -965,6 +988,7 @@ def clear_persistent_bank_cache() -> None:
         _auto_replay_high_water_bytes.clear()
         _auto_replay_last_max_alloc.clear()
         _persistent_evicted_devices.clear()
+        _persistent_skip_replay_reserve.clear()
         _persistent_peak_stats_reset.clear()
         _persistent_peak_reset_inflight.clear()
         _persistent_device_max_act_bytes.clear()
@@ -986,6 +1010,41 @@ def clear_persistent_bank_cache() -> None:
             _recompute_cache.clear()
             _recompute_fwd_depth.clear()
             _recompute_fwd_task_id.clear()
+
+
+def reset_persistent_bank_budget_for_replan(*, skip_replay_reserve: bool = False) -> None:
+    """Drop any currently pinned dequantized banks and re-arm budget calibration for the next completed step after
+    adaptive gradient-checkpointing relaxation changes the steady-state activation footprint."""
+    with _persistent_cache_lock:
+        if not _bank_registered_bytes and not _persistent_cache:
+            return
+        registered_devs = {key[0] for key in _bank_registered_bytes}
+        for entry in list(_persistent_cache.values()):
+            registered_devs.add(entry.device_index)
+            entry.finalizer.detach()
+        _persistent_cache.clear()
+        _persistent_cache_bytes.clear()
+        _persistent_device_peak_allocated.clear()
+        _persistent_device_peak_reserved.clear()
+        _auto_replay_high_water_bytes.clear()
+        _auto_replay_last_max_alloc.clear()
+        _persistent_evicted_devices.clear()
+        _persistent_peak_stats_reset.clear()
+        _persistent_peak_reset_inflight.clear()
+        _persistent_device_raw_budget.clear()
+        _persistent_device_budget.clear()
+        _persistent_device_usable_total.clear()
+        _persistent_device_headroom.clear()
+        _persistent_device_poll_count.clear()
+        _headroom_poll_count.clear()
+        _persistent_allowed_keys.clear()
+        if skip_replay_reserve:
+            _persistent_skip_replay_reserve.update(registered_devs)
+        else:
+            _persistent_skip_replay_reserve.difference_update(registered_devs)
+        rearm_step = max(0, _PERSISTENT_CACHE_MIN_COMPLETED_STEPS - 1)
+        for key, (data_id, count, seen_fwd) in list(_bank_step_state.items()):
+            _bank_step_state[key] = (data_id, min(count, rearm_step), seen_fwd)
 
 
 def _uses_frozen_bank_prefetch() -> bool:
@@ -1133,7 +1192,8 @@ def try_prefetch_frozen_bank(
     """Launch full-bank bf16 dequantization on a side CUDA stream into a compute-stream-allocated buffer.
     Returns ``1`` if prefetch started, ``0`` if already persistently cached (no retry needed), or ``-1`` if skipped."""
     if (
-        not _uses_frozen_bank_prefetch()
+        _frozen_bank_cache_pause_count > 0
+        or not _uses_frozen_bank_prefetch()
         or n_tokens < _PREFETCH_MIN_TOKENS
         or not _can_prefetch_bank(bank, out_dtype)
         or is_cuda_stream_capturing()
@@ -1180,7 +1240,8 @@ def try_prefetch_frozen_banks(
     headroom checks for ``first_proj`` can drop the sibling dequant reserve if ``sibling_proj`` is persistently cached.
     Returns ``(launched_count, retry_banks)`` where ``retry_banks`` holds uncached banks skipped for headroom."""
     if (
-        not banks
+        _frozen_bank_cache_pause_count > 0
+        or not banks
         or not _uses_frozen_bank_prefetch()
         or n_tokens < _PREFETCH_MIN_TOKENS
         or out_dtype != torch.bfloat16
@@ -1954,7 +2015,8 @@ def frozen_bank_grouped_mm(mat_a: torch.Tensor, bank: FrozenExpertBank, *, offs:
         offs_i32 = None if offs is None else offs.to(torch.int32)
         out = _run_frozen_bank_grouped_mm_fwd(mat_a, offs_i32, bank, need_input_grad=False)
         if (
-            replay_state is not None
+            _frozen_bank_cache_pause_count == 0
+            and replay_state is not None
             and not replay_state[1]
             and not torch.compiler.is_compiling()
             and not torch.is_inference_mode_enabled()

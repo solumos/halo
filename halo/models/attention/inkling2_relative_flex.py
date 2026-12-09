@@ -46,6 +46,7 @@ from halo.kernels.lowp.frozen_bank import (
     reserve_post_budget_replay_bytes,
     resolve_post_budget_replay_spare_bytes,
 )
+from halo.models.attention.backend_setup import is_recompute_replay_paused
 from halo.models.gradient_checkpointing import active_recompute_scope
 
 logger = logging.getLogger(__name__)
@@ -268,7 +269,7 @@ def _reserve_inkling2_replay_bytes(device: torch.device, extra_bytes: int) -> _I
     When persistent frozen expert banks are active on ``device``, waits until Step-5 calibration and initial bank
     pinning finish and bounds cumulative live stashes strictly within the post-peak headroom cushion (never evicting
     pinned banks and refusing ``raw_budget <= 0`` tight-VRAM runs); otherwise enforces an 8 GiB free floor."""
-    if extra_bytes <= 0 or device.type != "cuda":
+    if is_recompute_replay_paused() or extra_bytes <= 0 or device.type != "cuda":
         return None
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     spare = resolve_post_budget_replay_spare_bytes(device)

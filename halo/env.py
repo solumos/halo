@@ -259,6 +259,12 @@ def uses_synchronized_gc() -> bool:
     return env_flag("HALO_SYNC_GC", True)
 
 
+def uses_adaptive_checkpointing() -> bool:
+    """Whether CUDA training runs with gradient checkpointing measure one step and relax checkpointing on layers that
+    fit safely within spare device memory."""
+    return env_flag("HALO_ADAPTIVE_CHECKPOINT", True)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION
