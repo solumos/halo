@@ -309,8 +309,15 @@ def run_trainer(
     )
     if gc_sync is not None:
         trainer.add_callback(gc_sync)
+    single_forward_run = method_name == "SFT" or (
+        method_name == "Offline GRPO"
+        and (
+            float(getattr(trainer, "beta", 0.0) or 0.0) == 0.0
+            or bool(getattr(trainer, "_precompute_reference", False))
+        )
+    )
     adaptive_ckpt = (
-        build_adaptive_checkpointing_callback(trainer, context, single_forward=(method_name == "SFT"))
+        build_adaptive_checkpointing_callback(trainer, context, single_forward=single_forward_run)
         if hasattr(trainer, "add_callback") and hasattr(trainer, "remove_callback")
         else None
     )

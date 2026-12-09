@@ -7,6 +7,7 @@ from __future__ import annotations
 import functools
 import logging
 import threading
+import weakref
 from collections.abc import Callable
 from types import MethodType
 
@@ -66,6 +67,7 @@ from halo.kernels.muse_spark import (
 )
 from halo.kernels.selective_log_softmax import build_true_indices_sync_free
 from halo.log import warn_once
+from halo.models.adaptive_checkpointing import is_adaptive_probe_active
 from halo.models.attention.backend_setup import (
     USES_UNPAD_STATS_ATTR,
     WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO,
@@ -1437,7 +1439,10 @@ def _resolve_spark_replay_margins(
     layer_idx = getattr(attn, "layer_idx", None)
     if n_layers <= 0 or not isinstance(layer_idx, int) or layer_idx >= n_layers - 1 or n_tokens <= 0:
         return 0, 0, 0, 0
-    rem = n_layers - 1 - layer_idx
+    rem_ckpt = getattr(_latent_replay_tls, "rem_ckpt", None)
+    rem = (n_layers - 1 - layer_idx) if rem_ckpt is None else int(rem_ckpt)
+    if rem <= 0:
+        return 0, 0, 0, 0
     q_out = _proj_out_features(getattr(attn, "q_proj", None))
     k_out = _proj_out_features(getattr(attn, "k_proj", None))
     v_out = _proj_out_features(getattr(attn, "v_proj", None))
@@ -2230,6 +2235,55 @@ def _decoder_layer_forward_impl(
             prefetched = prefetched or (retry_launched > 0)
         if has_frozen and cache is None:
             evict_persistent_for_headroom(prefetch_device, dispatch_headroom)
+        is_unckpt_prefetch = (
+            has_frozen
+            and cache is None
+            and scope is None
+            and not is_adaptive_probe_active()
+            and torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+        )
+        if is_unckpt_prefetch and hidden_states.requires_grad:
+            prev_layer_ref = getattr(_latent_replay_tls, "prev_layer_ref", None)
+            prev_mlp_ref = getattr(_latent_replay_tls, "prev_mlp_ref", None)
+            if prev_mlp_ref is not None:
+                _prev_mlp_ref = prev_mlp_ref
+                _prev_layer_ref = prev_layer_ref
+                _prev_dtype = dtype
+                _prev_tokens = n_tokens
+                _prev_extra = dispatch_headroom + early_attn_headroom
+                _prev_dual = dispatch_headroom
+                _prefetch_dev = prefetch_device
+                _fired = [False]
+
+                def _prefetch_prev_spark_mlp_bwd_hook(_grad: torch.Tensor) -> None:
+                    if _fired[0]:
+                        return
+                    _fired[0] = True
+                    register_backward_prefetch_cleanup(_prefetch_dev)
+                    prev_mlp_mod = _prev_mlp_ref()
+                    if prev_mlp_mod is None or not getattr(prev_mlp_mod, "has_frozen_banks", False):
+                        return
+                    prev_banks = _cached_mlp_frozen_banks(prev_mlp_mod)
+                    if not prev_banks:
+                        return
+                    prev_layer_mod = _prev_layer_ref() if _prev_layer_ref is not None else None
+                    prev_unckpt = prev_layer_mod is not None and not getattr(
+                        prev_layer_mod, "gradient_checkpointing", False
+                    )
+                    target_banks = tuple(reversed(prev_banks)) if prev_unckpt else prev_banks
+                    try_prefetch_frozen_banks(
+                        target_banks,
+                        _prev_dtype,
+                        n_tokens=_prev_tokens,
+                        extra_headroom_bytes=_prev_extra,
+                        dual_extra_headroom_bytes=_prev_dual,
+                        clear_existing=True,
+                        fallback_smaller=False,
+                    )
+
+                hidden_states.register_hook(_prefetch_prev_spark_mlp_bwd_hook)
         latent_state: dict | None = None
         if (
             scope is not None
@@ -2340,6 +2394,20 @@ def _decoder_layer_forward_impl(
     else:
         if (prefetched or retry_banks) and not keep_prefetch_for_bwd:
             clear_prefetched_frozen_bank(prefetch_device)
+        if is_unckpt_prefetch:
+            next_mlp_ref = getattr(_latent_replay_tls, "next_mlp_ref", None)
+            next_mlp_mod = next_mlp_ref() if next_mlp_ref is not None else None
+            if next_mlp_mod is not None and getattr(next_mlp_mod, "has_frozen_banks", False):
+                next_banks = _cached_mlp_frozen_banks(next_mlp_mod)
+                if next_banks:
+                    try_prefetch_frozen_banks(
+                        next_banks,
+                        dtype,
+                        n_tokens=n_tokens,
+                        extra_headroom_bytes=dispatch_headroom + early_attn_headroom,
+                        dual_extra_headroom_bytes=dispatch_headroom,
+                        clear_existing=True,
+                    )
     finally:
         _latent_replay_tls.min_free_bytes = prev_min_free
     if _can_fuse_ffn_residual(self, residual, hidden_states, check_env=False):
@@ -3232,17 +3300,36 @@ def _build_model_forward(original):
         if position_embeddings is None:
             position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
-        for i, decoder_layer in enumerate(layers):
-            if grad_enabled and getattr(decoder_layer, "gradient_checkpointing", False):
-                _install_rng_free_ckpt(decoder_layer)
-            hidden_states = decoder_layer(
-                hidden_states,
-                attention_mask=causal_mask_mapping[self.config.layer_types[i]],
-                position_embeddings=position_embeddings if self.config.layer_rope_theta[i] else None,
-                position_ids=layer_position_ids,
-                cache=cache,
-                **layer_kwargs,
-            )
+        ckpt_from = [0] * (n_layers + 1)
+        for idx in range(n_layers - 1, -1, -1):
+            ckpt_from[idx] = ckpt_from[idx + 1] + (1 if getattr(layers[idx], "gradient_checkpointing", False) else 0)
+        layer_refs = [weakref.ref(layer) for layer in layers]
+        mlp_refs = [weakref.ref(layer.mlp) if getattr(layer, "mlp", None) is not None else None for layer in layers]
+        prev_rem_ckpt = getattr(_latent_replay_tls, "rem_ckpt", None)
+        prev_layer_ref_saved = getattr(_latent_replay_tls, "prev_layer_ref", None)
+        prev_mlp_ref_saved = getattr(_latent_replay_tls, "prev_mlp_ref", None)
+        prev_next_mlp_saved = getattr(_latent_replay_tls, "next_mlp_ref", None)
+        try:
+            for i, decoder_layer in enumerate(layers):
+                if grad_enabled and getattr(decoder_layer, "gradient_checkpointing", False):
+                    _install_rng_free_ckpt(decoder_layer)
+                _latent_replay_tls.rem_ckpt = ckpt_from[i + 1]
+                _latent_replay_tls.prev_layer_ref = layer_refs[i - 1] if i > 0 else None
+                _latent_replay_tls.prev_mlp_ref = mlp_refs[i - 1] if i > 0 else None
+                _latent_replay_tls.next_mlp_ref = mlp_refs[i + 1] if i + 1 < n_layers else None
+                hidden_states = decoder_layer(
+                    hidden_states,
+                    attention_mask=causal_mask_mapping[self.config.layer_types[i]],
+                    position_embeddings=position_embeddings if self.config.layer_rope_theta[i] else None,
+                    position_ids=layer_position_ids,
+                    cache=cache,
+                    **layer_kwargs,
+                )
+        finally:
+            _latent_replay_tls.rem_ckpt = prev_rem_ckpt
+            _latent_replay_tls.prev_layer_ref = prev_layer_ref_saved
+            _latent_replay_tls.prev_mlp_ref = prev_mlp_ref_saved
+            _latent_replay_tls.next_mlp_ref = prev_next_mlp_saved
 
         hidden_states = self.norm(hidden_states)
         if unpad_indices is not None:

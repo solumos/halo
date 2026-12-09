@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 
+import pyarrow.compute as pc
 import torch
 import torch.utils.checkpoint
 from transformers import TrainerCallback
@@ -416,13 +417,63 @@ def _is_multimodal_collator(collator) -> bool:
     return isinstance(_unwrap_collator(collator), _VLM_COLLATORS)
 
 
-def _resolve_max_tokens(training_config, parallelism_config) -> int:
-    max_length = getattr(training_config, "max_length", None)
-    if max_length is None or int(max_length) <= 0:
+# Maximum dataset row count scanned with vectorized Arrow pc.list_value_length to tighten unpacked max_tokens.
+_MAX_DATASET_LENGTH_SCAN_ROWS = 500_000
+
+
+def _dataset_max_row_length_local(train_dataset) -> int:
+    """Exact maximum tokenized sequence length of an Arrow-backed map-style dataset, or 0 if unavailable."""
+    if train_dataset is None:
         return 0
+    arrow_table = getattr(train_dataset, "data", None)
+    if arrow_table is None:
+        return 0
+    try:
+        n_rows = len(train_dataset)
+    except TypeError:
+        return 0
+    if n_rows <= 0 or n_rows > _MAX_DATASET_LENGTH_SCAN_ROWS:
+        return 0
+    col_names = getattr(arrow_table, "column_names", None)
+    if not col_names:
+        return 0
+    try:
+        if "prompt_input_ids" in col_names and "completion_input_ids" in col_names:
+            # OfflineGRPODataCollatorWithPadding pads prompts and completions independently, so worst-case joined
+            # batch width is max(prompt_len) + max(1, max(completion_len)), not max(prompt_i + completion_i).
+            max_p = pc.max(pc.list_value_length(arrow_table.column("prompt_input_ids"))).as_py()
+            max_c = pc.max(pc.list_value_length(arrow_table.column("completion_input_ids"))).as_py()
+            if max_p is None or max_c is None:
+                return 0
+            total = int(max_p) + max(1, int(max_c))
+            return total if total > 0 else 0
+        if "input_ids" in col_names:
+            val = pc.max(pc.list_value_length(arrow_table.column("input_ids"))).as_py()
+            return int(val) if val is not None and int(val) > 0 else 0
+    except Exception:
+        return 0
+    return 0
+
+
+def _resolve_max_tokens(training_config, parallelism_config, train_dataset=None, *, scan_dataset: bool = False) -> int:
+    """COLLECTIVE when ``scan_dataset`` is True: worst-case per-rank forward token count."""
+    max_length = getattr(training_config, "max_length", None)
+    nominal_len = int(max_length) if max_length is not None and int(max_length) > 0 else 0
+    if nominal_len <= 0:
+        max_prompt = int(getattr(training_config, "max_prompt_length", 0) or 0)
+        max_completion = int(getattr(training_config, "max_completion_length", 0) or 0)
+        if max_prompt > 0 and max_completion > 0:
+            nominal_len = max_prompt + max_completion
+    if nominal_len <= 0:
+        return 0
+    if scan_dataset:
+        local_max = _dataset_max_row_length_local(train_dataset)
+        global_max, any_unknown = rank_max([local_max, 0 if local_max > 0 else 1])
+        if any_unknown == 0 and global_max > 0:
+            nominal_len = min(nominal_len, global_max)
     bsz = max(1, int(getattr(training_config, "per_device_train_batch_size", 1) or 1))
     cp_size = max(1, int(getattr(parallelism_config, "cp_size", 1) or 1))
-    return max(1, (bsz * int(max_length)) // cp_size)
+    return max(1, (bsz * nominal_len) // cp_size)
 
 
 def _model_has_cuda_param(model) -> bool:
@@ -476,7 +527,15 @@ def build_adaptive_checkpointing_callback(
         ),
         gradient_checkpointing=gc_enabled,
     )
-    max_tokens = _resolve_max_tokens(training_config, parallelism_config)
+    if not can_adapt_checkpointing(plan_ctx, max_tokens=1):
+        return None
+    scan_dataset = not packed_rows
+    max_tokens = _resolve_max_tokens(
+        training_config,
+        parallelism_config,
+        train_dataset=getattr(trainer, "train_dataset", None) if scan_dataset else None,
+        scan_dataset=scan_dataset,
+    )
     if not can_adapt_checkpointing(plan_ctx, max_tokens=max_tokens):
         return None
 

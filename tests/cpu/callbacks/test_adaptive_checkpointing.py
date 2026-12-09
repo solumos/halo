@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pyarrow as pa
 import pytest
 import torch
 import torch.nn as nn
@@ -423,6 +424,55 @@ def test_activation_aware_ep_budget_and_lockstep_frozen_pricing():
             assert is_adaptive_probe_active()
             raise RuntimeError("boom")
     assert not is_adaptive_probe_active()
+
+
+def test_resolve_max_tokens_offline_grpo_and_arrow_dataset_bound():
+    """Offline GRPO derives nominal tokens from prompt+completion caps and tightens to exact Arrow max row length."""
+
+    class _FakeDataset:
+        def __init__(self, table: pa.Table):
+            self.data = table
+
+        def __len__(self) -> int:
+            return self.data.num_rows
+
+    grpo_cfg = SimpleNamespace(
+        max_length=None,
+        max_prompt_length=512,
+        max_completion_length=4096,
+        per_device_train_batch_size=8,
+    )
+    pcfg = SimpleNamespace(cp_size=1)
+    assert adaptive_cb._resolve_max_tokens(grpo_cfg, pcfg) == 8 * (512 + 4096)
+
+    # OfflineGRPO pads prompts and completions independently: max(p) + max(c), not max(p_i + c_i).
+    tbl = pa.table(
+        {
+            "prompt_input_ids": [[1] * 512, [2] * 200],
+            "completion_input_ids": [[3] * 100, [4] * 1042],
+        }
+    )
+    assert adaptive_cb._resolve_max_tokens(grpo_cfg, pcfg, train_dataset=_FakeDataset(tbl), scan_dataset=True) == 8 * (
+        512 + 1042
+    )
+
+    # Nominal cap still bounds rows longer than max_length in unpacked SFT.
+    sft_cfg = SimpleNamespace(max_length=1024, per_device_train_batch_size=2)
+    long_tbl = pa.table({"input_ids": [[1] * 2048, [2] * 500]})
+    assert (
+        adaptive_cb._resolve_max_tokens(sft_cfg, pcfg, train_dataset=_FakeDataset(long_tbl), scan_dataset=True)
+        == 2 * 1024
+    )
+    short_tbl = pa.table({"input_ids": [[1] * 600, [2] * 500]})
+    assert (
+        adaptive_cb._resolve_max_tokens(sft_cfg, pcfg, train_dataset=_FakeDataset(short_tbl), scan_dataset=True)
+        == 2 * 600
+    )
+
+    # Non-Arrow / streaming dataset cleanly falls back to nominal cap.
+    assert adaptive_cb._resolve_max_tokens(grpo_cfg, pcfg, train_dataset=iter([1, 2, 3]), scan_dataset=True) == 8 * (
+        512 + 4096
+    )
 
 
 if __name__ == "__main__":

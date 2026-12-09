@@ -64,6 +64,7 @@ from halo.kernels.rms_norm import (
     supports_residual_add_rms_norm,
     uses_fused_rms_norm,
 )
+from halo.models.adaptive_checkpointing import is_adaptive_probe_active
 from halo.models.attention.backend_setup import (
     is_memoized_all_ones_mask,
     mark_all_ones_mask,
@@ -608,6 +609,297 @@ class _CausalConv1dMamba2CoreReplay(_CausalConv1dMamba2Core):
     def backward(ctx, grad_output: torch.Tensor):
         grads = _CausalConv1dMamba2Core.backward(ctx, grad_output)
         return (*grads, None, None, None, None, None, None, None, None)
+
+
+class _CausalConv1dMamba2CoreLeanOutProj(torch.autograd.Function):
+    """Uncheckpointed Mamba-2 core fused with bias-free ``out_proj`` (plain or frozen-base LoRA): drops ``xbc_post``,
+    ``CB``, and ``out_proj``'s saved ``norm_out`` (-1.125 GiB/layer at 49k), recomputing ``norm_out`` inside
+    ``grouped_gated_rmsnorm_bwd`` with zero extra HBM loads and recomputing ``xbc_post`` + ``CB`` in backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        projected_states: torch.Tensor,
+        conv_weight: torch.Tensor,
+        conv_bias: torch.Tensor | None,
+        A_log: torch.Tensor,
+        D: torch.Tensor | None,
+        dt_bias: torch.Tensor | None,
+        norm_weight: torch.Tensor,
+        out_w: torch.Tensor,
+        lora_a: torch.Tensor | None,
+        lora_b: torch.Tensor | None,
+        seq_idx: torch.Tensor | None,
+        gate_dim: int,
+        conv_dim: int,
+        nheads: int,
+        headdim: int,
+        ngroups: int,
+        dstate: int,
+        chunk_size: int,
+        dt_limit: tuple[float, float],
+        group_size: int,
+        norm_eps: float,
+        activation: str,
+        lora_scaling: float,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        if projected_states.stride(-1) != 1:
+            projected_states = projected_states.contiguous()
+        batch, seqlen, proj_dim = projected_states.shape
+        gate = projected_states[:, :, :gate_dim]
+        xbc_in = projected_states[:, :, gate_dim : gate_dim + conv_dim]
+        dt_in = projected_states[:, :, gate_dim + conv_dim :]
+
+        xbc_post = causal_conv1d_fwd(xbc_in, conv_weight.squeeze(1), conv_bias, seq_idx, activation=activation)
+        hp = nheads * headdim
+        gn = ngroups * dstate
+        x = xbc_post[:, :, :hp].view(batch, seqlen, nheads, headdim)
+        B = xbc_post[:, :, hp : hp + gn].view(batch, seqlen, ngroups, dstate)
+        C = xbc_post[:, :, hp + gn :].view(batch, seqlen, ngroups, dstate)
+
+        scan_out, _, ssd_saved = mamba2_ssd_forward(
+            x,
+            dt_in,
+            A_log,
+            B,
+            C,
+            chunk_size,
+            D,
+            dt_bias,
+            None,
+            dt_softplus=True,
+            dt_limit=dt_limit,
+            seq_idx=seq_idx,
+            return_final_states=False,
+            a_is_log=True,
+        )
+        del x, B, C, xbc_post
+        scan_out_flat = scan_out.view(batch, seqlen, gate_dim)
+        norm_out, scan_out_2d, gate_s, norm_w_c, rstd = grouped_gated_rmsnorm_fwd(
+            scan_out_flat, gate, norm_weight, group_size, norm_eps, save_rstd=True
+        )
+        del scan_out, scan_out_flat
+
+        lora_h: torch.Tensor | None = None
+        with torch.autocast("cuda", enabled=False):
+            if lora_a is not None and lora_b is not None:
+                out, h_full = _run_fused_lora_linear_fwd(norm_out, out_w, lora_a, lora_b, lora_scaling, out_dtype)
+                if ctx.needs_input_grad[9]:
+                    lora_h = h_full
+            else:
+                norm_2d = norm_out.reshape(-1, gate_dim)
+                if norm_2d.dtype != out_dtype:
+                    norm_2d = norm_2d.to(out_dtype)
+                w_c = out_w if out_w.dtype == out_dtype else out_w.to(out_dtype)
+                out = torch.mm(norm_2d, w_c.t()).view(batch, seqlen, out_w.shape[0])
+        del norm_out
+
+        # Drop xbc_post (x, B, C) and CB from ssd_saved; keep only the compact SSD metadata/states.
+        _, s_dt_in, s_A, _, _, s_D, s_dt_bias, s_seq, s_dt_out, s_dA_cs, s_prev, _ = ssd_saved
+        del ssd_saved
+        ctx.save_for_backward(
+            gate_s,
+            xbc_in,
+            scan_out_2d,
+            rstd,
+            conv_weight,
+            conv_bias,
+            norm_w_c,
+            s_dt_in,
+            s_A,
+            s_D,
+            s_dt_bias,
+            s_seq,
+            s_dt_out,
+            s_dA_cs,
+            s_prev,
+            out_w,
+            lora_a,
+            lora_b,
+            lora_h,
+        )
+        ctx.gate_dim = gate_dim
+        ctx.conv_dim = conv_dim
+        ctx.proj_dim = proj_dim
+        ctx.proj_dtype = projected_states.dtype
+        ctx.chunk_size = chunk_size
+        ctx.dt_limit = dt_limit
+        ctx.group_size = group_size
+        ctx.activation = activation
+        ctx.nheads = nheads
+        ctx.headdim = headdim
+        ctx.ngroups = ngroups
+        ctx.dstate = dstate
+        ctx.A_log_dtype = A_log.dtype
+        ctx.D_dtype = D.dtype if D is not None else None
+        ctx.dt_bias_dtype = dt_bias.dtype if dt_bias is not None else None
+        ctx.lora_scaling = lora_scaling
+        ctx.out_dtype = out_dtype
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        (
+            gate_s,
+            xbc_in,
+            scan_out_2d,
+            rstd,
+            conv_weight,
+            conv_bias,
+            norm_w_c,
+            dt_in,
+            A_c,
+            D_c,
+            dt_bias_c,
+            seq_c,
+            saved_dt_out,
+            saved_dA_cs,
+            saved_prev_states,
+            out_w,
+            lora_a,
+            lora_b,
+            lora_h,
+        ) = ctx.saved_tensors
+        batch, seqlen = grad_output.shape[0], grad_output.shape[1]
+        gate_dim, conv_dim, proj_dim = ctx.gate_dim, ctx.conv_dim, ctx.proj_dim
+        out_dtype = ctx.out_dtype
+        is_lora = lora_a is not None and lora_b is not None
+        need_out_w = (not is_lora) and ctx.needs_input_grad[7]
+        need_lora_a = is_lora and ctx.needs_input_grad[8]
+        need_lora_b = is_lora and ctx.needs_input_grad[9]
+
+        grad_out_w = None
+        grad_lora_a = None
+        grad_lora_b = None
+        dh = None
+        with torch.autocast("cuda", enabled=False):
+            dy_2d = grad_output.reshape(-1, grad_output.shape[-1])
+            if dy_2d.dtype != out_dtype:
+                dy_2d = dy_2d.to(out_dtype)
+            if not dy_2d.is_contiguous():
+                dy_2d = dy_2d.contiguous()
+            w_c = out_w if out_w.dtype == out_dtype else out_w.to(out_dtype)
+            if is_lora:
+                if need_lora_b and lora_h is not None:
+                    if ctx.lora_scaling == 1.0:
+                        grad_lora_b = _mm_out_dtype(dy_2d.t(), lora_h, lora_b.dtype)
+                    else:
+                        gb = _scaled_mm(dy_2d.t(), lora_h, ctx.lora_scaling)
+                        grad_lora_b = gb if gb.dtype == lora_b.dtype else gb.to(lora_b.dtype)
+                b_c = lora_b if lora_b.dtype == out_dtype else lora_b.to(out_dtype)
+                a_c = lora_a if lora_a.dtype == out_dtype else lora_a.to(out_dtype)
+                dh = _scaled_mm(dy_2d, b_c, ctx.lora_scaling)
+                if dy_2d.shape[0] >= _LORA_FIRST_MIN_ROWS:
+                    dnorm_2d = torch.mm(dh, a_c)
+                    dnorm_2d.addmm_(dy_2d, w_c)
+                else:
+                    dnorm_2d = torch.mm(dy_2d, w_c)
+                    dnorm_2d.addmm_(dh, a_c)
+            else:
+                dnorm_2d = torch.mm(dy_2d, w_c)
+            dnorm_out = dnorm_2d.view(batch, seqlen, gate_dim)
+
+        d_proj = torch.empty((batch, seqlen, proj_dim), device=scan_out_2d.device, dtype=ctx.proj_dtype)
+        dgate_view = d_proj[:, :, :gate_dim]
+        dxbc_in_view = d_proj[:, :, gate_dim : gate_dim + conv_dim]
+        ddt_view = d_proj[:, :, gate_dim + conv_dim :]
+
+        need_norm_out = need_out_w or need_lora_a
+        norm_out_buf = (
+            torch.empty((batch * seqlen, gate_dim), device=scan_out_2d.device, dtype=out_dtype)
+            if need_norm_out
+            else None
+        )
+        dscan_flat, _, dnorm_w = grouped_gated_rmsnorm_bwd(
+            dnorm_out,
+            scan_out_2d,
+            gate_s,
+            norm_w_c,
+            rstd,
+            ctx.group_size,
+            needs_dw=ctx.needs_input_grad[6],
+            dgate_out=dgate_view,
+            norm_out_buf=norm_out_buf,
+        )
+        del dnorm_out, dnorm_2d
+        if norm_out_buf is not None:
+            with torch.autocast("cuda", enabled=False):
+                if need_out_w:
+                    grad_out_w = _mm_out_dtype(dy_2d.t(), norm_out_buf, out_w.dtype)
+                elif need_lora_a and dh is not None:
+                    grad_lora_a = _mm_out_dtype(dh.t(), norm_out_buf, lora_a.dtype)
+            del norm_out_buf
+        del dy_2d, dh
+
+        conv_w2d = conv_weight.squeeze(1)
+        xbc_post = causal_conv1d_fwd(xbc_in, conv_w2d, conv_bias, seq_c, activation=ctx.activation)
+        hp = ctx.nheads * ctx.headdim
+        gn = ctx.ngroups * ctx.dstate
+        x = xbc_post[:, :, :hp].view(batch, seqlen, ctx.nheads, ctx.headdim)
+        B = xbc_post[:, :, hp : hp + gn].view(batch, seqlen, ctx.ngroups, ctx.dstate)
+        C = xbc_post[:, :, hp + gn :].view(batch, seqlen, ctx.ngroups, ctx.dstate)
+        CB = mamba2_ssd_cb_forward(C, B, ctx.chunk_size)
+        ssd_saved = (x, dt_in, A_c, B, C, D_c, dt_bias_c, seq_c, saved_dt_out, saved_dA_cs, saved_prev_states, CB)
+        dxbc_post, _, dA_log, dD, ddt_bias, _ = mamba2_ssd_backward(
+            dscan_flat.view(batch, seqlen, ctx.nheads, ctx.headdim),
+            None,
+            ssd_saved,
+            ctx.chunk_size,
+            True,
+            ctx.dt_limit,
+            False,
+            None,
+            ctx.A_log_dtype,
+            ctx.D_dtype,
+            ctx.dt_bias_dtype,
+            packed_dxbc=True,
+            ddt_out=ddt_view,
+            a_is_log=True,
+            needs_dA=ctx.needs_input_grad[3],
+            needs_dD=ctx.needs_input_grad[4],
+            needs_ddt_bias=ctx.needs_input_grad[5],
+        )
+        del dscan_flat, ssd_saved, CB, x, B, C, xbc_post
+        _, dconv_w2d, dconv_b = causal_conv1d_bwd(
+            dxbc_post,
+            xbc_in,
+            conv_w2d,
+            conv_bias,
+            seq_c,
+            activation=ctx.activation,
+            needs_dw=ctx.needs_input_grad[1],
+            needs_db=conv_bias is not None and ctx.needs_input_grad[2],
+            dx_out=dxbc_in_view,
+        )
+        dconv_w = dconv_w2d.unsqueeze(1) if dconv_w2d is not None else None
+        return (
+            d_proj if ctx.needs_input_grad[0] else None,
+            dconv_w,
+            dconv_b,
+            dA_log if ctx.needs_input_grad[3] else None,
+            dD if ctx.needs_input_grad[4] else None,
+            ddt_bias if ctx.needs_input_grad[5] else None,
+            dnorm_w,
+            grad_out_w,
+            grad_lora_a,
+            grad_lora_b,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 class _CausalConv1dMamba2CoreLeanReplay(torch.autograd.Function):
@@ -1410,6 +1702,29 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
         conv_dim = self.conv_dim
         can_replay = replay_env_ok and projected_states.is_cuda and batch_size * seq_len >= _MAMBA2_REPLAY_MIN_TOKENS
         replay_slot = scope.slot(self, "mamba2_core_replay") if (can_replay and scope is not None) else None
+        # Probe out_proj before entering autocast(enabled=False) so PEFT bf16 autocast stays visible to LoRA extraction.
+        lean_out_proj_params: (
+            tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, torch.dtype] | None
+        ) = None
+        if (
+            torch.is_grad_enabled()
+            and projected_states.is_cuda
+            and (scope is None or is_adaptive_probe_active())
+            and not torch.is_anomaly_enabled()
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+        ):
+            gate_probe = projected_states[:, :, :gate_dim]
+            if (
+                is_plain_replay_linear(self.out_proj, gate_probe)
+                and self.out_proj.weight.shape[1] == gate_dim
+                and projected_states.dtype == dtype
+            ):
+                lean_out_proj_params = (self.out_proj.weight, None, None, 0.0, dtype)
+            else:
+                out_lora = _extract_fusable_lora_linear(self.out_proj, gate_probe)
+                if out_lora is not None:
+                    lean_out_proj_params = out_lora
         with torch.autocast(projected_states.device.type, enabled=False):
             if not torch.is_grad_enabled():
                 if projected_states.stride(-1) != 1:
@@ -1638,6 +1953,36 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
                 if replayed_out is not None:
                     norm_out = replayed_out
                 else:
+                    # On uncheckpointed layers (and during Step-2 adaptive probing), drop xbc_post, CB, and out_proj's
+                    # saved norm_out (-1.125 GiB/layer at 49k) so adaptive checkpointing can relax far more Mamba layers.
+                    if lean_out_proj_params is not None:
+                        ow, la, lb, lscale, odtype = lean_out_proj_params
+                        return _CausalConv1dMamba2CoreLeanOutProj.apply(
+                            projected_states,
+                            self.conv1d.weight,
+                            self.conv1d.bias,
+                            self.A_log,
+                            self.D,
+                            self.dt_bias,
+                            self.norm.weight,
+                            ow,
+                            la,
+                            lb,
+                            seq_idx,
+                            gate_dim,
+                            conv_dim,
+                            self.num_heads,
+                            self.head_dim,
+                            self.n_groups,
+                            self.ssm_state_size,
+                            self.chunk_size,
+                            self.time_step_limit,
+                            self.norm.group_size,
+                            self.norm.variance_epsilon,
+                            self.activation,
+                            lscale,
+                            odtype,
+                        )
                     norm_out = _CausalConv1dMamba2Core.apply(
                         projected_states,
                         self.conv1d.weight,
@@ -3380,7 +3725,10 @@ def _patch_block_and_model() -> None:
             )
             chain_final = can_chain and _can_fuse_residual_norm(self.norm_f, hidden_states, hidden_states)
 
-            mixer_sig = tuple(id(getattr(blk, "mixer", None)) for blk in layers)
+            mixer_sig = (
+                tuple(id(getattr(blk, "mixer", None)) for blk in layers),
+                tuple(bool(getattr(blk, "gradient_checkpointing", False)) for blk in layers),
+            )
             cached_suffix = getattr(self, _NEMOTRON_SUFFIX_COUNTS_ATTR, None)
             if cached_suffix is None or cached_suffix[0] != mixer_sig:
                 rem_mamba = [0] * (n_layers + 1)
@@ -3393,6 +3741,7 @@ def _patch_block_and_model() -> None:
                     blk = layers[idx]
                     bt = getattr(blk, "block_type", None)
                     mixer = getattr(blk, "mixer", None)
+                    is_ckpt = bool(getattr(blk, "gradient_checkpointing", False))
                     is_mamba = bt == "linear_attention"
                     is_ep_moe = (
                         bt not in ("linear_attention", "full_attention")
@@ -3411,9 +3760,9 @@ def _patch_block_and_model() -> None:
                         ep_moe_sample = mixer
                     if up_mod is not None and shared_up_sample is None:
                         shared_up_sample = up_mod
-                    rem_mamba[idx] = rem_mamba[idx + 1] + (1 if is_mamba else 0)
-                    rem_ep_moe[idx] = rem_ep_moe[idx + 1] + (1 if is_ep_moe else 0)
-                    rem_shared_up[idx] = rem_shared_up[idx + 1] + (1 if up_mod is not None else 0)
+                    rem_mamba[idx] = rem_mamba[idx + 1] + (1 if (is_ckpt and is_mamba) else 0)
+                    rem_ep_moe[idx] = rem_ep_moe[idx + 1] + (1 if (is_ckpt and is_ep_moe) else 0)
+                    rem_shared_up[idx] = rem_shared_up[idx + 1] + (1 if (is_ckpt and up_mod is not None) else 0)
                 cached_suffix = (
                     mixer_sig,
                     rem_mamba,

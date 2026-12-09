@@ -47,6 +47,7 @@ from halo.kernels.rms_norm import (
     warm_llama_rms_norm_kernels,
 )
 from halo.log import warn_once
+from halo.models.adaptive_checkpointing import is_adaptive_probe_active
 from halo.models.attention.backend_setup import (
     is_memoized_all_ones_mask,
     mark_unpacked_position_ids,
@@ -855,7 +856,10 @@ def _build_forward(original):
                         max_cap_ratio=_MISTRAL4_REPLAY_CAP_RATIO,
                     )
             # Full (Q,K,V) replay emits contiguous V in Triton; lean Q-only replay keeps zero_copy_v=True in Pass 1.
-            use_zero_copy_v = can_zero_copy_v and qkv_lease is None
+            # Uncheckpointed layers (and the Step-2 adaptive probe) emit contiguous V so FlashAttention does not pin
+            # the larger kv_b buffer across backward (-192 MiB/layer at 49k).
+            unckpt_for_bwd = torch.is_grad_enabled() and (scope is None or is_adaptive_probe_active())
+            use_zero_copy_v = can_zero_copy_v and qkv_lease is None and not unckpt_for_bwd
             try:
                 if _can_fuse_kv_b_proj(self, kv_normed, q_states, batch_size, seq_length):
                     query_states, key_states, value_states = mla_kv_proj_qkv_rope_scale_expand(
@@ -1945,6 +1949,12 @@ def _build_model_forward(original):
         t2_suffix = [0] * (n_layers + 1)
         t3a_suffix = [0] * (n_layers + 1)
         for idx in range(n_layers - 1, -1, -1):
+            if not getattr(layers[idx], "gradient_checkpointing", False):
+                t0_suffix[idx] = t0_suffix[idx + 1]
+                t1_suffix[idx] = t1_suffix[idx + 1]
+                t2_suffix[idx] = t2_suffix[idx + 1]
+                t3a_suffix[idx] = t3a_suffix[idx + 1]
+                continue
             fa_i = fa_b_per_layer[idx]
             t0_suffix[idx] = t0_suffix[idx + 1] + (fa_i if fa_tier == 0 else 0)
             t1_i = qkv_a_b + o_b + shared_b_per_layer[idx] + gmm_gu_b_per_layer[idx] + (fa_i if fa_tier == 1 else 0)

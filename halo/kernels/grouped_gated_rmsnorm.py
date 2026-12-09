@@ -185,6 +185,7 @@ def _grouped_gated_rmsnorm_bwd_single_kernel(
     dx_ptr,
     dgate_ptr,
     dw_part_ptr,
+    norm_out_ptr,
     n_rows,
     n_groups,
     group_size,
@@ -195,6 +196,7 @@ def _grouped_gated_rmsnorm_bwd_single_kernel(
     EVEN_G: tl.constexpr,
     ALIGNED: tl.constexpr,
     NEEDS_DW: tl.constexpr,
+    EMIT_NORM_OUT: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Single-tile path for ``group_size <= BLOCK``: computes ``dx``, ``dgate`` and partial ``dw`` in one pass."""
@@ -243,6 +245,12 @@ def _grouped_gated_rmsnorm_bwd_single_kernel(
             u = x
 
         u_norm = u * rstd
+        if EMIT_NORM_OUT:
+            y_val = (u_norm * w).to(norm_out_ptr.dtype.element_ty)
+            if EVEN_G:
+                tl.store(norm_out_ptr + base + cols, y_val)
+            else:
+                tl.store(norm_out_ptr + base + cols, y_val, mask=mask)
         if NEEDS_DW:
             dw_acc += dy * u_norm
 
@@ -443,8 +451,11 @@ def grouped_gated_rmsnorm_bwd(
     *,
     needs_dw: bool,
     dgate_out: torch.Tensor | None = None,
+    norm_out_buf: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Raw per-group gated RMSNorm backward writing ``dgate`` directly into ``dgate_out`` when given."""
+    """Raw per-group gated RMSNorm backward writing ``dgate`` directly into ``dgate_out`` when given, and
+    optionally recomputing and storing the forward normalized output into contiguous ``norm_out_buf`` in the same
+    pass (zero extra HBM loads)."""
     orig_shape = grad_out.shape
     n_rows, hidden = x_2d.shape
     n_groups = hidden // group_size
@@ -470,6 +481,21 @@ def grouped_gated_rmsnorm_bwd(
         dgate = None
         dgate_stride_row = hidden
     dw: torch.Tensor | None = None
+
+    emit_norm_out = norm_out_buf is not None
+    if emit_norm_out:
+        if (
+            not norm_out_buf.is_contiguous()
+            or norm_out_buf.numel() != n_rows * hidden
+            or norm_out_buf.device != x_2d.device
+        ):
+            raise ValueError(
+                f"norm_out_buf must be contiguous on {x_2d.device} with {n_rows * hidden} elements, "
+                f"got shape={tuple(norm_out_buf.shape)} device={norm_out_buf.device}"
+            )
+        norm_out_2d = norm_out_buf.view(n_rows, hidden)
+    else:
+        norm_out_2d = dx
 
     if n_rows == 0:
         if needs_dw:
@@ -500,6 +526,7 @@ def grouped_gated_rmsnorm_bwd(
                 | dx.data_ptr()
                 | dgate_arg.data_ptr()
                 | dw_part.data_ptr()
+                | norm_out_2d.data_ptr()
             )
             & 15
         ) | ((n_rows | n_groups | group_size | gate_stride_row | dgate_stride_row) >> 31)
@@ -515,10 +542,12 @@ def grouped_gated_rmsnorm_bwd(
             gate_arg.dtype,
             weight_c.dtype,
             dgate_arg.dtype,
+            norm_out_2d.dtype,
             has_gate,
             even_g,
             aligned_g,
             needs_dw,
+            emit_norm_out,
             block,
             bwd_warps,
         )
@@ -531,6 +560,7 @@ def grouped_gated_rmsnorm_bwd(
             dx,
             dgate_arg,
             dw_part,
+            norm_out_2d,
             n_rows,
             n_groups,
             group_size,
@@ -553,6 +583,7 @@ def grouped_gated_rmsnorm_bwd(
                     "EVEN_G": even_g,
                     "ALIGNED": aligned_g,
                     "NEEDS_DW": needs_dw,
+                    "EMIT_NORM_OUT": emit_norm_out,
                     "BLOCK": block,
                     "num_warps": bwd_warps,
                 },
@@ -608,17 +639,22 @@ def grouped_gated_rmsnorm_bwd(
                 args,
                 {"HAS_GATE": has_gate, "BLOCK": block, "num_warps": 4},
             )
-        if needs_dw:
+        if needs_dw or emit_norm_out:
             gate_flat = gate_strided.reshape(n_rows, hidden) if has_gate else None
-            dw_acc = torch.zeros(hidden, device=x_2d.device, dtype=torch.float32)
+            dw_acc = torch.zeros(hidden, device=x_2d.device, dtype=torch.float32) if needs_dw else None
+            w_f32 = weight_c.float() if emit_norm_out else None
             for start in range(0, n_rows, 4096):
                 stop = start + 4096
                 u = x_2d[start:stop].float()
                 if gate_flat is not None:
                     u = u * torch.nn.functional.silu(gate_flat[start:stop].float())
                 u_norm = (u.view(-1, n_groups, group_size) * rstd[start:stop, :, None]).view(-1, hidden)
-                dw_acc += (dy_2d[start:stop].float() * u_norm).sum(dim=0)
-            dw = dw_acc.to(weight_c.dtype)
+                if dw_acc is not None:
+                    dw_acc += (dy_2d[start:stop].float() * u_norm).sum(dim=0)
+                if emit_norm_out:
+                    norm_out_2d[start:stop].copy_((u_norm * w_f32).to(norm_out_2d.dtype))
+            if dw_acc is not None:
+                dw = dw_acc.to(weight_c.dtype)
 
     return (
         dx.view(orig_shape),
