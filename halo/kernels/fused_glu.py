@@ -147,18 +147,18 @@ def _glu_bwd_expr(
         activated = gate * sigmoid
         dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
         dup = dout * activated
-        return dgate, dup
+        return dgate, dup, activated * up
     if ACTIVATION == 1:
         activated, tanh_inner = _gelu_tanh_terms(gate)
         inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
         activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
-        return dout * up * activation_grad, dout * activated
+        return dout * up * activation_grad, dout * activated, activated * up
     activated, up_g, gate_a, s, glu = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
     dglu = s + gate_a * alpha * s * (1.0 - s)
     # As in torch, the bound itself is inside the clamp's pass-through interval.
     up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
     gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
-    return dout * up_g * dglu * gate_in, dout * activated * up_in
+    return dout * up_g * dglu * gate_in, dout * activated * up_in, activated * up_g
 
 
 # ``n_rows`` changes every step; specialized, each class of it (1, a multiple of 16, neither) would compile
@@ -241,6 +241,7 @@ def _glu_bwd_kernel(
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
     EVEN_W: tl.constexpr = False,
+    EMIT_ACT_INPLACE: tl.constexpr = False,
 ):
     row0 = tl.program_id(0).to(tl.int64) * ROWS
     cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -267,9 +268,11 @@ def _glu_bwd_kernel(
         dout = tl.load(dout_ptr + row * width + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
             tl.float32
         )
-        dgate, dup = _glu_bwd_expr(gate, up, dout, alpha, limit, ACTIVATION, CLAMP_ACTIVATED, UP_PLUS_ONE)
+        dgate, dup, act = _glu_bwd_expr(gate, up, dout, alpha, limit, ACTIVATION, CLAMP_ACTIVATED, UP_PLUS_ONE)
         tl.store(dgate_ptr + row * stride_dgate + cols, dgate, mask=mask, eviction_policy="evict_first")
         tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask, eviction_policy="evict_first")
+        if EMIT_ACT_INPLACE:
+            tl.store(dout_ptr + row * width + cols, act, mask=mask, eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -335,6 +338,7 @@ def _glu_interleaved_bwd_kernel(
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
     EVEN_W: tl.constexpr = False,
+    EMIT_ACT_INPLACE: tl.constexpr = False,
 ):
     row0 = tl.program_id(0).to(tl.int64) * ROWS
     cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -356,9 +360,11 @@ def _glu_interleaved_bwd_kernel(
         dout = tl.load(dout_ptr + row * width + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
             tl.float32
         )
-        dgate, dup = _glu_bwd_expr(gate, up, dout, alpha, limit, ACTIVATION, CLAMP_ACTIVATED, UP_PLUS_ONE)
+        dgate, dup, act = _glu_bwd_expr(gate, up, dout, alpha, limit, ACTIVATION, CLAMP_ACTIVATED, UP_PLUS_ONE)
         d_raw = tl.reshape(tl.join(dgate, dup), (2 * BLOCK_M,))
         tl.store(dgate_up_ptr + row * stride_dgu + cols2, d_raw, mask=mask2, eviction_policy="evict_first")
+        if EMIT_ACT_INPLACE:
+            tl.store(dout_ptr + row * width + cols, act, mask=mask, eviction_policy="evict_first")
 
 
 def _as_rows(t: torch.Tensor) -> torch.Tensor:
@@ -478,15 +484,16 @@ def _glu_backward(
     gate_bias: torch.Tensor | None = None,
     up_bias: torch.Tensor | None = None,
     eids: torch.Tensor | None = None,
-) -> None:
+    emit_act_inplace: bool = False,
+) -> torch.Tensor:
     n_rows, width = gate.shape
+    dout = grad_out.contiguous().view(n_rows, width)
     if n_rows == 0 or width == 0:
-        return
+        return dout
     has_bias = gate_bias is not None
     gb_buf = gate_bias if has_bias else gate
     ub_buf = up_bias if has_bias else up
     eids_buf = eids if has_bias else gate
-    dout = grad_out.contiguous().view(n_rows, width)
     stride_gate, stride_up = gate.stride(0), up.stride(0)
     stride_gbias = gate_bias.stride(0) if has_bias else 0
     stride_ubias = up_bias.stride(0) if has_bias else 0
@@ -532,6 +539,7 @@ def _glu_backward(
         combine.clamp_activated,
         combine.up_plus_one,
         has_bias,
+        emit_act_inplace,
     )
     runtime_args = (
         gate,
@@ -566,9 +574,11 @@ def _glu_backward(
                 "CLAMP_ACTIVATED": combine.clamp_activated,
                 "UP_PLUS_ONE": combine.up_plus_one,
                 "HAS_BIAS": has_bias,
+                "EMIT_ACT_INPLACE": emit_act_inplace,
                 **tile,
             },
         )
+    return dout
 
 
 def _glu_interleaved_forward(
@@ -652,17 +662,18 @@ def _glu_interleaved_backward(
     *,
     bias: torch.Tensor | None = None,
     eids: torch.Tensor | None = None,
-) -> None:
+    emit_act_inplace: bool = False,
+) -> torch.Tensor:
     n_rows, doubled = gate_up.shape
     if doubled % 2 != 0:
         raise ValueError(f"Interleaved gate_up width must be even, got {doubled}.")
     width = doubled // 2
+    dout = grad_out.contiguous().view(n_rows, width)
     if n_rows == 0 or width == 0:
-        return
+        return dout
     has_bias = bias is not None
     bias_buf = bias if has_bias else gate_up
     eids_buf = eids if has_bias else gate_up
-    dout = grad_out.contiguous().view(n_rows, width)
     stride_gu = gate_up.stride(0)
     stride_bias = bias.stride(0) if has_bias else 0
     stride_dgu = dgate_up.stride(0)
@@ -691,6 +702,7 @@ def _glu_interleaved_backward(
         combine.clamp_activated,
         combine.up_plus_one,
         has_bias,
+        emit_act_inplace,
     )
     runtime_args = (
         gate_up,
@@ -719,9 +731,11 @@ def _glu_interleaved_backward(
                 "CLAMP_ACTIVATED": combine.clamp_activated,
                 "UP_PLUS_ONE": combine.up_plus_one,
                 "HAS_BIAS": has_bias,
+                "EMIT_ACT_INPLACE": emit_act_inplace,
                 **tile,
             },
         )
+    return dout
 
 
 class _FusedGLU(torch.autograd.Function):
@@ -954,3 +968,82 @@ def resolve_clamped_glu_mul(
         return activated * up.clamp(min=-limit, max=limit)
 
     return clamped_glu_mul_eager
+
+
+def as_rows_2d(tensor: torch.Tensor) -> torch.Tensor:
+    """View ``tensor`` as a 2-D row-contiguous ``[N, width]`` matrix."""
+    return _as_rows(tensor)
+
+
+def glu_forward(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    combine: GluCombine,
+    *,
+    gate_bias: torch.Tensor | None = None,
+    up_bias: torch.Tensor | None = None,
+    eids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Fused Triton GLU forward over separate or strided ``[N, width]`` ``gate`` and ``up`` matrices."""
+    return _glu_forward(gate, up, combine, gate_bias=gate_bias, up_bias=up_bias, eids=eids)
+
+
+def glu_backward(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    grad_out: torch.Tensor,
+    dgate: torch.Tensor,
+    dup: torch.Tensor,
+    combine: GluCombine,
+    *,
+    gate_bias: torch.Tensor | None = None,
+    up_bias: torch.Tensor | None = None,
+    eids: torch.Tensor | None = None,
+    emit_act_inplace: bool = False,
+) -> torch.Tensor:
+    """Fused Triton GLU backward, optionally overwriting ``grad_out`` in place with recomputed ``act``."""
+    return _glu_backward(
+        gate,
+        up,
+        grad_out,
+        dgate,
+        dup,
+        combine,
+        gate_bias=gate_bias,
+        up_bias=up_bias,
+        eids=eids,
+        emit_act_inplace=emit_act_inplace,
+    )
+
+
+def glu_interleaved_forward(
+    gate_up: torch.Tensor,
+    combine: GluCombine,
+    *,
+    bias: torch.Tensor | None = None,
+    eids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Fused Triton GLU forward over an interleaved ``[N, 2*width]`` projection."""
+    return _glu_interleaved_forward(gate_up, combine, bias=bias, eids=eids)
+
+
+def glu_interleaved_backward(
+    gate_up: torch.Tensor,
+    grad_out: torch.Tensor,
+    dgate_up: torch.Tensor,
+    combine: GluCombine,
+    *,
+    bias: torch.Tensor | None = None,
+    eids: torch.Tensor | None = None,
+    emit_act_inplace: bool = False,
+) -> torch.Tensor:
+    """Fused Triton interleaved GLU backward, optionally overwriting ``grad_out`` in place with recomputed ``act``."""
+    return _glu_interleaved_backward(
+        gate_up,
+        grad_out,
+        dgate_up,
+        combine,
+        bias=bias,
+        eids=eids,
+        emit_act_inplace=emit_act_inplace,
+    )

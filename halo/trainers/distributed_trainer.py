@@ -310,6 +310,7 @@ class DistributedTrainerMixin(
         self._grad_bucket_cache = None
         self._norm_topology_cache = None
         self._defer_optim_cache = None
+        self._custom_clip_installed = False
         self._deferred_expert_divisor_step = None
         self._defer_router_sync_wait = False
         self._pending_router_sync = None
@@ -594,6 +595,13 @@ class DistributedTrainerMixin(
         # FSDP2's dynamic subclass is absent from _CAN_RECORD_REGISTRY, so router logits go uncaptured.
         if self._fsdp_wrapped:
             self._register_output_capturing_for_fsdp()
+        if (
+            not getattr(self, "_custom_clip_installed", False)
+            and not self._accelerate_manages_fsdp
+            and not getattr(self.args, "fp16", False)
+            and getattr(self.accelerator, "scaler", None) is None
+        ):
+            self._install_dp_clip()
         self._apply_torch_compile()
 
     def _move_model_to_device(self, model, device):

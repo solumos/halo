@@ -840,3 +840,132 @@ def grouped_mm(mat_a, mat_b, *, offs=None, recv_counts: tuple[int, ...] | None =
             replay_state["entries"].append(None)
             return out
     return _run_grouped_mm_eager(mat_a, mat_b, offs=offs, recv_counts=recv_counts)
+
+
+def is_grouped_mm_replay_active() -> bool:
+    """True inside an active :func:`grouped_mm_output_replay` context (Pass-1 stash or Pass-2 replay)."""
+    return getattr(_grouped_mm_replay_tls, "state", None) is not None
+
+
+def pop_grouped_mm_replay_output(
+    expected_a_shape: tuple[int, ...],
+    mat_b: torch.Tensor,
+    a_dtype: torch.dtype,
+    a_device: torch.device,
+    *,
+    recv_counts: tuple[int, ...] | None = None,
+) -> torch.Tensor | None:
+    """Advance Pass-2 ``grouped_mm_output_replay`` by one call and return the cached output on a valid hit."""
+    replay_state = getattr(_grouped_mm_replay_tls, "state", None)
+    if replay_state is None or not replay_state["recompute"]:
+        return None
+    entries = replay_state["entries"]
+    idx = replay_state["idx"]
+    replay_state["idx"] = idx + 1
+    if idx >= len(entries):
+        return None
+    item = entries[idx]
+    entries[idx] = None
+    if item is None:
+        return None
+    saved_out, a_shape, b_shape, saved_a_dtype, b_dtype, out_dev, saved_counts, lease = item
+    if lease is not None:
+        lease.release()
+    if (
+        torch.is_grad_enabled()
+        and expected_a_shape == a_shape
+        and mat_b.shape == b_shape
+        and a_dtype == saved_a_dtype
+        and mat_b.dtype == b_dtype
+        and a_device == out_dev
+        and mat_b.device == out_dev
+        and recv_counts == saved_counts
+    ):
+        return saved_out
+    return None
+
+
+def grouped_mm_forward_no_grad(
+    mat_a: torch.Tensor,
+    mat_b: torch.Tensor,
+    *,
+    offs: torch.Tensor | None = None,
+    recv_counts: tuple[int, ...] | None = None,
+) -> torch.Tensor:
+    """Forward grouped GEMM without autograd recording, matching :func:`grouped_mm` backend selection."""
+    if _can_use_slice_mm(mat_a, mat_b, recv_counts) and not _uses_hybrid_slice_mm(mat_a, recv_counts, offs):
+        assert recv_counts is not None
+        return _slice_grouped_mm_forward(mat_a, mat_b, recv_counts)
+    if offs is not None and offs.dtype != torch.int32:
+        offs = offs.to(torch.int32)
+    return F.grouped_mm(mat_a, mat_b, offs=offs)
+
+
+def grouped_mm_backward_dx(
+    grad_output: torch.Tensor,
+    mat_b: torch.Tensor,
+    *,
+    offs: torch.Tensor | None = None,
+    recv_counts: tuple[int, ...] | None = None,
+) -> torch.Tensor:
+    """Compute freshly allocated contiguous ``dX = grad_output @ mat_b^T`` using the matching grouped/slice backend."""
+    go_m = _materialize_broadcast_grad(grad_output)
+    if _can_use_slice_mm(go_m, mat_b, recv_counts):
+        assert recv_counts is not None
+        grad_a, _ = _slice_grouped_mm_backward(
+            go_m,
+            None,
+            mat_b,
+            recv_counts,
+            mat_b.shape,
+            mat_b.dtype,
+            mat_b.device,
+            True,
+            False,
+            offs=offs,
+            allow_async_dw=False,
+        )
+        assert grad_a is not None
+        return grad_a
+    if offs is not None and offs.dtype != torch.int32:
+        offs = offs.to(torch.int32)
+    return F.grouped_mm(go_m, mat_b.transpose(-2, -1), offs=offs).contiguous()
+
+
+def grouped_mm_backward_dw(
+    mat_a: torch.Tensor,
+    mat_b: torch.Tensor,
+    grad_output: torch.Tensor,
+    *,
+    offs: torch.Tensor | None = None,
+    recv_counts: tuple[int, ...] | None = None,
+    allow_async_dw: bool = False,
+    defer_first: bool = False,
+) -> torch.Tensor | None:
+    """Compute ``dW = mat_a^T @ grad_output``, enqueueing asynchronously on the EP overlap stream when eligible."""
+    go_m = _materialize_broadcast_grad(grad_output)
+    if offs is not None and offs.dtype != torch.int32:
+        offs = offs.to(torch.int32)
+    async_target = _resolve_async_grouped_mm_dw_target(mat_b, mat_a, go_m, offs, allow_async_dw=allow_async_dw)
+    if async_target is not None:
+        _enqueue_async_grouped_mm_dw(mat_a, async_target, go_m, offs, counts=recv_counts, defer_first=defer_first)
+        return None
+    if _can_use_slice_mm(mat_a, mat_b, recv_counts) and offs is None:
+        assert recv_counts is not None
+        _, grad_b = _slice_grouped_mm_backward(
+            go_m,
+            mat_a,
+            mat_b,
+            recv_counts,
+            mat_b.shape,
+            mat_b.dtype,
+            mat_b.device,
+            False,
+            True,
+            offs=None,
+            allow_async_dw=False,
+        )
+        return grad_b
+    _sync_if_async_dw_pending(mat_b)
+    _, grad_b = grouped_mm_grads(mat_a, mat_b, go_m, offs, False, True)
+    return grad_b

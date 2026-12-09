@@ -33,7 +33,7 @@ _glu_replay_reserve_tls = threading.local()
 # Per-device dedicated CUDA streams and thread-local handoff for EP ``shared_experts`` overlap.
 _shared_overlap_stream_lock = threading.Lock()
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
-_shared_sync_queued_tasks: set[tuple[int, int]] = set()
+_shared_sync_queued_params: dict[tuple[int, int], list[nn.Parameter]] = {}
 _shared_overlap_tls = threading.local()
 # Per-thread RMSNorm source handoff so uncheckpointed dual-linear MLP projections drop saving normed ``x``.
 _rms_norm_src_tls = threading.local()
@@ -152,23 +152,36 @@ def get_shared_overlap_stream(device: torch.device) -> torch.cuda.Stream:
         return stream
 
 
-def _sync_shared_overlap_stream_on_backward_exit(device: torch.device) -> None:
+def has_active_shared_overlap() -> bool:
+    """True when an outer :func:`scoped_shared_overlap` owns side-stream overlap for the current layer."""
+    return getattr(_shared_overlap_tls, "state", None) is not None
+
+
+def sync_shared_overlap_stream_on_backward_exit(device: torch.device, params: tuple[nn.Parameter, ...] = ()) -> None:
+    """Queue a backward-exit callback syncing the current stream with the per-device shared-overlap stream."""
     task_id = torch._C._current_graph_task_id()
     if task_id == -1:
         return
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     key = (task_id, dev_idx)
     with _shared_overlap_stream_lock:
-        if key in _shared_sync_queued_tasks:
+        queued = _shared_sync_queued_params.get(key)
+        if queued is not None:
+            if params:
+                queued.extend(params)
             return
-        _shared_sync_queued_tasks.add(key)
+        _shared_sync_queued_params[key] = list(params)
 
     def _sync_cb() -> None:
         with _shared_overlap_stream_lock:
-            _shared_sync_queued_tasks.discard(key)
+            cb_params = _shared_sync_queued_params.pop(key, ())
             stream = _shared_overlap_streams.get(dev_idx)
         if stream is not None:
-            torch.cuda.current_stream(dev_idx).wait_stream(stream)
+            cur = torch.cuda.current_stream(dev_idx)
+            cur.wait_stream(stream)
+            for p in cb_params:
+                if p.grad is not None:
+                    p.grad.record_stream(cur)
 
     torch.autograd.Variable._execution_engine.queue_callback(_sync_cb)
 
@@ -300,10 +313,15 @@ def scoped_shared_overlap(
         if torch.is_grad_enabled():
             _ov_side = ov_side
             _ov_dev = hidden_states.device
+            _ov_params = tuple(shared_mod.parameters())
 
-            def _sync_shared_bwd(grad, _s=_ov_side, _d=_ov_dev):
-                torch.cuda.current_stream(_d).wait_stream(_s)
-                _sync_shared_overlap_stream_on_backward_exit(_d)
+            def _sync_shared_bwd(grad, _s=_ov_side, _d=_ov_dev, _ps=_ov_params):
+                cur = torch.cuda.current_stream(_d)
+                cur.wait_stream(_s)
+                for p in _ps:
+                    if p.grad is not None:
+                        p.grad.record_stream(cur)
+                sync_shared_overlap_stream_on_backward_exit(_d, _ps)
                 return grad
 
             sync_t.register_hook(_sync_shared_bwd)

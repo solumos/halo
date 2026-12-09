@@ -32,7 +32,13 @@ class EPSharedExpertsMoELayerBase(EPMoELayerBase):
         shared = getattr(self, self._shared_expert_attr, None) is not None
         shared_fn = partial(self._shared_expert_output, hidden_states) if shared else None
         return self._dispatch_compute_combine_shared(
-            flat, topk_indices.long(), topk_weights.float(), hidden_states.dtype, orig_shape, shared_fn
+            flat,
+            topk_indices.long(),
+            topk_weights.float(),
+            hidden_states.dtype,
+            orig_shape,
+            shared_fn,
+            shared_input=hidden_states,
         )
 
     def _route_hidden_states(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
@@ -41,6 +47,8 @@ class EPSharedExpertsMoELayerBase(EPMoELayerBase):
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
         """Of a ``(logits, weights, indices)`` router output only the family-native logits are kept, since routing
         replay and balancing re-derive the rest."""
+        if self._fp32_router_input and self._can_bypass_linear_router():
+            return self._linear_router_logits(flat)
         # Disable autocast so the gate matmul runs at the input dtype (upcast when fp32_router).
         with torch.amp.autocast("cuda", enabled=False):
             router_output = self.gate(self._router_input(flat))
@@ -51,6 +59,12 @@ class EPSharedExpertsMoELayerBase(EPMoELayerBase):
 
     def _route_router_choice_or_biased(self, flat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The ``(logits, weights, indices)`` router's own choice, or with a balancing bias :meth:`_biased_route`."""
+        if (
+            self._fp32_router_input
+            and self._can_bypass_linear_router()
+            and self._transient_balancing_bias(flat) is not None
+        ):
+            return self._biased_route(self._linear_router_logits(flat))
         with torch.amp.autocast("cuda", enabled=False):
             router_output = self.gate(self._router_input(flat))
         if not (isinstance(router_output, tuple) and len(router_output) == 3):

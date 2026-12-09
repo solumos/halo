@@ -291,3 +291,17 @@ def warm_relu2_kernels(device: torch.device, dtype: torch.dtype) -> None:
     w2 = torch.ones((32, 64), device=device, dtype=dtype, requires_grad=True)
     out2 = fused_relu2_down_proj(x2, w2)
     torch.autograd.grad(out2, (x2, w2), torch.ones_like(out2))
+
+
+def relu2_forward(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Launch fused Triton ``relu(x)^2`` forward, returning ``(x_contiguous, out)``."""
+    return _launch_relu2_fwd(x)
+
+
+def relu2_backward(
+    grad_out: torch.Tensor, x: torch.Tensor, dx: torch.Tensor, *, emit_act_inplace: bool = False
+) -> torch.Tensor:
+    """Launch fused Triton ``relu(x)^2`` backward, optionally overwriting ``grad_out`` with recomputed ``relu(x)^2``."""
+    go_c = grad_out.contiguous()
+    _launch_relu2_bwd(go_c, x, dx, emit_act_inplace=emit_act_inplace)
+    return go_c

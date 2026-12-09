@@ -108,6 +108,7 @@ from halo.models.attention.sdpa_flex_sliding import (
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.recompute_terminal import (
+    SHARED_OVERLAP_MAX_TOKENS,
     ReplayDualLinear,
     ReplayLinear,
     ReplayTripleLinear,
@@ -141,7 +142,7 @@ _GEMMA4_QKV_NR_REPLAY_MIN_TOKENS = 8192
 
 _mlp_overlap_stream_lock = threading.Lock()
 _mlp_overlap_streams: dict[int, torch.cuda.Stream] = {}
-_mlp_sync_queued_tasks: set[tuple[int, int]] = set()
+_mlp_sync_queued_params: dict[tuple[int, int], list[nn.Parameter]] = {}
 
 
 def _get_mlp_overlap_stream(device: torch.device) -> torch.cuda.Stream:
@@ -159,23 +160,30 @@ def _get_mlp_overlap_stream(device: torch.device) -> torch.cuda.Stream:
         return stream
 
 
-def _sync_mlp_overlap_stream_on_backward_exit(device: torch.device) -> None:
+def _sync_mlp_overlap_stream_on_backward_exit(device: torch.device, params: tuple[nn.Parameter, ...] = ()) -> None:
     task_id = torch._C._current_graph_task_id()
     if task_id == -1:
         return
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     key = (task_id, dev_idx)
     with _mlp_overlap_stream_lock:
-        if key in _mlp_sync_queued_tasks:
+        queued = _mlp_sync_queued_params.get(key)
+        if queued is not None:
+            if params:
+                queued.extend(params)
             return
-        _mlp_sync_queued_tasks.add(key)
+        _mlp_sync_queued_params[key] = list(params)
 
     def _sync_cb() -> None:
         with _mlp_overlap_stream_lock:
-            _mlp_sync_queued_tasks.discard(key)
+            cb_params = _mlp_sync_queued_params.pop(key, ())
             stream = _mlp_overlap_streams.get(dev_idx)
         if stream is not None:
-            torch.cuda.current_stream(dev_idx).wait_stream(stream)
+            cur = torch.cuda.current_stream(dev_idx)
+            cur.wait_stream(stream)
+            for p in cb_params:
+                if p.grad is not None:
+                    p.grad.record_stream(cur)
 
     torch.autograd.Variable._execution_engine.queue_callback(_sync_cb)
 
@@ -4071,7 +4079,10 @@ def _gemma4_decoder_layer_forward_impl(
             residual.is_cuda
             and getattr(self.experts, "ep_size", 1) > 1
             and uses_ep_async_dw()
-            and not (scope is not None and (scope.is_recompute or not scope.is_reentrant))
+            and mlp_in.numel() > 0
+            and (mlp_in.numel() // mlp_in.shape[-1]) <= SHARED_OVERLAP_MAX_TOKENS
+            and not (scope is not None and not scope.is_reentrant)
+            and not is_adaptive_probe_active()
             and not torch.compiler.is_compiling()
             and not is_cuda_stream_capturing()
             and not torch.are_deterministic_algorithms_enabled()
@@ -4098,6 +4109,7 @@ def _gemma4_decoder_layer_forward_impl(
                 mlp_norm_src[1].record_stream(side)
                 mlp_norm_src[2].record_stream(side)
             for p in self.mlp.parameters():
+                p.record_stream(side)
                 if p.grad is not None:
                     p.grad.record_stream(side)
             # Launch dense MLP on its dedicated overlap stream BEFORE router+experts so it overlaps DeepEP host sync
@@ -4136,10 +4148,15 @@ def _gemma4_decoder_layer_forward_impl(
             mlp_out.record_stream(current)
             if torch.is_grad_enabled() and sync_hook_tensor.requires_grad:
                 dev = sync_hook_tensor.device
+                mlp_params = tuple(self.mlp.parameters())
 
                 def _sync_mlp_bwd(_grad: torch.Tensor) -> None:
-                    torch.cuda.current_stream(dev).wait_stream(side)
-                    _sync_mlp_overlap_stream_on_backward_exit(dev)
+                    cur = torch.cuda.current_stream(dev)
+                    cur.wait_stream(side)
+                    for p in mlp_params:
+                        if p.grad is not None:
+                            p.grad.record_stream(cur)
+                    _sync_mlp_overlap_stream_on_backward_exit(dev, mlp_params)
 
                 sync_hook_tensor.register_hook(_sync_mlp_bwd)
         else:

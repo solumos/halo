@@ -2304,10 +2304,6 @@ def tiled_gqa_causal_attention(
     )
     query, key, value = to_autocast_dtype(query, key, value)
     with torch.autocast(query.device.type, enabled=False):
-        if _supports_flash_gqa512(query, key, value, doc_ids):
-            return _FlashGQA512CausalAttention.apply(
-                query, key, value, doc_ids, scaling, replay_slot, is_recompute, record_replay
-            )
         return _TiledGQACausalAttention.apply(
             query, key, value, doc_ids, scaling, replay_slot, is_recompute, record_replay
         )

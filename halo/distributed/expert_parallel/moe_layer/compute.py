@@ -13,10 +13,11 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.env import uses_ep_fused_wire_pad
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
-from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
+from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM, is_grouped_mm_replay_active
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
+from halo.kernels.moe_glu_down import fused_moe_packed_glu_down, fused_moe_separate_glu_down
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import (
     RECEIVE_COUNTS_DISAGREE,
@@ -372,6 +373,49 @@ class EPExpertComputeMixin:
             or type(self)._grouped_down_bias is not EPExpertComputeMixin._grouped_down_bias
         )
 
+    def _resolve_fused_down_operands(
+        self, probe: torch.Tensor, output_dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float] | None:
+        """Return ``(down_w, lora_a, lora_b, lora_scaling)`` when fused activation + ``down_proj`` grouped GEMM can
+        drop saving ``act [N, M]`` safely (or skip Pass-2 replay forward), else ``None``."""
+        if (
+            not torch.is_grad_enabled()
+            or not probe.is_cuda
+            or probe.dtype != output_dtype
+            or (self._lowp is not None and self._lowp.enabled)
+            or getattr(self, "has_frozen_banks", False)
+            or type(self)._expert_base_proj is not EPExpertComputeMixin._expert_base_proj
+            or torch.is_anomaly_enabled()
+            or torch.compiler.is_compiling()
+        ):
+            return None
+        raw_down = getattr(self, "down_proj", None)
+        if raw_down is None or not raw_down.is_cuda or hasattr(raw_down, "_local_tensor"):
+            return None
+        has_lora = bool(self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs)
+        if has_lora:
+            if getattr(self.expert_lora_dropout, "p", 0.0) != 0.0 or is_grouped_mm_replay_active():
+                return None
+            raw_la = self.down_proj_lora_A
+            raw_lb = self.down_proj_lora_B
+            if (
+                not raw_la.is_cuda
+                or not raw_lb.is_cuda
+                or hasattr(raw_la, "_local_tensor")
+                or hasattr(raw_lb, "_local_tensor")
+                or not (raw_down.requires_grad or raw_la.requires_grad)
+            ):
+                return None
+            return (
+                raw_down.to(output_dtype),
+                raw_la.to(output_dtype),
+                raw_lb.to(output_dtype),
+                float(self.expert_lora_scaling),
+            )
+        if not (raw_down.requires_grad or is_grouped_mm_replay_active()):
+            return None
+        return raw_down.to(output_dtype), None, None, 1.0
+
     def _grouped_expert_ffn(
         self,
         sorted_tokens: torch.Tensor,
@@ -382,6 +426,40 @@ class EPExpertComputeMixin:
         recv_counts: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         """The expert FFN over tokens sorted by expert; ``offs`` are their int32 group ends."""
+        combine = self._fused_glu_mul
+        if fused_glu_enabled() and type(combine) is GluCombine:
+            down_ops = self._resolve_fused_down_operands(sorted_tokens, output_dtype)
+            if down_ops is not None:
+                down_w, down_la, down_lb, lora_scale = down_ops
+                if self._stores_fused_glu:
+                    gate_up = self._expert_proj(
+                        sorted_tokens, "gate_up_proj", offs, output_dtype, recv_counts=recv_counts
+                    )
+                    del sorted_tokens
+                    return fused_moe_packed_glu_down(
+                        gate_up,
+                        down_w,
+                        offs,
+                        combine,
+                        recv_counts=recv_counts,
+                        down_lora_a=down_la,
+                        down_lora_b=down_lb,
+                        lora_scaling=lora_scale,
+                    )
+                gate = self._expert_proj(sorted_tokens, "gate_proj", offs, output_dtype, recv_counts=recv_counts)
+                up = self._expert_proj(sorted_tokens, "up_proj", offs, output_dtype, recv_counts=recv_counts)
+                del sorted_tokens
+                return fused_moe_separate_glu_down(
+                    gate,
+                    up,
+                    down_w,
+                    offs,
+                    combine,
+                    recv_counts=recv_counts,
+                    down_lora_a=down_la,
+                    down_lora_b=down_lb,
+                    lora_scaling=lora_scale,
+                )
 
         def _proj(x: torch.Tensor, attr: str) -> torch.Tensor:
             return self._expert_proj(x, attr, offs, output_dtype, recv_counts=recv_counts)
