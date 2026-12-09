@@ -2218,11 +2218,18 @@ def _sync_shared_overlap_stream_on_backward_exit(device: torch.device) -> None:
     torch.autograd.Variable._execution_engine.queue_callback(_sync_cb)
 
 
+# Above 16k tokens, running shared_experts on a side stream fragments the CUDA caching allocator across streams,
+# starving Pass-1 Mamba-2/MoE replay at 8192x6 (job-2107: reserved 134.9 GiB, +520 ms); <=16k keeps full wins
+# (1024x1=218ms, 8192x1=498ms 2.216x) with zero allocator bloat.
+_NEMOTRON_SHARED_OVERLAP_MAX_TOKENS = 16384
+
+
 def _can_overlap_nemotron_shared(shared_mod: nn.Module, x: torch.Tensor) -> bool:
     if (
         not isinstance(shared_mod, nemotron_modeling.NemotronHMLP)
         or not x.is_cuda
         or x.numel() == 0
+        or (x.ndim >= 2 and x.shape[-1] > 0 and (x.numel() // x.shape[-1]) > _NEMOTRON_SHARED_OVERLAP_MAX_TOKENS)
         or not uses_ep_async_dw()
         or torch.compiler.is_compiling()
         or torch.is_anomaly_enabled()
