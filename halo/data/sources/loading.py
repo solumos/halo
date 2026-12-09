@@ -3,13 +3,14 @@
 import hashlib
 import os
 import pickle
+import threading
 from collections.abc import Mapping
 
 import pyarrow as pa
 import pyarrow.json as pa_json
 import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
-from datasets.table import InMemoryTable, MemoryMappedTable
+from datasets.table import IndexedTableMixin, InMemoryTable, MemoryMappedTable
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
@@ -72,6 +73,167 @@ _LOCAL_JSONL_RAM_DIVISOR = 16
 _LOCAL_JSONL_BLOCK_BYTES = 16 * 1024 * 1024
 
 
+class LazyParquetTable(InMemoryTable):
+    """Deferred local Parquet table exposing schema/length without decoding until non-streaming access."""
+
+    def __init__(
+        self,
+        path: str,
+        parquet_file: pq.ParquetFile,
+        columns: list[str] | None,
+        *,
+        lazy_schema: pa.Schema | None = None,
+        deferred_cast_schema: pa.Schema | None = None,
+    ) -> None:
+        if lazy_schema is not None:
+            arrow_schema = lazy_schema
+        else:
+            arrow_schema = parquet_file.schema_arrow
+            if columns is not None:
+                arrow_schema = pa.schema([arrow_schema.field(name) for name in columns])
+        self._parquet_path = path
+        self._parquet_file = parquet_file
+        self._parquet_columns = list(columns) if columns is not None else None
+        self._lazy_schema = arrow_schema
+        self._deferred_cast_schema = deferred_cast_schema
+        self._lazy_num_rows = int(parquet_file.metadata.num_rows)
+        self._materialized: pa.Table | None = None
+        self._materialize_lock = threading.Lock()
+        super().__init__(arrow_schema.empty_table())
+
+    @property
+    def is_materialized(self) -> bool:
+        return self._materialized is not None
+
+    def _materialize(self) -> pa.Table:
+        if self._materialized is not None:
+            return self._materialized
+        with self._materialize_lock:
+            if self._materialized is not None:
+                return self._materialized
+            tbl = read_parquet_table_parallel(
+                self._parquet_path,
+                parquet_file=self._parquet_file,
+                columns=self._parquet_columns,
+            )
+            if self._lazy_schema.metadata != tbl.schema.metadata:
+                tbl = tbl.replace_schema_metadata(self._lazy_schema.metadata)
+            if self._deferred_cast_schema is not None and tbl.schema != self._deferred_cast_schema:
+                tbl = tbl.cast(self._deferred_cast_schema)
+            self._stub_table = tbl
+            IndexedTableMixin.__init__(self, tbl)
+            # Publish _materialized strictly last so lock-free readers only see fully indexed state.
+            self._materialized = tbl
+            return tbl
+
+    @property
+    def table(self) -> pa.Table:
+        return self._materialize()
+
+    @table.setter
+    def table(self, value: pa.Table) -> None:
+        self._stub_table = value
+
+    @property
+    def schema(self) -> pa.Schema:
+        return self._materialized.schema if self._materialized is not None else self._lazy_schema
+
+    @property
+    def column_names(self) -> list[str]:
+        return self.schema.names
+
+    @property
+    def num_columns(self) -> int:
+        return len(self.schema)
+
+    @property
+    def num_rows(self) -> int:
+        return self._materialized.num_rows if self._materialized is not None else self._lazy_num_rows
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (self.num_rows, self.num_columns)
+
+    def __len__(self) -> int:
+        return self.num_rows
+
+    def replace_schema_metadata(self, metadata=None):
+        if self._materialized is not None:
+            return super().replace_schema_metadata(metadata)
+        new_schema = self._lazy_schema.with_metadata(metadata)
+        cast_schema = (
+            self._deferred_cast_schema.with_metadata(metadata) if self._deferred_cast_schema is not None else None
+        )
+        return LazyParquetTable(
+            self._parquet_path,
+            self._parquet_file,
+            self._parquet_columns,
+            lazy_schema=new_schema,
+            deferred_cast_schema=cast_schema,
+        )
+
+    def cast(self, target_schema: pa.Schema, *args, **kwargs):
+        if (
+            self._materialized is None
+            and not args
+            and not kwargs
+            and len(target_schema) == len(self._lazy_schema)
+            and all(
+                f_tgt.name == f_cur.name and f_tgt.type == f_cur.type
+                for f_tgt, f_cur in zip(target_schema, self._lazy_schema, strict=True)
+            )
+        ):
+            return LazyParquetTable(
+                self._parquet_path,
+                self._parquet_file,
+                self._parquet_columns,
+                lazy_schema=target_schema,
+                deferred_cast_schema=target_schema,
+            )
+        self._materialize()
+        return super().cast(target_schema, *args, **kwargs)
+
+    def fast_slice(self, offset: int = 0, length: int | None = None):
+        self._materialize()
+        return super().fast_slice(offset=offset, length=length)
+
+    def fast_gather(self, indices):
+        self._materialize()
+        return super().fast_gather(indices)
+
+    def __deepcopy__(self, memo: dict):
+        if self._materialized is not None:
+            copied = InMemoryTable(self._materialized)
+            memo[id(self)] = copied
+            return copied
+        copied = LazyParquetTable(
+            self._parquet_path,
+            self._parquet_file,
+            self._parquet_columns,
+            lazy_schema=self._lazy_schema,
+            deferred_cast_schema=self._deferred_cast_schema,
+        )
+        memo[id(self)] = copied
+        return copied
+
+    def __reduce__(self):
+        return (InMemoryTable, (self._materialize(),))
+
+
+def extract_lazy_parquet_source(dataset: Dataset, text_field: str) -> tuple[str, pq.ParquetFile] | None:
+    """Return ``(path, parquet_file)`` if ``dataset`` is an unmaterialized, unindexed ``LazyParquetTable`` with
+    ``text_field`` in its schema, else ``None``."""
+    data = getattr(dataset, "_data", None)
+    if (
+        isinstance(data, LazyParquetTable)
+        and not data.is_materialized
+        and getattr(dataset, "_indices", None) is None
+        and text_field in data.column_names
+    ):
+        return data._parquet_path, data._parquet_file
+    return None
+
+
 def _load_local_parquet(key: str, *, columns: list[str] | None = None) -> DatasetDict | None:
     """Read a local Parquet file directly into an in-memory ``DatasetDict`` when it fits safely in host RAM, else
     ``None`` so the caller falls back to disk-backed ``load_dataset``."""
@@ -87,12 +249,15 @@ def _load_local_parquet(key: str, *, columns: list[str] | None = None) -> Datase
         return None
     schema_names = set(parquet_file.schema_arrow.names)
     projected = columns if (columns and all(col in schema_names for col in columns)) else None
-    table = read_parquet_table_parallel(key, parquet_file=parquet_file, columns=projected)
     stat = os.stat(key)
     col_sig = ",".join(projected) if projected is not None else "*"
     key_id = f"parquet:{os.path.realpath(key)}:{stat.st_size}:{stat.st_mtime_ns}:{col_sig}"
     fingerprint = hashlib.md5(key_id.encode()).hexdigest()[:16]
-    return DatasetDict({"train": Dataset(InMemoryTable(table), fingerprint=fingerprint)})
+    if metadata.num_row_groups > 0 and metadata.num_rows > 0:
+        table: InMemoryTable = LazyParquetTable(key, parquet_file, projected)
+    else:
+        table = InMemoryTable(read_parquet_table_parallel(key, parquet_file=parquet_file, columns=projected))
+    return DatasetDict({"train": Dataset(table, fingerprint=fingerprint)})
 
 
 def _load_local_arrow(key: str, *, columns: list[str] | None = None) -> DatasetDict | None:

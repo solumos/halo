@@ -8,8 +8,10 @@ import json
 import random
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
-from datasets import Dataset
+from datasets import Dataset, load_from_disk
+from datasets.table import InMemoryTable
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, processors
 from transformers import PreTrainedTokenizerFast
 from trl.data_utils import _pack_bfd
@@ -31,8 +33,10 @@ from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.text_tokenization import (
     is_fork_worker_safe,
     tokenize_and_pack_text_dataset,
+    tokenize_and_pack_text_to_ipc,
     tokenize_text_dataset,
 )
+from halo.data.sources.loading import LazyParquetTable, load_dataset_from_source
 
 _REGEX_BY_NAME = dict(zip(("qwen3", "llama3", "o200k", "tekken"), _SUPPORTED_REGEX_MODES.keys(), strict=True))
 
@@ -2919,6 +2923,133 @@ def test_c_bpe_shared_fast_multithread_parity_without_direct_vocab(family: str) 
             assert actual == tok.encode(doc, add_special_tokens=False).ids
     finally:
         enc.close()
+
+
+@pytest.mark.parametrize("compression", ["SNAPPY", "NONE"])
+@pytest.mark.parametrize("use_dict", [False, True])
+def test_streaming_parquet_unpacked_and_packed_ipc_parity(tmp_path, compression: str, use_dict: bool) -> None:
+    """Zero-materialization Parquet streaming matches materialized Arrow bit-for-bit (unpacked & packed IPC)."""
+    backend = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], ignore_merges=False, nfc=True)
+    tok = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<|endoftext|>")
+    rng = random.Random(1337)
+    vocab_words = ["the", "quick", "brown", "fox", "testing", "cafe\u0301", "a", "abc", "12345", "🚀", "<|im_start|>"]
+    docs = [f"doc {i}: " + " ".join(rng.choices(vocab_words, k=rng.randint(4, 24))) for i in range(250)]
+
+    pq_path = tmp_path / f"sample_{compression}_{int(use_dict)}.parquet"
+    pq.write_table(
+        pa.table({"id": [str(i) for i in range(len(docs))], "text": docs}),
+        pq_path,
+        compression=compression,
+        use_dictionary=use_dict,
+        data_page_size=2048,
+        row_group_size=100,
+    )
+
+    # 1. Unpacked streaming (tokenization-cpu16 path) must NOT materialize LazyParquetTable.
+    ds_lazy = load_dataset_from_source(str(pq_path))["train"]
+    assert isinstance(ds_lazy._data, LazyParquetTable)
+    cfg_unpacked = PreprocessingConfig(
+        model_name_or_path="dummy",
+        mode="text",
+        text_field="text",
+        max_length=128,
+        append_eos=True,
+        pack_sequences=False,
+        num_proc=4,
+    )
+    got_unpacked = tokenize_text_dataset(ds_lazy, tok, cfg_unpacked, "train")
+    assert not ds_lazy._data.is_materialized
+
+    ds_mat = Dataset(InMemoryTable(pq.read_table(str(pq_path))))
+    ref_unpacked = tokenize_text_dataset(ds_mat, tok, cfg_unpacked, "train")
+    assert got_unpacked["input_ids"] == ref_unpacked["input_ids"]
+    assert got_unpacked["attention_mask"] == ref_unpacked["attention_mask"]
+
+    # 2. Packed IPC streaming (data-processing-cpu16 path) must NOT materialize LazyParquetTable.
+    ds_lazy_pack = load_dataset_from_source(str(pq_path), columns=["text"])["train"]
+    assert isinstance(ds_lazy_pack._data, LazyParquetTable)
+    cfg_packed = PreprocessingConfig(
+        model_name_or_path="dummy",
+        mode="text",
+        text_field="text",
+        max_length=64,
+        append_eos=True,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_proc=4,
+    )
+    ipc_dir = tmp_path / f"ipc_{compression}_{int(use_dict)}"
+    ipc_res = tokenize_and_pack_text_to_ipc(ds_lazy_pack, tok, cfg_packed, "train", str(ipc_dir))
+    assert ipc_res is not None
+    assert not ds_lazy_pack._data.is_materialized
+    got_packed = load_from_disk(str(ipc_dir))
+    ref_packed = tokenize_and_pack_text_dataset(ds_mat, tok, cfg_packed, "train")
+    assert got_packed["input_ids"] == ref_packed["input_ids"]
+    assert got_packed["seq_lengths"] == ref_packed["seq_lengths"]
+
+
+def test_streaming_parquet_handles_nulls_and_empty_strings(tmp_path) -> None:
+    """Unpacked streaming skips nulls/empties inline; packed IPC cleanly falls back to preserve PACK_BATCH_ROWS."""
+    backend = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], ignore_merges=False, nfc=False)
+    tok = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<|endoftext|>")
+    docs: list[str | None] = [
+        None if i % 17 == 0 else ("" if i % 11 == 0 else f"row {i}: the quick brown fox {i * 3}") for i in range(180)
+    ]
+    pq_path = tmp_path / "nulls_empty.parquet"
+    pq.write_table(
+        pa.table({"text": pa.array(docs, type=pa.string())}),
+        pq_path,
+        compression="SNAPPY",
+        data_page_size=1024,
+        row_group_size=60,
+    )
+    ds_mat = Dataset(InMemoryTable(pq.read_table(str(pq_path))))
+
+    # Unpacked: skips nulls & empties inline WITHOUT materializing!
+    ds_lazy = load_dataset_from_source(str(pq_path))["train"]
+    cfg_unpacked = PreprocessingConfig(
+        model_name_or_path="dummy",
+        mode="text",
+        text_field="text",
+        max_length=64,
+        append_eos=True,
+        pack_sequences=False,
+        num_proc=4,
+    )
+    got_unpacked = tokenize_text_dataset(ds_lazy, tok, cfg_unpacked, "train")
+    assert not ds_lazy._data.is_materialized
+    ref_unpacked = tokenize_text_dataset(ds_mat, tok, cfg_unpacked, "train")
+    assert got_unpacked["input_ids"] == ref_unpacked["input_ids"]
+
+    # Packed IPC with empty-string-only file (null_count == 0 in Parquet stats, triggers C99 BPE_PQ_ERR_HAS_EMPTY).
+    docs_empty_only = ["" if i % 13 == 0 else f"row {i}: the quick brown fox" for i in range(180)]
+    pq_empty_path = tmp_path / "empty_only.parquet"
+    pq.write_table(
+        pa.table({"text": pa.array(docs_empty_only, type=pa.string())}),
+        pq_empty_path,
+        compression="SNAPPY",
+        data_page_size=1024,
+    )
+    ds_lazy_empty = load_dataset_from_source(str(pq_empty_path))["train"]
+    cfg_packed = PreprocessingConfig(
+        model_name_or_path="dummy",
+        mode="text",
+        text_field="text",
+        max_length=64,
+        append_eos=True,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_proc=4,
+    )
+    ipc_dir = tmp_path / "ipc_empty_fallback"
+    ipc_res = tokenize_and_pack_text_to_ipc(ds_lazy_empty, tok, cfg_packed, "train", str(ipc_dir))
+    assert ipc_res is not None
+    assert ds_lazy_empty._data.is_materialized
+    got_packed = load_from_disk(str(ipc_dir))
+    ds_mat_empty = Dataset(InMemoryTable(pq.read_table(str(pq_empty_path))))
+    ref_packed = tokenize_and_pack_text_dataset(ds_mat_empty, tok, cfg_packed, "train")
+    assert got_packed["input_ids"] == ref_packed["input_ids"]
+    assert got_packed["seq_lengths"] == ref_packed["seq_lengths"]
 
 
 if __name__ == "__main__":

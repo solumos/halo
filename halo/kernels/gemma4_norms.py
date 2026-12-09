@@ -7006,17 +7006,14 @@ def _post_ffn_norm_res_scale_fwd_kernel(
     rstd1_ptr,
     rstd2_ptr,
     rstd3_ptr,
-    next_rstd_ptr,
     n_rows,
     hidden,
     rows_per_cta,
     eps1,
     eps2,
     eps3,
-    next_eps,
     SAVE_RSTD: tl.constexpr,
     SKIP_TERMINAL: tl.constexpr,
-    COMPUTE_NEXT_RSTD: tl.constexpr,
     ALIGNED_H: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
@@ -7054,10 +7051,6 @@ def _post_ffn_norm_res_scale_fwd_kernel(
             summed = (res + y3.to(tl.float32)).to(out_ty)
             out = (summed.to(tl.float32) * scale).to(out_ty)
             tl.store(out_ptr + base + cols, out, mask=mask)
-            if COMPUTE_NEXT_RSTD:
-                out_f = tl.where(mask, out.to(tl.float32), 0.0)
-                next_rstd = 1.0 / tl.sqrt(tl.sum(out_f * out_f, axis=0) * inv_h + next_eps)
-                tl.store(next_rstd_ptr + row, next_rstd)
         if SAVE_RSTD:
             tl.store(rstd1_ptr + row, rstd1)
             tl.store(rstd2_ptr + row, rstd2)
@@ -7077,17 +7070,14 @@ def _post_ffn_norm_res_scale_split_fwd_kernel(
     rstd1_ptr,
     rstd2_ptr,
     rstd3_ptr,
-    next_rstd_ptr,
     n_rows,
     hidden,
     rows_per_cta,
     eps1,
     eps2,
     eps3,
-    next_eps,
     SAVE_RSTD: tl.constexpr,
     SKIP_TERMINAL: tl.constexpr,
-    COMPUTE_NEXT_RSTD: tl.constexpr,
     ALIGNED_H: tl.constexpr,
     EVEN_1: tl.constexpr,
     BLOCK_0: tl.constexpr,
@@ -7170,13 +7160,6 @@ def _post_ffn_norm_res_scale_split_fwd_kernel(
                 tl.store(out_ptr + base + BLOCK_0 + cols1, o1)
             else:
                 tl.store(out_ptr + base + BLOCK_0 + cols1, o1, mask=mask1)
-            if COMPUTE_NEXT_RSTD:
-                o0_f = o0.to(tl.float32)
-                o1_f = o1.to(tl.float32) if EVEN_1 else tl.where(mask1, o1.to(tl.float32), 0.0)
-                next_rstd = 1.0 / tl.sqrt(
-                    (tl.sum(o0_f * o0_f, axis=0) + tl.sum(o1_f * o1_f, axis=0)) * inv_h + next_eps
-                )
-                tl.store(next_rstd_ptr + row, next_rstd)
         if SAVE_RSTD:
             tl.store(rstd1_ptr + row, rstd1)
             tl.store(rstd2_ptr + row, rstd2)
@@ -7496,33 +7479,22 @@ def _launch_post_ffn_norm_res_scale_fwd(
     *,
     save_rstd: bool,
     skip_terminal: bool,
-    next_eps: float | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     n_rows, hidden = m1_2d.shape
-    compute_next_rstd = (next_eps is not None) and (not skip_terminal)
     if skip_terminal:
         out_ret = torch.empty((1,), dtype=m1_2d.dtype, device=m1_2d.device).expand(orig_shape)
         out_2d = m1_2d
     else:
         out_2d = torch.empty_like(res_2d)
         out_ret = out_2d.view(orig_shape)
-    if save_rstd or compute_next_rstd:
+    if save_rstd:
         rstd_stride = (n_rows + 3) & ~3
-        n_rstd_rows = (3 if save_rstd else 0) + (1 if compute_next_rstd else 0)
-        rstd_all = torch.empty((n_rstd_rows, rstd_stride), dtype=torch.float32, device=m1_2d.device)
-        if save_rstd:
-            rstd1, rstd2, rstd3 = rstd_all[0, :n_rows], rstd_all[1, :n_rows], rstd_all[2, :n_rows]
-            next_rstd_out = rstd_all[3, :n_rows] if compute_next_rstd else None
-            next_rstd_arg = next_rstd_out if next_rstd_out is not None else out_2d
-        else:
-            rstd1 = rstd2 = rstd3 = out_2d
-            next_rstd_out = rstd_all[0, :n_rows]
-            next_rstd_arg = next_rstd_out
+        rstd_all = torch.empty((3, rstd_stride), dtype=torch.float32, device=m1_2d.device)
+        rstd1, rstd2, rstd3 = rstd_all[0, :n_rows], rstd_all[1, :n_rows], rstd_all[2, :n_rows]
     else:
         rstd_all = None
-        next_rstd_out = None
-        rstd1 = rstd2 = rstd3 = next_rstd_arg = out_2d
-    if n_rows > 0 and (not skip_terminal or save_rstd or compute_next_rstd):
+        rstd1 = rstd2 = rstd3 = out_2d
+    if not skip_terminal or save_rstd:
         aligned_h = (hidden & 7) == 0
         dev_idx = m1_2d.device.index
         rows_per_cta = _FWD_ROWS_PER_CTA if n_rows >= _FWD_MULTI_ROW_MIN_ROWS else 1
@@ -7540,7 +7512,6 @@ def _launch_post_ffn_norm_res_scale_fwd(
                 | rstd1.data_ptr()
                 | rstd2.data_ptr()
                 | rstd3.data_ptr()
-                | next_rstd_arg.data_ptr()
             )
             & 15
         ) | ((n_rows | hidden | rows_per_cta) >> 31)
@@ -7556,14 +7527,12 @@ def _launch_post_ffn_norm_res_scale_fwd(
             rstd1,
             rstd2,
             rstd3,
-            next_rstd_arg,
             n_rows,
             hidden,
             rows_per_cta,
             float(eps1),
             float(eps2),
             float(eps3),
-            float(next_eps) if next_eps is not None else 0.0,
         )
         if _uses_split_tile(hidden):
             even_1 = (hidden - _SPLIT_BLOCK_0) == _SPLIT_BLOCK_1
@@ -7573,7 +7542,6 @@ def _launch_post_ffn_norm_res_scale_fwd(
                 m1_2d.dtype,
                 save_rstd,
                 skip_terminal,
-                compute_next_rstd,
                 aligned_h,
                 even_1,
             )
@@ -7590,7 +7558,6 @@ def _launch_post_ffn_norm_res_scale_fwd(
                     {
                         "SAVE_RSTD": save_rstd,
                         "SKIP_TERMINAL": skip_terminal,
-                        "COMPUTE_NEXT_RSTD": compute_next_rstd,
                         "ALIGNED_H": aligned_h,
                         "EVEN_1": even_1,
                         "BLOCK_0": _SPLIT_BLOCK_0,
@@ -7600,16 +7567,7 @@ def _launch_post_ffn_norm_res_scale_fwd(
                 )
         else:
             block_h = triton.next_power_of_2(hidden)
-            key = (
-                "g4_pffn_norm_res_scale_fwd",
-                dev_idx,
-                m1_2d.dtype,
-                save_rstd,
-                skip_terminal,
-                compute_next_rstd,
-                aligned_h,
-                block_h,
-            )
+            key = ("g4_pffn_norm_res_scale_fwd", dev_idx, m1_2d.dtype, save_rstd, skip_terminal, aligned_h, block_h)
             if not try_direct_launch(_post_ffn_norm_res_scale_fwd_kernel, n_ctas, 1, 1, key, dev_idx, align, args):
                 launch_triton_kernel(
                     _post_ffn_norm_res_scale_fwd_kernel,
@@ -7621,13 +7579,12 @@ def _launch_post_ffn_norm_res_scale_fwd(
                     {
                         "SAVE_RSTD": save_rstd,
                         "SKIP_TERMINAL": skip_terminal,
-                        "COMPUTE_NEXT_RSTD": compute_next_rstd,
                         "ALIGNED_H": aligned_h,
                         "BLOCK_H": block_h,
                         "num_warps": _NORM_WARPS,
                     },
                 )
-    return out_ret, rstd_all, next_rstd_out
+    return out_ret, rstd_all
 
 
 class _FusedPostFfnNormResScale(torch.autograd.Function):
@@ -7657,7 +7614,7 @@ class _FusedPostFfnNormResScale(torch.autograd.Function):
         w3_c = w3.contiguous()
         scale_c = scale.contiguous()
         save_rstd = any(ctx.needs_input_grad[i] for i in (0, 1, 3, 4, 5))
-        out_ret, rstd_all, _ = _launch_post_ffn_norm_res_scale_fwd(
+        out_ret, rstd_all = _launch_post_ffn_norm_res_scale_fwd(
             m1_2d,
             m2_2d,
             res_2d,
@@ -7717,10 +7674,8 @@ class _FusedPostFfnNormResScale(torch.autograd.Function):
         dev_idx = m1_2d.device.index
         sm_count = device_sm_count(dev_idx)
         use_split_pffn = _uses_split_tile(hidden)
-        bwd_split_warps = 16 if (use_split_pffn and n_rows >= 4096) else 8
-        cta_cap_pffn = sm_count
-        min_rows_pffn = 8 if n_rows <= 4096 else 16
-        n_ctas = min(cta_cap_pffn, max(1, triton.cdiv(n_rows, min_rows_pffn)))
+        cta_cap_pffn = sm_count * 2 if (use_split_pffn and n_rows >= 4096) else sm_count
+        n_ctas = min(cta_cap_pffn, max(1, triton.cdiv(n_rows, 8)))
         rows_per_cta = triton.cdiv(n_rows, n_ctas)
         n_ctas = triton.cdiv(n_rows, rows_per_cta)
         dw1_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=m1_2d.device) if needs_w1 else rstd1
@@ -7769,7 +7724,7 @@ class _FusedPostFfnNormResScale(torch.autograd.Function):
             hidden,
             rows_per_cta,
         )
-        if use_split_pffn:
+        if _uses_split_tile(hidden):
             even_1 = (hidden - _SPLIT_BLOCK_0) == _SPLIT_BLOCK_1
             key = (
                 "g4_pffn_norm_res_scale_bwd_split",
@@ -7783,7 +7738,6 @@ class _FusedPostFfnNormResScale(torch.autograd.Function):
                 needs_w3,
                 aligned_h,
                 even_1,
-                bwd_split_warps,
             )
             if not try_direct_launch(
                 _post_ffn_norm_res_scale_bwd_split_kernel, n_ctas, 1, 1, key, dev_idx, align, args
@@ -7806,7 +7760,7 @@ class _FusedPostFfnNormResScale(torch.autograd.Function):
                         "EVEN_1": even_1,
                         "BLOCK_0": _SPLIT_BLOCK_0,
                         "BLOCK_1": _SPLIT_BLOCK_1,
-                        "num_warps": bwd_split_warps,
+                        "num_warps": 8,
                     },
                 )
         else:
@@ -7903,78 +7857,6 @@ class _FusedPostFfnNormResScale(torch.autograd.Function):
         )
 
 
-class _FusedPostFfnNormResScaleWithNextRstd(torch.autograd.Function):
-    """Fused post-FFN tail that also computes ``next_rstd = rsqrt(mean(out^2) + next_eps)`` in registers."""
-
-    @staticmethod
-    def forward(
-        ctx,
-        m1: torch.Tensor,
-        m2: torch.Tensor,
-        residual: torch.Tensor,
-        w1: torch.Tensor,
-        w2: torch.Tensor,
-        w3: torch.Tensor,
-        scale: torch.Tensor,
-        eps1: float,
-        eps2: float,
-        eps3: float,
-        next_eps: float,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        orig_shape = residual.shape
-        hidden = orig_shape[-1]
-        n_rows = residual.numel() // hidden
-        m1_2d = m1.contiguous().view(n_rows, hidden)
-        m2_2d = m2.contiguous().view(n_rows, hidden)
-        res_2d = residual.contiguous().view(n_rows, hidden)
-        w1_c = w1.contiguous()
-        w2_c = w2.contiguous()
-        w3_c = w3.contiguous()
-        scale_c = scale.contiguous()
-        save_rstd = any(ctx.needs_input_grad[i] for i in (0, 1, 3, 4, 5))
-        out_ret, rstd_all, next_rstd = _launch_post_ffn_norm_res_scale_fwd(
-            m1_2d,
-            m2_2d,
-            res_2d,
-            w1_c,
-            w2_c,
-            w3_c,
-            scale_c,
-            orig_shape,
-            eps1,
-            eps2,
-            eps3,
-            save_rstd=save_rstd,
-            skip_terminal=False,
-            next_eps=next_eps,
-        )
-        assert next_rstd is not None
-        if save_rstd:
-            assert rstd_all is not None
-            ctx.save_for_backward(
-                m1_2d,
-                m2_2d,
-                w1_c,
-                w2_c,
-                w3_c,
-                scale_c,
-                rstd_all[0, :n_rows],
-                rstd_all[1, :n_rows],
-                rstd_all[2, :n_rows],
-            )
-        else:
-            ctx.save_for_backward(scale_c)
-        ctx.orig_shape = orig_shape
-        ctx.weight_dtype = w1_c.dtype
-        ctx.mark_non_differentiable(next_rstd)
-        return out_ret, next_rstd
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_out: torch.Tensor, _grad_next_rstd: torch.Tensor | None):
-        return _FusedPostFfnNormResScale.backward(ctx, grad_out)
-
-
 class _ReplayPostFfnNormResScale(torch.autograd.Function):
     """Zero-kernel Pass-2 terminal replay for :class:`_FusedPostFfnNormResScale` reusing Pass-1 ``rstd_all``."""
 
@@ -8038,7 +7920,7 @@ def fused_post_ffn_norm_res_scale_with_rstd(
     m1_2d = m1.contiguous().view(n_rows, hidden)
     m2_2d = m2.contiguous().view(n_rows, hidden)
     res_2d = residual.contiguous().view(n_rows, hidden)
-    out_ret, rstd_all, _ = _launch_post_ffn_norm_res_scale_fwd(
+    out_ret, rstd_all = _launch_post_ffn_norm_res_scale_fwd(
         m1_2d,
         m2_2d,
         res_2d,
@@ -8055,27 +7937,6 @@ def fused_post_ffn_norm_res_scale_with_rstd(
     )
     assert rstd_all is not None
     return out_ret, rstd_all
-
-
-def fused_post_ffn_norm_res_scale_with_next_rstd(
-    m1: torch.Tensor,
-    m2: torch.Tensor,
-    residual: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    w3: torch.Tensor,
-    scale: torch.Tensor,
-    eps1: float,
-    eps2: float,
-    eps3: float,
-    next_eps: float,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Compute fused post-FFN tail plus register-computed ``next_rstd`` for the following RMSNorm."""
-    if supports_fused_post_ffn_norm_res_scale(m1, m2, residual, w1, w2, w3, scale):
-        return _FusedPostFfnNormResScaleWithNextRstd.apply(
-            m1, m2, residual, w1, w2, w3, scale, float(eps1), float(eps2), float(eps3), float(next_eps)
-        )
-    return fused_post_ffn_norm_res_scale(m1, m2, residual, w1, w2, w3, scale, eps1, eps2, eps3), None
 
 
 def replay_fused_post_ffn_norm_res_scale(
@@ -8196,9 +8057,6 @@ def warm_gemma4_norm_kernels(
             _FusedPostFfnNormResScale.apply(m1_w, m2_w, r, w1, w2, w3_w, rr, 1e-6, 1e-6, 1e-6, False)
         _FusedPostFfnNormResScale.apply(m1_w, m2_w, r, w1, w2, w3_w, rr, 1e-6, 1e-6, 1e-6, False).sum().backward()
         _FusedPostFfnNormResScale.apply(m1_w, m2_w, r, w1, w2, w3_w, rr, 1e-6, 1e-6, 1e-6, True).sum().backward()
-        _FusedPostFfnNormResScaleWithNextRstd.apply(m1_w, m2_w, r, w1, w2, w3_w, rr, 1e-6, 1e-6, 1e-6, 1e-6)[
-            0
-        ].sum().backward()
         rm_w, y1_w, y2_w, y3_w = fused_post_attn_triple_rmsnorm(
             h, r, w3_w, 1e-6, w1, w2, 1e-6, router_scale=rs, router_root_size=rr
         )

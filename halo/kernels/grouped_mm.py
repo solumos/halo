@@ -3,7 +3,6 @@ rejects (``"Invalid strides/sizes, got [0, 0, 0]"``) and offsets cast to the int
 
 import contextlib
 import threading
-import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -40,13 +39,10 @@ _ASYNC_DW_RING_SIZE = 2
 _grouped_mm_replay_tls = threading.local()
 _overlap_stream_lock = threading.Lock()
 _overlap_streams: dict[int, torch.cuda.Stream] = {}
-_lm_head_overlap_streams: dict[int, torch.cuda.Stream] = {}
 _dw_ring_events: dict[int, list[torch.cuda.Event]] = {}
 _dw_ring_cursors: dict[int, int] = {}
 _dw_sync_queued_tasks: set[tuple[int, int]] = set()
 _async_dw_pending_params: dict[int, set[int]] = {}
-_async_dw_external_events: dict[int, list[torch.cuda.Event]] = {}
-_tied_embed_sync_tls = threading.local()
 
 
 def get_ep_overlap_stream(device: torch.device) -> torch.cuda.Stream:
@@ -62,20 +58,6 @@ def get_ep_overlap_stream(device: torch.device) -> torch.cuda.Stream:
             _overlap_streams[dev_idx] = stream
             _dw_ring_events[dev_idx] = [torch.cuda.Event() for _ in range(_ASYNC_DW_RING_SIZE)]
             _dw_ring_cursors[dev_idx] = 0
-        return stream
-
-
-def get_lm_head_overlap_stream(device: torch.device) -> torch.cuda.Stream:
-    """Dedicated per-device side CUDA stream for overlapping ``dW_lm_head`` without blocking EP ``dW`` ring events."""
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    stream = _lm_head_overlap_streams.get(dev_idx)
-    if stream is not None:
-        return stream
-    with _overlap_stream_lock:
-        stream = _lm_head_overlap_streams.get(dev_idx)
-        if stream is None:
-            stream = torch.cuda.Stream(device=dev_idx)
-            _lm_head_overlap_streams[dev_idx] = stream
         return stream
 
 
@@ -95,64 +77,11 @@ def sync_ep_overlap_stream_on_backward_exit(device: torch.device) -> None:
         with _overlap_stream_lock:
             _dw_sync_queued_tasks.discard(key)
             _async_dw_pending_params.pop(dev_idx, None)
-            _async_dw_external_events.pop(dev_idx, None)
             stream = _overlap_streams.get(dev_idx)
-            lm_stream = _lm_head_overlap_streams.get(dev_idx)
-        cur = torch.cuda.current_stream(dev_idx)
         if stream is not None:
-            cur.wait_stream(stream)
-        if lm_stream is not None:
-            cur.wait_stream(lm_stream)
+            torch.cuda.current_stream(dev_idx).wait_stream(stream)
 
     torch.autograd.Variable._execution_engine.queue_callback(_sync_cb)
-
-
-def record_ep_async_dw_event(device: torch.device | int, event: torch.cuda.Event) -> None:
-    """Register an overlap-stream completion event to synchronize before root FSDP2 / tied-embedding backward."""
-    dev_idx = (
-        device
-        if isinstance(device, int)
-        else (device.index if device.index is not None else torch.cuda.current_device())
-    )
-    with _overlap_stream_lock:
-        _async_dw_external_events.setdefault(dev_idx, []).append(event)
-
-
-def sync_ep_async_dw_events(device: torch.device | int) -> None:
-    """Wait on the current CUDA stream for all pending external async-``dW`` events on ``device``."""
-    if not _async_dw_external_events:
-        return
-    dev_idx = (
-        device
-        if isinstance(device, int)
-        else (device.index if device.index is not None else torch.cuda.current_device())
-    )
-    with _overlap_stream_lock:
-        events = _async_dw_external_events.pop(dev_idx, None)
-    if events:
-        cur = torch.cuda.current_stream(dev_idx)
-        for ev in events:
-            cur.wait_event(ev)
-
-
-def mark_tied_embed_sync_armed(dev_idx: int, weight: torch.Tensor | None) -> None:
-    """Record that this forward registered a tensor backward hook on ``inputs_embeds`` for ``weight``."""
-    _tied_embed_sync_tls.armed = (dev_idx, weakref.ref(weight)) if weight is not None else None
-
-
-def clear_tied_embed_sync_armed() -> None:
-    """Clear any armed tied-embedding async-``dW`` sync marker on the current thread."""
-    _tied_embed_sync_tls.armed = None
-
-
-def consume_tied_embed_sync_armed(dev_idx: int, weight: torch.Tensor) -> bool:
-    """Return and clear whether ``inputs_embeds`` armed a tied-embedding async-``dW`` sync hook for ``weight``."""
-    armed = getattr(_tied_embed_sync_tls, "armed", None)
-    _tied_embed_sync_tls.armed = None
-    if armed is None:
-        return False
-    armed_dev, w_ref = armed
-    return armed_dev == dev_idx and w_ref() is weight
 
 
 def _sync_if_async_dw_pending(mat_b: torch.Tensor | None) -> None:

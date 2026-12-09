@@ -319,6 +319,7 @@ static void team_ascii_pair_fn(int32_t tid, int32_t nt, void *ctx) {
     }
 }
 
+#ifndef BPE_NO_DIRECT_VOCAB
 typedef struct {
     DirectDecodeTask *tasks;
     int32_t           n;
@@ -345,6 +346,7 @@ static void team_direct_insert_fn(int32_t tid, int32_t nt, void *ctx) {
     DirectInsertTask *tasks = (DirectInsertTask *)ctx;
     for (uint32_t s = (uint32_t)tid; s < 16u; s += (uint32_t)nt) bpe_direct_insert_worker(&tasks[s]);
 }
+#endif /* !BPE_NO_DIRECT_VOCAB */
 
 BpeModel *bpe_model_create(
     const uint8_t *vocab_json, size_t vocab_len,
@@ -691,6 +693,9 @@ BpeModel *bpe_model_create(
         m->shared_fast = (FastWordSlot *)calloc(SHARED_FAST_SLOTS, sizeof(FastWordSlot));
         m->shared_long = (WordCacheSlot *)calloc(SHARED_LONG_SLOTS, sizeof(WordCacheSlot));
     } else {
+#ifdef BPE_NO_DIRECT_VOCAB
+        goto fail_all;
+#else
         DirectDecodeTask dtasks[16];
         memset(dtasks, 0, sizeof(dtasks));
         for (int32_t t = 0; t < v_nslices; t++) {
@@ -798,6 +803,7 @@ BpeModel *bpe_model_create(
                 vtasks[t].recs = NULL;
             }
         }
+#endif /* BPE_NO_DIRECT_VOCAB */
     }
 
     bpe_team_destroy(&team);

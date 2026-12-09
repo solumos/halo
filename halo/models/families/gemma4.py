@@ -48,7 +48,6 @@ from halo.kernels.gemma4_norms import (
     fused_post_attn_triple_rmsnorm,
     fused_post_attn_triple_rmsnorm_with_rstd,
     fused_post_ffn_norm_res_scale,
-    fused_post_ffn_norm_res_scale_with_next_rstd,
     fused_post_ffn_norm_res_scale_with_rstd,
     fused_qk_shared_rmsnorm_rotary,
     fused_qk_shared_rmsnorm_rotary_sep,
@@ -77,11 +76,8 @@ from halo.kernels.gemma4_norms import (
     warm_gemma4_norm_kernels,
 )
 from halo.kernels.grouped_mm import (
-    clear_tied_embed_sync_armed,
     get_ep_overlap_stream,
     grouped_mm_output_replay,
-    mark_tied_embed_sync_armed,
-    sync_ep_async_dw_events,
     sync_ep_overlap_stream_on_backward_exit,
 )
 from halo.kernels.rms_norm import (
@@ -2533,28 +2529,6 @@ def _router_project_and_select(
     return router_probabilities, top_k_weights, top_k_index
 
 
-_gemma4_next_rstd_tls = threading.local()
-
-
-def _pop_gemma4_next_rstd(x: torch.Tensor, eps: float | None) -> torch.Tensor | None:
-    entry = getattr(_gemma4_next_rstd_tls, "entry", None)
-    _gemma4_next_rstd_tls.entry = None
-    if entry is None or eps is None or type(x) is not torch.Tensor:
-        return None
-    saved_out, ver, shape, stride, dtype, device, saved_eps, rstd = entry
-    if (
-        x.data_ptr() == saved_out.data_ptr()
-        and x._version == ver
-        and x.shape == shape
-        and x.stride() == stride
-        and x.dtype == dtype
-        and x.device == device
-        and eps == saved_eps
-    ):
-        return rstd
-    return None
-
-
 def _run_post_ffn_norm_res_scale_with_replay(
     layer,
     mlp_out: torch.Tensor,
@@ -2565,7 +2539,6 @@ def _run_post_ffn_norm_res_scale_with_replay(
     scope,
     skip_terminal: bool,
     can_replay_runtime: bool | None = None,
-    next_eps: float | None = None,
 ) -> torch.Tensor:
     w1 = layer.post_feedforward_layernorm_1.weight
     w2 = layer.post_feedforward_layernorm_2.weight
@@ -2639,32 +2612,6 @@ def _run_post_ffn_norm_res_scale_with_replay(
                     return replay_fused_post_ffn_norm_res_scale(
                         mlp_out, moe_out, residual, w1, w2, w3, scale, saved_rstd
                     )
-    if (
-        scope is None
-        and not (getattr(layer, "gradient_checkpointing", False) and layer.training)
-        and not skip_terminal
-        and next_eps is not None
-        and getattr(_gemma4_next_rstd_tls, "active", False)
-        and torch.is_grad_enabled()
-        and has_only_chaining_safe_hooks(layer)
-        and not torch.compiler.is_compiling()
-        and not (residual.is_cuda and is_cuda_stream_capturing())
-    ):
-        out, next_rstd = fused_post_ffn_norm_res_scale_with_next_rstd(
-            mlp_out, moe_out, residual, w1, w2, w3, scale, eps1, eps2, eps3, next_eps
-        )
-        if next_rstd is not None:
-            _gemma4_next_rstd_tls.entry = (
-                out,
-                out._version,
-                out.shape,
-                out.stride(),
-                out.dtype,
-                out.device,
-                float(next_eps),
-                next_rstd,
-            )
-        return out
     return fused_post_ffn_norm_res_scale(
         mlp_out, moe_out, residual, w1, w2, w3, scale, eps1, eps2, eps3, skip_terminal=skip_terminal
     )
@@ -2862,7 +2809,6 @@ def _gemma4_decoder_layer_forward_impl(
     scope = active_recompute_scope() if getattr(self, "gradient_checkpointing", False) else None
     in_norm = self.input_layernorm
     in_eps = _rmsnorm_eps(in_norm) if fused_layer else None
-    chained_in_rstd = _pop_gemma4_next_rstd(hidden_states, in_eps)
     in_w = getattr(in_norm, "weight", None)
     n_tok_in = (
         hidden_states.numel() // hidden_states.shape[-1]
@@ -2930,21 +2876,7 @@ def _gemma4_decoder_layer_forward_impl(
             and not _has_module_hooks(in_norm)
             and not (torch.is_autocast_enabled("cuda") and hidden_states.dtype != torch.get_autocast_dtype("cuda"))
         ):
-            if (
-                chained_in_rstd is not None
-                and scope is None
-                and not (getattr(self, "gradient_checkpointing", False) and self.training)
-                and torch.is_grad_enabled()
-                and not _has_global_hooks()
-                and (hidden_states.requires_grad or in_w.requires_grad)
-            ):
-                hidden_states, residual = replay_fused_rms_norm_with_residual(
-                    hidden_states, in_w, chained_in_rstd, casting_mode="gemma"
-                )
-            else:
-                hidden_states, residual = fused_rms_norm_with_residual(
-                    hidden_states, in_w, in_eps, casting_mode="gemma"
-                )
+            hidden_states, residual = fused_rms_norm_with_residual(hidden_states, in_w, in_eps, casting_mode="gemma")
         else:
             residual = hidden_states
             hidden_states = in_norm(hidden_states)
@@ -3460,7 +3392,6 @@ def _gemma4_decoder_layer_forward_impl(
                 scope=scope,
                 skip_terminal=skip_terminal,
                 can_replay_runtime=can_replay_runtime,
-                next_eps=in_eps,
             )
         hidden_states = self.post_feedforward_layernorm_1(mlp_out) + self.post_feedforward_layernorm_2(moe_out)
     else:
@@ -3526,7 +3457,6 @@ def _gemma4_decoder_layer_forward_impl(
                     scope=scope,
                     skip_terminal=skip_terminal,
                     can_replay_runtime=can_replay_runtime,
-                    next_eps=in_eps,
                 )
             hidden_states = self.post_feedforward_layernorm_1(mlp_out) + self.post_feedforward_layernorm_2(moe_out)
 
@@ -3759,17 +3689,6 @@ def _patch_gemma4_text_model() -> None:
             raise ValueError("You cannot specify per_layer_inputs if input_ids is provided")
         if input_ids is not None:
             inputs_embeds = self.embed_tokens(input_ids)
-        if (
-            inputs_embeds.is_cuda
-            and torch.is_grad_enabled()
-            and inputs_embeds.requires_grad
-            and not torch.compiler.is_compiling()
-        ):
-            _embed_dev = inputs_embeds.device
-            inputs_embeds.register_hook(lambda _g, _d=_embed_dev: sync_ep_async_dw_events(_d))
-            mark_tied_embed_sync_armed(inputs_embeds.get_device(), getattr(self.embed_tokens, "weight", None))
-        else:
-            clear_tied_embed_sync_armed()
         if self.hidden_size_per_layer_input:
             if per_layer_inputs is None:
                 per_layer_inputs = self.get_per_layer_inputs(input_ids, inputs_embeds)
@@ -3828,9 +3747,6 @@ def _patch_gemma4_text_model() -> None:
             shared_kv_states = modeling_gemma4.KVSharingDict(shared_kv_states)
 
         cap_owned = begin_cuda_capture_scope(hidden_states.is_cuda)
-        prev_rstd_active = getattr(_gemma4_next_rstd_tls, "active", False)
-        _gemma4_next_rstd_tls.active = True
-        _gemma4_next_rstd_tls.entry = None
         try:
             for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
                 if i == self.first_kv_shared_layer_idx:
@@ -3857,30 +3773,8 @@ def _patch_gemma4_text_model() -> None:
                     **kwargs,
                 )
 
-            final_norm = self.norm
-            final_eps = _rmsnorm_eps(final_norm) if uses_gemma4_fused_layer() else None
-            chained_final_rstd = _pop_gemma4_next_rstd(hidden_states, final_eps)
-            final_w = getattr(final_norm, "weight", None)
-            if (
-                chained_final_rstd is not None
-                and torch.is_grad_enabled()
-                and final_w is not None
-                and final_w.shape == (hidden_states.shape[-1],)
-                and hidden_states.dtype == final_w.dtype
-                and supports_fused_rms_norm(hidden_states, final_w)
-                and not _has_module_hooks(final_norm)
-                and not _has_global_hooks()
-                and (hidden_states.requires_grad or final_w.requires_grad)
-                and not (torch.is_autocast_enabled("cuda") and hidden_states.dtype != torch.get_autocast_dtype("cuda"))
-            ):
-                hidden_states, _ = replay_fused_rms_norm_with_residual(
-                    hidden_states, final_w, chained_final_rstd, casting_mode="gemma"
-                )
-            else:
-                hidden_states = final_norm(hidden_states)
+            hidden_states = self.norm(hidden_states)
         finally:
-            _gemma4_next_rstd_tls.active = prev_rstd_active
-            _gemma4_next_rstd_tls.entry = None
             end_cuda_capture_scope(cap_owned)
         return modeling_gemma4.Gemma4TextModelOutputWithPast(
             last_hidden_state=hidden_states,

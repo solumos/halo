@@ -442,7 +442,14 @@ typedef struct {
     int64_t     *fb_byte_end;
     BpeSlabNode *id_slabs;
     void        *ipc_ctx;
+    uint8_t     *fb_text_buf;
+    int64_t      fb_text_bytes;
 } BpeBatchesResult;
+
+#define BPE_SLAB_INTS ((int64_t)(4u << 20))
+#define BPE_IPC_SLAB_INTS ((int64_t)((1u << 20) + (256u << 10)))
+#define BPE_PQ_ERR_HAS_EMPTY (-10)
+#define BPE_PQ_ERR_PARQUET   (-11)
 
 /* ---------------------- Inline hashing, UTF-8, cache & merge helpers ----- */
 
@@ -1101,6 +1108,23 @@ int bpe_build_chat_labels(
     int32_t last_assistant_only, int32_t turn_opener,
     int32_t inj_opener, int32_t inj_head, int32_t inj_closer, int32_t segment_closer,
     int32_t ignore_index, int32_t num_threads, int32_t *out_labels, uint8_t *out_miss
+);
+
+/* Internal batch / IPC helpers shared between bpe_batches.c and bpe_parquet_stream.c */
+void *bpe_alloc_batch_ids(size_t nbytes);
+BpeWorkerCache *bpe_cache_create_with_slot_mem(uint8_t *ext_slot_mem);
+int bpe_finish_encoded_batch(
+    BpeBatchesResult *res, BatchSlot *slot, IdVec *ids_p, int32_t *doc_offs,
+    int32_t num_docs, FbVec *fb, int has_empty_doc, BfdScratch *bfd_sc, BpeWorkerSlab *slab
+);
+void *bpe_ipc_ctx_create_from_bytes(
+    const BpeIpcStreamConfig *ipc_cfg, const int64_t *batch_bytes, int32_t num_batches
+);
+int32_t bpe_ipc_num_files(const void *ipc_ctx);
+int32_t bpe_ipc_shard_for_rank(const void *ipc_ctx, int32_t rank_idx);
+int32_t bpe_ipc_claim_from_shard(void *ipc_ctx, int32_t shard_id);
+int bpe_try_drain_ipc_shard(
+    void *ipc_ctx, BpeBatchesResult *res, int32_t just_finished_b, BpeWorkerSlab *own_slab
 );
 
 #endif

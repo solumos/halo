@@ -27,6 +27,7 @@ _C_DIR = Path(__file__).parent
 _C_UNITS: tuple[tuple[str, str], ...] = (
     ("parquet_pages.c", "-O1"),
     ("parquet_decode.c", "-O1"),
+    ("parquet_thrift.c", "-O0"),
     ("parquet_reader.c", "-O0"),
 )
 _H_FILES: tuple[str, ...] = ("parquet_thrift.h", "parquet_pages.h")
@@ -70,7 +71,7 @@ _native_lib: ctypes.CDLL | None | bool = None
 _native_lib_lock = threading.Lock()
 
 
-class _ParquetChunkDesc(ctypes.Structure):
+class ParquetChunkDesc(ctypes.Structure):
     _fields_ = [
         ("col_idx", ctypes.c_int32),
         ("max_def_level", ctypes.c_int32),
@@ -123,7 +124,7 @@ class _NativeResultOwner:
 def _configure_signatures(lib: ctypes.CDLL) -> None:
     lib.pq_read_string_columns.argtypes = [
         ctypes.c_char_p,
-        ctypes.POINTER(_ParquetChunkDesc),
+        ctypes.POINTER(ParquetChunkDesc),
         ctypes.c_int32,
         ctypes.c_int32,
         ctypes.c_int64,
@@ -302,7 +303,7 @@ def _build_chunk_descriptors(
     col_max_defs: list[int],
 ) -> tuple[ctypes.Array, int]:
     """Build C chunk descriptors in ascending row-group order per column."""
-    descs: list[_ParquetChunkDesc] = []
+    descs: list[ParquetChunkDesc] = []
     row_start = 0
     for rg_idx in range(meta.num_row_groups):
         rg = meta.row_group(rg_idx)
@@ -317,7 +318,7 @@ def _build_chunk_descriptors(
             chunk_start = min(dict_off, data_off) if has_dict and dict_off >= 0 else data_off
             chunk_end = min(chunk_start + int(cc.total_compressed_size), file_size)
             descs.append(
-                _ParquetChunkDesc(
+                ParquetChunkDesc(
                     col_idx=local_idx,
                     max_def_level=col_max_defs[local_idx],
                     codec=_CODEC_CODES[cc.compression],
@@ -331,7 +332,7 @@ def _build_chunk_descriptors(
             )
         row_start += rg_rows
 
-    arr_type = _ParquetChunkDesc * len(descs)
+    arr_type = ParquetChunkDesc * len(descs)
     return arr_type(*descs), len(descs)
 
 
@@ -380,6 +381,45 @@ def _wrap_native_columns(
 def is_native_library_loaded() -> bool:
     """Whether the native Parquet reader library is already compiled and loaded (or unavailable)."""
     return _native_lib is not None
+
+
+def resolve_single_column_parquet_stream(
+    path: str,
+    parquet_file: pq.ParquetFile,
+    column_name: str,
+) -> tuple[ctypes.Array, int, int, int, bool] | None:
+    """Return ``(chunk_descs, num_chunks, total_rows, total_uncomp_bytes, stats_no_nulls)`` if ``column_name`` is
+    eligible for native C99 Snappy/uncompressed streaming, else ``None``."""
+    meta = parquet_file.metadata
+    arrow_schema = parquet_file.schema_arrow
+    if meta.num_row_groups == 0 or meta.num_rows == 0 or len(arrow_schema) != meta.num_columns:
+        return None
+    col_idx = arrow_schema.get_field_index(column_name)
+    if col_idx < 0:
+        return None
+    eligible, _is_large, max_def = _is_column_eligible(meta, arrow_schema, col_idx)
+    if not eligible:
+        return None
+    try:
+        file_size = os.path.getsize(path)
+    except OSError:
+        return None
+    chunk_arr, num_chunks = _build_chunk_descriptors(meta, file_size, [col_idx], [max_def])
+    if num_chunks == 0:
+        return None
+    total_uncomp = 0
+    stats_no_nulls = True
+    for rg_idx in range(meta.num_row_groups):
+        rg = meta.row_group(rg_idx)
+        if rg.num_rows == 0:
+            continue
+        cc = rg.column(col_idx)
+        total_uncomp += int(cc.total_uncompressed_size)
+        if max_def > 0:
+            stats = cc.statistics if cc.is_stats_set else None
+            if stats is None or not stats.has_null_count or stats.null_count != 0:
+                stats_no_nulls = False
+    return chunk_arr, num_chunks, int(meta.num_rows), total_uncomp, stats_no_nulls
 
 
 def warm_parallel_parquet_reader(path: str | None = None) -> None:

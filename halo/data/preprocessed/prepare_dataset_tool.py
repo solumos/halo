@@ -31,6 +31,7 @@ from halo.data.preprocessed.bpe_encoder import (
     load_direct_text_tokenizer,
     pause_cyclic_gc,
     peek_bpe_family_from_path,
+    peek_bpe_needs_direct_from_path,
     warm_native_bpe_encoder,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -503,8 +504,10 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
     is_raw_text = getattr(config, "mode", None) == "text" and not config.is_vlm
     is_raw_chat = getattr(config, "mode", None) == "chat" and not config.is_vlm
     warm_bpe = not args.dry_run and (is_raw_text or is_raw_chat) and getattr(config, "tokenizer_backend", "hf") == "hf"
+    # Raw-text bakes with native BPE stream directly from mmap'd Parquet inside the BPE runtime .so.
     warm_pq = (
         not args.dry_run
+        and not (is_raw_text and warm_bpe and args.test_size is None)
         and not is_native_parquet_library_loaded()
         and args.input.lower().endswith(".parquet")
         and os.path.isfile(args.input)
@@ -524,11 +527,13 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                     warm_futures.append(warm_pool.submit(warm_parallel_parquet_reader, args.input))
                 if warm_bpe:
                     fam_key, fam_nfc = peek_bpe_family_from_path(config.model_name_or_path)
+                    fam_direct = peek_bpe_needs_direct_from_path(config.model_name_or_path)
                     warm_futures.append(
                         warm_pool.submit(
                             warm_native_bpe_encoder,
                             family_key=fam_key,
                             has_nfc=fam_nfc,
+                            needs_direct=fam_direct,
                             wait_runtime=is_raw_chat,
                         )
                     )
