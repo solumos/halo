@@ -130,30 +130,8 @@ static inline size_t scan_ascii_upper(const uint8_t *s, size_t q, size_t end) {
 #if defined(HALO_BPE_AVX512BW) || defined(HALO_BPE_AVX2)
 #define HALO_BPE_BLOCK64 1
 
-static inline uint64_t bpe_block64_added_lut_mask(const uint8_t *p, const uint8_t *added_lut) {
-    uint8_t lo32[32];
-    memcpy(lo32, added_lut, 16);
-    memcpy(lo32 + 16, added_lut, 16);
-    static const uint8_t hi32[32] = {
-        1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0,
-        1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0
-    };
-    bpe_v32c lut_lo = bpe_v32_loadu(lo32);
-    bpe_v32c lut_hi = bpe_v32_loadu(hi32);
-    bpe_v32c mask0f = bpe_v32_splat(0x0F);
-    bpe_v32c zero = bpe_v32_splat(0);
-    bpe_v32c v0 = bpe_v32_loadu(p);
-    bpe_v32c v1 = bpe_v32_loadu(p + 32);
-    bpe_v32c m0 = ((__builtin_ia32_pshufb256(lut_lo, v0 & mask0f) &
-                    __builtin_ia32_pshufb256(lut_hi, (bpe_v32c)((bpe_v32u)v0 >> 4) & mask0f)) != zero);
-    bpe_v32c m1 = ((__builtin_ia32_pshufb256(lut_lo, v1 & mask0f) &
-                    __builtin_ia32_pshufb256(lut_hi, (bpe_v32c)((bpe_v32u)v1 >> 4) & mask0f)) != zero);
-    return bpe_v32_movemask64(m0, m1);
-}
-
-static inline void bpe_block64_alpha_space_masks_scan(
-    const uint8_t *p, uint64_t *out_alpha, uint64_t *out_space, uint64_t *out_non_ascii,
-    uint64_t *out_add, int scan_mode, uint8_t a0, uint8_t a1, const uint8_t *added_lut
+static inline void bpe_block64_alpha_space_masks(
+    const uint8_t *p, uint64_t *out_alpha, uint64_t *out_space, uint64_t *out_non_ascii
 ) {
 #if defined(HALO_BPE_AVX512BW)
     bpe_v64u v = bpe_v64u_loadu(p);
@@ -164,17 +142,6 @@ static inline void bpe_block64_alpha_space_masks_scan(
     *out_alpha = (uint64_t)__builtin_ia32_pcmpgtb512_mask((bpe_v64c)vlim, (bpe_v64c)sh, (uint64_t)-1);
     *out_space = (uint64_t)__builtin_ia32_pcmpeqb512_mask((bpe_v64c)v, vsp, (uint64_t)-1);
     *out_non_ascii = (uint64_t)__builtin_ia32_pcmpgtb512_mask((bpe_v64c)v0, (bpe_v64c)v, (uint64_t)-1);
-    if (scan_mode == 4) {
-        *out_add = bpe_block64_added_lut_mask(p, added_lut);
-    } else if (scan_mode >= 2) {
-        uint64_t ma = (uint64_t)__builtin_ia32_pcmpeqb512_mask((bpe_v64c)v, bpe_v64c_splat((char)a0), (uint64_t)-1);
-        if (scan_mode >= 3) {
-            ma |= (uint64_t)__builtin_ia32_pcmpeqb512_mask((bpe_v64c)v, bpe_v64c_splat((char)a1), (uint64_t)-1);
-        }
-        *out_add = ma;
-    } else {
-        *out_add = 0ULL;
-    }
 #else
     bpe_v32u v0 = bpe_v32u_loadu(p);
     bpe_v32u v1 = bpe_v32u_loadu(p + 32);
@@ -188,27 +155,11 @@ static inline void bpe_block64_alpha_space_masks_scan(
     );
     *out_space = bpe_v32_movemask64((bpe_v32c)v0 == vsp, (bpe_v32c)v1 == vsp);
     *out_non_ascii = bpe_v32_movemask64((bpe_v32c)v0, (bpe_v32c)v1);
-    if (scan_mode == 4) {
-        *out_add = bpe_block64_added_lut_mask(p, added_lut);
-    } else if (scan_mode >= 2) {
-        bpe_v32c va0 = bpe_v32_splat((char)a0);
-        bpe_v32c c0 = ((bpe_v32c)v0 == va0);
-        bpe_v32c c1 = ((bpe_v32c)v1 == va0);
-        if (scan_mode >= 3) {
-            bpe_v32c va1 = bpe_v32_splat((char)a1);
-            c0 = c0 | ((bpe_v32c)v0 == va1);
-            c1 = c1 | ((bpe_v32c)v1 == va1);
-        }
-        *out_add = bpe_v32_movemask64(c0, c1);
-    } else {
-        *out_add = 0ULL;
-    }
 #endif
 }
 
-static inline void bpe_block64_case_space_masks_scan(
-    const uint8_t *p, uint64_t *out_upper, uint64_t *out_lower, uint64_t *out_space, uint64_t *out_non_ascii,
-    uint64_t *out_add, int scan_mode, uint8_t a0, uint8_t a1, const uint8_t *added_lut
+static inline void bpe_block64_case_space_masks(
+    const uint8_t *p, uint64_t *out_upper, uint64_t *out_lower, uint64_t *out_space, uint64_t *out_non_ascii
 ) {
 #if defined(HALO_BPE_AVX512BW)
     bpe_v64u v = bpe_v64u_loadu(p);
@@ -221,17 +172,6 @@ static inline void bpe_block64_case_space_masks_scan(
     *out_lower = (uint64_t)__builtin_ia32_pcmpgtb512_mask((bpe_v64c)vlim, (bpe_v64c)sh_l, (uint64_t)-1);
     *out_space = (uint64_t)__builtin_ia32_pcmpeqb512_mask((bpe_v64c)v, vsp, (uint64_t)-1);
     *out_non_ascii = (uint64_t)__builtin_ia32_pcmpgtb512_mask((bpe_v64c)v0, (bpe_v64c)v, (uint64_t)-1);
-    if (scan_mode == 4) {
-        *out_add = bpe_block64_added_lut_mask(p, added_lut);
-    } else if (scan_mode >= 2) {
-        uint64_t ma = (uint64_t)__builtin_ia32_pcmpeqb512_mask((bpe_v64c)v, bpe_v64c_splat((char)a0), (uint64_t)-1);
-        if (scan_mode >= 3) {
-            ma |= (uint64_t)__builtin_ia32_pcmpeqb512_mask((bpe_v64c)v, bpe_v64c_splat((char)a1), (uint64_t)-1);
-        }
-        *out_add = ma;
-    } else {
-        *out_add = 0ULL;
-    }
 #else
     bpe_v32u v0 = bpe_v32u_loadu(p);
     bpe_v32u v1 = bpe_v32u_loadu(p + 32);
@@ -249,32 +189,9 @@ static inline void bpe_block64_case_space_masks_scan(
     );
     *out_space = bpe_v32_movemask64((bpe_v32c)v0 == vsp, (bpe_v32c)v1 == vsp);
     *out_non_ascii = bpe_v32_movemask64((bpe_v32c)v0, (bpe_v32c)v1);
-    if (scan_mode == 4) {
-        *out_add = bpe_block64_added_lut_mask(p, added_lut);
-    } else if (scan_mode >= 2) {
-        bpe_v32c va0 = bpe_v32_splat((char)a0);
-        bpe_v32c c0 = ((bpe_v32c)v0 == va0);
-        bpe_v32c c1 = ((bpe_v32c)v1 == va0);
-        if (scan_mode >= 3) {
-            bpe_v32c va1 = bpe_v32_splat((char)a1);
-            c0 = c0 | ((bpe_v32c)v0 == va1);
-            c1 = c1 | ((bpe_v32c)v1 == va1);
-        }
-        *out_add = bpe_v32_movemask64(c0, c1);
-    } else {
-        *out_add = 0ULL;
-    }
 #endif
 }
-
 #endif
-
-static inline int bpe_is_safe_boundary(const uint8_t *s, size_t b, size_t end) {
-    if (b == 0 || b + 1 >= end) return 0;
-    uint8_t prev = s[b - 1], curr = s[b], next = s[b + 1];
-    return curr == ' ' && prev < 0x80u && next < 0x80u &&
-           (ASCII_CLASS[prev] & CC_ALNUM) != 0 && (ASCII_CLASS[next] & CC_LETTER) != 0;
-}
 
 static inline size_t match_contraction(const uint8_t *s, size_t p, size_t end) {
     if (p + 1 >= end || s[p] != '\'') return 0;

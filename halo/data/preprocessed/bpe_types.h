@@ -815,10 +815,6 @@ int bpe_encode_word_long(
 int bpe_encode_word_slow(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, size_t avail, IdVec *out
 );
-int bpe_emit_pretoken_block64(
-    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t blk, size_t end,
-    const uint8_t *offs, unsigned n_tok, IdVec *out, int32_t **wp_ptr, int is_sp
-);
 
 /* bpe_dfa_slow.c */
 size_t bpe_next_pretoken_qwen3_llama3_slow(
@@ -839,26 +835,25 @@ int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdV
 /* bpe_encode_sp.c */
 int bpe_encode_segment_sp(
     const BpeModel *m, BpeWorkerCache *cache,
-    const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len, int scan_mode,
-    size_t *out_resume_pos
+    const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len
 );
 
 /* bpe_encode_qwen.c */
 int bpe_encode_segment_qwen3_llama3(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t start, size_t end,
-    IdVec *out, int64_t stop_at_len, int has_nfc, int max_digits, int scan_mode, size_t *out_resume_pos
+    IdVec *out, int64_t stop_at_len, int has_nfc, int max_digits
 );
 
 /* bpe_encode.c */
 int bpe_encode_segment_o200k(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t start, size_t end,
-    IdVec *out, int64_t stop_at_len, int has_nfc, int scan_mode, size_t *out_resume_pos
+    IdVec *out, int64_t stop_at_len, int has_nfc
 );
 
 /* bpe_encode_tekken.c */
 int bpe_encode_segment_tekken(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t start, size_t end,
-    IdVec *out, int64_t stop_at_len, int has_nfc, int scan_mode, size_t *out_resume_pos
+    IdVec *out, int64_t stop_at_len, int has_nfc
 );
 
 /* bpe_dfa_slow.c */
@@ -873,20 +868,6 @@ int bpe_scan_document(
     size_t *first_unhandled, size_t *added_pos, size_t *added_len, int32_t *added_id
 );
 size_t bpe_find_next_unhandled(const uint8_t *s, size_t start, size_t end, int has_nfc);
-int bpe_block64_check_non_ascii(
-    const uint8_t *s, size_t blk, size_t end, uint64_t non_ascii_m, int has_nfc, size_t *out_checked_end
-);
-int bpe_check_added_triggers_u64(
-    const BpeModel *m, const uint8_t *s, size_t base, size_t end, uint64_t m_add
-);
-int bpe_span_is_clean(
-    const BpeModel *m, const uint8_t *s, size_t lo, size_t hi, size_t end, int check_added, int reject_non_ascii
-);
-int bpe_span_is_clean_utf8(
-    const BpeModel *m, const uint8_t *s, size_t lo, size_t hi, size_t end,
-    int check_added, int reject_non_ascii, int has_nfc
-);
-size_t bpe_o200k_stop_check_end(const uint8_t *s, size_t p, size_t end, int has_nfc);
 
 /* bpe_doc.c */
 int bpe_encode_one_doc_flags(
