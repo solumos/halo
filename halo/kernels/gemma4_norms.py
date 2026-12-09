@@ -1115,7 +1115,7 @@ def _post_attn_triple_rmsnorm_bwd_split_kernel(
         dr_0 = tl.zeros((BLOCK_0,), dtype=tl.float32)
         dr_1 = tl.zeros((BLOCK_1,), dtype=tl.float32)
 
-    needs_rmid_grad = NEEDS_DO or NEEDS_DRES or NEEDS_DWP
+    needs_rmid_grad: tl.constexpr = NEEDS_DO or NEEDS_DRES or NEEDS_DWP
     row_start = pid * rows_per_cta
     row_end = tl.minimum(row_start + rows_per_cta, n_rows)
     for row in range(row_start, row_end):
@@ -1352,7 +1352,7 @@ def _post_attn_triple_rmsnorm_bwd_kernel(
     if NEEDS_DR:
         dr_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
 
-    needs_rmid_grad = NEEDS_DO or NEEDS_DRES or NEEDS_DWP
+    needs_rmid_grad: tl.constexpr = NEEDS_DO or NEEDS_DRES or NEEDS_DWP
     row_start = pid * rows_per_cta
     row_end = tl.minimum(row_start + rows_per_cta, n_rows)
     for row in range(row_start, row_end):

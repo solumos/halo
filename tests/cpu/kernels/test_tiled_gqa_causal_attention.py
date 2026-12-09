@@ -189,7 +189,9 @@ def test_tiled_gqa_multi_batch_reverse_tile_parity(monkeypatch):
     out = tiled_attn.tiled_gqa_causal_attention(q, k, v, scaling=d**-0.5)
     k_rep = k_ref.repeat_interleave(h_q // h_kv, dim=1)
     v_rep = v_ref.repeat_interleave(h_q // h_kv, dim=1)
-    out_ref = torch.nn.functional.scaled_dot_product_attention(q_ref, k_rep, v_rep, is_causal=True, scale=d**-0.5)
+    out_ref = torch.nn.functional.scaled_dot_product_attention(
+        q_ref, k_rep, v_rep, is_causal=True, scale=d**-0.5
+    ).transpose(1, 2)
 
     go = torch.randn_like(out)
     out.backward(go)
