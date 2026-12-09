@@ -280,7 +280,7 @@ static inline int encode_tekken_fast_loop(
             offs[++n_tok] = (uint8_t)(q - blk);
             p = q;
         }
-        if (n_tok > 0 && emit_pretoken_block64(m, cache, s, blk, end, offs, n_tok, out, &wp, 0) != 0) return -1;
+        if (n_tok > 0 && bpe_emit_pretoken_block64(m, cache, s, blk, end, offs, n_tok, out, &wp, 0) != 0) return -1;
         if (overflow_q != 0) {
             if (emit_pretoken_fast(m, cache, s, p, overflow_q, end, out, &wp) != 0) return -1;
             p = overflow_q;

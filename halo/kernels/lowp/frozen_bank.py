@@ -67,8 +67,8 @@ _PERSISTENT_CACHE_EVICT_RATIO = 0.75
 _PERSISTENT_MEM_POLL_FAST_RATIO = 0.90
 _PERSISTENT_MEM_POLL_INTERVAL = 64
 # Carve out steady-state Pass-1 replay headroom (attention + attn projections + gate_up/down outputs, ~5-35 ms/GiB)
-# ahead of persistent dequantized bank pinning (~0.65 ms/GiB) so high-ROI replay is not starved on partial budgets.
-_PERSISTENT_REPLAY_RESERVE_ACT_MULT = 2.75
+# ahead of persistent dequantized bank pinning (~0.65 ms/GiB) without starving persistent banks on small 1024x1 batches.
+_PERSISTENT_REPLAY_RESERVE_ACT_MULT = 1.25
 # Trust cached device usable total in recompute/prefetch headroom checks only with >=1 GiB cushion above required.
 _HEADROOM_CACHED_USABLE_MARGIN_BYTES = 1 << 30
 # Pre-allocated CUDA event ring per device to eliminate per-prefetch cudaEventCreate/Destroy churn (dual-bank uses 3).

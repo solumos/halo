@@ -1892,10 +1892,10 @@ def test_persistent_budget_carves_out_replay_reserve_and_preserves_matching_pref
         monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _d: 108 * gib)
         budget_1k, headroom_1k = frozen_bank._resolve_persistent_budget(dev)
         raw_1k = frozen_bank._persistent_device_raw_budget[0]
-        # raw_1k ≈ 29.2 GiB; target_replay = 2.75 * 60 * 80 MiB = 12.89 GiB + 1 GiB cushion_extra -> leaves ~15.3 GiB
-        # for persistent banks AND leaves >12 GiB replay spare once persistent banks pin.
+        # raw_1k ≈ 29.2 GiB; target_replay = 1.25 * 60 * 80 MiB = 5.86 GiB + 1 GiB cushion_extra -> leaves ~22.3 GiB
+        # for persistent banks AND leaves >5 GiB replay spare once persistent banks pin.
         assert raw_1k > 25 * gib
-        assert 10 * gib <= budget_1k < raw_1k - 10 * gib
+        assert 18 * gib <= budget_1k < raw_1k - 5 * gib
         assert headroom_1k < 4 * gib
 
         # Explicit HALO_FROZEN_BANK_REPLAY=1 ("on") already includes replay peaks in warmup, so must NOT double-count.

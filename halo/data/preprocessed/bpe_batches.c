@@ -4,6 +4,7 @@
  */
 #define _DEFAULT_SOURCE
 #include "bpe_types.h"
+#include "bpe_unicode_table.h"
 #include <limits.h>
 #include <pthread.h>
 #ifdef __linux__

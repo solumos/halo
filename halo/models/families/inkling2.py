@@ -3742,6 +3742,7 @@ def _loop_text_model_forward(upstream):
             self.gradient_checkpointing
             and self.training
             and grad_enabled
+            and (not hidden_states.is_cuda or hidden_states.shape[0] * hidden_states.shape[1] >= 2048)
             and getattr(self, "_get_fsdp_state", None) is None
             and "forward" not in self.message_input.__dict__
             and not hasattr(self.message_input.query, "_local_tensor")

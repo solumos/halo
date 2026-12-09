@@ -399,3 +399,105 @@ int bpe_encode_word_slow(
     }
     return 0;
 }
+
+typedef struct {
+    uint64_t w0;
+    uint64_t w1;
+    uint32_t idx;
+    uint8_t  kind; /* 0=other/slow, 1=1-byte, 2=fast(2..8B), 3=word(9..16B) */
+    uint8_t  wlen;
+} PreHashSlot;
+
+static inline __attribute__((always_inline)) void bpe_prehash_prefetch_slot(
+    const BpeWorkerCache *cache, const uint8_t *p, size_t wlen, size_t avail, PreHashSlot *slot
+) {
+    slot->wlen = (uint8_t)wlen;
+    if (wlen == 1u) {
+        slot->kind = 1u;
+    } else if (__builtin_expect(wlen <= 8u && avail >= 8u, 1)) {
+        uint64_t a;
+        memcpy(&a, p, 8);
+        uint64_t w0 = bpe_mask_low_bytes(a, wlen);
+        uint32_t idx = fast_cache_index(w0, wlen);
+        __builtin_prefetch(&cache->fast[idx], 0, 3);
+        slot->w0 = w0;
+        slot->idx = idx;
+        slot->kind = 2u;
+    } else if (__builtin_expect(wlen <= 16u && avail >= 16u, 1)) {
+        uint64_t w0, w1;
+        memcpy(&w0, p, 8);
+        memcpy(&w1, p + 8, 8);
+        w1 = bpe_mask_low_bytes(w1, wlen - 8u);
+        uint32_t idx = (uint32_t)hash_u64(w0 ^ (w1 * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)wlen << 56))
+                       & WORD_CACHE_SET_MASK;
+        __builtin_prefetch(&cache->slots[idx], 0, 3);
+        slot->w0 = w0;
+        slot->w1 = w1;
+        slot->idx = idx;
+        slot->kind = 3u;
+    } else {
+        slot->kind = 0u;
+    }
+}
+
+int bpe_emit_pretoken_block64(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t blk, size_t end,
+    const uint8_t *offs, unsigned n_tok, IdVec *out, int32_t **wp_ptr, int is_sp
+) {
+    PreHashSlot ring[4];
+    unsigned pf_init = n_tok < 4u ? n_tok : 4u;
+    for (unsigned i = 0; i < pf_init; i++) {
+        size_t p_pf = blk + (size_t)offs[i];
+        bpe_prehash_prefetch_slot(cache, s + p_pf, (size_t)(offs[i + 1u] - offs[i]), end - p_pf, &ring[i]);
+    }
+    int32_t *wp = *wp_ptr;
+    for (unsigned i = 0; i < n_tok; i++) {
+        PreHashSlot cur = ring[i & 3u];
+        if (i + 4u < n_tok) {
+            size_t p_pf = blk + (size_t)offs[i + 4u];
+            bpe_prehash_prefetch_slot(
+                cache, s + p_pf, (size_t)(offs[i + 5u] - offs[i + 4u]), end - p_pf, &ring[i & 3u]
+            );
+        }
+        size_t p = blk + (size_t)offs[i];
+        if (__builtin_expect(cur.kind == 2u, 1)) {
+            const FastWordSlot *fsl = &cache->fast[cur.idx];
+            uint32_t meta = fsl->meta;
+            if (__builtin_expect(fsl->k0 == cur.w0 && (meta >> FAST_META_LEN_SHIFT) == (uint32_t)cur.wlen, 1)) {
+                wp[0] = (int32_t)(meta & FAST_META_VAL0_MASK);
+                wp[1] = fsl->val1;
+                wp += 1u + ((meta >> FAST_META_PAIR_SHIFT) & 1u);
+                continue;
+            }
+        } else if (cur.kind == 1u) {
+            uint8_t c = s[p];
+            *wp++ = is_sp ? ((c < 0x80u) ? m->sp_ascii_to_id[c] : m->sp_byte_to_id[c]) : m->byte_to_id[c];
+            continue;
+        } else if (cur.kind == 3u) {
+            const WordCacheSlot *sl = &cache->slots[cur.idx];
+            if (__builtin_expect(
+                    sl[0].k0 == cur.w0 && sl[0].k1 == cur.w1 && sl[0].key_len == (uint16_t)cur.wlen &&
+                    (unsigned)(sl[0].val_len - 1u) <= 2u, 1
+                )) {
+                wp[0] = sl[0].val0;
+                wp[1] = sl[0].val1;
+                wp[2] = sl[0].val2;
+                wp += sl[0].val_len;
+                continue;
+            }
+            if (sl[1].k0 == cur.w0 && sl[1].k1 == cur.w1 && sl[1].key_len == (uint16_t)cur.wlen &&
+                (unsigned)(sl[1].val_len - 1u) <= 2u) {
+                wp[0] = sl[1].val0;
+                wp[1] = sl[1].val1;
+                wp[2] = sl[1].val2;
+                wp += sl[1].val_len;
+                continue;
+            }
+        }
+        out->len = (int64_t)(wp - out->data);
+        if (bpe_encode_word_slow(m, cache, s + p, (size_t)cur.wlen, end - p, out) != 0) return -1;
+        wp = out->data + out->len;
+    }
+    *wp_ptr = wp;
+    return 0;
+}

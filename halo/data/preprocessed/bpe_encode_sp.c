@@ -165,7 +165,7 @@ static inline int encode_sp_fast_loop(
             offs[++n_tok] = (uint8_t)(q - blk);
             p = q;
         }
-        if (n_tok > 0 && emit_pretoken_block64(m, cache, s, blk, end, offs, n_tok, out, &wp, 1) != 0) return -1;
+        if (n_tok > 0 && bpe_emit_pretoken_block64(m, cache, s, blk, end, offs, n_tok, out, &wp, 1) != 0) return -1;
         if (overflow_q != 0) {
             if (overflow_q - p == 1u) {
                 uint8_t c = s[p];
@@ -199,7 +199,7 @@ static inline int encode_sp_fast_loop(
     }
     if (scan_mode >= 2) {
         if ((int64_t)(wp - out->data) >= stop_at_len) {
-            if (p < end && !bpe_byte_is_clean(m, s, p, end, 1, m->added_has_non_ascii)) {
+            if (p < end && !bpe_span_is_clean(m, s, p, p + 1u, end, 1, m->added_has_non_ascii)) {
                 if (out_resume_pos != NULL && safe_p > start) {
                     *out_resume_pos = safe_p;
                     *wp_ptr = out->data + safe_len;
