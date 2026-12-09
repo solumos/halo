@@ -1223,10 +1223,14 @@ def _lib_supports_cap(lib: _SplitBpeLibs | ctypes.CDLL, regex_mode: int, has_nfc
 
 
 def _find_cached_lib(family_key: int, eff_nfc: bool) -> _SplitBpeLibs | ctypes.CDLL | None:
-    with _native_lib_lock:
-        snapshot = tuple(_native_libs.items())
-    for (cached_fam, cached_nfc), lib in snapshot:
-        if _is_usable_handle(lib) and (cached_fam == 0 or cached_fam == family_key) and (cached_nfc or not eff_nfc):
+    keys = (
+        ((family_key, True), (0, True))
+        if eff_nfc
+        else ((family_key, False), (family_key, True), (0, False), (0, True))
+    )
+    for key in keys:
+        lib = _native_libs.get(key)
+        if _is_usable_handle(lib):
             return lib
     return None
 
@@ -1322,28 +1326,34 @@ def _load_any_native_library() -> ctypes.CDLL | None:
     return _wait_runtime_lib(handle) if handle is not None else None
 
 
-def peek_bpe_family_from_bytes(raw_json: bytes | mmap.mmap) -> tuple[int, bool]:
-    """Quickly detect ``(family_key, has_nfc)`` from the header before ``"model"`` (``(0, True)`` if uncertain)."""
+def _peek_bpe_family_with_model_pos(raw_json: bytes | mmap.mmap) -> tuple[int, bool, int]:
     model_pos = raw_json.find(b'"model"')
-    # Normalizer and pre_tokenizer sit just before "model"; scan the trailing 8 KiB first so tokenizers with
-    # thousands of leading added_tokens (e.g. Meta Muse's ~426 KiB block) avoid 4x full-header scans.
-    regions = (
-        (raw_json[model_pos - 8192 : model_pos], raw_json[:model_pos])
+    # Normalizer and pre_tokenizer sit just before "model"; slice the trailing 8 KiB lazily so tokenizers with
+    # thousands of leading added_tokens (e.g. Meta Muse's ~426 KiB block) avoid copying the full header.
+    spans = (
+        ((model_pos - 8192, model_pos), (0, model_pos))
         if model_pos > 8192
-        else ((raw_json[:model_pos] if model_pos > 0 else raw_json[:65536]),)
+        else ((0, model_pos if model_pos > 0 else 65536),)
     )
-    for idx, head in enumerate(regions):
+    for idx, (lo, hi) in enumerate(spans):
+        head = raw_json[lo:hi]
         for pattern_bytes, family in _SUPPORTED_REGEX_BYTES:
             if pattern_bytes in head:
                 has_nfc = (
                     b'"NFC"' in head
                     if (idx > 0 or model_pos <= 8192 or b'"normalizer"' in head)
-                    else b'"NFC"' in raw_json[:model_pos]
+                    else raw_json.find(b'"NFC"', 0, model_pos) >= 0
                 )
-                return family, has_nfc
+                return family, has_nfc, model_pos
         if b'"Replace"' in head and (b"\\u2581" in head or "\u2581".encode() in head):
-            return _REGEX_SP_REPLACE_SPACE, False
-    return 0, True
+            return _REGEX_SP_REPLACE_SPACE, False, model_pos
+    return 0, True, model_pos
+
+
+def peek_bpe_family_from_bytes(raw_json: bytes | mmap.mmap) -> tuple[int, bool]:
+    """Quickly detect ``(family_key, has_nfc)`` from the header before ``"model"`` (``(0, True)`` if uncertain)."""
+    fam, has_nfc, _ = _peek_bpe_family_with_model_pos(raw_json)
+    return fam, has_nfc
 
 
 def peek_bpe_family_from_path(model_dir: str) -> tuple[int, bool]:
@@ -1351,12 +1361,13 @@ def peek_bpe_family_from_path(model_dir: str) -> tuple[int, bool]:
     tok_json_path = os.path.join(model_dir, "tokenizer.json")
     if not os.path.isfile(tok_json_path):
         return 0, True
-    try:
-        with open(tok_json_path, "rb") as handle:
-            prefix = handle.read(1_048_576)
-    except OSError:
+    raw_json = _mmap_file_readonly(tok_json_path)
+    if raw_json is None:
         return 0, True
-    return peek_bpe_family_from_bytes(prefix)
+    try:
+        return peek_bpe_family_from_bytes(raw_json)
+    finally:
+        _close_json_buffer(raw_json)
 
 
 def _load_native_chat_pack_library() -> ctypes.CDLL | None:
@@ -1396,7 +1407,11 @@ def warm_native_chat_pack() -> None:
 
 
 def _extract_added_tokens(
-    meta: dict[str, Any], *, has_nfc: bool, is_sp_mode: bool
+    meta: dict[str, Any],
+    *,
+    has_nfc: bool,
+    is_sp_mode: bool,
+    out_maps: tuple[dict[str, str], dict[str, int]] | None = None,
 ) -> tuple[list[bytes], list[int], int, int] | None:
     """Parse ``added_tokens`` metadata into ``(added_bytes, added_ids, num_vocab_added, inline_simple_mode)``."""
     added_bytes: list[bytes] = []
@@ -1404,12 +1419,17 @@ def _extract_added_tokens(
     raw_aliases: list[bytes] = []
     seen_idx: dict[bytes, int] = {}
     any_lstrip = False
+    added_by_str_id, added_by_content = out_maps if out_maps is not None else (None, None)
     for entry in meta.get("added_tokens") or ():
         content = entry.get("content") if isinstance(entry, dict) else None
         if not isinstance(content, str) or not content:
             return None
         tid = entry.get("id")
-        valid_id = isinstance(tid, int) and not isinstance(tid, bool) and 0 <= tid <= 0x7FFFFFFF
+        is_int_id = isinstance(tid, int) and not isinstance(tid, bool)
+        if is_int_id and added_by_str_id is not None and added_by_content is not None:
+            added_by_str_id[str(tid)] = content
+            added_by_content[content] = tid
+        valid_id = is_int_id and 0 <= tid <= 0x7FFFFFFF
         raw = content.encode("utf-8")
         if entry.get("lstrip"):
             any_lstrip = True
@@ -1419,7 +1439,7 @@ def _extract_added_tokens(
             and not entry.get("rstrip")
             and not entry.get("single_word")
             and not entry.get("normalized")
-            and not (has_nfc and any(b >= 0x80 for b in raw))
+            and not (has_nfc and not raw.isascii())
         )
         prev_idx = seen_idx.get(raw)
         if prev_idx is None:
@@ -1456,6 +1476,8 @@ def _extract_added_tokens(
 
 def _detect_spec(
     meta: dict[str, Any],
+    *,
+    out_maps: tuple[dict[str, str], dict[str, int]] | None = None,
 ) -> tuple[int, bool, bool, list[bytes], list[int], int, int] | None:
     """Return ``(regex_mode, ignore_merges, has_nfc, added_bytes, added_ids, num_vocab_added, inline_simple_mode)``."""
     normalizer = meta.get("normalizer")
@@ -1485,7 +1507,7 @@ def _detect_spec(
             return None
         if not model.get("byte_fallback") or model.get("ignore_merges", False):
             return None
-        added_spec = _extract_added_tokens(meta, has_nfc=False, is_sp_mode=True)
+        added_spec = _extract_added_tokens(meta, has_nfc=False, is_sp_mode=True, out_maps=out_maps)
         if added_spec is None:
             return None
         added_bytes, added_ids, num_vocab_added, inline_simple_added = added_spec
@@ -1533,7 +1555,7 @@ def _detect_spec(
         return None
     ignore_merges = bool(model.get("ignore_merges", False))
 
-    added_spec = _extract_added_tokens(meta, has_nfc=has_nfc, is_sp_mode=False)
+    added_spec = _extract_added_tokens(meta, has_nfc=has_nfc, is_sp_mode=False, out_maps=out_maps)
     if added_spec is None:
         return None
     added_bytes, added_ids, num_vocab_added, inline_simple_added = added_spec
@@ -1706,7 +1728,7 @@ class NativeBpeEncoder:
         model_ptr: int,
         fallback_plan: _FallbackPlan | Callable[[], _FallbackPlan],
         *,
-        supports_muse_turn_preencode: bool = False,
+        supports_muse_turn_preencode: bool | Callable[[], bool] = False,
     ) -> None:
         self._handle = lib
         self._builder_lib = _get_builder_lib(lib)
@@ -1715,13 +1737,30 @@ class NativeBpeEncoder:
         self._getpid = os.getpid
         self._owner_pid = self._getpid()
         self._vocab_size = int(self._builder_lib.bpe_model_vocab_size(model_ptr))
-        self.supports_muse_turn_preencode = supports_muse_turn_preencode
+        if callable(supports_muse_turn_preencode):
+            self._supports_muse_turn_preencode: bool | None = None
+            self._supports_muse_turn_preencode_factory: Callable[[], bool] | None = supports_muse_turn_preencode
+        else:
+            self._supports_muse_turn_preencode = bool(supports_muse_turn_preencode)
+            self._supports_muse_turn_preencode_factory = None
         if isinstance(fallback_plan, _FallbackPlan):
             self._fallback_plan: _FallbackPlan | None = fallback_plan
             self._fallback_plan_factory: Callable[[], _FallbackPlan] | None = None
         else:
             self._fallback_plan = None
             self._fallback_plan_factory = fallback_plan
+
+    @property
+    def supports_muse_turn_preencode(self) -> bool:
+        val = self._supports_muse_turn_preencode
+        if val is None:
+            factory = self._supports_muse_turn_preencode_factory
+            if factory is None:
+                return bool(self._supports_muse_turn_preencode)
+            val = bool(factory())
+            self._supports_muse_turn_preencode = val
+            self._supports_muse_turn_preencode_factory = None
+        return val
 
     def _get_fallback_plan(self) -> _FallbackPlan:
         plan = self._fallback_plan
@@ -3256,10 +3295,69 @@ def pack_bfd_chat_chunks(
 
 _JSON_WS = frozenset(b" \t\n\r")
 _MAX_PREPARSED_META_BYTES = 4 * 1024 * 1024
+_VOCAB_ENTRY_RE = re.compile(rb'(?<!\\)":\s*\d')
+
+
+def _scan_vocab_merges_window(raw_json: bytes | mmap.mmap, v0: int, start: int, end: int) -> tuple[int, int] | None:
+    search = start
+    while search < end:
+        merges_key = raw_json.find(b'"merges"', search, end)
+        if merges_key < 0:
+            return None
+        b = merges_key
+        while b > v0 and raw_json[b - 1] in _JSON_WS:
+            b -= 1
+        if b <= v0 or raw_json[b - 1] != ord(","):
+            search = merges_key + 8
+            continue
+        b -= 1
+        while b > v0 and raw_json[b - 1] in _JSON_WS:
+            b -= 1
+        if b <= v0 or raw_json[b - 1] != ord("}"):
+            search = merges_key + 8
+            continue
+        f = merges_key + 8
+        while f < end and raw_json[f] in _JSON_WS:
+            f += 1
+        if f >= end or raw_json[f] != ord(":"):
+            search = merges_key + 8
+            continue
+        f += 1
+        while f < end and raw_json[f] in _JSON_WS:
+            f += 1
+        if f >= end or raw_json[f] != ord("["):
+            search = merges_key + 8
+            continue
+        return b, f
+    return None
+
+
+def _find_vocab_merges_split(raw_json: bytes | mmap.mmap, v0: int, m1: int) -> tuple[int, int] | None:
+    if m1 - v0 > 131_072:
+        lo = v0 + 1
+        hi = m1
+        while hi - lo > 65_536:
+            mid = (lo + hi) >> 1
+            probe_end = min(hi, mid + 2048)
+            hits = 0
+            for _ in _VOCAB_ENTRY_RE.finditer(raw_json, mid, probe_end):
+                hits += 1
+                if hits >= 3:
+                    break
+            if hits >= 3:
+                lo = mid
+            else:
+                hi = mid
+        found = _scan_vocab_merges_window(raw_json, v0, max(v0 + 1, lo - 4096), min(m1, hi + 4096))
+        if found is not None:
+            return found
+    return _scan_vocab_merges_window(raw_json, v0, v0 + 1, m1)
 
 
 def _preparse_json_metadata_tail(
     raw_json: bytes | mmap.mmap,
+    *,
+    model_pos: int | None = None,
 ) -> tuple[int, int, int, int, dict[str, Any]] | None:
     """Locate ``vocab``/``merges`` spans in pure Python (while C compiles) and validate stripped JSON."""
     n = len(raw_json)
@@ -3283,7 +3381,8 @@ def _preparse_json_metadata_tail(
         return None
     m1 = p
 
-    model_pos = raw_json.find(b'"model"')
+    if model_pos is None:
+        model_pos = raw_json.find(b'"model"')
     if model_pos < 0:
         return None
     vocab_key = raw_json.find(b'"vocab"', model_pos + 7)
@@ -3301,40 +3400,10 @@ def _preparse_json_metadata_tail(
         return None
     v0 = q
 
-    search = v0 + 1
-    v1 = -1
-    m0 = -1
-    while search < m1:
-        merges_key = raw_json.find(b'"merges"', search, m1)
-        if merges_key < 0:
-            return None
-        b = merges_key
-        while b > v0 and raw_json[b - 1] in _JSON_WS:
-            b -= 1
-        if b <= v0 or raw_json[b - 1] != ord(","):
-            search = merges_key + 8
-            continue
-        b -= 1
-        while b > v0 and raw_json[b - 1] in _JSON_WS:
-            b -= 1
-        if b <= v0 or raw_json[b - 1] != ord("}"):
-            search = merges_key + 8
-            continue
-        f = merges_key + 8
-        while f < m1 and raw_json[f] in _JSON_WS:
-            f += 1
-        if f >= m1 or raw_json[f] != ord(":"):
-            search = merges_key + 8
-            continue
-        f += 1
-        while f < m1 and raw_json[f] in _JSON_WS:
-            f += 1
-        if f >= m1 or raw_json[f] != ord("["):
-            search = merges_key + 8
-            continue
-        v1 = b
-        m0 = f
-        break
+    split = _find_vocab_merges_split(raw_json, v0, m1)
+    if split is None:
+        return None
+    v1, m0 = split
     if v1 <= v0 or m0 <= v1 or m1 <= m0:
         return None
     if n - (v1 - v0) - (m1 - m0) > _MAX_PREPARSED_META_BYTES:
@@ -3412,10 +3481,11 @@ def _build_from_parsed(
 
         added_offsets = np.empty(len(added_bytes) + 1, dtype=np.int32)
         added_offsets[0] = 0
-        pos = 0
-        for idx, token_bytes in enumerate(added_bytes):
-            pos += len(token_bytes)
-            added_offsets[idx + 1] = pos
+        if added_bytes:
+            np.cumsum(
+                np.fromiter(map(len, added_bytes), dtype=np.int32, count=len(added_bytes)),
+                out=added_offsets[1:],
+            )
         added_ids_arr = np.asarray(added_ids, dtype=np.int32)
         added_blob = b"".join(added_bytes)
         added_arr = np.frombuffer(added_blob, dtype=np.uint8)
@@ -3447,22 +3517,31 @@ def _build_from_parsed(
             if isinstance(lib, _SplitBpeLibs):
                 lib.wait_runtime()
             return None
-        supports_muse_preenc = False
-        if not has_nfc and inline_simple_added == 1 and added_bytes and all(tid >= 0 for tid in added_ids):
-            added_set = set(added_bytes)
-            if all(d in added_set for d in _MUSE_TURN_DELIMS):
-                supports_muse_preenc = all(
-                    not (
-                        tok not in _MUSE_TURN_DELIMS
-                        and (tok.startswith(_MUSE_TURN_DELIMS) or tok.endswith(_MUSE_BOUNDARY_BAD_SUFFIXES))
-                    )
-                    for tok in added_bytes
+
+        def _check_muse_turn_preencode(
+            _has_nfc: bool = has_nfc,
+            _inline: int = inline_simple_added,
+            _bytes: list[bytes] = added_bytes,
+            _ids: list[int] = added_ids,
+        ) -> bool:
+            if _has_nfc or _inline != 1 or not _bytes or not all(tid >= 0 for tid in _ids):
+                return False
+            added_set = set(_bytes)
+            if not all(d in added_set for d in _MUSE_TURN_DELIMS):
+                return False
+            return all(
+                not (
+                    tok not in _MUSE_TURN_DELIMS
+                    and (tok.startswith(_MUSE_TURN_DELIMS) or tok.endswith(_MUSE_BOUNDARY_BAD_SUFFIXES))
                 )
+                for tok in _bytes
+            )
+
         return NativeBpeEncoder(
             lib,
             int(model_ptr),
             lambda m=meta, rm=regex_mode, hn=has_nfc: _build_fallback_plan(m, regex_mode=rm, has_nfc=hn),
-            supports_muse_turn_preencode=supports_muse_preenc,
+            supports_muse_turn_preencode=_check_muse_turn_preencode,
         )
 
 
@@ -3575,17 +3654,22 @@ def build_native_bpe_encoder(
         preparsed: tuple[int, int, int, int, dict[str, Any]] | None = None
         pre_spec: tuple[int, bool, bool, list[bytes], list[int], int, int] | None = None
         try:
-            fam, nfc = peek_bpe_family_from_bytes(disk_json) if disk_json else (0, True)
+            fam, nfc, model_pos = _peek_bpe_family_with_model_pos(disk_json) if disk_json else (0, True, -1)
             if _find_cached_lib(*_normalize_family_cap(fam, nfc)) is None and disk_json:
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     lib_future = pool.submit(_load_native_library_for, fam, nfc)
                     backend_snap = _snapshot_backend_meta(backend)
-                    preparsed = _preparse_json_metadata_tail(disk_json)
+                    preparsed = _preparse_json_metadata_tail(disk_json, model_pos=model_pos)
                     if preparsed is not None:
                         with pause_cyclic_gc():
                             pre_spec = _detect_spec(preparsed[4])
                     lib = lib_future.result()
             else:
+                if disk_json:
+                    preparsed = _preparse_json_metadata_tail(disk_json, model_pos=model_pos)
+                    if preparsed is not None:
+                        with pause_cyclic_gc():
+                            pre_spec = _detect_spec(preparsed[4])
                 lib = _load_native_library_for(family_key=fam, has_nfc=nfc)
             if lib is None:
                 return None
@@ -3872,6 +3956,41 @@ class DirectTextTokenizer:
             self.backend_tokenizer.close()
 
 
+def _resolve_direct_special_token_ids(
+    tok_cfg: dict[str, Any],
+    added_by_str_id: dict[str, str],
+    added_by_content: dict[str, int],
+    eos_token: str,
+    pad_token: str,
+    bos_token: str | None,
+    unk_token: str | None,
+    extra_specials: list[str],
+) -> tuple[int, int, int | None] | None:
+    """Return ``(eos_id, pad_id, bos_id)`` when ``added_tokens_decoder`` and specials match ``tokenizer.json``."""
+    cfg_added = tok_cfg.get("added_tokens_decoder")
+    if isinstance(cfg_added, dict):
+        for raw_tid, entry in cfg_added.items():
+            content = entry.get("content") if isinstance(entry, dict) else (entry if isinstance(entry, str) else None)
+            if not isinstance(content, str) or not content:
+                return None
+            if isinstance(raw_tid, str) and added_by_str_id.get(raw_tid) == content:
+                continue
+            try:
+                norm_tid = str(int(raw_tid))
+            except (TypeError, ValueError):
+                return None
+            if added_by_str_id.get(norm_tid) != content:
+                return None
+    for req_tok in (eos_token, pad_token, bos_token, unk_token, *extra_specials):
+        if req_tok is not None and req_tok not in added_by_content:
+            return None
+    return (
+        added_by_content[eos_token],
+        added_by_content[pad_token],
+        added_by_content.get(bos_token) if bos_token is not None else None,
+    )
+
+
 def load_direct_text_tokenizer(
     model_dir: str,
     *,
@@ -3902,7 +4021,7 @@ def load_direct_text_tokenizer(
         raw_json = _mmap_file_readonly(tok_json_path)
         if raw_json is None:
             return None
-        fam, nfc = peek_bpe_family_from_bytes(raw_json)
+        fam, nfc, model_pos = _peek_bpe_family_with_model_pos(raw_json)
         if (
             fam != 0
             and _load_native_library is _DEFAULT_LOAD_NATIVE_LIBRARY
@@ -3969,52 +4088,33 @@ def load_direct_text_tokenizer(
         if pad_token is None:
             pad_token = eos_token
 
-        # Overlap stripped tokenizer.json metadata parse and spec detection with cold C99 compile.
-        preparsed: tuple[int, int, int, int, dict[str, Any]] | None = None
+        # Preparse stripped tokenizer.json metadata (O(log N) vocab/merges split) and validate in one pass.
+        preparsed: tuple[int, int, int, int, dict[str, Any]] | None = _preparse_json_metadata_tail(
+            raw_json, model_pos=model_pos
+        )
         pre_spec: tuple[int, bool, bool, list[bytes], list[int], int, int] | None = None
         pre_validated: tuple[int, int, int | None] | None = None
-        if lib_future is not None:
-            preparsed = _preparse_json_metadata_tail(raw_json)
-            if preparsed is not None:
-                with pause_cyclic_gc():
-                    pre_meta = preparsed[4]
-                    pre_spec = _detect_spec(pre_meta)
-                    pre_added_by_id: dict[int, str] = {}
-                    pre_added_by_content: dict[str, int] = {}
-                    for entry in pre_meta.get("added_tokens") or ():
-                        tid = entry.get("id")
-                        content = entry.get("content")
-                        if isinstance(tid, int) and isinstance(content, str):
-                            pre_added_by_id[tid] = content
-                            pre_added_by_content[content] = tid
-                    cfg_added = tok_cfg.get("added_tokens_decoder")
-                    valid_pre = True
-                    if isinstance(cfg_added, dict):
-                        for raw_tid, entry in cfg_added.items():
-                            try:
-                                tid = int(raw_tid)
-                            except (TypeError, ValueError):
-                                valid_pre = False
-                                break
-                            content = _extract_token_str(entry)
-                            if content is None or pre_added_by_id.get(tid) != content:
-                                valid_pre = False
-                                break
-                    if valid_pre:
-                        for req_tok in (eos_token, pad_token, bos_token, unk_token, *extra_specials):
-                            if req_tok is not None and req_tok not in pre_added_by_content:
-                                valid_pre = False
-                                break
-                    if valid_pre:
-                        pre_validated = (
-                            pre_added_by_content[eos_token],
-                            pre_added_by_content[pad_token],
-                            pre_added_by_content.get(bos_token) if bos_token is not None else None,
-                        )
-                    else:
-                        # Discard speculative tail parse on mismatch; let full C parse validate cleanly.
-                        preparsed = None
-                        pre_spec = None
+        if preparsed is not None:
+            with pause_cyclic_gc():
+                pre_meta = preparsed[4]
+                pre_added_by_str_id: dict[str, str] = {}
+                pre_added_by_content: dict[str, int] = {}
+                pre_spec = _detect_spec(pre_meta, out_maps=(pre_added_by_str_id, pre_added_by_content))
+                if pre_spec is not None:
+                    pre_validated = _resolve_direct_special_token_ids(
+                        tok_cfg,
+                        pre_added_by_str_id,
+                        pre_added_by_content,
+                        eos_token,
+                        pad_token,
+                        bos_token,
+                        unk_token,
+                        extra_specials,
+                    )
+                if pre_validated is None:
+                    # Discard speculative tail parse on mismatch; let full C parse validate cleanly.
+                    preparsed = None
+                    pre_spec = None
 
         threads = num_threads if num_threads is not None else max(1, min(16, available_cpu_count()))
         # Overlap remaining cold C99 compile + native BPE table build with Parquet dataset decode on the main thread.
@@ -4073,37 +4173,29 @@ def load_direct_text_tokenizer(
             if pre_validated is not None and preparsed is not None and meta is preparsed[4]:
                 eos_token_id, pad_token_id, bos_token_id = pre_validated
             else:
-                added_by_id: dict[int, str] = {}
+                added_by_str_id: dict[str, str] = {}
                 added_by_content: dict[str, int] = {}
                 for entry in meta.get("added_tokens") or ():
                     tid = entry.get("id")
                     content = entry.get("content")
-                    if isinstance(tid, int) and isinstance(content, str):
-                        added_by_id[tid] = content
+                    if isinstance(tid, int) and not isinstance(tid, bool) and isinstance(content, str):
+                        added_by_str_id[str(tid)] = content
                         added_by_content[content] = tid
 
-                # Reject if tokenizer_config.json defines extra or conflicting added/special tokens absent from tokenizer.json.
-                cfg_added = tok_cfg.get("added_tokens_decoder")
-                if isinstance(cfg_added, dict):
-                    for raw_tid, entry in cfg_added.items():
-                        try:
-                            tid = int(raw_tid)
-                        except (TypeError, ValueError):
-                            encoder.close()
-                            return None
-                        content = _extract_token_str(entry)
-                        if content is None or added_by_id.get(tid) != content:
-                            encoder.close()
-                            return None
-
-                for req_tok in (eos_token, pad_token, bos_token, unk_token, *extra_specials):
-                    if req_tok is not None and req_tok not in added_by_content:
-                        encoder.close()
-                        return None
-
-                eos_token_id = added_by_content[eos_token]
-                pad_token_id = added_by_content[pad_token]
-                bos_token_id = added_by_content.get(bos_token) if bos_token is not None else None
+                validated = _resolve_direct_special_token_ids(
+                    tok_cfg,
+                    added_by_str_id,
+                    added_by_content,
+                    eos_token,
+                    pad_token,
+                    bos_token,
+                    unk_token,
+                    extra_specials,
+                )
+                if validated is None:
+                    encoder.close()
+                    return None
+                eos_token_id, pad_token_id, bos_token_id = validated
 
             direct_tok = DirectTextTokenizer(
                 name_or_path=model_dir,

@@ -476,6 +476,11 @@ def bake(
     logger.info("=" * 60)
 
 
+def _warm_bpe_for_path(model_dir: str, wait_runtime: bool) -> None:
+    fam_key, fam_nfc = peek_bpe_family_from_path(model_dir)
+    warm_native_bpe_encoder(family_key=fam_key, has_nfc=fam_nfc, wait_runtime=wait_runtime)
+
+
 def run_dataset_preparation(args: PrepareDatasetArguments, config: PreprocessingConfig) -> None:
     """Refused under a multi-process launch and while another run bakes the same output; a dry run stops after the
     summary. The destination is checked before the input loads; a local output is baked beside it and swapped in."""
@@ -523,15 +528,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                 if warm_pq:
                     warm_futures.append(warm_pool.submit(warm_parallel_parquet_reader, args.input))
                 if warm_bpe:
-                    fam_key, fam_nfc = peek_bpe_family_from_path(config.model_name_or_path)
-                    warm_futures.append(
-                        warm_pool.submit(
-                            warm_native_bpe_encoder,
-                            family_key=fam_key,
-                            has_nfc=fam_nfc,
-                            wait_runtime=is_raw_chat,
-                        )
-                    )
+                    warm_futures.append(warm_pool.submit(_warm_bpe_for_path, config.model_name_or_path, is_raw_chat))
 
             if config.pack_sequences:
                 hf_config = _load_packing_check_config(config)

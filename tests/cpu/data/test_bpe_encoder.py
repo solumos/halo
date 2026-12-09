@@ -2797,5 +2797,195 @@ def test_o200k_and_tekken_inline_chunks_and_block64_boundaries(family: str, igno
         enc.close()
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize("family", ("qwen3", "o200k", "tekken", "sp"))
+@pytest.mark.parametrize("append_eos", (False, True))
+def test_cap_windowed_document_scan_parity(family: str, append_eos: bool) -> None:
+    """Cap-windowed scanning on long truncated docs must match Rust bit-for-bit across all boundary hazards."""
+    if family == "sp":
+        tok = _build_sentencepiece_bpe_backend(include_byte_merge=False)
+    else:
+        tok = _build_real_bpe_backend(_REGEX_BY_NAME[family], nfc=(family == "qwen3"))
+        tok.add_tokens(
+            [
+                AddedToken("WORD_SW", single_word=True, special=False),
+                AddedToken("TOK_RS", rstrip=True, special=False),
+            ]
+        )
+
+    enc = build_native_bpe_encoder(tok, num_threads=2)
+    assert enc is not None
+
+    cap = 512
+    eos_id = 0 if append_eos else None
+    max_length = cap + 1 if append_eos else cap
+    chunk = "the abc ing 123 hello world "
+    base_prose = chunk * 700  # ~19.6 KiB, well above target(4096) + pad + 4096
+    base_lines = ("alpha123\nbeta456\ngamma789\n") * 800
+
+    docs = [
+        base_prose,
+        base_lines,
+        # High-compression prefix where [0, cut) produces < cap tokens (falls back to full scan).
+        (" aaaa" * 900) + " tail " + base_prose,
+        # Added tokens straddling cut around offset 4096..4128.
+        base_prose[:4093] + "<|im_end|>" + base_prose[4093:],
+        base_prose[:4096] + "[INST]" + base_prose[4096:],
+        # lstrip=True token right after a safe boundary cut.
+        base_prose[:4095] + "a <s>" + base_prose[4095:],
+        base_prose[:4095] + "a   <s>" + base_prose[4095:],
+        # NFC combining mark before cut vs in tail past cut.
+        base_prose[:1000] + "cafe\u0301 " + base_prose[1000:],
+        base_prose[:6000] + "cafe\u0301 " + base_prose[6000:],
+    ]
+    if family != "sp":
+        docs.extend(
+            [
+                base_prose[:4092] + " WORD_SW " + base_prose[4092:],
+                base_prose[:4092] + " TOK_RS   " + base_prose[4092:],
+            ]
+        )
+
+    try:
+        table, kept = enc.encode_column_batches_mt(
+            pa.array(docs, type=pa.string()),
+            tok,
+            batch_size=4,
+            eos_id=eos_id,
+            append_eos=append_eos,
+            truncate=True,
+            max_length=max_length,
+            packing_strategy=None,
+            include_attention_mask=False,
+            num_threads=2,
+        )
+        assert kept == len(docs)
+        got = table["input_ids"].to_pylist()
+        for idx, (doc, actual) in enumerate(zip(docs, got, strict=True)):
+            expected = tok.encode(doc, add_special_tokens=False).ids[:cap]
+            if append_eos:
+                expected = [*expected, 0]
+            assert actual == expected, f"Cap-window mismatch on family={family} append_eos={append_eos} idx={idx}"
+    finally:
+        enc.close()
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("family", ("qwen3", "sp"))
+@pytest.mark.parametrize("include_non_ascii_added", (False, True))
+def test_multi_prefix_simd_scan_parity(family: str, include_non_ascii_added: bool) -> None:
+    """AVX-512BW/AVX2 vpshufb multi-prefix scan (n_starts >= 3) must match Rust across dense false starts and tails."""
+    tok = (
+        _build_sentencepiece_bpe_backend(include_byte_merge=False)
+        if family == "sp"
+        else _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=False)
+    )
+    extra_tokens = [
+        AddedToken("@", special=False),
+        AddedToken("$!", special=False),
+        AddedToken("|END|", special=False),
+        AddedToken("{META}", special=False),
+    ]
+    if include_non_ascii_added:
+        extra_tokens.append(AddedToken("§END§", special=False))
+    tok.add_tokens(extra_tokens)
+
+    enc = build_native_bpe_encoder(tok, num_threads=2)
+    assert enc is not None
+
+    # Dense false-positive start bytes ('<', '[', '|', '$', '{') that fail trig2_bits plus real hits near 64B tails.
+    false_starts = "<a [b |c $d {e " * 40
+    docs = [
+        false_starts,
+        false_starts + "é " + false_starts,
+        false_starts + "@ middle $! |END| {META} <|im_end|> [INST] tail",
+    ]
+    if include_non_ascii_added:
+        docs.append(false_starts + "§END§" + false_starts)
+    for tail_pad in range(0, 70):
+        docs.append(("x" * 128) + "<a [b |c $d {e " + ("y" * tail_pad) + "$!")
+        docs.append(("x" * 128) + "<a [b |c $d {e " + ("y" * tail_pad) + "@")
+
+    try:
+        table, kept = enc.encode_column_batches_mt(
+            pa.array(docs, type=pa.string()),
+            tok,
+            batch_size=16,
+            eos_id=None,
+            append_eos=False,
+            truncate=False,
+            max_length=4096,
+            packing_strategy=None,
+            include_attention_mask=False,
+            num_threads=2,
+        )
+        assert kept == len(docs)
+        got = table["input_ids"].to_pylist()
+        for idx, (doc, actual) in enumerate(zip(docs, got, strict=True)):
+            expected = tok.encode(doc, add_special_tokens=False).ids
+            assert actual == expected, f"Multi-prefix SIMD mismatch idx={idx} non_ascii={include_non_ascii_added}"
+    finally:
+        enc.close()
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("pretty", (False, True))
+@pytest.mark.parametrize("array_merges", (False, True))
+def test_preparse_binary_search_and_direct_added_validation(pretty: bool, array_merges: bool) -> None:
+    """Binary-search vocab/merges split (>131 KiB) and fast added_tokens_decoder validation must match exact JSON."""
+    tok = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=False)
+    obj = json.loads(tok.to_str())
+    vocab = obj["model"]["vocab"]
+    next_id = max(vocab.values()) + 1
+    # Grow vocab + merges past 200 KiB to exercise binary-search narrowing.
+    for k in range(6000):
+        vocab[f"tok_entry_{k:05d}"] = next_id
+        next_id += 1
+    base_merges = obj["model"]["merges"]
+    if array_merges:
+        obj["model"]["merges"] = [m.split(" ") if isinstance(m, str) else m for m in base_merges] + [
+            ["a", "b"] for _ in range(4000)
+        ]
+    else:
+        obj["model"]["merges"] = [m if isinstance(m, str) else " ".join(m) for m in base_merges] + [
+            "a b" for _ in range(4000)
+        ]
+
+    raw = json.dumps(obj, indent=2 if pretty else None).encode("utf-8")
+    assert len(raw) > 200_000
+    fam, nfc, model_pos = bpe_encoder_mod._peek_bpe_family_with_model_pos(raw)
+    assert fam != 0 and not nfc and model_pos > 0
+    parsed = bpe_encoder_mod._preparse_json_metadata_tail(raw, model_pos=model_pos)
+    assert parsed is not None
+    v0, v1, m0, m1, meta = parsed
+    assert raw[v0 : v0 + 1] == b"{" and raw[v1 - 1 : v1] == b"}"
+    assert raw[m0 : m0 + 1] == b"[" and raw[m1 - 1 : m1] == b"]"
+    assert meta["model"]["vocab"] == {} and meta["model"]["merges"] == []
+
+    # Verify _resolve_direct_special_token_ids handles leading-zero keys and rejects mismatches / non-ints.
+    eos_entry = next(e for e in meta["added_tokens"] if e["content"] == "<|endoftext|>")
+    eos_id = eos_entry["id"]
+    added_by_str_id = {str(e["id"]): e["content"] for e in meta["added_tokens"]}
+    added_by_content = {e["content"]: e["id"] for e in meta["added_tokens"]}
+    valid_cfg = {"added_tokens_decoder": {f"00{eos_id}": {"content": "<|endoftext|>"}}}
+    assert bpe_encoder_mod._resolve_direct_special_token_ids(
+        valid_cfg, added_by_str_id, added_by_content, "<|endoftext|>", "<|endoftext|>", None, None, []
+    ) == (eos_id, eos_id, None)
+    bad_mismatch = {"added_tokens_decoder": {str(eos_id): {"content": "<|wrong|>"}}}
+    assert (
+        bpe_encoder_mod._resolve_direct_special_token_ids(
+            bad_mismatch, added_by_str_id, added_by_content, "<|endoftext|>", "<|endoftext|>", None, None, []
+        )
+        is None
+    )
+    bad_key = {"added_tokens_decoder": {"not_an_int": {"content": "<|endoftext|>"}}}
+    assert (
+        bpe_encoder_mod._resolve_direct_special_token_ids(
+            bad_key, added_by_str_id, added_by_content, "<|endoftext|>", "<|endoftext|>", None, None, []
+        )
+        is None
+    )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

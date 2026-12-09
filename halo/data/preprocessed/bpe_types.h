@@ -250,6 +250,7 @@ typedef struct {
     uint32_t   added_8p_lcp_len[4096];
     AddedEntry *added_entries;
     uint8_t   *added_arena;
+    uint32_t   max_added_len;
     int32_t    num_added;
 } BpeModel;
 
@@ -830,7 +831,6 @@ void bpe_cache_free(BpeWorkerCache *c);
 int32_t *bpe_slab_alloc_ids(BpeWorkerSlab *slab, int64_t count, int *out_from_slab);
 void fbvec_free(FbVec *f);
 int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32_t chunk_id);
-int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdVec *out);
 
 /* bpe_encode_sp.c */
 int bpe_encode_segment_sp(
