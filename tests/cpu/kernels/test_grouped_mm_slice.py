@@ -152,7 +152,10 @@ class TestSliceGroupedMM(unittest.TestCase):
                 _can_use_slice_mm(_FakeCudaTensor((2048, 2880)), _FakeCudaTensor((4, 2880, 2880)), (512,) * 4)
             )
             self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((4096, 16)), _FakeCudaTensor((4, 16, 16)), (1024,) * 4))
-            self.assertTrue(_can_use_slice_mm(_FakeCudaTensor((16384, 16)), _FakeCudaTensor((4, 16, 16)), (4096,) * 4))
+            self.assertFalse(
+                _can_use_slice_mm(_FakeCudaTensor((16384, 16)), _FakeCudaTensor((4, 16, 16)), (4096,) * 4)
+            )
+            self.assertTrue(_can_use_slice_mm(_FakeCudaTensor((24576, 16)), _FakeCudaTensor((4, 16, 16)), (6144,) * 4))
             self.assertFalse(
                 _can_use_slice_mm(_FakeCudaTensor((16384, 2880)), _FakeCudaTensor((8, 2880, 2880)), (2048,) * 8)
             )
@@ -348,6 +351,7 @@ class TestSliceGroupedMM(unittest.TestCase):
         with (
             patch.object(torch.Tensor, "is_cuda", property(lambda _self: True)),
             patch("torch._C._current_graph_task_id", return_value=42),
+            patch("halo.kernels.grouped_mm.is_cuda_stream_capturing", return_value=False),
             env_pinned("HALO_EP_ASYNC_DW", "1"),
         ):
             # Explicit EP>1 opt-in required: ep1 (fsdp_shard_ep1_experts) & _warm_expert_gemm pass allow_async_dw=False.

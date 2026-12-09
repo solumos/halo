@@ -85,7 +85,7 @@ def sync_ep_overlap_stream_on_backward_exit(device: torch.device) -> None:
 
 
 def _sync_if_async_dw_pending(mat_b: torch.Tensor | None) -> None:
-    if mat_b is None or not mat_b.is_cuda:
+    if not _async_dw_pending_params or mat_b is None or not mat_b.is_cuda:
         return
     dev_idx = mat_b.device.index if mat_b.device.index is not None else torch.cuda.current_device()
     with _overlap_stream_lock:
@@ -281,7 +281,7 @@ class _SliceGroupedMMFunction(Function):
             offs = offs.to(torch.int32)
         ctx.save_for_backward(
             mat_a if mat_b.requires_grad else None,
-            mat_b if (mat_a.requires_grad or mat_b.requires_grad) else None,
+            mat_b if (mat_a.requires_grad or (allow_async_dw and mat_b.requires_grad)) else None,
             offs,
         )
         ctx.counts = counts
@@ -327,7 +327,7 @@ class _HybridSliceGroupedMMFunction(Function):
             offs = offs.to(torch.int32)
         ctx.save_for_backward(
             mat_a if mat_b.requires_grad else None,
-            mat_b if (mat_a.requires_grad or mat_b.requires_grad) else None,
+            mat_b if (mat_a.requires_grad or (allow_async_dw and mat_b.requires_grad)) else None,
             offs,
         )
         ctx.counts = counts
@@ -366,7 +366,7 @@ class _GroupedMMFunction(Function):
             offs = offs.to(torch.int32)
         ctx.save_for_backward(
             mat_a if mat_b.requires_grad else None,
-            mat_b if (mat_a.requires_grad or mat_b.requires_grad) else None,
+            mat_b if (mat_a.requires_grad or (allow_async_dw and mat_b.requires_grad)) else None,
             offs,
         )
         ctx.allow_async_dw = allow_async_dw
@@ -440,7 +440,7 @@ class _ReplaySliceGroupedMMFunction(Function):
             offs = offs.to(torch.int32)
         ctx.save_for_backward(
             mat_a if mat_b.requires_grad else None,
-            mat_b if (mat_a.requires_grad or mat_b.requires_grad) else None,
+            mat_b if (mat_a.requires_grad or (allow_async_dw and mat_b.requires_grad)) else None,
             offs,
         )
         ctx.counts = counts
@@ -488,7 +488,7 @@ class _ReplayGroupedMMFunction(Function):
             offs = offs.to(torch.int32)
         ctx.save_for_backward(
             mat_a if mat_b.requires_grad else None,
-            mat_b if (mat_a.requires_grad or mat_b.requires_grad) else None,
+            mat_b if (mat_a.requires_grad or (allow_async_dw and mat_b.requires_grad)) else None,
             offs,
         )
         ctx.allow_async_dw = allow_async_dw
