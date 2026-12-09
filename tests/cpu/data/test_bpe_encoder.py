@@ -2808,8 +2808,8 @@ def test_cap_windowed_document_scan_parity(family: str, append_eos: bool) -> Non
         tok = _build_real_bpe_backend(_REGEX_BY_NAME[family], nfc=(family == "qwen3"))
         tok.add_tokens(
             [
-                AddedToken("WORD_SW", single_word=True, special=False),
-                AddedToken("TOK_RS", rstrip=True, special=False),
+                AddedToken("WORD_SW", single_word=True, normalized=False, special=False),
+                AddedToken("TOK_RS", rstrip=True, normalized=False, special=False),
             ]
         )
 
@@ -2938,7 +2938,7 @@ def test_preparse_binary_search_and_direct_added_validation(pretty: bool, array_
     vocab = obj["model"]["vocab"]
     next_id = max(vocab.values()) + 1
     # Grow vocab + merges past 200 KiB to exercise binary-search narrowing.
-    for k in range(6000):
+    for k in range(8000):
         vocab[f"tok_entry_{k:05d}"] = next_id
         next_id += 1
     base_merges = obj["model"]["merges"]
