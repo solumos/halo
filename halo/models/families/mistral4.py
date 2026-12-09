@@ -22,6 +22,8 @@ from halo.hardware import begin_cuda_capture_scope, end_cuda_capture_scope, is_c
 from halo.kernels.grouped_mm import grouped_mm_output_replay
 from halo.kernels.mla_rotary import (
     mla_kv_proj_qkv_rope_scale_expand,
+    mla_pre_attn_backward_from_dqkv,
+    mla_pre_attn_forward_no_grad,
     mla_pre_attn_replay,
     mla_q_replay_kv_proj_rope_expand,
     mla_qkv_rope_scale_expand,
@@ -53,6 +55,8 @@ from halo.models.attention.backend_setup import (
     mark_unpacked_position_ids,
     reserve_recompute_replay_bytes,
     resolve_direct_flash_call,
+    resolve_direct_flash_lse_backward_spec,
+    run_direct_flash_backward,
     run_replayed_direct_flash,
 )
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
@@ -500,6 +504,179 @@ def _can_replay_mla_pre_attn(
     )
 
 
+class _LeanUnckptMlaAttention(torch.autograd.Function):
+    """Uncheckpointed MLA attention dropping expanded ``(Q, K, V)`` across backward (``-128 MiB/L @4k``,
+    ``-512 MiB/L @16k``) and recomputing ``q_b_proj + kv_b_proj + RoPE`` from compact ``(q_in, kv_normed, k_rot)``
+    while keeping ``(attn_out, lse)`` so FlashAttention forward is never recomputed."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        q_in: torch.Tensor,
+        w_q: torch.Tensor,
+        kv_normed: torch.Tensor,
+        w_kv_b: torch.Tensor,
+        k_rot: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        position_ids: torch.Tensor,
+        impl: str,
+        flash_fn,
+        call_kwargs: dict,
+        lse_spec: tuple,
+        is_varlen: bool,
+        d_nope: int,
+        d_rope: int,
+        d_v: int,
+        beta: float,
+        orig_max_pe: int,
+        interleave: bool,
+        zero_copy_v: bool,
+        unit_scale: bool,
+    ) -> torch.Tensor:
+        batch_size, seq_len = q_in.shape[0], q_in.shape[1]
+        q_out, k_out, v_out, cos_t, sin_t, pos_t, strides = mla_pre_attn_forward_no_grad(
+            q_in,
+            w_q,
+            kv_normed,
+            w_kv_b,
+            k_rot,
+            cos,
+            sin,
+            position_ids,
+            d_nope=d_nope,
+            d_rope=d_rope,
+            d_v=d_v,
+            beta=beta,
+            orig_max_pe=orig_max_pe,
+            interleave=interleave,
+            zero_copy_v=zero_copy_v,
+            unit_scale=unit_scale,
+        )
+        if is_varlen:
+            q_fa = q_out.view(batch_size * seq_len, -1, d_nope + d_rope)
+            k_fa = k_out.view(batch_size * seq_len, -1, d_nope + d_rope)
+            v_fa = v_out.squeeze(0) if batch_size == 1 else v_out.reshape(batch_size * seq_len, -1, d_v)
+        else:
+            q_fa, k_fa, v_fa = q_out, k_out, v_out
+        lse_key, win_l, win_r, cu_q, cu_k, max_q, max_k = lse_spec
+        lse_kwargs = dict(call_kwargs)
+        lse_kwargs[lse_key] = True
+        if cu_q is not None:
+            lse_kwargs["cu_seqlens_q"] = cu_q
+            lse_kwargs["cu_seqlens_k"] = cu_k
+        with torch.no_grad():
+            res = flash_fn(q_fa, k_fa, v_fa, **lse_kwargs)
+        del q_out, k_out, v_out, q_fa, k_fa, v_fa
+        attn_out, lse = res[0], res[1]
+        k_rot_save = k_rot.contiguous() if k_rot._base is not None else k_rot
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(q_in, w_q, kv_normed, w_kv_b, k_rot_save, cos_t, sin_t, pos_t, attn_out, lse, cu_q, cu_k)
+        ctx.strides = strides
+        ctx.dims = (d_nope, d_rope, d_v, float(beta), float(orig_max_pe), interleave)
+        ctx.k_rot_shape = k_rot.shape
+        ctx.impl = impl
+        ctx.is_varlen = is_varlen
+        ctx.zero_copy_v = zero_copy_v
+        ctx.unit_scale = unit_scale
+        ctx.softmax_scale = float(call_kwargs["softmax_scale"])
+        ctx.causal = bool(call_kwargs["causal"])
+        ctx.win_l = win_l
+        ctx.win_r = win_r
+        ctx.deterministic = bool(call_kwargs.get("deterministic", False))
+        ctx.max_q = max_q
+        ctx.max_k = max_k
+        ctx.batch_size = batch_size
+        ctx.seq_len = seq_len
+        ctx.d_nope = d_nope
+        ctx.d_rope = d_rope
+        ctx.d_v = d_v
+        return attn_out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor | None):
+        if grad_out is None or not any(ctx.needs_input_grad[:5]):
+            return (None,) * 21
+        q_in, w_q, kv_normed, w_kv_b, k_rot_save, cos_t, sin_t, pos_t, attn_out, lse, cu_q, cu_k = ctx.saved_tensors
+        d_nope, d_rope, d_v, beta, orig_max_pe, interleave = ctx.dims
+        q_out, k_out, v_out, *_ = mla_pre_attn_forward_no_grad(
+            q_in,
+            w_q,
+            kv_normed,
+            w_kv_b,
+            k_rot_save,
+            cos_t,
+            sin_t,
+            pos_t,
+            d_nope=d_nope,
+            d_rope=d_rope,
+            d_v=d_v,
+            beta=beta,
+            orig_max_pe=int(orig_max_pe),
+            interleave=interleave,
+            zero_copy_v=ctx.zero_copy_v,
+            unit_scale=ctx.unit_scale,
+        )
+        if ctx.is_varlen:
+            q_fa = q_out.view(ctx.batch_size * ctx.seq_len, -1, d_nope + d_rope)
+            k_fa = k_out.view(ctx.batch_size * ctx.seq_len, -1, d_nope + d_rope)
+            v_fa = v_out.squeeze(0) if ctx.batch_size == 1 else v_out.reshape(ctx.batch_size * ctx.seq_len, -1, d_v)
+            dout_fa = grad_out.reshape(ctx.batch_size * ctx.seq_len, -1, d_v)
+        else:
+            q_fa, k_fa, v_fa = q_out, k_out, v_out
+            dout_fa = grad_out
+        dq_fa, dk_fa, dv_fa = run_direct_flash_backward(
+            ctx.impl,
+            dout_fa,
+            q_fa,
+            k_fa,
+            v_fa,
+            attn_out,
+            lse,
+            softmax_scale=ctx.softmax_scale,
+            causal=ctx.causal,
+            window_left=ctx.win_l,
+            window_right=ctx.win_r,
+            deterministic=ctx.deterministic,
+            cu_seqlens_q=cu_q,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=ctx.max_q,
+            max_seqlen_k=ctx.max_k,
+        )
+        del q_out, k_out, v_out, q_fa, k_fa, v_fa
+        if ctx.is_varlen:
+            num_heads = dq_fa.shape[1]
+            grad_q = dq_fa.view(ctx.batch_size, ctx.seq_len, num_heads, d_nope + d_rope)
+            grad_k = dk_fa.view(ctx.batch_size, ctx.seq_len, num_heads, d_nope + d_rope)
+            grad_v = dv_fa.view(ctx.batch_size, ctx.seq_len, num_heads, d_v)
+        else:
+            grad_q, grad_k, grad_v = dq_fa, dk_fa, dv_fa
+        d_q_in, d_w_q, d_kv_normed, d_w_kv_b, d_k_rot = mla_pre_attn_backward_from_dqkv(
+            q_in,
+            w_q,
+            kv_normed,
+            w_kv_b,
+            cos_t,
+            sin_t,
+            pos_t,
+            ctx.strides,
+            ctx.dims,
+            ctx.k_rot_shape,
+            grad_q,
+            grad_k,
+            grad_v,
+            need_q_in=ctx.needs_input_grad[0],
+            need_w_q=ctx.needs_input_grad[1],
+            need_kv_in=ctx.needs_input_grad[2],
+            need_w_kv=ctx.needs_input_grad[3],
+            need_k_rot=ctx.needs_input_grad[4],
+            in_place_dq=True,
+            unit_scale=ctx.unit_scale,
+        )
+        return (d_q_in, d_w_q, d_kv_normed, d_w_kv_b, d_k_rot) + (None,) * 16
+
+
 def _build_forward(original):
     @takes_legacy_cache_names
     @functools.wraps(original)
@@ -815,7 +992,60 @@ def _build_forward(original):
                     )
                     mla_qkv_replayed = True
 
-        if not mla_qkv_replayed:
+        lean_unckpt_ran = False
+        unckpt_for_bwd = torch.is_grad_enabled() and (scope is None or is_adaptive_probe_active())
+        if (
+            not mla_qkv_replayed
+            and unckpt_for_bwd
+            and direct_flash is not None
+            and not torch.is_anomaly_enabled()
+            and not (q_in.is_cuda and is_cuda_stream_capturing())
+            and _can_replay_mla_pre_attn(self, q_proj_mod, q_in, kv_normed)
+            and (
+                q_in.requires_grad
+                or q_proj_mod.weight.requires_grad
+                or kv_normed.requires_grad
+                or self.kv_b_proj.weight.requires_grad
+                or k_rot.requires_grad
+            )
+        ):
+            flash_fn, call_kwargs, is_varlen = direct_flash
+            lse_spec = resolve_direct_flash_lse_backward_spec(
+                self.config._attn_implementation, call_kwargs, is_varlen=is_varlen
+            )
+            if lse_spec is not None:
+                attn_output = _LeanUnckptMlaAttention.apply(
+                    q_in,
+                    q_proj_mod.weight,
+                    kv_normed,
+                    self.kv_b_proj.weight,
+                    k_rot,
+                    cos,
+                    sin,
+                    position_ids,
+                    self.config._attn_implementation,
+                    flash_fn,
+                    call_kwargs,
+                    lse_spec,
+                    is_varlen,
+                    self.qk_nope_head_dim,
+                    self.qk_rope_head_dim,
+                    self.v_head_dim,
+                    beta,
+                    orig_max_pe,
+                    interleave,
+                    can_zero_copy_v,
+                    unit_scale,
+                )
+                attn_weights = None
+                attn_output = (
+                    attn_output.view(batch_size, seq_length, -1)
+                    if attn_output.is_contiguous()
+                    else attn_output.reshape(batch_size, seq_length, -1).contiguous()
+                )
+                lean_unckpt_ran = True
+
+        if not lean_unckpt_ran and not mla_qkv_replayed:
             q_states = q_proj_mod(q_in)
             # Plain nn.Linear backward never saves its output; keeping q_states as a 3-D non-view tensor lets mark_dirty
             # run legally on both Pass 1 (no_grad) and Pass 2 (enable_grad) inside multi-output MLA autograd functions.
@@ -862,7 +1092,6 @@ def _build_forward(original):
             # Full (Q,K,V) replay emits contiguous V in Triton; lean Q-only replay keeps zero_copy_v=True in Pass 1.
             # Uncheckpointed layers (and the Step-2 adaptive probe) emit contiguous V so FlashAttention does not pin
             # the larger kv_b buffer across backward (-192 MiB/layer at 49k).
-            unckpt_for_bwd = torch.is_grad_enabled() and (scope is None or is_adaptive_probe_active())
             use_zero_copy_v = can_zero_copy_v and qkv_lease is None and not unckpt_for_bwd
             try:
                 if _can_fuse_kv_b_proj(self, kv_normed, q_states, batch_size, seq_length):
@@ -923,7 +1152,7 @@ def _build_forward(original):
                     q_only_lease.release()
                 raise
 
-        if direct_flash is not None:
+        if not lean_unckpt_ran and direct_flash is not None:
             flash_fn, call_kwargs, is_varlen = direct_flash
             fa_margins = getattr(_mistral4_replay_tls, "margins", None)
             fa_margin = None if fa_margins is None else fa_margins[3]
@@ -964,7 +1193,7 @@ def _build_forward(original):
                 if attn_output.is_contiguous()
                 else attn_output.reshape(batch_size, seq_length, -1).contiguous()
             )
-        else:
+        elif not lean_unckpt_ran:
             query_states = query_states.transpose(1, 2)
             key_states, value_states = key_states.transpose(1, 2), value_states.transpose(1, 2)
             attention_interface = mistral4_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(

@@ -34,6 +34,17 @@ _BWD_MIN_BLOCK_K = 256
 _BWD_BLOCK_K = 2048
 _DELTA_BLOCK_D = 512
 _NUM_WARPS = 8
+_FLASH512_LOG2E = 1.4426950408889634
+_FLASH512_MIN_SEQ = 256
+_FLASH512_D_HALF = 256
+_FLASH512_GROUP = 8
+_FLASH512_FWD_BLOCK_Q = 8
+_FLASH512_FWD_BLOCK_M = _FLASH512_FWD_BLOCK_Q * _FLASH512_GROUP
+_FLASH512_FWD_BLOCK_N = 32
+_FLASH512_BWD_BLOCK_Q = 4
+_FLASH512_BWD_BLOCK_M = _FLASH512_BWD_BLOCK_Q * _FLASH512_GROUP
+_FLASH512_BWD_DKV_BLOCK_N = 16
+_FLASH512_BWD_DQ_BLOCK_N = 32
 
 
 @functools.cache
@@ -1506,6 +1517,775 @@ class _TiledGQACausalAttention(torch.autograd.Function):
         )
 
 
+@triton.jit(do_not_specialize=["seq", "kv_heads", "sm_scale"])
+def _flash_gqa512_fwd_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    out_ptr,
+    lse_ptr,
+    docs_ptr,
+    seq,
+    kv_heads,
+    sm_scale,
+    HAS_DOC_IDS: tl.constexpr,
+    BLOCK_Q: tl.constexpr,
+    GROUP: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    D_HALF: tl.constexpr,
+):
+    """Split-D (256+256) GQA-packed FlashAttention-512 forward storing ``out`` directly in ``[B, S, H, 512]``."""
+    n_q_blocks = tl.cdiv(seq, BLOCK_Q)
+    # Reverse Q-block launch order so the longest causal rows start first and minimize wave-tail imbalance.
+    pid_m = n_q_blocks - 1 - tl.program_id(0)
+    pid_bhkv = tl.program_id(1)
+    pid_bhkv_i64 = pid_bhkv.to(tl.int64)
+    b = pid_bhkv // kv_heads
+    kv_h = pid_bhkv - b * kv_heads
+    b_i64 = b.to(tl.int64)
+    kv_h_i64 = kv_h.to(tl.int64)
+    seq_i64 = tl.zeros((), dtype=tl.int64) + seq
+
+    q_tok_0 = pid_m * BLOCK_Q
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, D_HALF)
+    q_tok = q_tok_0 + (offs_m // GROUP)
+    g_idx = offs_m % GROUP
+    q_mask = q_tok < seq
+
+    q_base = q_ptr + pid_bhkv_i64 * (seq_i64 * GROUP * (2 * D_HALF))
+    q_row_off = (q_tok_0 * GROUP + offs_m).to(tl.int64) * (2 * D_HALF)
+    q0 = tl.load(q_base + q_row_off[:, None] + offs_d[None, :], mask=q_mask[:, None], other=0.0)
+    q1 = tl.load(q_base + q_row_off[:, None] + D_HALF + offs_d[None, :], mask=q_mask[:, None], other=0.0)
+
+    if HAS_DOC_IDS:
+        doc_q = tl.load(docs_ptr + b_i64 * seq_i64 + q_tok.to(tl.int64), mask=q_mask, other=-2)
+    else:
+        doc_q = tl.zeros([BLOCK_M], dtype=tl.int32)
+
+    k_base = k_ptr + pid_bhkv_i64 * (seq_i64 * (2 * D_HALF))
+    v_base = v_ptr + pid_bhkv_i64 * (seq_i64 * (2 * D_HALF))
+
+    m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
+    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+    acc0 = tl.zeros([BLOCK_M, D_HALF], dtype=tl.float32)
+    acc1 = tl.zeros([BLOCK_M, D_HALF], dtype=tl.float32)
+
+    offs_n = tl.arange(0, BLOCK_N)
+    kv_end = tl.minimum(q_tok_0 + BLOCK_Q, seq)
+
+    # Full unmasked blocks strictly before q_tok_0 (when not HAS_DOC_IDS) skip per-element causal masking.
+    full_end = (q_tok_0 // BLOCK_N) * BLOCK_N if not HAS_DOC_IDS else 0
+    for kv_start in range(0, full_end, BLOCK_N):
+        k_off = (kv_start + offs_n).to(tl.int64) * (2 * D_HALF)
+        k0 = tl.load(k_base + k_off[:, None] + offs_d[None, :])
+        k1 = tl.load(k_base + k_off[:, None] + D_HALF + offs_d[None, :])
+        s = tl.dot(q0, tl.trans(k0))
+        s = tl.dot(q1, tl.trans(k1), acc=s) * sm_scale
+        m_ij = tl.max(s, axis=1)
+        m_new = tl.maximum(m_i, m_ij)
+        alpha = tl.math.exp2(m_i - m_new)
+        p = tl.math.exp2(s - m_new[:, None])
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        p_cast = p.to(q0.dtype)
+        v0 = tl.load(v_base + k_off[:, None] + offs_d[None, :])
+        v1 = tl.load(v_base + k_off[:, None] + D_HALF + offs_d[None, :])
+        acc0 = tl.dot(p_cast, v0, acc=acc0 * alpha[:, None])
+        acc1 = tl.dot(p_cast, v1, acc=acc1 * alpha[:, None])
+        m_i = m_new
+
+    for kv_start in range(full_end, kv_end, BLOCK_N):
+        k_tok = kv_start + offs_n
+        k_mask = k_tok < seq
+        if HAS_DOC_IDS:
+            doc_k = tl.load(docs_ptr + b_i64 * seq_i64 + k_tok.to(tl.int64), mask=k_mask, other=-1)
+            valid = (
+                (k_tok[None, :] <= q_tok[:, None])
+                & k_mask[None, :]
+                & q_mask[:, None]
+                & (doc_q[:, None] == doc_k[None, :])
+            )
+            has_any = tl.sum(valid.to(tl.int32)) > 0
+        else:
+            valid = (k_tok[None, :] <= q_tok[:, None]) & k_mask[None, :] & q_mask[:, None]
+            has_any = True
+        if has_any:
+            k_off = k_tok.to(tl.int64) * (2 * D_HALF)
+            k0 = tl.load(k_base + k_off[:, None] + offs_d[None, :], mask=k_mask[:, None], other=0.0)
+            k1 = tl.load(k_base + k_off[:, None] + D_HALF + offs_d[None, :], mask=k_mask[:, None], other=0.0)
+            s = tl.dot(q0, tl.trans(k0))
+            s = tl.dot(q1, tl.trans(k1), acc=s) * sm_scale
+            s = tl.where(valid, s, float("-inf"))
+            m_ij = tl.max(s, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.where(m_new > float("-inf"), tl.math.exp2(m_i - m_new), 0.0)
+            p = tl.where(valid, tl.math.exp2(s - m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            p_cast = p.to(q0.dtype)
+            v0 = tl.load(v_base + k_off[:, None] + offs_d[None, :], mask=k_mask[:, None], other=0.0)
+            v1 = tl.load(v_base + k_off[:, None] + D_HALF + offs_d[None, :], mask=k_mask[:, None], other=0.0)
+            acc0 = tl.dot(p_cast, v0, acc=acc0 * alpha[:, None])
+            acc1 = tl.dot(p_cast, v1, acc=acc1 * alpha[:, None])
+            m_i = m_new
+
+    inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
+    acc0 = acc0 * inv_l[:, None]
+    acc1 = acc1 * inv_l[:, None]
+    lse2 = tl.where(l_i > 0.0, m_i + tl.math.log2(l_i), float("-inf"))
+
+    # Store directly into [B, S, Hkv * G, 512] (eliminates out_gh -> out_bshd transpose kernel).
+    out_row_off = (((b_i64 * seq_i64 + q_tok.to(tl.int64)) * kv_heads + kv_h_i64) * GROUP + g_idx.to(tl.int64)) * (
+        2 * D_HALF
+    )
+    tl.store(out_ptr + out_row_off[:, None] + offs_d[None, :], acc0.to(q0.dtype), mask=q_mask[:, None])
+    tl.store(out_ptr + out_row_off[:, None] + D_HALF + offs_d[None, :], acc1.to(q0.dtype), mask=q_mask[:, None])
+    lse_off = (pid_bhkv_i64 * GROUP + g_idx.to(tl.int64)) * seq_i64 + q_tok.to(tl.int64)
+    tl.store(lse_ptr + lse_off, lse2, mask=q_mask)
+
+
+@triton.jit
+def _flash_gqa512_dkv_step_masked(
+    q_base,
+    do_ptr,
+    lse_ptr,
+    delta_ptr,
+    docs_ptr,
+    k0,
+    k1,
+    v0,
+    v1,
+    dk0,
+    dk1,
+    dv0,
+    dv1,
+    k_tok,
+    k_mask,
+    doc_k,
+    q_tok_0,
+    offs_m,
+    offs_d,
+    g_idx,
+    b_i64,
+    kv_h_i64,
+    kv_heads,
+    lse_base,
+    seq,
+    seq_i64,
+    scale,
+    sm_scale,
+    HAS_DOC_IDS: tl.constexpr,
+    NEEDS_K: tl.constexpr,
+    NEEDS_V: tl.constexpr,
+    GROUP: tl.constexpr,
+    D_HALF: tl.constexpr,
+):
+    q_tok = q_tok_0 + (offs_m // GROUP)
+    q_mask = q_tok < seq
+    if HAS_DOC_IDS:
+        doc_q = tl.load(docs_ptr + b_i64 * seq_i64 + q_tok.to(tl.int64), mask=q_mask, other=-2)
+        valid = (
+            (k_tok[None, :] <= q_tok[:, None]) & k_mask[None, :] & q_mask[:, None] & (doc_q[:, None] == doc_k[None, :])
+        )
+        has_any = tl.sum(valid.to(tl.int32)) > 0
+    else:
+        valid = (k_tok[None, :] <= q_tok[:, None]) & k_mask[None, :] & q_mask[:, None]
+        has_any = True
+    if has_any:
+        q_row_off = (q_tok_0 * GROUP + offs_m).to(tl.int64) * (2 * D_HALF)
+        q0 = tl.load(q_base + q_row_off[:, None] + offs_d[None, :], mask=q_mask[:, None], other=0.0)
+        q1 = tl.load(q_base + q_row_off[:, None] + D_HALF + offs_d[None, :], mask=q_mask[:, None], other=0.0)
+        do_row_off = (((b_i64 * seq_i64 + q_tok.to(tl.int64)) * kv_heads + kv_h_i64) * GROUP + g_idx.to(tl.int64)) * (
+            2 * D_HALF
+        )
+        do0 = tl.load(do_ptr + do_row_off[:, None] + offs_d[None, :], mask=q_mask[:, None], other=0.0)
+        do1 = tl.load(do_ptr + do_row_off[:, None] + D_HALF + offs_d[None, :], mask=q_mask[:, None], other=0.0)
+        ld_off = (lse_base + g_idx.to(tl.int64)) * seq_i64 + q_tok.to(tl.int64)
+        lse2 = tl.load(lse_ptr + ld_off, mask=q_mask, other=0.0)
+        s = tl.dot(q0, tl.trans(k0))
+        s = tl.dot(q1, tl.trans(k1), acc=s)
+        p = tl.where(valid, tl.math.exp2(s * sm_scale - lse2[:, None]), 0.0)
+        if NEEDS_V:
+            p_cast = p.to(q0.dtype)
+            dv0 = tl.dot(tl.trans(p_cast), do0, acc=dv0)
+            dv1 = tl.dot(tl.trans(p_cast), do1, acc=dv1)
+        if NEEDS_K:
+            delta_m = tl.load(delta_ptr + ld_off, mask=q_mask, other=0.0)
+            dp = tl.dot(do0, tl.trans(v0))
+            dp = tl.dot(do1, tl.trans(v1), acc=dp)
+            ds = tl.where(valid, p * (dp - delta_m[:, None]) * scale, 0.0).to(q0.dtype)
+            dk0 = tl.dot(tl.trans(ds), q0, acc=dk0)
+            dk1 = tl.dot(tl.trans(ds), q1, acc=dk1)
+    return dk0, dk1, dv0, dv1
+
+
+@triton.jit(do_not_specialize=["seq", "kv_heads", "scale", "sm_scale"])
+def _flash_gqa512_bwd_dkv_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    do_ptr,
+    lse_ptr,
+    delta_ptr,
+    docs_ptr,
+    dk_ptr,
+    dv_ptr,
+    seq,
+    kv_heads,
+    scale,
+    sm_scale,
+    HAS_DOC_IDS: tl.constexpr,
+    NEEDS_K: tl.constexpr,
+    NEEDS_V: tl.constexpr,
+    BLOCK_Q: tl.constexpr,
+    GROUP: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    D_HALF: tl.constexpr,
+):
+    """Deterministic atomic-free Split-D FlashAttention-512 ``dK``/``dV`` backward."""
+    pid_n = tl.program_id(0)
+    pid_bhkv = tl.program_id(1)
+    pid_bhkv_i64 = pid_bhkv.to(tl.int64)
+    b = pid_bhkv // kv_heads
+    kv_h = pid_bhkv - b * kv_heads
+    b_i64 = b.to(tl.int64)
+    kv_h_i64 = kv_h.to(tl.int64)
+    seq_i64 = tl.zeros((), dtype=tl.int64) + seq
+
+    kv_start = pid_n * BLOCK_N
+    offs_n = tl.arange(0, BLOCK_N)
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, D_HALF)
+    k_tok = kv_start + offs_n
+    k_mask = k_tok < seq
+
+    kv_base_off = pid_bhkv_i64 * (seq_i64 * (2 * D_HALF))
+    k_row_off = k_tok.to(tl.int64) * (2 * D_HALF)
+    k0 = tl.load(k_ptr + kv_base_off + k_row_off[:, None] + offs_d[None, :], mask=k_mask[:, None], other=0.0)
+    k1 = tl.load(k_ptr + kv_base_off + k_row_off[:, None] + D_HALF + offs_d[None, :], mask=k_mask[:, None], other=0.0)
+    if NEEDS_K:
+        v0 = tl.load(v_ptr + kv_base_off + k_row_off[:, None] + offs_d[None, :], mask=k_mask[:, None], other=0.0)
+        v1 = tl.load(
+            v_ptr + kv_base_off + k_row_off[:, None] + D_HALF + offs_d[None, :], mask=k_mask[:, None], other=0.0
+        )
+    else:
+        # SSA placeholder when NEEDS_K=False (unused; avoids loading V).
+        v0 = k0
+        v1 = k1
+
+    if HAS_DOC_IDS:
+        doc_k = tl.load(docs_ptr + b_i64 * seq_i64 + k_tok.to(tl.int64), mask=k_mask, other=-1)
+    else:
+        doc_k = tl.zeros([BLOCK_N], dtype=tl.int32)
+
+    dk0 = tl.zeros([BLOCK_N, D_HALF], dtype=tl.float32)
+    dk1 = tl.zeros([BLOCK_N, D_HALF], dtype=tl.float32)
+    dv0 = tl.zeros([BLOCK_N, D_HALF], dtype=tl.float32)
+    dv1 = tl.zeros([BLOCK_N, D_HALF], dtype=tl.float32)
+
+    q_base = q_ptr + pid_bhkv_i64 * (seq_i64 * GROUP * (2 * D_HALF))
+    g_idx = offs_m % GROUP
+    lse_base = pid_bhkv_i64 * GROUP
+
+    q_start_aligned = (kv_start // BLOCK_Q) * BLOCK_Q
+    if HAS_DOC_IDS:
+        diag_end = seq
+        interior_end = seq
+    else:
+        raw_diag_end = tl.minimum(((kv_start + BLOCK_N + BLOCK_Q - 1) // BLOCK_Q) * BLOCK_Q, seq)
+        raw_interior_end = (seq // BLOCK_Q) * BLOCK_Q
+        use_interior = (kv_start + BLOCK_N <= seq) & (raw_interior_end > raw_diag_end)
+        diag_end = tl.where(use_interior, raw_diag_end, seq)
+        interior_end = tl.where(use_interior, raw_interior_end, seq)
+
+    for q_tok_0 in range(q_start_aligned, diag_end, BLOCK_Q):
+        dk0, dk1, dv0, dv1 = _flash_gqa512_dkv_step_masked(
+            q_base,
+            do_ptr,
+            lse_ptr,
+            delta_ptr,
+            docs_ptr,
+            k0,
+            k1,
+            v0,
+            v1,
+            dk0,
+            dk1,
+            dv0,
+            dv1,
+            k_tok,
+            k_mask,
+            doc_k,
+            q_tok_0,
+            offs_m,
+            offs_d,
+            g_idx,
+            b_i64,
+            kv_h_i64,
+            kv_heads,
+            lse_base,
+            seq,
+            seq_i64,
+            scale,
+            sm_scale,
+            HAS_DOC_IDS,
+            NEEDS_K,
+            NEEDS_V,
+            GROUP,
+            D_HALF,
+        )
+
+    for q_tok_0 in range(diag_end, interior_end, BLOCK_Q):
+        q_tok = q_tok_0 + (offs_m // GROUP)
+        q_row_off = (q_tok_0 * GROUP + offs_m).to(tl.int64) * (2 * D_HALF)
+        q0 = tl.load(q_base + q_row_off[:, None] + offs_d[None, :])
+        q1 = tl.load(q_base + q_row_off[:, None] + D_HALF + offs_d[None, :])
+        do_row_off = (((b_i64 * seq_i64 + q_tok.to(tl.int64)) * kv_heads + kv_h_i64) * GROUP + g_idx.to(tl.int64)) * (
+            2 * D_HALF
+        )
+        do0 = tl.load(do_ptr + do_row_off[:, None] + offs_d[None, :])
+        do1 = tl.load(do_ptr + do_row_off[:, None] + D_HALF + offs_d[None, :])
+        ld_off = (lse_base + g_idx.to(tl.int64)) * seq_i64 + q_tok.to(tl.int64)
+        lse2 = tl.load(lse_ptr + ld_off)
+        s = tl.dot(q0, tl.trans(k0))
+        s = tl.dot(q1, tl.trans(k1), acc=s)
+        p = tl.math.exp2(s * sm_scale - lse2[:, None])
+        if NEEDS_V:
+            p_cast = p.to(q0.dtype)
+            dv0 = tl.dot(tl.trans(p_cast), do0, acc=dv0)
+            dv1 = tl.dot(tl.trans(p_cast), do1, acc=dv1)
+        if NEEDS_K:
+            delta_m = tl.load(delta_ptr + ld_off)
+            dp = tl.dot(do0, tl.trans(v0))
+            dp = tl.dot(do1, tl.trans(v1), acc=dp)
+            ds = (p * (dp - delta_m[:, None]) * scale).to(q0.dtype)
+            dk0 = tl.dot(tl.trans(ds), q0, acc=dk0)
+            dk1 = tl.dot(tl.trans(ds), q1, acc=dk1)
+
+    for q_tok_0 in range(interior_end, seq, BLOCK_Q):
+        dk0, dk1, dv0, dv1 = _flash_gqa512_dkv_step_masked(
+            q_base,
+            do_ptr,
+            lse_ptr,
+            delta_ptr,
+            docs_ptr,
+            k0,
+            k1,
+            v0,
+            v1,
+            dk0,
+            dk1,
+            dv0,
+            dv1,
+            k_tok,
+            k_mask,
+            doc_k,
+            q_tok_0,
+            offs_m,
+            offs_d,
+            g_idx,
+            b_i64,
+            kv_h_i64,
+            kv_heads,
+            lse_base,
+            seq,
+            seq_i64,
+            scale,
+            sm_scale,
+            HAS_DOC_IDS,
+            NEEDS_K,
+            NEEDS_V,
+            GROUP,
+            D_HALF,
+        )
+
+    if NEEDS_K:
+        tl.store(dk_ptr + kv_base_off + k_row_off[:, None] + offs_d[None, :], dk0.to(k0.dtype), mask=k_mask[:, None])
+        tl.store(
+            dk_ptr + kv_base_off + k_row_off[:, None] + D_HALF + offs_d[None, :],
+            dk1.to(k0.dtype),
+            mask=k_mask[:, None],
+        )
+    if NEEDS_V:
+        tl.store(dv_ptr + kv_base_off + k_row_off[:, None] + offs_d[None, :], dv0.to(k0.dtype), mask=k_mask[:, None])
+        tl.store(
+            dv_ptr + kv_base_off + k_row_off[:, None] + D_HALF + offs_d[None, :],
+            dv1.to(k0.dtype),
+            mask=k_mask[:, None],
+        )
+
+
+@triton.jit(do_not_specialize=["seq", "kv_heads", "scale", "sm_scale"])
+def _flash_gqa512_bwd_dq_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    do_ptr,
+    lse_ptr,
+    delta_ptr,
+    docs_ptr,
+    dq_ptr,
+    seq,
+    kv_heads,
+    scale,
+    sm_scale,
+    HAS_DOC_IDS: tl.constexpr,
+    BLOCK_Q: tl.constexpr,
+    GROUP: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    D_HALF: tl.constexpr,
+):
+    """Deterministic atomic-free Split-D FlashAttention-512 ``dQ`` backward storing directly to ``[B, Hkv, S, G, 512]``."""
+    n_q_blocks = tl.cdiv(seq, BLOCK_Q)
+    pid_m = n_q_blocks - 1 - tl.program_id(0)
+    pid_bhkv = tl.program_id(1)
+    pid_bhkv_i64 = pid_bhkv.to(tl.int64)
+    b = pid_bhkv // kv_heads
+    kv_h = pid_bhkv - b * kv_heads
+    b_i64 = b.to(tl.int64)
+    kv_h_i64 = kv_h.to(tl.int64)
+    seq_i64 = tl.zeros((), dtype=tl.int64) + seq
+
+    q_tok_0 = pid_m * BLOCK_Q
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_n = tl.arange(0, BLOCK_N)
+    offs_d = tl.arange(0, D_HALF)
+    q_tok = q_tok_0 + (offs_m // GROUP)
+    g_idx = offs_m % GROUP
+    q_mask = q_tok < seq
+
+    q_base = q_ptr + pid_bhkv_i64 * (seq_i64 * GROUP * (2 * D_HALF))
+    q_row_off = (q_tok_0 * GROUP + offs_m).to(tl.int64) * (2 * D_HALF)
+    q0 = tl.load(q_base + q_row_off[:, None] + offs_d[None, :], mask=q_mask[:, None], other=0.0)
+    q1 = tl.load(q_base + q_row_off[:, None] + D_HALF + offs_d[None, :], mask=q_mask[:, None], other=0.0)
+    do_row_off = (((b_i64 * seq_i64 + q_tok.to(tl.int64)) * kv_heads + kv_h_i64) * GROUP + g_idx.to(tl.int64)) * (
+        2 * D_HALF
+    )
+    do0 = tl.load(do_ptr + do_row_off[:, None] + offs_d[None, :], mask=q_mask[:, None], other=0.0)
+    do1 = tl.load(do_ptr + do_row_off[:, None] + D_HALF + offs_d[None, :], mask=q_mask[:, None], other=0.0)
+    ld_off = (pid_bhkv_i64 * GROUP + g_idx.to(tl.int64)) * seq_i64 + q_tok.to(tl.int64)
+    lse2 = tl.load(lse_ptr + ld_off, mask=q_mask, other=0.0)
+    delta_m = tl.load(delta_ptr + ld_off, mask=q_mask, other=0.0)
+
+    if HAS_DOC_IDS:
+        doc_q = tl.load(docs_ptr + b_i64 * seq_i64 + q_tok.to(tl.int64), mask=q_mask, other=-2)
+    else:
+        doc_q = tl.zeros([BLOCK_M], dtype=tl.int32)
+
+    k_base = k_ptr + pid_bhkv_i64 * (seq_i64 * (2 * D_HALF))
+    v_base = v_ptr + pid_bhkv_i64 * (seq_i64 * (2 * D_HALF))
+
+    dq0 = tl.zeros([BLOCK_M, D_HALF], dtype=tl.float32)
+    dq1 = tl.zeros([BLOCK_M, D_HALF], dtype=tl.float32)
+
+    kv_end = tl.minimum(q_tok_0 + BLOCK_Q, seq)
+    full_end = 0 if HAS_DOC_IDS else tl.where(q_tok_0 + BLOCK_Q <= seq, (q_tok_0 // BLOCK_N) * BLOCK_N, 0)
+    for kv_start in range(0, full_end, BLOCK_N):
+        k_off = (kv_start + offs_n).to(tl.int64) * (2 * D_HALF)
+        k0 = tl.load(k_base + k_off[:, None] + offs_d[None, :])
+        k1 = tl.load(k_base + k_off[:, None] + D_HALF + offs_d[None, :])
+        v0 = tl.load(v_base + k_off[:, None] + offs_d[None, :])
+        v1 = tl.load(v_base + k_off[:, None] + D_HALF + offs_d[None, :])
+        s = tl.dot(q0, tl.trans(k0))
+        s = tl.dot(q1, tl.trans(k1), acc=s)
+        p = tl.math.exp2(s * sm_scale - lse2[:, None])
+        dp = tl.dot(do0, tl.trans(v0))
+        dp = tl.dot(do1, tl.trans(v1), acc=dp)
+        ds = (p * (dp - delta_m[:, None]) * scale).to(q0.dtype)
+        dq0 = tl.dot(ds, k0, acc=dq0)
+        dq1 = tl.dot(ds, k1, acc=dq1)
+
+    for kv_start in range(full_end, kv_end, BLOCK_N):
+        k_tok = kv_start + offs_n
+        k_mask = k_tok < seq
+        if HAS_DOC_IDS:
+            doc_k = tl.load(docs_ptr + b_i64 * seq_i64 + k_tok.to(tl.int64), mask=k_mask, other=-1)
+            valid = (
+                (k_tok[None, :] <= q_tok[:, None])
+                & k_mask[None, :]
+                & q_mask[:, None]
+                & (doc_q[:, None] == doc_k[None, :])
+            )
+            has_any = tl.sum(valid.to(tl.int32)) > 0
+        else:
+            valid = (k_tok[None, :] <= q_tok[:, None]) & k_mask[None, :] & q_mask[:, None]
+            has_any = True
+        if has_any:
+            k_off = k_tok.to(tl.int64) * (2 * D_HALF)
+            k0 = tl.load(k_base + k_off[:, None] + offs_d[None, :], mask=k_mask[:, None], other=0.0)
+            k1 = tl.load(k_base + k_off[:, None] + D_HALF + offs_d[None, :], mask=k_mask[:, None], other=0.0)
+            v0 = tl.load(v_base + k_off[:, None] + offs_d[None, :], mask=k_mask[:, None], other=0.0)
+            v1 = tl.load(v_base + k_off[:, None] + D_HALF + offs_d[None, :], mask=k_mask[:, None], other=0.0)
+            s = tl.dot(q0, tl.trans(k0))
+            s = tl.dot(q1, tl.trans(k1), acc=s)
+            p = tl.where(valid, tl.math.exp2(s * sm_scale - lse2[:, None]), 0.0)
+            dp = tl.dot(do0, tl.trans(v0))
+            dp = tl.dot(do1, tl.trans(v1), acc=dp)
+            ds = tl.where(valid, p * (dp - delta_m[:, None]) * scale, 0.0).to(q0.dtype)
+            dq0 = tl.dot(ds, k0, acc=dq0)
+            dq1 = tl.dot(ds, k1, acc=dq1)
+
+    dq_base = dq_ptr + pid_bhkv_i64 * (seq_i64 * GROUP * (2 * D_HALF))
+    tl.store(dq_base + q_row_off[:, None] + offs_d[None, :], dq0.to(q0.dtype), mask=q_mask[:, None])
+    tl.store(dq_base + q_row_off[:, None] + D_HALF + offs_d[None, :], dq1.to(q0.dtype), mask=q_mask[:, None])
+
+
+def _supports_flash_gqa512(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, doc_ids: torch.Tensor | None = None
+) -> bool:
+    if not (
+        query.is_cuda
+        and key.is_cuda
+        and value.is_cuda
+        and key.ndim == 4
+        and value.ndim == 4
+        and query.dtype in (torch.bfloat16, torch.float16)
+        and key.dtype == query.dtype
+        and value.dtype == query.dtype
+        and key.shape == value.shape
+    ):
+        return False
+    if query.ndim == 5:
+        b, kv_h, seq, group, dim = query.shape
+    elif query.ndim == 4:
+        b, heads, seq, dim = query.shape
+        kv_h = key.shape[1]
+        if kv_h <= 0 or heads % kv_h != 0:
+            return False
+        group = heads // kv_h
+    else:
+        return False
+    if b <= 0 or kv_h <= 0 or key.shape != (b, kv_h, seq, dim):
+        return False
+    if doc_ids is not None and not (
+        doc_ids.is_cuda
+        and doc_ids.device == query.device
+        and doc_ids.shape == (b, seq)
+        and doc_ids.dtype in (torch.int32, torch.int64, torch.int16)
+    ):
+        return False
+    return dim == 2 * _FLASH512_D_HALF and group == _FLASH512_GROUP and seq >= _FLASH512_MIN_SEQ
+
+
+class _FlashGQA512CausalAttention(torch.autograd.Function):
+    """True Split-D (256+256) Triton GQA FlashAttention for ``head_dim=512, group=8`` (Gemma 4 global layers):
+    zero HBM score/prob materialization, direct ``[B, S, H, 512]`` output, and deterministic 2-pass backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        doc_ids: torch.Tensor | None,
+        scale: float,
+        replay_slot: dict | None = None,
+        is_recompute: bool = False,
+        replay_headroom: bool = False,
+    ) -> torch.Tensor:
+        query_is_gh = query.ndim == 5
+        if query_is_gh:
+            batch, kv_heads, seq, group, dim = query.shape
+            heads = kv_heads * group
+            q_gh = query.contiguous()
+        else:
+            batch, heads, seq, dim = query.shape
+            kv_heads = key.shape[1]
+            group = heads // kv_heads
+            q_gh = query.view(batch, kv_heads, group, seq, dim).transpose(2, 3).contiguous()
+        k_c = key.contiguous()
+        v_c = value.contiguous()
+        docs_c = None if doc_ids is None else doc_ids.contiguous()
+        records_grad = (not replay_headroom) and any(ctx.needs_input_grad[:3])
+
+        if is_recompute and replay_slot is not None:
+            entry = replay_slot.pop("flash_gqa512", None)
+            if entry is not None and records_grad:
+                saved_out, saved_lse = entry
+                if (
+                    saved_out.shape == (batch, seq, heads, dim)
+                    and saved_out.dtype == q_gh.dtype
+                    and saved_out.device == q_gh.device
+                    and saved_lse.shape == (batch, heads, seq)
+                    and saved_lse.dtype == torch.float32
+                    and saved_lse.device == q_gh.device
+                ):
+                    ctx.save_for_backward(q_gh, k_c, v_c, saved_out, saved_lse, docs_c)
+                    ctx.scale = float(scale)
+                    ctx.query_is_gh = query_is_gh
+                    out_d = saved_out.detach()
+                    if out_d.is_cuda:
+                        out_d.record_stream(torch.cuda.current_stream(out_d.device))
+                    return out_d.view_as(out_d)
+
+        out = torch.empty((batch, seq, heads, dim), dtype=q_gh.dtype, device=q_gh.device)
+        lse = torch.empty((batch, heads, seq), dtype=torch.float32, device=q_gh.device)
+        has_docs = docs_c is not None
+        docs_arg = docs_c if has_docs else lse
+        gx = triton.cdiv(seq, _FLASH512_FWD_BLOCK_Q)
+        gy = batch * kv_heads
+        dev_idx = q_gh.device.index if q_gh.device.index is not None else -1
+        scale_f = float(scale)
+        sm_scale_f = scale_f * _FLASH512_LOG2E
+        cache_key = ("g4_flash512_fwd", dev_idx, q_gh.dtype, has_docs, docs_c.dtype if has_docs else None)
+        ptr_align = (
+            q_gh.data_ptr()
+            | k_c.data_ptr()
+            | v_c.data_ptr()
+            | out.data_ptr()
+            | lse.data_ptr()
+            | (docs_c.data_ptr() if has_docs else 0)
+        ) & 15
+        runtime_args = (q_gh, k_c, v_c, out, lse, docs_arg, seq, kv_heads, sm_scale_f)
+        if not try_direct_launch(_flash_gqa512_fwd_kernel, gx, gy, 1, cache_key, dev_idx, ptr_align, runtime_args):
+            launch_triton_kernel(
+                _flash_gqa512_fwd_kernel,
+                (gx, gy),
+                cache_key,
+                dev_idx,
+                ptr_align,
+                runtime_args,
+                {
+                    "HAS_DOC_IDS": has_docs,
+                    "BLOCK_Q": _FLASH512_FWD_BLOCK_Q,
+                    "GROUP": _FLASH512_GROUP,
+                    "BLOCK_M": _FLASH512_FWD_BLOCK_M,
+                    "BLOCK_N": _FLASH512_FWD_BLOCK_N,
+                    "D_HALF": _FLASH512_D_HALF,
+                    "num_warps": 8,
+                    "num_stages": 2,
+                },
+            )
+        if not records_grad and not is_recompute and replay_slot is not None and replay_headroom:
+            replay_slot["flash_gqa512"] = (out.detach(), lse.detach())
+        if records_grad:
+            ctx.save_for_backward(q_gh, k_c, v_c, out, lse, docs_c)
+            ctx.scale = scale_f
+            ctx.query_is_gh = query_is_gh
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        q_gh, k_c, v_c, out, lse, docs_c = ctx.saved_tensors
+        needs_q, needs_k, needs_v = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
+        if not (needs_q or needs_k or needs_v):
+            return None, None, None, None, None, None, None, None
+        batch, kv_heads, seq, group, dim = q_gh.shape
+        heads = kv_heads * group
+        grad_c = grad_out.to(q_gh.dtype).contiguous()
+        delta = compute_attention_delta(grad_c, out, torch.float32) if (needs_q or needs_k) else lse
+        has_docs = docs_c is not None
+        docs_arg = docs_c if has_docs else lse
+        dev_idx = q_gh.device.index if q_gh.device.index is not None else -1
+        scale_f = ctx.scale
+        sm_scale_f = scale_f * _FLASH512_LOG2E
+        gy = batch * kv_heads
+
+        d_k = torch.empty_like(k_c) if needs_k else None
+        d_v = torch.empty_like(v_c) if needs_v else None
+        if needs_k or needs_v:
+            dk_arg = d_k if d_k is not None else k_c
+            dv_arg = d_v if d_v is not None else v_c
+            gx_kv = triton.cdiv(seq, _FLASH512_BWD_DKV_BLOCK_N)
+            kv_key = (
+                "g4_flash512_bwd_dkv",
+                dev_idx,
+                q_gh.dtype,
+                has_docs,
+                docs_c.dtype if has_docs else None,
+                needs_k,
+                needs_v,
+            )
+            kv_align = (
+                q_gh.data_ptr()
+                | k_c.data_ptr()
+                | v_c.data_ptr()
+                | grad_c.data_ptr()
+                | lse.data_ptr()
+                | delta.data_ptr()
+                | dk_arg.data_ptr()
+                | dv_arg.data_ptr()
+                | (docs_c.data_ptr() if has_docs else 0)
+            ) & 15
+            kv_args = (
+                q_gh,
+                k_c,
+                v_c,
+                grad_c,
+                lse,
+                delta,
+                docs_arg,
+                dk_arg,
+                dv_arg,
+                seq,
+                kv_heads,
+                scale_f,
+                sm_scale_f,
+            )
+            if not try_direct_launch(_flash_gqa512_bwd_dkv_kernel, gx_kv, gy, 1, kv_key, dev_idx, kv_align, kv_args):
+                launch_triton_kernel(
+                    _flash_gqa512_bwd_dkv_kernel,
+                    (gx_kv, gy),
+                    kv_key,
+                    dev_idx,
+                    kv_align,
+                    kv_args,
+                    {
+                        "HAS_DOC_IDS": has_docs,
+                        "NEEDS_K": needs_k,
+                        "NEEDS_V": needs_v,
+                        "BLOCK_Q": _FLASH512_BWD_BLOCK_Q,
+                        "GROUP": _FLASH512_GROUP,
+                        "BLOCK_M": _FLASH512_BWD_BLOCK_M,
+                        "BLOCK_N": _FLASH512_BWD_DKV_BLOCK_N,
+                        "D_HALF": _FLASH512_D_HALF,
+                        "num_warps": 8,
+                        "num_stages": 2,
+                    },
+                )
+
+        d_q = None
+        if needs_q:
+            d_q_gh = torch.empty_like(q_gh)
+            gx_q = triton.cdiv(seq, _FLASH512_BWD_BLOCK_Q)
+            q_key = ("g4_flash512_bwd_dq", dev_idx, q_gh.dtype, has_docs, docs_c.dtype if has_docs else None)
+            q_align = (
+                q_gh.data_ptr()
+                | k_c.data_ptr()
+                | v_c.data_ptr()
+                | grad_c.data_ptr()
+                | lse.data_ptr()
+                | delta.data_ptr()
+                | d_q_gh.data_ptr()
+                | (docs_c.data_ptr() if has_docs else 0)
+            ) & 15
+            q_args = (q_gh, k_c, v_c, grad_c, lse, delta, docs_arg, d_q_gh, seq, kv_heads, scale_f, sm_scale_f)
+            if not try_direct_launch(_flash_gqa512_bwd_dq_kernel, gx_q, gy, 1, q_key, dev_idx, q_align, q_args):
+                launch_triton_kernel(
+                    _flash_gqa512_bwd_dq_kernel,
+                    (gx_q, gy),
+                    q_key,
+                    dev_idx,
+                    q_align,
+                    q_args,
+                    {
+                        "HAS_DOC_IDS": has_docs,
+                        "BLOCK_Q": _FLASH512_BWD_BLOCK_Q,
+                        "GROUP": _FLASH512_GROUP,
+                        "BLOCK_M": _FLASH512_BWD_BLOCK_M,
+                        "BLOCK_N": _FLASH512_BWD_DQ_BLOCK_N,
+                        "D_HALF": _FLASH512_D_HALF,
+                        "num_warps": 8,
+                        "num_stages": 2,
+                    },
+                )
+            d_q = d_q_gh if ctx.query_is_gh else d_q_gh.transpose(2, 3).reshape(batch, heads, seq, dim).contiguous()
+        return d_q, d_k, d_v, None, None, None, None, None
+
+
 def tiled_gqa_causal_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -1524,6 +2304,10 @@ def tiled_gqa_causal_attention(
     )
     query, key, value = to_autocast_dtype(query, key, value)
     with torch.autocast(query.device.type, enabled=False):
+        if _supports_flash_gqa512(query, key, value, doc_ids):
+            return _FlashGQA512CausalAttention.apply(
+                query, key, value, doc_ids, scaling, replay_slot, is_recompute, record_replay
+            )
         return _TiledGQACausalAttention.apply(
             query, key, value, doc_ids, scaling, replay_slot, is_recompute, record_replay
         )
@@ -1621,3 +2405,17 @@ def warm_tiled_gqa_causal_kernels(*, dtype: torch.dtype, device: torch.device | 
                         "num_warps": num_warps,
                     },
                 )
+    if dtype in (torch.bfloat16, torch.float16):
+        with torch.inference_mode(False), torch.enable_grad():
+            q512 = torch.zeros(
+                (1, 1, _FLASH512_MIN_SEQ, _FLASH512_GROUP, 2 * _FLASH512_D_HALF), dtype=dtype, device=device
+            ).requires_grad_(True)
+            kv512 = torch.zeros(
+                (1, 1, _FLASH512_MIN_SEQ, 2 * _FLASH512_D_HALF), dtype=dtype, device=device
+            ).requires_grad_(True)
+            d512 = torch.zeros((1, _FLASH512_MIN_SEQ), dtype=torch.int32, device=device)
+            for doc_arg in (None, d512):
+                o512 = _FlashGQA512CausalAttention.apply(q512, kv512, kv512, doc_arg, 1.0)
+                o512.sum().backward()
+                q512.grad = None
+                kv512.grad = None

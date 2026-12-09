@@ -194,13 +194,16 @@ def test_direct_flash_resolution_and_sliding_window_guards(monkeypatch):
     attn.sliding_window = 128
 
     fake_flash = object()
+    fake_varlen = object()
     monkeypatch.setattr(
         gpt_oss_modeling.ALL_ATTENTION_FUNCTIONS,
         "get_interface",
         lambda impl, default=None: flash_attention_forward if impl == "flash_attention_3" else default,
     )
     monkeypatch.setattr(
-        gpt_oss_family, "_direct_flash_backend", lambda impl: (fake_flash, True, True, True, True, True)
+        gpt_oss_family,
+        "_direct_flash_backend",
+        lambda impl: (fake_flash, fake_varlen, True, True, True, True, True, True),
     )
     monkeypatch.setattr(gpt_oss_family, "flash_attention_deterministic", lambda: False)
 
@@ -213,17 +216,18 @@ def test_direct_flash_resolution_and_sliding_window_guards(monkeypatch):
     }
     res_long = gpt_oss_family._resolve_direct_flash(attn, "flash_attention_3", None, 1, 256, q_cuda, trainer_kw)
     assert res_long is not None
-    fn, kw = res_long
+    fn, kw, is_varlen = res_long
     assert fn is fake_flash
+    assert is_varlen is False
     assert kw["causal"] is True
     assert kw["window_size"] == (127, 127)
     assert kw["dropout_p"] == 0.0
 
     # seq_length <= sliding_window omits window_size (dispatches windowless kernel).
     res_short = gpt_oss_family._resolve_direct_flash(attn, "flash_attention_3", None, 1, 64, q_cuda, {})
-    assert res_short is not None and "window_size" not in res_short[1]
+    assert res_short is not None and res_short[2] is False and "window_size" not in res_short[1]
 
-    # Non-None attention_mask, output_attentions=True, or multi-doc varlen falls back cleanly.
+    # Non-None attention_mask, output_attentions=True, or CPU varlen falls back cleanly; CUDA varlen dispatches varlen_fn.
     assert (
         gpt_oss_family._resolve_direct_flash(attn, "flash_attention_3", torch.ones(1, 64), 1, 64, q_cuda, {}) is None
     )
@@ -233,13 +237,29 @@ def test_direct_flash_resolution_and_sliding_window_guards(monkeypatch):
         )
         is None
     )
-    multi_doc = {
+    multi_doc_cpu = {
         "cu_seq_lens_q": torch.tensor([0, 32, 64], dtype=torch.int32),
         "cu_seq_lens_k": torch.tensor([0, 32, 64], dtype=torch.int32),
         "max_length_q": 32,
         "max_length_k": 32,
     }
-    assert gpt_oss_family._resolve_direct_flash(attn, "flash_attention_3", None, 1, 64, q_cuda, multi_doc) is None
+    assert gpt_oss_family._resolve_direct_flash(attn, "flash_attention_3", None, 1, 64, q_cuda, multi_doc_cpu) is None
+
+    class _FakeCudaI32(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    cu_cuda = torch.tensor([0, 140, 256], dtype=torch.int32).as_subclass(_FakeCudaI32)
+    multi_doc_cuda = {"cu_seq_lens_q": cu_cuda, "cu_seq_lens_k": cu_cuda, "max_length_q": 140, "max_length_k": 140}
+    res_varlen = gpt_oss_family._resolve_direct_flash(attn, "flash_attention_3", None, 1, 256, q_cuda, multi_doc_cuda)
+    assert res_varlen is not None
+    vfn, vkw, v_flag = res_varlen
+    assert vfn is fake_varlen
+    assert v_flag is True
+    assert vkw["cu_seqlens_q"] is cu_cuda
+    assert vkw["max_seqlen_q"] == 140
+    assert vkw["window_size"] == (127, 127)
 
 
 def test_decoder_layer_router_and_memoized_mask_patches(monkeypatch):

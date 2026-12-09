@@ -2599,10 +2599,77 @@ class _MlaKvProjQkvRopeScaleExpand(torch.autograd.Function):
         )
 
 
-def _replay_mla_bwd_core(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
-    q_in, w_q, kv_normed, w_kv_b, cos_t, sin_t, pos_t = ctx.saved_tensors
-    need_q_in = ctx.needs_input_grad[0]
-    need_w_q = ctx.needs_input_grad[1]
+def mla_pre_attn_forward_no_grad(
+    q_in: torch.Tensor,
+    w_q: torch.Tensor,
+    kv_normed: torch.Tensor,
+    w_kv_b: torch.Tensor,
+    k_rot: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    position_ids: torch.Tensor,
+    *,
+    d_nope: int,
+    d_rope: int,
+    d_v: int,
+    beta: float,
+    orig_max_pe: int,
+    interleave: bool,
+    zero_copy_v: bool = False,
+    unit_scale: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tuple]:
+    """Run bias-free ``q_b_proj`` + ``kv_b_proj`` + MLA RoPE/scale/expand without autograd so uncheckpointed MLA
+    attention can drop ``(Q, K, V)`` across backward and recompute them on demand."""
+    batch_size, seq_len = q_in.shape[0], q_in.shape[1]
+    num_heads = w_q.shape[0] // (d_nope + d_rope)
+    with torch.no_grad(), torch.amp.autocast(w_q.device.type, enabled=False):
+        q_states = F.linear(q_in, w_q)
+        kv_b = F.linear(kv_normed, w_kv_b).view(batch_size, seq_len, num_heads, d_nope + d_v)
+        q_out, k_out, v_out, _, _, cos_t, sin_t, pos_t, strides = _launch_mla_qkv_fwd(
+            q_states,
+            kv_b,
+            k_rot,
+            cos,
+            sin,
+            position_ids,
+            d_nope,
+            d_rope,
+            d_v,
+            beta,
+            orig_max_pe,
+            interleave,
+            in_place_q=True,
+            zero_copy_v=zero_copy_v,
+            unit_scale=unit_scale,
+        )
+        q_out = q_out.view(batch_size, seq_len, num_heads, d_nope + d_rope)
+    return q_out, k_out, v_out, cos_t, sin_t, pos_t, strides
+
+
+def mla_pre_attn_backward_from_dqkv(
+    q_in: torch.Tensor,
+    w_q: torch.Tensor,
+    kv_normed: torch.Tensor,
+    w_kv_b: torch.Tensor,
+    cos_t: torch.Tensor,
+    sin_t: torch.Tensor,
+    pos_t: torch.Tensor,
+    strides: tuple,
+    dims: tuple,
+    k_rot_shape: tuple[int, ...],
+    grad_q: torch.Tensor | None,
+    grad_k: torch.Tensor | None,
+    grad_v: torch.Tensor | None,
+    *,
+    need_q_in: bool,
+    need_w_q: bool,
+    need_kv_in: bool,
+    need_w_kv: bool,
+    need_k_rot: bool,
+    in_place_dq: bool = False,
+    unit_scale: bool = False,
+):
+    """Fused MLA backward from ``(grad_q, grad_k, grad_v)`` directly to ``(d_q_in, d_w_q, d_kv_normed, d_w_kv_b, d_k_rot)``."""
     need_q_proj = grad_q is not None and (need_q_in or need_w_q)
     n_tokens = q_in.shape[0] * q_in.shape[1]
     dq_raw, d_kv_normed, d_w_kv_b, dk_rot = _mla_kv_proj_bwd_core(
@@ -2611,19 +2678,19 @@ def _replay_mla_bwd_core(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor 
         cos_t,
         sin_t,
         pos_t,
-        ctx.strides,
-        ctx.dims,
-        ctx.k_rot_shape,
+        strides,
+        dims,
+        k_rot_shape,
         grad_q,
         grad_k,
         grad_v,
         need_q=need_q_proj,
-        need_kv_in=ctx.needs_input_grad[2],
-        need_w_kv=ctx.needs_input_grad[3],
-        need_k_rot=ctx.needs_input_grad[4],
+        need_kv_in=need_kv_in,
+        need_w_kv=need_w_kv,
+        need_k_rot=need_k_rot,
         skip_dv_copy=n_tokens >= _MIN_SKIP_DV_COPY_TOKENS,
-        in_place_dq=getattr(ctx, "in_place_dq", False),
-        unit_scale=getattr(ctx, "unit_scale", False),
+        in_place_dq=in_place_dq,
+        unit_scale=unit_scale,
     )
     d_q_in = None
     d_w_q = None
@@ -2644,6 +2711,32 @@ def _replay_mla_bwd_core(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor 
                     q_2d = q_2d.to(w_q.dtype)
                 d_w_q = torch.mm(dq_2d.t(), q_2d)
     return d_q_in, d_w_q, d_kv_normed, d_w_kv_b, dk_rot
+
+
+def _replay_mla_bwd_core(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
+    q_in, w_q, kv_normed, w_kv_b, cos_t, sin_t, pos_t = ctx.saved_tensors
+    return mla_pre_attn_backward_from_dqkv(
+        q_in,
+        w_q,
+        kv_normed,
+        w_kv_b,
+        cos_t,
+        sin_t,
+        pos_t,
+        ctx.strides,
+        ctx.dims,
+        ctx.k_rot_shape,
+        grad_q,
+        grad_k,
+        grad_v,
+        need_q_in=ctx.needs_input_grad[0],
+        need_w_q=ctx.needs_input_grad[1],
+        need_kv_in=ctx.needs_input_grad[2],
+        need_w_kv=ctx.needs_input_grad[3],
+        need_k_rot=ctx.needs_input_grad[4],
+        in_place_dq=getattr(ctx, "in_place_dq", False),
+        unit_scale=getattr(ctx, "unit_scale", False),
+    )
 
 
 class _ReplayMlaPreAttn(torch.autograd.Function):

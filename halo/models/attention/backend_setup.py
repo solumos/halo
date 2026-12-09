@@ -1247,6 +1247,143 @@ def _replay_fa4_varlen_params() -> tuple[bool, frozenset[str]] | None:
     return has_var_kw, names
 
 
+def run_direct_flash_backward(
+    impl: str,
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    *,
+    softmax_scale: float,
+    causal: bool,
+    window_left: int | None,
+    window_right: int | None,
+    deterministic: bool,
+    cu_seqlens_q: torch.Tensor | None = None,
+    cu_seqlens_k: torch.Tensor | None = None,
+    max_seqlen_q: int | None = None,
+    max_seqlen_k: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run FA3 or FA4 backward directly (dense 4-D BSHD or varlen 3-D) and return ``(dq, dk, dv)``."""
+    if dout.stride(-1) != 1:
+        dout = dout.contiguous()
+    bwd_fn = _replay_flash_backward_fn(impl)
+    if impl == "flash_attention_3":
+        dq = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+        dk = torch.empty(k.shape, dtype=k.dtype, device=k.device)
+        dv = torch.empty(v.shape, dtype=v.dtype, device=v.device)
+        bwd_fn(
+            dout,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            None,
+            None,
+            max_seqlen_q,
+            max_seqlen_k,
+            dq,
+            dk,
+            dv,
+            softmax_scale,
+            causal,
+            -1 if window_left is None else int(window_left),
+            -1 if window_right is None else int(window_right),
+            0.0,
+            deterministic,
+            0,
+        )
+        return dq, dk, dv
+    bwd_kwargs: dict = {
+        "window_size_left": window_left,
+        "window_size_right": window_right,
+        "deterministic": deterministic,
+    }
+    if cu_seqlens_q is not None:
+        fa4_varlen = _replay_fa4_varlen_params()
+        has_var_kw, param_names = fa4_varlen if fa4_varlen is not None else (False, frozenset())
+        bwd_kwargs["cu_seqlens_q"] = cu_seqlens_q
+        bwd_kwargs["cu_seqlens_k"] = cu_seqlens_k
+        if has_var_kw or "seqused_q" in param_names:
+            bwd_kwargs["seqused_q"] = None
+        if has_var_kw or "seqused_k" in param_names:
+            bwd_kwargs["seqused_k"] = None
+        if max_seqlen_q is not None and (has_var_kw or "max_seqlen_q" in param_names):
+            bwd_kwargs["max_seqlen_q"] = max_seqlen_q
+        if max_seqlen_k is not None and (has_var_kw or "max_seqlen_k" in param_names):
+            bwd_kwargs["max_seqlen_k"] = max_seqlen_k
+    dq, dk, dv = bwd_fn(q, k, v, out, dout, lse, softmax_scale, causal, 0.0, **bwd_kwargs)
+    return dq, dk, dv
+
+
+def resolve_direct_flash_lse_backward_spec(
+    impl: str,
+    call_kwargs: dict,
+    *,
+    is_varlen: bool,
+) -> tuple[str, int | None, int | None, torch.Tensor | None, torch.Tensor | None, int | None, int | None] | None:
+    """Return ``(lse_key, window_left, window_right, cu_q, cu_k, max_q, max_k)`` when sink-free FA3/FA4 supports
+    direct LSE forward + :func:`run_direct_flash_backward`, else ``None``."""
+    if not (
+        impl in ("flash_attention_3", "flash_attention_4")
+        and _replay_flash_backward_fn(impl) is not None
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and call_kwargs.get("s_aux") is None
+        and call_kwargs.get("learnable_sink") is None
+        and call_kwargs.get("dropout_p", 0.0) == 0.0
+    ):
+        return None
+    window = _parse_replay_window(impl, call_kwargs.get("window_size"))
+    if window is None:
+        return None
+    cu_q = cu_k = None
+    max_q = max_k = None
+    if is_varlen:
+        if impl == "flash_attention_4" and _replay_fa4_varlen_params() is None:
+            return None
+        if not set(call_kwargs).issubset(_FA_REPLAY_VARLEN_ALLOWED_KWARGS):
+            return None
+        raw_cu_q = call_kwargs.get("cu_seqlens_q")
+        raw_cu_k = call_kwargs.get("cu_seqlens_k")
+        if (
+            not isinstance(raw_cu_q, torch.Tensor)
+            or not isinstance(raw_cu_k, torch.Tensor)
+            or raw_cu_q.ndim != 1
+            or raw_cu_k.ndim != 1
+            or raw_cu_q.numel() < 2
+            or raw_cu_k.numel() < 2
+            or raw_cu_q.dtype != torch.int32
+            or raw_cu_k.dtype != torch.int32
+            or not raw_cu_q.is_cuda
+            or not raw_cu_k.is_cuda
+        ):
+            return None
+        raw_mq = call_kwargs.get("max_seqlen_q")
+        raw_mk = call_kwargs.get("max_seqlen_k")
+        max_q = (
+            _cached_int_scalar(raw_mq) if torch.is_tensor(raw_mq) else (int(raw_mq) if raw_mq is not None else None)
+        )
+        max_k = (
+            _cached_int_scalar(raw_mk) if torch.is_tensor(raw_mk) else (int(raw_mk) if raw_mk is not None else None)
+        )
+        if impl == "flash_attention_3" and (max_q is None or max_k is None):
+            return None
+        if (max_q is not None and max_q <= 0) or (max_k is not None and max_k <= 0):
+            return None
+        cu_q = raw_cu_q.contiguous()
+        cu_k = raw_cu_k.contiguous()
+    elif not set(call_kwargs).issubset(_FA_REPLAY_ALLOWED_KWARGS):
+        return None
+    lse_key = "return_attn_probs" if impl == "flash_attention_3" else "return_lse"
+    return lse_key, window[0], window[1], cu_q, cu_k, max_q, max_k
+
+
 class _ReplayFA3Func(torch.autograd.Function):
     """Replay Pass-1 FA3 ``(out, softmax_lse)`` during Pass-2 recompute (dense 4D or varlen 3D)."""
 
@@ -1283,35 +1420,23 @@ class _ReplayFA3Func(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, dout: torch.Tensor):
         q, k, v, out, softmax_lse, cu_seqlens_q, cu_seqlens_k = ctx.saved_tensors
-        if dout.stride(-1) != 1:
-            dout = dout.contiguous()
-        dq = torch.empty_like(q)
-        dk = torch.empty_like(k)
-        dv = torch.empty_like(v)
-        bwd_fn = _replay_flash_backward_fn("flash_attention_3")
-        bwd_fn(
+        dq, dk, dv = run_direct_flash_backward(
+            "flash_attention_3",
             dout,
             q,
             k,
             v,
             out,
             softmax_lse,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            None,
-            None,
-            ctx.max_seqlen_q,
-            ctx.max_seqlen_k,
-            dq,
-            dk,
-            dv,
-            ctx.softmax_scale,
-            ctx.causal,
-            ctx.window_left,
-            ctx.window_right,
-            0.0,
-            ctx.deterministic,
-            0,
+            softmax_scale=ctx.softmax_scale,
+            causal=ctx.causal,
+            window_left=ctx.window_left,
+            window_right=ctx.window_right,
+            deterministic=ctx.deterministic,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=ctx.max_seqlen_q,
+            max_seqlen_k=ctx.max_seqlen_k,
         )
         return dq, dk, dv, None, None, None, None, None, None, None, None, None, None, None
 
@@ -1352,38 +1477,23 @@ class _ReplayFA4Func(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, dout: torch.Tensor):
         q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k = ctx.saved_tensors
-        if dout.stride(-1) != 1:
-            dout = dout.contiguous()
-        bwd_fn = _replay_flash_backward_fn("flash_attention_4")
-        bwd_kwargs: dict = {
-            "window_size_left": ctx.window_left,
-            "window_size_right": ctx.window_right,
-            "deterministic": ctx.deterministic,
-        }
-        if cu_seqlens_q is not None:
-            fa4_varlen = _replay_fa4_varlen_params()
-            has_var_kw, param_names = fa4_varlen if fa4_varlen is not None else (False, frozenset())
-            bwd_kwargs["cu_seqlens_q"] = cu_seqlens_q
-            bwd_kwargs["cu_seqlens_k"] = cu_seqlens_k
-            if has_var_kw or "seqused_q" in param_names:
-                bwd_kwargs["seqused_q"] = None
-            if has_var_kw or "seqused_k" in param_names:
-                bwd_kwargs["seqused_k"] = None
-            if ctx.max_seqlen_q is not None and (has_var_kw or "max_seqlen_q" in param_names):
-                bwd_kwargs["max_seqlen_q"] = ctx.max_seqlen_q
-            if ctx.max_seqlen_k is not None and (has_var_kw or "max_seqlen_k" in param_names):
-                bwd_kwargs["max_seqlen_k"] = ctx.max_seqlen_k
-        dq, dk, dv = bwd_fn(
+        dq, dk, dv = run_direct_flash_backward(
+            "flash_attention_4",
+            dout,
             q,
             k,
             v,
             out,
-            dout,
             lse,
-            ctx.softmax_scale,
-            ctx.causal,
-            0.0,
-            **bwd_kwargs,
+            softmax_scale=ctx.softmax_scale,
+            causal=ctx.causal,
+            window_left=ctx.window_left,
+            window_right=ctx.window_right,
+            deterministic=ctx.deterministic,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=ctx.max_seqlen_q,
+            max_seqlen_k=ctx.max_seqlen_k,
         )
         return dq, dk, dv, None, None, None, None, None, None, None, None, None, None, None
 

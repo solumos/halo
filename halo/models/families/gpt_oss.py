@@ -165,10 +165,13 @@ class _ModelFwdCtx:
         "layer_hooks_safe",
         "attn_impl",
         "flash_step_backend",
+        "flash_varlen_info",
         "flash_deterministic",
         "batch_size",
         "seq_length",
         "position_ids",
+        "rem_ckpt_after",
+        "layer_act_bytes",
     )
 
     def __init__(
@@ -182,10 +185,12 @@ class _ModelFwdCtx:
         layer_hooks_safe: bool,
         attn_impl: str,
         flash_step_backend,
+        flash_varlen_info,
         flash_deterministic: bool,
         batch_size: int,
         seq_length: int,
         position_ids: torch.Tensor | None,
+        layer_act_bytes: int = 0,
     ) -> None:
         self.res_norm_on = res_norm_on
         self.fused_router_on = fused_router_on
@@ -195,10 +200,69 @@ class _ModelFwdCtx:
         self.layer_hooks_safe = layer_hooks_safe
         self.attn_impl = attn_impl
         self.flash_step_backend = flash_step_backend
+        self.flash_varlen_info = flash_varlen_info
         self.flash_deterministic = flash_deterministic
         self.batch_size = batch_size
         self.seq_length = seq_length
         self.position_ids = position_ids
+        self.rem_ckpt_after = -1
+        self.layer_act_bytes = layer_act_bytes
+
+
+def _extract_varlen_bounds(kwargs: dict) -> tuple[torch.Tensor, torch.Tensor, int, int] | None:
+    cu_q = kwargs.get("cu_seq_lens_q")
+    cu_k = kwargs.get("cu_seq_lens_k")
+    max_q = kwargs.get("max_length_q")
+    max_k = kwargs.get("max_length_k")
+    if (
+        isinstance(cu_q, torch.Tensor)
+        and isinstance(cu_k, torch.Tensor)
+        and cu_q.ndim == 1
+        and cu_k.ndim == 1
+        and cu_q.numel() >= 2
+        and cu_k.numel() >= 2
+        and cu_q.dtype == torch.int32
+        and cu_k.dtype == torch.int32
+        and cu_q.is_cuda
+        and cu_k.is_cuda
+        and isinstance(max_q, int)
+        and isinstance(max_k, int)
+        and not isinstance(max_q, bool)
+        and not isinstance(max_k, bool)
+        and max_q > 0
+        and max_k > 0
+    ):
+        return cu_q.contiguous(), cu_k.contiguous(), max_q, max_k
+    return None
+
+
+def _resolve_varlen_info(
+    kwargs: dict, position_ids: torch.Tensor | None, batch_size: int, seq_length: int
+) -> tuple[bool, tuple[torch.Tensor, torch.Tensor, int, int] | None]:
+    """Return ``(ok, varlen_info)`` where ``varlen_info`` is ``None`` for dense BSHD or ``(cu_q, cu_k, max_q, max_k)``
+    for 3-D packed varlen FlashAttention."""
+    has_varlen_keys = False
+    if kwargs:
+        if kwargs.get("output_attentions"):
+            return False, None
+        for key in kwargs:
+            if key not in _ALLOWED_DIRECT_FLASH_KWARGS:
+                return False, None
+            if key in _SINGLE_DOC_VARLEN_KWARGS:
+                has_varlen_keys = True
+    if has_varlen_keys:
+        if _is_single_dense_varlen(kwargs, batch_size, seq_length):
+            return True, None
+        bounds = _extract_varlen_bounds(kwargs)
+        return (bounds is not None), bounds
+    if position_ids is not None and flash_utils._is_packed_sequence(position_ids, batch_size):
+        (cu_q, cu_k), (max_q, max_k) = flash_utils.prepare_fa_kwargs_from_position_ids(position_ids)
+        if not (isinstance(cu_q, torch.Tensor) and isinstance(cu_k, torch.Tensor) and cu_q.is_cuda and cu_k.is_cuda):
+            return False, None
+        max_q_int = int(max_q)
+        max_k_int = max_q_int if max_k is max_q else int(max_k)
+        return True, (cu_q, cu_k, max_q_int, max_k_int)
+    return True, None
 
 
 def _prevalidate_direct_flash_step(
@@ -208,40 +272,35 @@ def _prevalidate_direct_flash_step(
     batch_size: int,
     seq_length: int,
 ):
-    """Validate step-constant direct-flash preconditions once in ``GptOssModel.forward``."""
+    """Validate step-constant direct-flash preconditions (dense and packed varlen) once in ``GptOssModel.forward``."""
     if attn_impl not in _DIRECT_FLASH_IMPLS:
         return None
-    has_varlen_keys = False
-    if kwargs:
-        if kwargs.get("output_attentions"):
-            return None
-        for key in kwargs:
-            if key not in _ALLOWED_DIRECT_FLASH_KWARGS:
-                return None
-            if key in _SINGLE_DOC_VARLEN_KWARGS:
-                has_varlen_keys = True
-        if has_varlen_keys and not _is_single_dense_varlen(kwargs, batch_size, seq_length):
-            return None
     if gpt_oss_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(attn_impl, None) is not flash_attention_forward:
         return None
-    if not has_varlen_keys and position_ids is not None and flash_utils._is_packed_sequence(position_ids, batch_size):
+    ok, varlen_info = _resolve_varlen_info(kwargs, position_ids, batch_size, seq_length)
+    if not ok:
         return None
-    return _direct_flash_backend(attn_impl)
+    backend = _direct_flash_backend(attn_impl)
+    if backend is None or (varlen_info is not None and backend[1] is None):
+        return None
+    return backend, varlen_info
 
 
 @functools.cache
 def _direct_flash_backend(impl: str):
-    """Cache the resolved FlashAttention callable and its supported keyword flags per implementation name."""
-    (flash_fn, *_), (process_fn, _) = flash_utils.lazy_import_flash_attention(impl)
+    """Cache resolved FlashAttention dense/varlen callables and supported keyword flags per implementation name."""
+    (flash_fn, varlen_fn, *_), (process_fn, _) = flash_utils.lazy_import_flash_attention(impl)
     supports = getattr(process_fn, "keywords", None)
     supports = supports.get("supports_mapping") if isinstance(supports, dict) else None
     if not isinstance(supports, dict):
         return None
     return (
         flash_fn,
+        varlen_fn,
         bool(supports.get("dropout_p")),
         bool(supports.get("deterministic")),
         bool(supports.get("window_size")),
+        bool(supports.get("max_seqlen_q") and supports.get("max_seqlen_k")),
         bool(supports.get("s_aux")),
         bool(supports.get("learnable_sink")),
     )
@@ -279,8 +338,8 @@ def _resolve_direct_flash(
     *,
     skip_sinks: bool = True,
 ):
-    """Return ``(flash_fn, call_kwargs)`` to call dense BSHD FlashAttention directly when sinks are neutralized or
-    frozen live (skipping transformers' per-layer wrapper chain and double V transposes), or ``None`` on fallback."""
+    """Return ``(flash_fn, call_kwargs, is_varlen)`` for direct dense BSHD or 3-D packed varlen FlashAttention when
+    sinks are neutralized or frozen live, or ``None`` on fallback."""
     if (
         attention_mask is not None
         or not query_states.is_cuda
@@ -301,44 +360,46 @@ def _resolve_direct_flash(
         and not kwargs.get("output_attentions")
     ):
         backend = mctx.flash_step_backend
+        varlen_info = mctx.flash_varlen_info
         det_flag = mctx.flash_deterministic
     else:
-        has_varlen_keys = False
-        if kwargs:
-            if kwargs.get("output_attentions"):
-                return None
-            for key in kwargs:
-                if key not in _ALLOWED_DIRECT_FLASH_KWARGS:
-                    return None
-                if key in _SINGLE_DOC_VARLEN_KWARGS:
-                    has_varlen_keys = True
-            if has_varlen_keys and not _is_single_dense_varlen(kwargs, batch_size, seq_length):
-                return None
         if gpt_oss_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(attn_impl, None) is not flash_attention_forward:
             return None
-        position_ids = kwargs.get("position_ids")
-        if (
-            not has_varlen_keys
-            and position_ids is not None
-            and flash_utils._is_packed_sequence(position_ids, batch_size)
-        ):
+        ok, varlen_info = _resolve_varlen_info(kwargs, kwargs.get("position_ids"), batch_size, seq_length)
+        if not ok:
             return None
         backend = _direct_flash_backend(attn_impl)
-        if backend is None:
+        if backend is None or (varlen_info is not None and backend[1] is None):
             return None
         det_flag = flash_attention_deterministic()
     (
         flash_fn,
+        varlen_fn,
         supports_dropout,
         supports_deterministic,
         supports_window_size,
+        supports_max_seqlen,
         supports_s_aux,
         supports_learnable_sink,
     ) = backend
+    is_varlen = varlen_info is not None
+    is_causal = getattr(module, "is_causal", True)
     call_kwargs: dict = {
-        "causal": getattr(module, "is_causal", True) and seq_length > 1,
+        "causal": is_causal if is_varlen else (is_causal and seq_length > 1),
         "softmax_scale": module.scaling,
     }
+    if is_varlen:
+        cu_q, cu_k, max_q, max_k = varlen_info
+        call_kwargs["cu_seqlens_q"] = cu_q
+        call_kwargs["cu_seqlens_k"] = cu_k
+        if supports_max_seqlen:
+            call_kwargs["max_seqlen_q"] = max_q
+            call_kwargs["max_seqlen_k"] = max_k
+        eff_len = max_q
+        target_fn = varlen_fn
+    else:
+        eff_len = seq_length
+        target_fn = flash_fn
     if not skip_sinks:
         sinks = getattr(module, "sinks", None)
         if (
@@ -359,7 +420,7 @@ def _resolve_direct_flash(
         else:
             return None
     sliding_window = module.sliding_window
-    if sliding_window is not None and seq_length > sliding_window:
+    if sliding_window is not None and eff_len > sliding_window:
         if not supports_window_size:
             return None
         call_kwargs["window_size"] = (sliding_window - 1, sliding_window - 1)
@@ -367,7 +428,40 @@ def _resolve_direct_flash(
         call_kwargs["dropout_p"] = 0.0
     if supports_deterministic:
         call_kwargs["deterministic"] = det_flag
-    return flash_fn, call_kwargs
+    return target_fn, call_kwargs, is_varlen
+
+
+def _run_gpt_oss_direct_flash(
+    module,
+    attn_impl: str,
+    flash_fn,
+    call_kwargs: dict,
+    is_varlen: bool,
+    query_states: torch.Tensor,
+    key_states: torch.Tensor,
+    value_states: torch.Tensor,
+    input_shape: tuple[int, ...],
+    scope,
+) -> torch.Tensor:
+    """Invoke dense BSHD or 3-D packed varlen FlashAttention (with replay on full layers) and return contiguous
+    ``(*input_shape, q_dim)``."""
+    if is_varlen:
+        total_tokens = input_shape[0] * input_shape[1]
+        q_fa = query_states.reshape(total_tokens, -1, module.head_dim)
+        k_fa = key_states.reshape(total_tokens, -1, module.head_dim)
+        v_fa = value_states.reshape(total_tokens, -1, module.head_dim)
+    else:
+        q_fa, k_fa, v_fa = query_states, key_states, value_states
+    if scope is None or (module.sliding_window is not None and module.sliding_window <= 256):
+        attn_output = flash_fn(q_fa, k_fa, v_fa, **call_kwargs)
+        if isinstance(attn_output, tuple):
+            attn_output = attn_output[0]
+    else:
+        attn_output = run_replayed_direct_flash(module, attn_impl, flash_fn, q_fa, k_fa, v_fa, call_kwargs)
+    attn_output = attn_output.reshape(*input_shape, -1)
+    if not attn_output.is_contiguous():
+        attn_output = attn_output.contiguous()
+    return attn_output
 
 
 def _batched_load_balancing_loss_func(
@@ -1591,9 +1685,21 @@ class _SkipFwdBiasedSingleProjLoRA(torch.autograd.Function):
         return (*_FusedBiasedSingleProjLoRA.backward(ctx, grad_out), None)
 
 
+def _dynamic_replay_margin(fallback_bytes: int, act_multiplier: int) -> int:
+    """Scale replay reservation margin to remaining checkpointed layers so tail layers safely unlock Tier-2/3 replay."""
+    mctx = getattr(_model_fwd_tls, "ctx", None)
+    if mctx is None or mctx.rem_ckpt_after < 0 or mctx.layer_act_bytes <= 0:
+        return fallback_bytes
+    return min(fallback_bytes, mctx.rem_ckpt_after * act_multiplier * mctx.layer_act_bytes)
+
+
 def _reserve_gpt_oss_gmm_replay(call_idx: int, device: torch.device, nbytes: int):
     """ROI-ordered Pass-1 MoE ``grouped_mm`` replay reservation protecting Tier-1 ``o_proj`` and Tier-2 QKV."""
-    margin = _GPT_OSS_GMM_DOWN_REPLAY_MARGIN_BYTES if call_idx == 1 else _GPT_OSS_GMM_GATE_UP_REPLAY_MARGIN_BYTES
+    margin = (
+        _dynamic_replay_margin(_GPT_OSS_GMM_DOWN_REPLAY_MARGIN_BYTES, 4)
+        if call_idx == 1
+        else _dynamic_replay_margin(_GPT_OSS_GMM_GATE_UP_REPLAY_MARGIN_BYTES, 6)
+    )
     return reserve_recompute_replay_bytes(
         device, nbytes, reserve_margin_bytes=margin, max_cap_ratio=_GPT_OSS_REPLAY_CAP_RATIO
     )
@@ -1905,7 +2011,7 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                     skip_sinks=skip_sinks,
                 )
                 if direct is not None:
-                    flash_fn, call_kwargs = direct
+                    flash_fn, call_kwargs, is_varlen = direct
                     bq, bk, bv = self.q_proj.bias, self.k_proj.bias, self.v_proj.bias
                     qkv_slot = scope.slot(self, "gpt_oss_qkv_rope_replay") if can_replay else None
                     replayed_qkv = False
@@ -1943,7 +2049,7 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                             lease = reserve_recompute_replay_bytes(
                                 hidden_states.device,
                                 stash_bytes,
-                                reserve_margin_bytes=_GPT_OSS_QKV_REPLAY_MARGIN_BYTES,
+                                reserve_margin_bytes=_dynamic_replay_margin(_GPT_OSS_QKV_REPLAY_MARGIN_BYTES, 2),
                                 max_cap_ratio=_GPT_OSS_REPLAY_CAP_RATIO,
                             )
                             if lease is not None:
@@ -1954,17 +2060,18 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                                     self.head_dim,
                                     lease,
                                 )
-                    if scope is None or (self.sliding_window is not None and self.sliding_window <= 256):
-                        attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
-                        if isinstance(attn_output, tuple):
-                            attn_output = attn_output[0]
-                    else:
-                        attn_output = run_replayed_direct_flash(
-                            self, attn_impl, flash_fn, query_states, key_states, value_states, call_kwargs
-                        )
-                    attn_output = attn_output.reshape(*input_shape, -1)
-                    if not attn_output.is_contiguous():
-                        attn_output = attn_output.contiguous()
+                    attn_output = _run_gpt_oss_direct_flash(
+                        self,
+                        attn_impl,
+                        flash_fn,
+                        call_kwargs,
+                        is_varlen,
+                        query_states,
+                        key_states,
+                        value_states,
+                        input_shape,
+                        scope,
+                    )
                     return _o_proj_with_replay(self, attn_output, scope), None
 
         if _can_use_fused_qkv(self, hidden_states):
@@ -1992,7 +2099,7 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                         skip_sinks=skip_sinks,
                     )
             if direct_long is not None:
-                flash_fn, call_kwargs = direct_long
+                flash_fn, call_kwargs, is_varlen = direct_long
                 replayed_post = False
                 if torch.is_grad_enabled():
                     if stacked_slot is not None and scope.is_recompute:
@@ -2042,7 +2149,7 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                         lease = reserve_recompute_replay_bytes(
                             hidden_states.device,
                             stash_bytes,
-                            reserve_margin_bytes=_GPT_OSS_QKV_REPLAY_MARGIN_BYTES,
+                            reserve_margin_bytes=_dynamic_replay_margin(_GPT_OSS_QKV_REPLAY_MARGIN_BYTES, 2),
                             max_cap_ratio=_GPT_OSS_REPLAY_CAP_RATIO,
                         )
                         if lease is not None:
@@ -2053,17 +2160,18 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                                 self.head_dim,
                                 lease,
                             )
-                if scope is None or (self.sliding_window is not None and self.sliding_window <= 256):
-                    attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
-                    if isinstance(attn_output, tuple):
-                        attn_output = attn_output[0]
-                else:
-                    attn_output = run_replayed_direct_flash(
-                        self, attn_impl, flash_fn, query_states, key_states, value_states, call_kwargs
-                    )
-                attn_output = attn_output.reshape(*input_shape, -1)
-                if not attn_output.is_contiguous():
-                    attn_output = attn_output.contiguous()
+                attn_output = _run_gpt_oss_direct_flash(
+                    self,
+                    attn_impl,
+                    flash_fn,
+                    call_kwargs,
+                    is_varlen,
+                    query_states,
+                    key_states,
+                    value_states,
+                    input_shape,
+                    scope,
+                )
                 return _o_proj_with_replay(self, attn_output, scope), None
             if torch.is_grad_enabled():
                 replayed_stacked = False
@@ -2226,7 +2334,7 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                 skip_sinks=skip_sinks,
             )
             if direct is not None:
-                flash_fn, call_kwargs = direct
+                flash_fn, call_kwargs, is_varlen = direct
                 if supports_fused_rotary_pair(q_bshd, k_bshd, cos, sin, 2, half_cos=True):
                     query_states, key_states = fused_rotary_pos_emb_half(q_bshd, k_bshd, cos, sin, unsqueeze_dim=2)
                 else:
@@ -2235,17 +2343,18 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                     )
                     query_states = query_states.transpose(1, 2)
                     key_states = key_states.transpose(1, 2)
-                if scope is None or (self.sliding_window is not None and self.sliding_window <= 256):
-                    attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
-                    if isinstance(attn_output, tuple):
-                        attn_output = attn_output[0]
-                else:
-                    attn_output = run_replayed_direct_flash(
-                        self, attn_impl, flash_fn, query_states, key_states, value_states, call_kwargs
-                    )
-                attn_output = attn_output.reshape(*input_shape, -1)
-                if not attn_output.is_contiguous():
-                    attn_output = attn_output.contiguous()
+                attn_output = _run_gpt_oss_direct_flash(
+                    self,
+                    attn_impl,
+                    flash_fn,
+                    call_kwargs,
+                    is_varlen,
+                    query_states,
+                    key_states,
+                    value_states,
+                    input_shape,
+                    scope,
+                )
                 return _o_proj_with_replay(self, attn_output, scope), None
 
         q_bhsd = q_bshd.transpose(1, 2)
@@ -2945,11 +3054,19 @@ def patch_gpt_oss_model() -> None:
         attn_impl = self.config._attn_implementation
         bsz_model = hidden_states.shape[0] if hidden_states.ndim >= 2 else 0
         seq_model = hidden_states.shape[1] if hidden_states.ndim >= 2 else 0
-        flash_step_backend = (
+        flash_step_info = (
             _prevalidate_direct_flash_step(attn_impl, kwargs, position_ids, bsz_model, seq_model)
             if bsz_model > 0 and seq_model > 0
             else None
         )
+        flash_step_backend, flash_varlen_info = flash_step_info if flash_step_info is not None else (None, None)
+        ckpt_flags = [bool(grad_enabled and getattr(layer, "gradient_checkpointing", False)) for layer in self.layers]
+        rem_ckpt_counts = [0] * num_layers
+        running_ckpt = 0
+        for idx in range(num_layers - 1, -1, -1):
+            rem_ckpt_counts[idx] = running_ckpt
+            if ckpt_flags[idx]:
+                running_ckpt += 1
         step_mctx = _ModelFwdCtx(
             res_norm_on=uses_gptoss_residual_norm(),
             fused_router_on=uses_gptoss_fused_router(),
@@ -2959,17 +3076,20 @@ def patch_gpt_oss_model() -> None:
             layer_hooks_safe=can_chain,
             attn_impl=attn_impl,
             flash_step_backend=flash_step_backend,
+            flash_varlen_info=flash_varlen_info,
             flash_deterministic=flash_attention_deterministic() if flash_step_backend is not None else False,
             batch_size=bsz_model,
             seq_length=seq_model,
             position_ids=position_ids,
+            layer_act_bytes=hidden_states.nbytes,
         )
         prev_mctx = getattr(_model_fwd_tls, "ctx", None)
         cap_owned = begin_cuda_capture_scope(hidden_states.is_cuda)
         _model_fwd_tls.ctx = step_mctx
         try:
             for i, decoder_layer in enumerate(self.layers):
-                if grad_enabled and getattr(decoder_layer, "gradient_checkpointing", False):
+                step_mctx.rem_ckpt_after = rem_ckpt_counts[i]
+                if ckpt_flags[i]:
                     install_rng_free_ckpt(decoder_layer)
                 layer_mask = causal_mask_mapping[self.config.layer_types[i]]
                 is_last = i == num_layers - 1

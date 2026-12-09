@@ -616,9 +616,29 @@ class FusedPackedDualLinear(torch.autograd.Function):
     def forward(ctx, x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor) -> torch.Tensor:
         ctx.set_materialize_grads(False)
         ctx.save_for_backward(x, w1, w2)
+        m1, m2 = w1.shape[0], w2.shape[0]
+        if x.numel() == 0:
+            return x.new_empty((*x.shape[:-1], m1 + m2))
         with torch.amp.autocast(w1.device.type, enabled=False):
             w_cat = try_alias_cat_dim0_no_grad(w1, w2)
             if w_cat is None:
+                if (
+                    x.is_cuda
+                    and x.nbytes <= 2 * (w1.nbytes + w2.nbytes)
+                    and w1.dtype == x.dtype
+                    and w2.dtype == x.dtype
+                    and w1.is_contiguous()
+                    and w2.is_contiguous()
+                    and (m1 % 8) == 0
+                    and (m2 % 8) == 0
+                ):
+                    x_2d = x.reshape(-1, x.shape[-1])
+                    if 0 in x_2d.stride():
+                        x_2d = x_2d.contiguous()
+                    out_2d = x.new_empty((x_2d.shape[0], m1 + m2))
+                    torch.mm(x_2d, w1.t(), out=out_2d[:, :m1])
+                    torch.mm(x_2d, w2.t(), out=out_2d[:, m1:])
+                    return out_2d.view(*x.shape[:-1], m1 + m2)
                 w_cat = torch.cat((w1, w2), dim=0)
             out = torch.nn.functional.linear(x, w_cat)
             del w_cat

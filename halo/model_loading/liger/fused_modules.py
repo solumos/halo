@@ -18,6 +18,11 @@ from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.env import uses_direct_flash_replay
 from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.glu_down import (
+    fused_glu_down_proj,
+    fused_packed_glu_down_proj,
+    supports_fused_glu_down_proj,
+)
 from halo.kernels.rms_norm import (
     fused_rms_norm,
     is_narrow_rms_norm,
@@ -37,6 +42,7 @@ from halo.models.recompute_terminal import (
     can_alias_cat_dim0,
     get_glu_replay_reserve_fn,
     is_plain_replay_linear,
+    is_recompute_skip_target,
     linear_or_skip_recompute,
     run_with_shared_overlap,
     try_alias_cat_dim0_no_grad,
@@ -283,6 +289,19 @@ def _can_fuse_gate_up_weights(module: nn.Module, x: torch.Tensor) -> bool:
     )
 
 
+def _can_fuse_glu_down_proj(module: nn.Module, x: torch.Tensor, glu) -> bool:
+    if (
+        not x.is_cuda
+        or x.dtype not in (torch.bfloat16, torch.float16)
+        or not torch.is_grad_enabled()
+        or torch.is_anomaly_enabled()
+        or torch.compiler.is_compiling()
+        or not supports_fused_glu_down_proj(glu)
+    ):
+        return False
+    return is_plain_replay_linear(module.down_proj, x)
+
+
 def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
     scope = active_recompute_scope()
     plain_gu: bool | None = None
@@ -369,6 +388,11 @@ def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
                     and gu_s.device == x.device
                 ):
                     gu_out = ReplayPackedDualLinear.apply(x, self.gate_proj.weight, self.up_proj.weight, gu_s)
+                    if _can_fuse_glu_down_proj(self, gu_out, glu):
+                        skip_term = is_recompute_skip_target(self.down_proj) and (
+                            gu_out.requires_grad or self.down_proj.weight.requires_grad
+                        )
+                        return fused_packed_glu_down_proj(gu_out, self.down_proj.weight, glu, skip_fwd=skip_term)
                     return linear_or_skip_recompute(self.down_proj, glu.packed(gu_out))
             entry = gu_slot.pop("gu", None)
             if entry is not None:
@@ -383,6 +407,11 @@ def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
                     and g_s.device == x.device
                 ):
                     g_out, u_out = ReplayDualLinear.apply(x, self.gate_proj.weight, self.up_proj.weight, g_s, u_s)
+                    if _can_fuse_glu_down_proj(self, g_out, glu):
+                        skip_term = is_recompute_skip_target(self.down_proj) and (
+                            g_out.requires_grad or u_out.requires_grad or self.down_proj.weight.requires_grad
+                        )
+                        return fused_glu_down_proj(g_out, u_out, self.down_proj.weight, glu, skip_fwd=skip_term)
                     return linear_or_skip_recompute(self.down_proj, glu(g_out, u_out))
     if (
         torch.is_grad_enabled()
@@ -395,15 +424,29 @@ def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
         )
     ):
         w1, w2 = self.gate_proj.weight, self.up_proj.weight
+        fuse_down = _can_fuse_glu_down_proj(self, x, glu)
+        is_skip_target = is_recompute_skip_target(self.down_proj) if fuse_down else False
         if (
             hasattr(glu, "packed")
             and not torch.are_deterministic_algorithms_enabled()
             and _can_fuse_gate_up_weights(self, x)
-            and (can_alias_cat_dim0(w1, w2) or x.nbytes > 2 * (w1.nbytes + w2.nbytes))
+            and (
+                can_alias_cat_dim0(w1, w2)
+                or x.nbytes > 2 * (w1.nbytes + w2.nbytes)
+                or (w1.is_contiguous() and w2.is_contiguous() and (w1.shape[0] % 8) == 0)
+            )
         ):
             gu_out = FusedPackedDualLinear.apply(x, w1, w2)
+            if fuse_down:
+                skip_term = is_skip_target and (gu_out.requires_grad or self.down_proj.weight.requires_grad)
+                return fused_packed_glu_down_proj(gu_out, self.down_proj.weight, glu, skip_fwd=skip_term)
             return linear_or_skip_recompute(self.down_proj, glu.packed(gu_out))
         g_out, u_out = FusedDualLinear.apply(x, w1, w2)
+        if fuse_down:
+            skip_term = is_skip_target and (
+                g_out.requires_grad or u_out.requires_grad or self.down_proj.weight.requires_grad
+            )
+            return fused_glu_down_proj(g_out, u_out, self.down_proj.weight, glu, skip_fwd=skip_term)
         return linear_or_skip_recompute(self.down_proj, glu(g_out, u_out))
     return linear_or_skip_recompute(self.down_proj, glu(self.gate_proj(x), self.up_proj(x)))
 
