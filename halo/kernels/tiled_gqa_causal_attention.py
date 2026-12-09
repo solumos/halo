@@ -494,7 +494,7 @@ def _saved_probs_d_scores_kernel(
     delta = tl.load(delta_ptr + lse_idx)
 
     if (k_start + BLOCK_K) <= (q_pos + 1):
-        probs = tl.load(probs_ptr + offsets).to(tl.float32)
+        probs = tl.load(probs_ptr + offsets, eviction_policy="evict_first").to(tl.float32)
         upstream = tl.load(upstream_ptr + offsets, eviction_policy="evict_first").to(tl.float32)
         ds = probs * (upstream - delta)
         if not SCALE_IS_ONE:
@@ -504,7 +504,7 @@ def _saved_probs_d_scores_kernel(
 
     in_bounds = ks < k_len
     valid = ks <= q_pos
-    probs = tl.load(probs_ptr + offsets, mask=valid, other=0.0).to(tl.float32)
+    probs = tl.load(probs_ptr + offsets, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
     upstream = tl.load(upstream_ptr + offsets, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
     ds = tl.where(valid, probs * (upstream - delta), 0.0)
     if not SCALE_IS_ONE:
@@ -1129,12 +1129,14 @@ def _accumulate_kv_grad(
     right: torch.Tensor,
     tile: _QueryTile,
     *,
+    seq: int,
     use_tc_out_dtype: bool,
     wide: torch.dtype,
 ) -> None:
-    """Accumulate ``left_t @ right`` in fp32 directly into ``dst[b_start:b_end, :, :q_end]`` (pure write on tile 0)."""
+    """Accumulate ``left_t @ right`` in fp32 directly into ``dst[b_start:b_end, :, :q_end]`` (pure overwrite on the
+    largest trailing tiles ``q_end == seq``, which run first in reverse tile order)."""
     target = _kv_tile_flat(dst, tile)
-    if tile.q_start == 0:
+    if tile.q_end == seq:
         _bmm_into_fp32(left_t, right, target, use_tc_out_dtype=use_tc_out_dtype, wide=wide)
     elif use_tc_out_dtype:
         torch.baddbmm(target, left_t, right, out_dtype=wide, out=target)
@@ -1327,8 +1329,8 @@ class _TiledGQACausalAttention(torch.autograd.Function):
         del grad_c
 
         d_q_gh = torch.empty_like(q_gh) if needs_q else None
-        d_k = torch.zeros(k_c.shape, dtype=wide, device=k_c.device) if needs_k else None
-        d_v = torch.zeros(v_c.shape, dtype=wide, device=v_c.device) if needs_v else None
+        d_k = torch.empty(k_c.shape, dtype=wide, device=k_c.device) if needs_k else None
+        d_v = torch.empty(v_c.shape, dtype=wide, device=v_c.device) if needs_v else None
 
         tiles = ctx.tiles
         tile_sizes = ctx.tile_sizes
@@ -1356,8 +1358,10 @@ class _TiledGQACausalAttention(torch.autograd.Function):
         )
 
         with torch.autocast(q_gh.device.type, enabled=False):
-            probs_off = 0
-            for tile, tile_elems, tile_slot in zip(tiles, tile_sizes, tile_slots, strict=True):
+            probs_off = sum(tile_slots)
+            for tile, tile_elems, tile_slot in zip(
+                reversed(tiles), reversed(tile_sizes), reversed(tile_slots), strict=True
+            ):
                 b_size = tile.b_end - tile.b_start
                 q_tile = tile.q_end - tile.q_start
                 q_flat = _q_tile_flat(q_gh, tile)
@@ -1367,12 +1371,18 @@ class _TiledGQACausalAttention(torch.autograd.Function):
 
                 tile_shape = (b_size * kv_heads, q_tile * group, tile.q_end)
                 if saved_probs is not None:
+                    probs_off -= tile_slot
                     probs: torch.Tensor | None = saved_probs[probs_off : probs_off + tile_elems].view(tile_shape)
-                    probs_off += tile_slot
                     # Run d_v before upstream/d_scores so probs & g_flat warm L2 and d_scores stays hot for d_q & d_k.
                     if d_v is not None:
                         _accumulate_kv_grad(
-                            d_v, probs.transpose(1, 2), g_flat, tile, use_tc_out_dtype=use_tc_out_dtype, wide=wide
+                            d_v,
+                            probs.transpose(1, 2),
+                            g_flat,
+                            tile,
+                            seq=seq,
+                            use_tc_out_dtype=use_tc_out_dtype,
+                            wide=wide,
                         )
                     if needs_scores_grad:
                         assert upstream_buf is not None and d_scores_buf is not None and delta is not None
@@ -1403,7 +1413,13 @@ class _TiledGQACausalAttention(torch.autograd.Function):
                     if d_k is not None:
                         assert d_scores is not None
                         _accumulate_kv_grad(
-                            d_k, d_scores.transpose(1, 2), q_flat, tile, use_tc_out_dtype=use_tc_out_dtype, wide=wide
+                            d_k,
+                            d_scores.transpose(1, 2),
+                            q_flat,
+                            tile,
+                            seq=seq,
+                            use_tc_out_dtype=use_tc_out_dtype,
+                            wide=wide,
                         )
                 else:
                     assert scores_buf is not None
@@ -1451,12 +1467,24 @@ class _TiledGQACausalAttention(torch.autograd.Function):
                     if d_k is not None:
                         assert d_scores is not None
                         _accumulate_kv_grad(
-                            d_k, d_scores.transpose(1, 2), q_flat, tile, use_tc_out_dtype=use_tc_out_dtype, wide=wide
+                            d_k,
+                            d_scores.transpose(1, 2),
+                            q_flat,
+                            tile,
+                            seq=seq,
+                            use_tc_out_dtype=use_tc_out_dtype,
+                            wide=wide,
                         )
                     if d_v is not None:
                         assert probs is not None
                         _accumulate_kv_grad(
-                            d_v, probs.transpose(1, 2), g_flat, tile, use_tc_out_dtype=use_tc_out_dtype, wide=wide
+                            d_v,
+                            probs.transpose(1, 2),
+                            g_flat,
+                            tile,
+                            seq=seq,
+                            use_tc_out_dtype=use_tc_out_dtype,
+                            wide=wide,
                         )
 
         del scores_buf, upstream_buf, probs_buf, d_scores_buf, grad_gh

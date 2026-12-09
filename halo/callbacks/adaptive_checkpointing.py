@@ -8,6 +8,7 @@ import functools
 import logging
 import time
 from collections.abc import Callable
+from dataclasses import replace
 
 import torch
 import torch.utils.checkpoint
@@ -204,11 +205,16 @@ class AdaptiveStepProbe:
             if self._in_backward_recompute:
                 self._flush_microstep()
                 self._in_backward_recompute = False
-            if args and isinstance(args[0], torch.Tensor):
-                nbytes = args[0].untyped_storage().nbytes()
+            first_tensor = next((a for a in args if isinstance(a, torch.Tensor)), None)
+            if first_tensor is None:
+                kw_hidden = kwargs.get("hidden_states")
+                if isinstance(kw_hidden, torch.Tensor):
+                    first_tensor = kw_hidden
+            if first_tensor is not None:
+                nbytes = first_tensor.untyped_storage().nbytes()
                 if nbytes > self._layer_input_bytes[layer_idx]:
                     self._layer_input_bytes[layer_idx] = nbytes
-                toks = _tensor_tokens(args[0])
+                toks = _tensor_tokens(first_tensor)
                 if toks > 0 and (self._measured_tokens == 0 or toks < self._measured_tokens):
                     self._measured_tokens = toks
             return function(*args, **kwargs)
@@ -328,6 +334,11 @@ class AdaptiveCheckpointingCallback(TrainerCallback):
         all_measured = rank_min([1 if reading is not None else 0])[0]
         if not all_measured or reading is None:
             self.relaxed_layers = frozenset()
+            if is_global_main_process():
+                logger.info(
+                    f"Adaptive checkpointing at step {state.global_step}: skipped (no checkpointed layer recomputed "
+                    "on every rank during the measurement step)."
+                )
             return
         world = adaptive_memory_across_ranks(reading)
         budget = plan_budget_bytes(world.step, self.total_device_bytes, self.context.ep_group_size)
@@ -424,9 +435,16 @@ def build_adaptive_checkpointing_callback(
         training_config is None
         or model is None
         or bool(getattr(training_config, "use_cpu", False))
-        or not bool(getattr(training_config, "gradient_checkpointing", False))
         or not _model_has_cuda_param(model)
     ):
+        return None
+    # ``_install_ep_gradient_checkpointing`` enables scoped GC on every decoder layer and clears
+    # ``training_config.gradient_checkpointing`` so HF's Trainer does not overwrite it with bare checkpointing.
+    layers = plan_layers(model)
+    gc_enabled = bool(getattr(training_config, "gradient_checkpointing", False)) or (
+        bool(layers) and all(bool(getattr(layer, "gradient_checkpointing", False)) for layer in layers)
+    )
+    if not gc_enabled:
         return None
     handler = getattr(trainer, "callback_handler", None)
     existing = getattr(handler, "callbacks", ()) if handler is not None else ()
@@ -437,13 +455,16 @@ def build_adaptive_checkpointing_callback(
     packed_rows = _is_packed_collator(collator)
     multimodal_rows = _is_multimodal_collator(collator)
     parallelism_config = context.parallelism_config
-    plan_ctx = build_plan_context(
-        training_config,
-        model,
-        parallelism_config,
-        context.trainer_cls,
-        packed_rows=packed_rows,
-        multimodal_rows=multimodal_rows,
+    plan_ctx = replace(
+        build_plan_context(
+            training_config,
+            model,
+            parallelism_config,
+            context.trainer_cls,
+            packed_rows=packed_rows,
+            multimodal_rows=multimodal_rows,
+        ),
+        gradient_checkpointing=gc_enabled,
     )
     max_tokens = _resolve_max_tokens(training_config, parallelism_config)
     if not can_adapt_checkpointing(plan_ctx, max_tokens=max_tokens):

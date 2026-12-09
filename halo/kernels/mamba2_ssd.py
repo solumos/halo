@@ -243,9 +243,13 @@ def _chunk_cumsum_fwd_kernel(
         dA = dt_val * (A_val * 1.4426950408889634)[:, None]
 
     if HAS_SEQ_IDX:
-        seg = tl.load(seq_idx_ptr + tok_l, mask=mask_q, other=-1)
-        seg_2d = tl.broadcast_to(seg[None, :], (BLOCK_H, Q_PAD))
-        dA_cs, _ = tl.associative_scan((dA, seg_2d), axis=1, combine_fn=_seg_cumsum_combine)
+        seg_0 = tl.load(seq_idx_ptr + pid_b * seqlen + pid_c * CHUNK_SIZE)
+        seg = tl.load(seq_idx_ptr + tok_l, mask=mask_q, other=seg_0)
+        if (tl.min(seg, axis=0) == seg_0) & (tl.max(seg, axis=0) == seg_0):
+            dA_cs = tl.cumsum(dA, axis=1)
+        else:
+            seg_2d = tl.broadcast_to(seg[None, :], (BLOCK_H, Q_PAD))
+            dA_cs, _ = tl.associative_scan((dA, seg_2d), axis=1, combine_fn=_seg_cumsum_combine)
     else:
         dA_cs = tl.cumsum(dA, axis=1)
 
@@ -290,8 +294,14 @@ def _chunk_state_fwd_kernel(
     HAS_SEQ_IDX: tl.constexpr,
     IS_FP32: tl.constexpr,
     H_TILE: tl.constexpr = 1,
+    ALIGNED: tl.constexpr = False,
 ):
     """Stage 2: intra-chunk final states [B, C, H, P, N] in fp32."""
+    if ALIGNED:
+        headdim = tl.multiple_of(headdim, 8)
+        dstate = tl.multiple_of(dstate, 8)
+        stride_x_l = tl.multiple_of(stride_x_l, 8)
+        stride_B_l = tl.multiple_of(stride_B_l, 8)
     pid_mn = tl.program_id(0)
     pid_bhg = tl.program_id(1).to(tl.int64)
     pid_c = tl.program_id(2).to(tl.int64)
@@ -373,8 +383,11 @@ def _state_passing_fwd_kernel(
     HAS_FINAL: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
     IS_FP32: tl.constexpr,
+    ALIGNED: tl.constexpr = False,
 ):
     """Stage 3: O(chunks) recurrence computing prev_states [B, C, H, dim] and optional final_states [B, H, dim]."""
+    if ALIGNED:
+        dim = tl.multiple_of(dim, 8)
     pid_b = tl.program_id(0).to(tl.int64)
     pid_h = tl.program_id(1).to(tl.int64)
     pid_d = tl.program_id(2).to(tl.int64)
@@ -404,7 +417,12 @@ def _state_passing_fwd_kernel(
             state = tl.where((c64 > 0) & (seq_start != seq_prev), tl.zeros((BLOCK_SIZE,), dtype=tl.float32), state)
 
         st_off = ((pid_b * nchunks + c64) * nheads + pid_h) * dim + offs_d
-        tl.store(prev_states_ptr + st_off, state.to(prev_states_ptr.dtype.element_ty), mask=mask_d)
+        tl.store(
+            prev_states_ptr + st_off,
+            state.to(prev_states_ptr.dtype.element_ty),
+            mask=mask_d,
+            eviction_policy="evict_first",
+        )
 
         chunk_s = tl.load(chunk_states_ptr + st_off, mask=mask_d, other=0.0, eviction_policy="evict_first")
         dA_cs_last = tl.load(dA_cs_ptr + dA_base + c64 * CHUNK_SIZE + last_q).to(tl.float32)
@@ -438,8 +456,13 @@ def _bmm_chunk_fwd_kernel(
     IS_FP32: tl.constexpr,
     EVEN_CHUNK: tl.constexpr,
     EVEN_DSTATE: tl.constexpr,
+    ALIGNED: tl.constexpr = False,
 ):
     """Stage 4: lower-triangular grouped CB = C @ B^T [B, C, G, Q, Q] in fp32."""
+    if ALIGNED:
+        dstate = tl.multiple_of(dstate, 8)
+        stride_C_l = tl.multiple_of(stride_C_l, 8)
+        stride_B_l = tl.multiple_of(stride_B_l, 8)
     tri_id = tl.program_id(0)
     pid_c = tl.program_id(1).to(tl.int64)
     pid_bg = tl.program_id(2).to(tl.int64)
@@ -546,8 +569,14 @@ def _chunk_scan_fwd_kernel(
     HAS_SEQ_IDX: tl.constexpr,
     IS_FP32: tl.constexpr,
     H_TILE: tl.constexpr = 1,
+    ALIGNED: tl.constexpr = False,
 ):
     """Stage 5: fused intra-chunk + off-diagonal + skip output [B, L, H, P]."""
+    if ALIGNED:
+        headdim = tl.multiple_of(headdim, 8)
+        dstate = tl.multiple_of(dstate, 8)
+        stride_x_l = tl.multiple_of(stride_x_l, 8)
+        stride_C_l = tl.multiple_of(stride_C_l, 8)
     pid_mn = tl.program_id(0)
     pid_bhg = tl.program_id(1).to(tl.int64)
     pid_c = tl.program_id(2).to(tl.int64)
@@ -680,8 +709,13 @@ def _chunk_scan_bwd_dstates_kernel(
     HAS_SEQ_IDX: tl.constexpr,
     IS_FP32: tl.constexpr,
     H_TILE: tl.constexpr = 1,
+    ALIGNED: tl.constexpr = False,
 ):
     """B1: dprev_states [B, C, H, P, N] = sum_l dout[l] * exp(dA_cs[l]) * C[l]."""
+    if ALIGNED:
+        headdim = tl.multiple_of(headdim, 8)
+        dstate = tl.multiple_of(dstate, 8)
+        stride_C_l = tl.multiple_of(stride_C_l, 8)
     pid_mn = tl.program_id(0)
     pid_bhg = tl.program_id(1).to(tl.int64)
     pid_c = tl.program_id(2).to(tl.int64)
@@ -766,8 +800,11 @@ def _state_passing_bwd_kernel(
     HAS_INITSTATES: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
     IS_FP32: tl.constexpr,
+    ALIGNED: tl.constexpr = False,
 ):
     """B2: reverse O(chunks) recurrence -> dchunk_states, ddA_last_parts[..., 0:n_blocks_d], optional dinit."""
+    if ALIGNED:
+        dim = tl.multiple_of(dim, 8)
     pid_b = tl.program_id(0).to(tl.int64)
     pid_h = tl.program_id(1).to(tl.int64)
     pid_d = tl.program_id(2).to(tl.int64)
@@ -792,7 +829,12 @@ def _state_passing_bwd_kernel(
         last_q = chunk_last - chunk_start
 
         st_off = ((pid_b * nchunks + c64) * nheads + pid_h) * dim + offs_d
-        tl.store(dchunk_states_ptr + st_off, dstate.to(dchunk_states_ptr.dtype.element_ty), mask=mask_d)
+        tl.store(
+            dchunk_states_ptr + st_off,
+            dstate.to(dchunk_states_ptr.dtype.element_ty),
+            mask=mask_d,
+            eviction_policy="evict_first",
+        )
 
         dprev_from_out = tl.load(dprev_states_ptr + st_off, mask=mask_d, other=0.0, eviction_policy="evict_first")
         dA_cs_last = tl.load(dA_cs_ptr + dA_base + c64 * CHUNK_SIZE + last_q).to(tl.float32)
@@ -802,10 +844,14 @@ def _state_passing_bwd_kernel(
             seq_last = tl.load(seq_idx_ptr + seq_base + chunk_last)
             same_whole = seq_last == seq_start
             scale = tl.where(same_whole, _fast_exp(tl.where(same_whole, dA_cs_last, 0.0), IS_FP32), 0.0)
-            prev_s = tl.load(prev_states_ptr + st_off, mask=mask_d & same_whole, other=0.0).to(tl.float32)
+            prev_s = tl.load(
+                prev_states_ptr + st_off, mask=mask_d & same_whole, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
         else:
             scale = _fast_exp(dA_cs_last, IS_FP32)
-            prev_s = tl.load(prev_states_ptr + st_off, mask=mask_d, other=0.0).to(tl.float32)
+            prev_s = tl.load(prev_states_ptr + st_off, mask=mask_d, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
         ddA_part = tl.sum(dstate * prev_s * scale, axis=0)
         dprev_total = dprev_from_out + scale * dstate
 
@@ -850,8 +896,12 @@ def _chunk_scan_bwd_dcb_kernel(
     IS_FP32: tl.constexpr,
     SINGLE_K: tl.constexpr = False,
     H_STAGES: tl.constexpr = 1,
+    ALIGNED: tl.constexpr = False,
 ):
     """B3: lower-triangular dCB [B, C, G, Q, Q] and diagonal ddA_l, ddA_s, ddt_diag partials (no zero-init needed)."""
+    if ALIGNED:
+        headdim = tl.multiple_of(headdim, 8)
+        stride_x_l = tl.multiple_of(stride_x_l, 8)
     tri_id = tl.program_id(0)
     pid_c = tl.program_id(1).to(tl.int64)
     pid_bg = tl.program_id(2).to(tl.int64)
@@ -1034,8 +1084,15 @@ def _chunk_scan_bwd_dc_kernel(
     IS_FP32: tl.constexpr,
     SINGLE_P: tl.constexpr = False,
     H_STAGES: tl.constexpr = 1,
+    ALIGNED: tl.constexpr = False,
 ):
     """B4a: dC [B, L, G, N] and off-diagonal ddA_off partial."""
+    if ALIGNED:
+        headdim = tl.multiple_of(headdim, 8)
+        dstate = tl.multiple_of(dstate, 8)
+        stride_B_l = tl.multiple_of(stride_B_l, 8)
+        stride_C_l = tl.multiple_of(stride_C_l, 8)
+        stride_dC_l = tl.multiple_of(stride_dC_l, 8)
     pid_mn = tl.program_id(0)
     pid_c = tl.program_id(1).to(tl.int64)
     pid_bg = tl.program_id(2).to(tl.int64)
@@ -1211,8 +1268,16 @@ def _chunk_state_bwd_db_kernel(
     IS_FP32: tl.constexpr,
     SINGLE_P: tl.constexpr = False,
     H_STAGES: tl.constexpr = 1,
+    ALIGNED: tl.constexpr = False,
 ):
     """B4b: dB [B, L, G, N] and chunk-state ddt_state, ddA_state_s, ddA_state_last partials."""
+    if ALIGNED:
+        headdim = tl.multiple_of(headdim, 8)
+        dstate = tl.multiple_of(dstate, 8)
+        stride_C_l = tl.multiple_of(stride_C_l, 8)
+        stride_B_l = tl.multiple_of(stride_B_l, 8)
+        stride_x_l = tl.multiple_of(stride_x_l, 8)
+        stride_dB_l = tl.multiple_of(stride_dB_l, 8)
     pid_mn = tl.program_id(0)
     pid_c = tl.program_id(1).to(tl.int64)
     pid_bg = tl.program_id(2).to(tl.int64)
@@ -1401,8 +1466,15 @@ def _chunk_scan_bwd_dx_kernel(
     HAS_SEQ_IDX: tl.constexpr,
     IS_FP32: tl.constexpr,
     H_TILE: tl.constexpr = 1,
+    ALIGNED: tl.constexpr = False,
 ):
     """B5: dx [B, L, H, P] (diagonal + chunk-state + skip) and partial dD [B, C, n_bm, n_bn, H]."""
+    if ALIGNED:
+        headdim = tl.multiple_of(headdim, 8)
+        dstate = tl.multiple_of(dstate, 8)
+        stride_x_l = tl.multiple_of(stride_x_l, 8)
+        stride_B_l = tl.multiple_of(stride_B_l, 8)
+        stride_dx_l = tl.multiple_of(stride_dx_l, 8)
     pid_mn = tl.program_id(0)
     pid_bhg = tl.program_id(1).to(tl.int64)
     pid_c = tl.program_id(2).to(tl.int64)
@@ -1683,9 +1755,13 @@ def _chunk_cumsum_bwd_kernel(
     ddA_cs = tl.where(offs_q[None, :] == last_q, ddA_cs + ddA_last[:, None], ddA_cs)
 
     if HAS_SEQ_IDX:
-        seg = tl.load(seq_idx_ptr + tok_l, mask=mask_q, other=-1)
-        seg_2d = tl.broadcast_to(seg[None, :], (BLOCK_H, Q_PAD))
-        ddA_raw, _ = tl.associative_scan((ddA_cs, seg_2d), axis=1, combine_fn=_seg_cumsum_combine, reverse=True)
+        seg_0 = tl.load(seq_idx_ptr + pid_b * seqlen + pid_c * CHUNK_SIZE)
+        seg = tl.load(seq_idx_ptr + tok_l, mask=mask_q, other=seg_0)
+        if (tl.min(seg, axis=0) == seg_0) & (tl.max(seg, axis=0) == seg_0):
+            ddA_raw = tl.cumsum(ddA_cs, axis=1, reverse=True)
+        else:
+            seg_2d = tl.broadcast_to(seg[None, :], (BLOCK_H, Q_PAD))
+            ddA_raw, _ = tl.associative_scan((ddA_cs, seg_2d), axis=1, combine_fn=_seg_cumsum_combine, reverse=True)
     else:
         ddA_raw = tl.cumsum(ddA_cs, axis=1, reverse=True)
     ddA = tl.where(mask_hq, ddA_raw.to(tl.float32), 0.0)
@@ -1796,6 +1872,7 @@ def mamba2_ssd_cb_forward(C: torch.Tensor, B: torch.Tensor, chunk_size: int) -> 
     bm4, bn4, bk4 = _tile_dim(chunk_size), _tile_dim(chunk_size), _tile_dim(dstate)
     even_chunk = (chunk_size % bm4 == 0) and (chunk_size % bn4 == 0)
     even_dstate = dstate % bk4 == 0
+    aligned_s4 = (dstate % 8 == 0) and (C_sl % 8 == 0) and (B_sl % 8 == 0)
     n_blocks4 = triton.cdiv(chunk_size, bm4)
     n_tri4 = n_blocks4 * (n_blocks4 + 1) // 2
     g4 = (n_tri4, nchunks, batch * ngroups)
@@ -1812,6 +1889,7 @@ def mamba2_ssd_cb_forward(C: torch.Tensor, B: torch.Tensor, chunk_size: int) -> 
         is_fp32,
         even_chunk,
         even_dstate,
+        aligned_s4,
         stages,
     )
     a4 = ((C_t.data_ptr() | B_t.data_ptr() | CB.data_ptr()) & 15) | (
@@ -1834,6 +1912,7 @@ def mamba2_ssd_cb_forward(C: torch.Tensor, B: torch.Tensor, chunk_size: int) -> 
                 "IS_FP32": is_fp32,
                 "EVEN_CHUNK": even_chunk,
                 "EVEN_DSTATE": even_dstate,
+                "ALIGNED": aligned_s4,
                 "num_warps": 4,
                 "num_stages": stages,
             },
@@ -1876,7 +1955,15 @@ def mamba2_ssd_forward(
     D_c = D.contiguous() if D is not None else None
     dt_bias_c = dt_bias.contiguous() if dt_bias is not None else None
     init_c = initial_states.contiguous() if initial_states is not None else None
-    seq_c = seq_idx.to(device=device, dtype=torch.int32).contiguous() if seq_idx is not None else None
+    seq_c = (
+        (
+            seq_idx
+            if (seq_idx.device == device and seq_idx.dtype == torch.int32 and seq_idx.is_contiguous())
+            else seq_idx.to(device=device, dtype=torch.int32).contiguous()
+        )
+        if seq_idx is not None
+        else None
+    )
     has_seq = seq_c is not None
     seq_arg = seq_c if has_seq else x
     dt_bias_arg = dt_bias_c if dt_bias_c is not None else A_c
@@ -1963,6 +2050,7 @@ def mamba2_ssd_forward(
     chunk_states = torch.empty((batch, nchunks, nheads, headdim, dstate), device=device, dtype=torch.float32)
     bm2, bn2, bk2 = _tile_dim(headdim), _tile_dim(dstate, dstate_cap), _tile_dim(chunk_size, 64)
     s2_stages = 2
+    aligned_s2 = (headdim % 8 == 0) and (dstate % 8 == 0) and (x_sl % 8 == 0) and (B_sl % 8 == 0)
     g2 = (triton.cdiv(headdim, bm2) * triton.cdiv(dstate, bn2), batch * (nheads // ht), nchunks)
     k2 = (
         "mamba2_ssd_s2",
@@ -1981,6 +2069,7 @@ def mamba2_ssd_forward(
         is_fp32,
         s2_stages,
         ht,
+        aligned_s2,
     )
     a2 = (
         x.data_ptr()
@@ -2022,6 +2111,7 @@ def mamba2_ssd_forward(
                 "HAS_SEQ_IDX": has_seq,
                 "IS_FP32": is_fp32,
                 "H_TILE": ht,
+                "ALIGNED": aligned_s2,
                 "num_warps": 4,
                 "num_stages": s2_stages,
             },
@@ -2029,6 +2119,7 @@ def mamba2_ssd_forward(
 
     # Stage 3: inter-chunk state passing (recurrence in fp32, stored prev_states in x.dtype to halve HBM & VRAM)
     dim = headdim * dstate
+    aligned_dim = (dim % 8) == 0
     prev_states = torch.empty_like(chunk_states, dtype=x.dtype)
     final_states = (
         torch.empty((batch, nheads, headdim, dstate), device=device, dtype=torch.float32)
@@ -2055,6 +2146,7 @@ def mamba2_ssd_forward(
         return_final_states,
         has_seq,
         is_fp32,
+        aligned_dim,
     )
     a3 = (
         chunk_states.data_ptr()
@@ -2080,6 +2172,7 @@ def mamba2_ssd_forward(
                 "HAS_FINAL": return_final_states,
                 "HAS_SEQ_IDX": has_seq,
                 "IS_FP32": is_fp32,
+                "ALIGNED": aligned_dim,
                 "num_warps": 4,
             },
         )
@@ -2094,6 +2187,7 @@ def mamba2_ssd_forward(
     bk5, bds5 = _tile_dim(chunk_size), _tile_dim(dstate)
     has_D = D_c is not None
     s5_stages = 2
+    aligned_s5 = (headdim % 8 == 0) and (dstate % 8 == 0) and (x_sl % 8 == 0) and (C_sl % 8 == 0)
     g5 = (triton.cdiv(chunk_size, bm5) * triton.cdiv(headdim, bn5), batch * (nheads // ht), nchunks)
     k5 = (
         "mamba2_ssd_s5",
@@ -2117,6 +2211,7 @@ def mamba2_ssd_forward(
         is_fp32,
         s5_stages,
         ht,
+        aligned_s5,
     )
     a5 = (
         CB.data_ptr()
@@ -2167,6 +2262,7 @@ def mamba2_ssd_forward(
                 "HAS_SEQ_IDX": has_seq,
                 "IS_FP32": is_fp32,
                 "H_TILE": ht,
+                "ALIGNED": aligned_s5,
                 "num_warps": 4,
                 "num_stages": s5_stages,
             },
@@ -2271,6 +2367,7 @@ def mamba2_ssd_backward(
     bm1, bn1, bk1 = _tile_dim(headdim), _tile_dim(dstate, dstate_cap), _tile_dim(chunk_size, 64)
     b1_warps = 4
     b1_stages = 2
+    aligned_b1 = (headdim % 8 == 0) and (dstate % 8 == 0) and (C_sl % 8 == 0)
     gb1 = (triton.cdiv(headdim, bm1) * triton.cdiv(dstate, bn1), batch * (nheads // ht), nchunks)
     kb1 = (
         "mamba2_ssd_b1",
@@ -2289,6 +2386,7 @@ def mamba2_ssd_backward(
         b1_warps,
         b1_stages,
         ht,
+        aligned_b1,
     )
     ab1 = (dout.data_ptr() | C.data_ptr() | dA_cs.data_ptr() | seq_arg.data_ptr() | dprev_states.data_ptr()) & 15
     rb1 = (dout, C, dA_cs, seq_arg, dprev_states, seqlen, nchunks, nheads, headdim, dstate, heads_per_group, C_sl)
@@ -2308,12 +2406,14 @@ def mamba2_ssd_backward(
                 "HAS_SEQ_IDX": has_seq,
                 "IS_FP32": is_fp32,
                 "H_TILE": ht,
+                "ALIGNED": aligned_b1,
                 "num_warps": b1_warps,
                 "num_stages": b1_stages,
             },
         )
 
     # B2: reverse inter-chunk state passing -> dchunk_states, ddA_last_parts, optional dinitial_states
+    aligned_dim = (dim % 8) == 0
     dchunk_states = torch.empty_like(prev_states)
     dinit = (
         torch.empty((batch, nheads, headdim, dstate), device=device, dtype=init_dtype)
@@ -2343,6 +2443,7 @@ def mamba2_ssd_backward(
         has_dinit,
         has_seq,
         is_fp32,
+        aligned_dim,
     )
     ab2 = (
         dprev_states.data_ptr()
@@ -2384,6 +2485,7 @@ def mamba2_ssd_backward(
                 "HAS_INITSTATES": has_dinit,
                 "HAS_SEQ_IDX": has_seq,
                 "IS_FP32": is_fp32,
+                "ALIGNED": aligned_dim,
                 "num_warps": 4,
             },
         )
@@ -2395,6 +2497,7 @@ def mamba2_ssd_backward(
     single_k3 = headdim <= bk3
     b3_h_stages = (2 if is_fp32 else 3) if single_k3 else 1
     b3_stages = 1 if single_k3 else (2 if is_fp32 else 3)
+    aligned_b3 = (headdim % 8 == 0) and (x_sl % 8 == 0)
     gb3 = (n_tri3, nchunks, batch * ngroups)
     kb3 = (
         "mamba2_ssd_b3",
@@ -2420,6 +2523,7 @@ def mamba2_ssd_backward(
         b3_h_stages,
         b3_warps,
         b3_stages,
+        aligned_b3,
     )
     ab3 = (
         dout.data_ptr()
@@ -2468,6 +2572,7 @@ def mamba2_ssd_backward(
                 "IS_FP32": is_fp32,
                 "SINGLE_K": single_k3,
                 "H_STAGES": b3_h_stages,
+                "ALIGNED": aligned_b3,
                 "num_warps": b3_warps,
                 "num_stages": b3_stages,
             },
@@ -2496,6 +2601,7 @@ def mamba2_ssd_backward(
     single_p4 = headdim <= bp4
     b4_h_stages = (2 if is_fp32 else 3) if single_p4 else 1
     b4_stages = 1 if single_p4 else (2 if is_fp32 else 1)
+    aligned_b4a = (headdim % 8 == 0) and (dstate % 8 == 0) and (B_sl % 8 == 0) and (C_sl % 8 == 0) and (dC_sl % 8 == 0)
     gb4 = (n_bm4 * n_bn4, nchunks, batch * ngroups)
     kb4a = (
         "mamba2_ssd_b4a",
@@ -2522,6 +2628,7 @@ def mamba2_ssd_backward(
         b4_h_stages,
         b4_warps,
         b4_stages,
+        aligned_b4a,
     )
     ab4a = (
         dCB.data_ptr()
@@ -2574,12 +2681,21 @@ def mamba2_ssd_backward(
                 "IS_FP32": is_fp32,
                 "SINGLE_P": single_p4,
                 "H_STAGES": b4_h_stages,
+                "ALIGNED": aligned_b4a,
                 "num_warps": b4_warps,
                 "num_stages": b4_stages,
             },
         )
 
     # B4b: dB + chunk-state ddt_state, ddA_state_s, ddA_state_last partials
+    aligned_b4b = (
+        (headdim % 8 == 0)
+        and (dstate % 8 == 0)
+        and (C_sl % 8 == 0)
+        and (B_sl % 8 == 0)
+        and (x_sl % 8 == 0)
+        and (dB_sl % 8 == 0)
+    )
     kb4b = (
         "mamba2_ssd_b4b",
         dev_idx,
@@ -2612,6 +2728,7 @@ def mamba2_ssd_backward(
         b4_h_stages,
         b4_warps,
         b4_stages,
+        aligned_b4b,
     )
     ab4b = (
         dCB.data_ptr()
@@ -2675,6 +2792,7 @@ def mamba2_ssd_backward(
                 "IS_FP32": is_fp32,
                 "SINGLE_P": single_p4,
                 "H_STAGES": b4_h_stages,
+                "ALIGNED": aligned_b4b,
                 "num_warps": b4_warps,
                 "num_stages": b4_stages,
             },
@@ -2724,7 +2842,8 @@ def mamba2_ssd_backward(
         dD_tile_part = None
         dD_b5_arg = A_c
     D_arg = D_c if has_D else A_c
-    b5_warps = 4 if is_fp32 else 8
+    b5_warps = 4
+    aligned_b5 = (headdim % 8 == 0) and (dstate % 8 == 0) and (x_sl % 8 == 0) and (B_sl % 8 == 0) and (dx_sl % 8 == 0)
     gb5 = (n_d_tiles, batch * (nheads // ht), nchunks)
     kb5 = (
         "mamba2_ssd_b5",
@@ -2751,6 +2870,7 @@ def mamba2_ssd_backward(
         is_fp32,
         b5_warps,
         ht,
+        aligned_b5,
     )
     ab5 = (
         CB.data_ptr()
@@ -2807,6 +2927,7 @@ def mamba2_ssd_backward(
                 "HAS_SEQ_IDX": has_seq,
                 "IS_FP32": is_fp32,
                 "H_TILE": ht,
+                "ALIGNED": aligned_b5,
                 "num_warps": b5_warps,
                 "num_stages": 2,
             },

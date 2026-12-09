@@ -10,7 +10,12 @@ import torch
 import torch.nn as nn
 from transformers.modeling_layers import GradientCheckpointingLayer
 
-from halo.callbacks.adaptive_checkpointing import AdaptiveCheckpointingCallback
+from halo.callbacks import adaptive_checkpointing as adaptive_cb
+from halo.callbacks.adaptive_checkpointing import (
+    AdaptiveCheckpointingCallback,
+    AdaptiveStepProbe,
+    build_adaptive_checkpointing_callback,
+)
 from halo.callbacks.gradient_checkpointing_plan import MEASURE_STEP, MemoryReader
 from halo.models.adaptive_checkpointing import (
     AdaptiveLayerMemory,
@@ -267,6 +272,86 @@ def test_apply_and_restore_preserves_mixed_flags():
     assert [layer.gradient_checkpointing for layer in model.model.layers] == [False, False, False, False]
     restore_checkpointing_flags(model, saved)
     assert [layer.gradient_checkpointing for layer in model.model.layers] == [True, False, True, False]
+
+
+def test_builder_detects_active_layer_gc_after_ep_args_cleared(monkeypatch):
+    """EP trainers enable scoped GC on decoder layers and clear ``args.gradient_checkpointing=False``."""
+    model = _TinyModel(num_layers=4, dim=8)
+    model.config = SimpleNamespace()
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+
+    monkeypatch.setattr(adaptive_cb.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(adaptive_cb.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        adaptive_cb.torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(total_memory=140 * GIB),
+    )
+    monkeypatch.setattr(adaptive_cb, "_model_has_cuda_param", lambda _m: True)
+    monkeypatch.setattr(adaptive_cb, "rank_min", lambda vals: vals)
+
+    args = SimpleNamespace(
+        use_cpu=False,
+        gradient_checkpointing=False,
+        gradient_checkpointing_kwargs={"use_reentrant": True},
+        torch_compile=False,
+        auto_find_batch_size=False,
+        max_length=1024,
+        per_device_train_batch_size=1,
+    )
+    trainer = SimpleNamespace(
+        args=args, model=model, callback_handler=SimpleNamespace(callbacks=[]), data_collator=None
+    )
+    ctx = SimpleNamespace(
+        parallelism_config=SimpleNamespace(pp_size=1, cp_size=1, ep_group_size=4),
+        trainer_cls=SimpleNamespace(SYNCS_TO_EXTERNAL_GENERATOR=False),
+    )
+    cb = build_adaptive_checkpointing_callback(trainer, ctx, single_forward=True)
+    assert isinstance(cb, AdaptiveCheckpointingCallback)
+    assert cb.context.gradient_checkpointing is True
+    assert cb.context.num_layers == 4
+
+    # Partial layer flags must NOT be misclassified as full-GC adaptive candidates.
+    model.model.layers[0].gradient_checkpointing = False
+    assert build_adaptive_checkpointing_callback(trainer, ctx, single_forward=True) is None
+
+
+def test_probe_measures_tokens_from_keyword_hidden_states():
+    class _KwLayer(GradientCheckpointingLayer):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.proj = nn.Linear(dim, dim, bias=False)
+
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            return self.proj(hidden_states)
+
+    model = _TinyModel(num_layers=2, dim=8)
+    model.model.layers = nn.ModuleList([_KwLayer(8) for _ in range(2)])
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    counter = [16 << 20]
+
+    def _alloc() -> int:
+        counter[0] += 4 << 20
+        return counter[0]
+
+    reader = MemoryReader(
+        allocated=_alloc,
+        peak=lambda: counter[0],
+        reserved_peak=lambda: counter[0],
+        reset_peak=lambda: None,
+        non_torch=lambda: 0,
+    )
+    probe = AdaptiveStepProbe(model, reader, max_tokens=64, packed_rows=False)
+    x = torch.randn(2, 16, 8, requires_grad=True)
+    h = x
+    for layer in model.model.layers:
+        h = layer(hidden_states=h)
+    h.pow(2).mean().backward()
+    reading = probe.close(collect=True)
+    assert reading is not None
+    assert reading.measured_tokens == 32
+    assert reading.step.layer_input_bytes == x.untyped_storage().nbytes()
 
 
 if __name__ == "__main__":

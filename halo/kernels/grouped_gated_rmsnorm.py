@@ -84,6 +84,7 @@ def _grouped_gated_rmsnorm_fwd_kernel(
     HAS_GATE: tl.constexpr,
     SINGLE_TILE: tl.constexpr,
     EVEN_G: tl.constexpr,
+    ALIGNED: tl.constexpr,
     SAVE_RSTD: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -92,8 +93,8 @@ def _grouped_gated_rmsnorm_fwd_kernel(
     group = pid % n_groups
     row_start = row_blk * rows_per_cta
     row_end = tl.minimum(row_start + rows_per_cta, n_rows)
-    w_base = group * group_size
-    row_stride_x = n_groups * group_size
+    w_base = (group * BLOCK) if EVEN_G else (group * group_size)
+    row_stride_x = (n_groups * BLOCK) if EVEN_G else (n_groups * group_size)
     inv_group_size = (1.0 / BLOCK) if EVEN_G else (1.0 / group_size)
 
     if SINGLE_TILE:
@@ -103,6 +104,9 @@ def _grouped_gated_rmsnorm_fwd_kernel(
             for row in range(row_start, row_end):
                 base = row * row_stride_x + w_base
                 g_base = row * gate_stride_row + w_base
+                if ALIGNED:
+                    base = tl.multiple_of(base, 8)
+                    g_base = tl.multiple_of(g_base, 8)
                 x = tl.load(x_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
                 if HAS_GATE:
                     g = tl.load(gate_ptr + g_base + cols, eviction_policy="evict_first").to(tl.float32)
@@ -189,6 +193,7 @@ def _grouped_gated_rmsnorm_bwd_single_kernel(
     rows_per_block,
     HAS_GATE: tl.constexpr,
     EVEN_G: tl.constexpr,
+    ALIGNED: tl.constexpr,
     NEEDS_DW: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -199,7 +204,7 @@ def _grouped_gated_rmsnorm_bwd_single_kernel(
     row_end = tl.minimum(row_start + rows_per_block, n_rows)
 
     cols = tl.arange(0, BLOCK)
-    w_base = group * group_size
+    w_base = (group * BLOCK) if EVEN_G else (group * group_size)
     if EVEN_G:
         w = tl.load(weight_ptr + w_base + cols).to(tl.float32)
     else:
@@ -208,10 +213,12 @@ def _grouped_gated_rmsnorm_bwd_single_kernel(
     dw_acc = tl.zeros((BLOCK,), dtype=tl.float32)
     inv_group_size = (1.0 / BLOCK) if EVEN_G else (1.0 / group_size)
 
-    hidden = n_groups * group_size
+    hidden = (n_groups * BLOCK) if EVEN_G else (n_groups * group_size)
     for row in range(row_start, row_end):
         r64 = row.to(tl.int64)
         base = r64 * hidden + w_base
+        if ALIGNED:
+            base = tl.multiple_of(base, 8)
         rstd = tl.load(rstd_ptr + r64 * n_groups + group)
         if EVEN_G:
             dy = tl.load(dy_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
@@ -221,6 +228,8 @@ def _grouped_gated_rmsnorm_bwd_single_kernel(
             x = tl.load(x_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         if HAS_GATE:
             g_base = r64 * gate_stride_row + w_base
+            if ALIGNED:
+                g_base = tl.multiple_of(g_base, 8)
             if EVEN_G:  # noqa: SIM108
                 g = tl.load(gate_ptr + g_base + cols, eviction_policy="evict_first").to(tl.float32)
             else:
@@ -246,6 +255,8 @@ def _grouped_gated_rmsnorm_bwd_single_kernel(
             dsilu = sig * (1.0 + g * (1.0 - sig))
             dg = du * x * dsilu
             dg_base = r64 * dgate_stride_row + w_base
+            if ALIGNED:
+                dg_base = tl.multiple_of(dg_base, 8)
             if EVEN_G:
                 tl.store(dx_ptr + base + cols, dx.to(dx_ptr.dtype.element_ty))
                 tl.store(dgate_ptr + dg_base + cols, dg.to(dgate_ptr.dtype.element_ty))
@@ -357,6 +368,7 @@ def grouped_gated_rmsnorm_fwd(
         has_gate = gate_strided is not None
         single_tile = group_size <= block
         even_g = single_tile and group_size == block
+        aligned_g = (group_size % 8 == 0) and (gate_stride_row % 8 == 0)
         fwd_warps = 1 if (single_tile and block <= 512) else 4
         if single_tile and n_rows >= 4096:
             rows_per_cta = 8
@@ -381,6 +393,7 @@ def grouped_gated_rmsnorm_fwd(
             has_gate,
             single_tile,
             even_g,
+            aligned_g,
             save_rstd,
             block,
             fwd_warps,
@@ -410,6 +423,7 @@ def grouped_gated_rmsnorm_fwd(
                     "HAS_GATE": has_gate,
                     "SINGLE_TILE": single_tile,
                     "EVEN_G": even_g,
+                    "ALIGNED": aligned_g,
                     "SAVE_RSTD": save_rstd,
                     "BLOCK": block,
                     "num_warps": fwd_warps,
@@ -490,6 +504,7 @@ def grouped_gated_rmsnorm_bwd(
             & 15
         ) | ((n_rows | n_groups | group_size | gate_stride_row | dgate_stride_row) >> 31)
         even_g = group_size == block
+        aligned_g = (group_size % 8 == 0) and (gate_stride_row % 8 == 0) and (dgate_stride_row % 8 == 0)
         # Backward runs a persistent row-block grid (n_groups * n_row_blocks CTAs), so 4 warps/CTA saturates Hopper SMs.
         bwd_warps = 4
         key = (
@@ -502,6 +517,7 @@ def grouped_gated_rmsnorm_bwd(
             dgate_arg.dtype,
             has_gate,
             even_g,
+            aligned_g,
             needs_dw,
             block,
             bwd_warps,
@@ -532,7 +548,14 @@ def grouped_gated_rmsnorm_bwd(
                 dev_idx,
                 align_or,
                 args,
-                {"HAS_GATE": has_gate, "EVEN_G": even_g, "NEEDS_DW": needs_dw, "BLOCK": block, "num_warps": bwd_warps},
+                {
+                    "HAS_GATE": has_gate,
+                    "EVEN_G": even_g,
+                    "ALIGNED": aligned_g,
+                    "NEEDS_DW": needs_dw,
+                    "BLOCK": block,
+                    "num_warps": bwd_warps,
+                },
             )
         if needs_dw:
             dw = reduce_dw_part(dw_part, weight_c.dtype)

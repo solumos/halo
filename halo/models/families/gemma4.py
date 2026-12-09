@@ -44,6 +44,7 @@ from halo.kernels.gemma4_norms import (
     fused_geglu_packed,
     fused_kv_packed_rmsnorm,
     fused_kv_shared_rmsnorm_bhsd,
+    fused_post_attn_triple_rmsnorm,
     fused_post_attn_triple_rmsnorm_with_rstd,
     fused_post_ffn_norm_res_scale,
     fused_post_ffn_norm_res_scale_with_rstd,
@@ -3050,8 +3051,45 @@ def _gemma4_decoder_layer_forward_impl(
                 stale_o = o_slot.pop("lora", None)
                 if stale_o is not None and stale_o[-1] is not None:
                     stale_o[-1].release()
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = residual + hidden_states
+        can_fused_direct_triple = (
+            not post_pass1
+            and not (
+                can_replay_runtime
+                and scope.is_recompute
+                and (_peek_scope_slot(scope, self, "gemma4_triple_replay") or {}).get("triple") is not None
+            )
+            and fused_layer
+            and post_attn_eps is not None
+            and post_attn_w is not None
+            and residual.is_cuda
+            and hidden_states.is_cuda
+            and residual.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and hidden_states.dtype == residual.dtype
+            and post_attn_w.device == residual.device
+            and post_attn_w.dtype == residual.dtype
+            and _is_plain_tensor(post_attn_w)
+            and post_attn_w.shape == (residual.shape[-1],)
+            and hidden_states.shape == residual.shape
+            and 0 < residual.shape[-1] <= 8192
+            and not (torch.is_autocast_enabled("cuda") and residual.dtype != torch.get_autocast_dtype("cuda"))
+            and not _has_module_hooks(post_attn_norm)
+            and _can_fuse_triple_rmsnorm(self, residual, fused_layer=fused_layer, min_rows=triple_min_rows)
+        )
+        if can_fused_direct_triple:
+            hidden_states, fused_mlp_in, fused_moe_in, fused_router_scaled = fused_post_attn_triple_rmsnorm(
+                hidden_states,
+                residual,
+                post_attn_w,
+                post_attn_eps,
+                self.pre_feedforward_layernorm.weight,
+                self.pre_feedforward_layernorm_2.weight,
+                self.router.eps,
+                router_scale=self.router.scale,
+                router_root_size=self.router.scalar_root_size,
+            )
+        else:
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            hidden_states = residual + hidden_states
 
     residual = hidden_states
     if scope is None:
@@ -3078,11 +3116,11 @@ def _gemma4_decoder_layer_forward_impl(
     can_triple_replay = can_replay_runtime
     post_ffn_min_rows = POST_FFN_REPLAY_MIN_ROWS if can_triple_replay else None
     post_ffn_eps = _resolve_post_ffn_fusion_eps(self, residual, fused_layer=fused_layer, min_rows=post_ffn_min_rows)
-    if fused_pass1_triple or _can_fuse_triple_rmsnorm(
+    if fused_mlp_in is not None or _can_fuse_triple_rmsnorm(
         self, residual, fused_layer=fused_layer, min_rows=triple_min_rows
     ):
-        if fused_pass1_triple:
-            assert fused_mlp_in is not None and fused_moe_in is not None and fused_router_scaled is not None
+        if fused_mlp_in is not None:
+            assert fused_moe_in is not None and fused_router_scaled is not None
             mlp_in, moe_in, router_scaled = fused_mlp_in, fused_moe_in, fused_router_scaled
         else:
             w_pre1 = self.pre_feedforward_layernorm.weight

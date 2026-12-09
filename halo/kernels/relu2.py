@@ -55,12 +55,12 @@ def _relu2_fwd_kernel(x_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
     if base + BLOCK <= n_elements:
         x = tl.load(x_ptr + offs, eviction_policy="evict_first").to(tl.float32)
         r = tl.maximum(x, 0.0)
-        tl.store(out_ptr + offs, (r * r).to(out_ptr.dtype.element_ty), eviction_policy="evict_first")
+        tl.store(out_ptr + offs, (r * r).to(out_ptr.dtype.element_ty))
     else:
         mask = offs < n_elements
         x = tl.load(x_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         r = tl.maximum(x, 0.0)
-        tl.store(out_ptr + offs, (r * r).to(out_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+        tl.store(out_ptr + offs, (r * r).to(out_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_elements"])
@@ -71,13 +71,13 @@ def _relu2_bwd_kernel(dy_ptr, x_ptr, dx_ptr, n_elements, BLOCK: tl.constexpr):
         dy = tl.load(dy_ptr + offs, eviction_policy="evict_first").to(tl.float32)
         x = tl.load(x_ptr + offs, eviction_policy="evict_first").to(tl.float32)
         dx = tl.where(x > 0.0, 2.0 * x * dy, 0.0)
-        tl.store(dx_ptr + offs, dx.to(dx_ptr.dtype.element_ty), eviction_policy="evict_first")
+        tl.store(dx_ptr + offs, dx.to(dx_ptr.dtype.element_ty))
     else:
         mask = offs < n_elements
         dy = tl.load(dy_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         x = tl.load(x_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         dx = tl.where(x > 0.0, 2.0 * x * dy, 0.0)
-        tl.store(dx_ptr + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+        tl.store(dx_ptr + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
 
 
 def _launch_relu2_fwd(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

@@ -30,9 +30,9 @@ def _uses_split_tile(hidden: int) -> bool:
     return _SPLIT_BLOCK_0 < hidden <= _SPLIT_MAX_HIDDEN
 
 
-# Fused 5-op post-FFN tail beats ATen from >=2k tokens with split-tile 2048+1024 (raising to 4k regressed 2k +22ms).
-_POST_FFN_MIN_ROWS = 2048
-POST_FFN_REPLAY_MIN_ROWS = 2048
+# Fused 5-op post-FFN tail with 8w 0-spill split-tile beats ATen from >=1k tokens (128 CTAs = 1 full wave on H200).
+_POST_FFN_MIN_ROWS = 1024
+POST_FFN_REPLAY_MIN_ROWS = 1024
 _REDUCE_BLOCK_H = 32
 _REDUCE_WARPS = 1
 _REDUCE_QKV_BLOCK_C = 32
@@ -1003,6 +1003,423 @@ def _reduce_partials_kernel(
         tl.store(dw2_out_ptr + cols, a2.to(dw2_out_ptr.dtype.element_ty), mask=mask)
     if NEEDS_DR:
         tl.store(dr_out_ptr + cols, ar.to(dr_out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_ctas", "hidden"])
+def _reduce_4_partials_kernel(
+    dw0_part_ptr,
+    dw1_part_ptr,
+    dw2_part_ptr,
+    dw3_part_ptr,
+    dw0_out_ptr,
+    dw1_out_ptr,
+    dw2_out_ptr,
+    dw3_out_ptr,
+    n_ctas,
+    hidden,
+    NEEDS_DW0: tl.constexpr,
+    NEEDS_DW1: tl.constexpr,
+    NEEDS_DW2: tl.constexpr,
+    NEEDS_DW3: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Reduce 4 per-CTA fp32 weight-grad partials in one 1-warp launch."""
+    pid = tl.program_id(0).to(tl.int64)
+    cols = pid * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = cols < hidden
+    a0 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    a1 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    a2 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    a3 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    for r in range(0, n_ctas):
+        off = r * hidden + cols
+        if NEEDS_DW0:
+            a0 += tl.load(dw0_part_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first")
+        if NEEDS_DW1:
+            a1 += tl.load(dw1_part_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first")
+        if NEEDS_DW2:
+            a2 += tl.load(dw2_part_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first")
+        if NEEDS_DW3:
+            a3 += tl.load(dw3_part_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first")
+    if NEEDS_DW0:
+        tl.store(dw0_out_ptr + cols, a0.to(dw0_out_ptr.dtype.element_ty), mask=mask)
+    if NEEDS_DW1:
+        tl.store(dw1_out_ptr + cols, a1.to(dw1_out_ptr.dtype.element_ty), mask=mask)
+    if NEEDS_DW2:
+        tl.store(dw2_out_ptr + cols, a2.to(dw2_out_ptr.dtype.element_ty), mask=mask)
+    if NEEDS_DW3:
+        tl.store(dw3_out_ptr + cols, a3.to(dw3_out_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_rows", "hidden", "rows_per_cta"])
+def _post_attn_triple_rmsnorm_bwd_split_kernel(
+    o_ptr,
+    r_mid_ptr,
+    rstd_post_ptr,
+    rstd_triple_ptr,
+    w_post_ptr,
+    w1_ptr,
+    w2_ptr,
+    r_scale_ptr,
+    r_root_ptr,
+    dy_rmid_ptr,
+    dy1_ptr,
+    dy2_ptr,
+    dy3_ptr,
+    do_ptr,
+    dres_ptr,
+    dwp_part_ptr,
+    dw1_part_ptr,
+    dw2_part_ptr,
+    dr_part_ptr,
+    n_rows,
+    hidden,
+    rows_per_cta,
+    HAS_DY_RMID: tl.constexpr,
+    HAS_DY1: tl.constexpr,
+    HAS_DY2: tl.constexpr,
+    HAS_DY3: tl.constexpr,
+    NEEDS_DO: tl.constexpr,
+    NEEDS_DRES: tl.constexpr,
+    NEEDS_DWP: tl.constexpr,
+    NEEDS_DW1: tl.constexpr,
+    NEEDS_DW2: tl.constexpr,
+    NEEDS_DR: tl.constexpr,
+    ALIGNED_H: tl.constexpr,
+    EVEN_1: tl.constexpr,
+    BLOCK_0: tl.constexpr,
+    BLOCK_1: tl.constexpr,
+):
+    """Split-tile (``2048 + 1024``) fused backward for ``post_attn_norm(o) + residual`` + ``triple_rmsnorm(r_mid)``
+    with on-demand L1 weight loads so peak registers stay <=128/thread (0 local spills at 8 warps)."""
+    pid = tl.program_id(0).to(tl.int64)
+    cols0 = tl.arange(0, BLOCK_0)
+    cols1 = tl.arange(0, BLOCK_1)
+    rem = hidden - BLOCK_0
+    if not EVEN_1:
+        mask1 = cols1 < rem
+    inv_h = 1.0 / hidden.to(tl.float32)
+    out_ty = o_ptr.dtype.element_ty
+    r_root = tl.load(r_root_ptr).to(tl.float32) if HAS_DY3 else 1.0
+
+    if NEEDS_DWP:
+        dwp_0 = tl.zeros((BLOCK_0,), dtype=tl.float32)
+        dwp_1 = tl.zeros((BLOCK_1,), dtype=tl.float32)
+    if NEEDS_DW1:
+        dw1_0 = tl.zeros((BLOCK_0,), dtype=tl.float32)
+        dw1_1 = tl.zeros((BLOCK_1,), dtype=tl.float32)
+    if NEEDS_DW2:
+        dw2_0 = tl.zeros((BLOCK_0,), dtype=tl.float32)
+        dw2_1 = tl.zeros((BLOCK_1,), dtype=tl.float32)
+    if NEEDS_DR:
+        dr_0 = tl.zeros((BLOCK_0,), dtype=tl.float32)
+        dr_1 = tl.zeros((BLOCK_1,), dtype=tl.float32)
+
+    needs_rmid_grad = NEEDS_DO or NEEDS_DRES or NEEDS_DWP
+    row_start = pid * rows_per_cta
+    row_end = tl.minimum(row_start + rows_per_cta, n_rows)
+    for row in range(row_start, row_end):
+        base = row * hidden
+        if ALIGNED_H:
+            base = tl.multiple_of(base, 8)
+        # Stage A: triple_rmsnorm backward -> d_rmid (in native out_ty for exact boundary parity).
+        if HAS_DY1 or HAS_DY2 or HAS_DY3:
+            rm0 = tl.load(r_mid_ptr + base + cols0, eviction_policy="evict_first").to(tl.float32)
+            rm1 = (
+                tl.load(r_mid_ptr + base + BLOCK_0 + cols1, eviction_policy="evict_first").to(tl.float32)
+                if EVEN_1
+                else tl.load(
+                    r_mid_ptr + base + BLOCK_0 + cols1, mask=mask1, other=0.0, eviction_policy="evict_first"
+                ).to(tl.float32)
+            )
+            rstd_t = tl.load(rstd_triple_ptr + row).to(tl.float32)
+            xh0 = rm0 * rstd_t
+            xh1 = rm1 * rstd_t
+            g0 = tl.zeros((BLOCK_0,), dtype=tl.float32)
+            g1 = tl.zeros((BLOCK_1,), dtype=tl.float32)
+            if HAS_DY1:
+                d0 = tl.load(dy1_ptr + base + cols0, eviction_policy="evict_first").to(tl.float32)
+                d1 = (
+                    tl.load(dy1_ptr + base + BLOCK_0 + cols1, eviction_policy="evict_first").to(tl.float32)
+                    if EVEN_1
+                    else tl.load(
+                        dy1_ptr + base + BLOCK_0 + cols1, mask=mask1, other=0.0, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                )
+                if needs_rmid_grad:
+                    w1_0 = tl.load(w1_ptr + cols0).to(tl.float32)
+                    w1_1 = (
+                        tl.load(w1_ptr + BLOCK_0 + cols1).to(tl.float32)
+                        if EVEN_1
+                        else tl.load(w1_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
+                    )
+                    g0 += d0 * w1_0
+                    g1 += d1 * w1_1
+                if NEEDS_DW1:
+                    dw1_0 += d0 * xh0
+                    dw1_1 += d1 * xh1
+            if HAS_DY2:
+                d0 = tl.load(dy2_ptr + base + cols0, eviction_policy="evict_first").to(tl.float32)
+                d1 = (
+                    tl.load(dy2_ptr + base + BLOCK_0 + cols1, eviction_policy="evict_first").to(tl.float32)
+                    if EVEN_1
+                    else tl.load(
+                        dy2_ptr + base + BLOCK_0 + cols1, mask=mask1, other=0.0, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                )
+                if needs_rmid_grad:
+                    w2_0 = tl.load(w2_ptr + cols0).to(tl.float32)
+                    w2_1 = (
+                        tl.load(w2_ptr + BLOCK_0 + cols1).to(tl.float32)
+                        if EVEN_1
+                        else tl.load(w2_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
+                    )
+                    g0 += d0 * w2_0
+                    g1 += d1 * w2_1
+                if NEEDS_DW2:
+                    dw2_0 += d0 * xh0
+                    dw2_1 += d1 * xh1
+            if HAS_DY3:
+                d0 = tl.load(dy3_ptr + base + cols0, eviction_policy="evict_first").to(tl.float32)
+                d1 = (
+                    tl.load(dy3_ptr + base + BLOCK_0 + cols1, eviction_policy="evict_first").to(tl.float32)
+                    if EVEN_1
+                    else tl.load(
+                        dy3_ptr + base + BLOCK_0 + cols1, mask=mask1, other=0.0, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                )
+                ds0 = d0 * r_root
+                ds1 = d1 * r_root
+                if needs_rmid_grad:
+                    rs_0 = tl.load(r_scale_ptr + cols0).to(tl.float32)
+                    rs_1 = (
+                        tl.load(r_scale_ptr + BLOCK_0 + cols1).to(tl.float32)
+                        if EVEN_1
+                        else tl.load(r_scale_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
+                    )
+                    g0 += ds0 * rs_0
+                    g1 += ds1 * rs_1
+                if NEEDS_DR:
+                    dr_0 += ds0 * xh0.to(out_ty).to(tl.float32)
+                    dr_1 += ds1 * xh1.to(out_ty).to(tl.float32)
+            if needs_rmid_grad:
+                dot_t = (tl.sum(g0 * xh0, axis=0) + tl.sum(g1 * xh1, axis=0)) * inv_h
+                drm0 = ((g0 - xh0 * dot_t) * rstd_t).to(out_ty)
+                drm1 = ((g1 - xh1 * dot_t) * rstd_t).to(out_ty)
+                if HAS_DY_RMID:
+                    dr_in0 = tl.load(dy_rmid_ptr + base + cols0, eviction_policy="evict_first")
+                    dr_in1 = (
+                        tl.load(dy_rmid_ptr + base + BLOCK_0 + cols1, eviction_policy="evict_first")
+                        if EVEN_1
+                        else tl.load(
+                            dy_rmid_ptr + base + BLOCK_0 + cols1, mask=mask1, other=0.0, eviction_policy="evict_first"
+                        )
+                    )
+                    drm0 = (drm0.to(tl.float32) + dr_in0.to(tl.float32)).to(out_ty)
+                    drm1 = (drm1.to(tl.float32) + dr_in1.to(tl.float32)).to(out_ty)
+        elif needs_rmid_grad:
+            if HAS_DY_RMID:
+                drm0 = tl.load(dy_rmid_ptr + base + cols0, eviction_policy="evict_first").to(out_ty)
+                drm1 = (
+                    tl.load(dy_rmid_ptr + base + BLOCK_0 + cols1, eviction_policy="evict_first").to(out_ty)
+                    if EVEN_1
+                    else tl.load(
+                        dy_rmid_ptr + base + BLOCK_0 + cols1, mask=mask1, other=0.0, eviction_policy="evict_first"
+                    ).to(out_ty)
+                )
+            else:
+                drm0 = tl.zeros((BLOCK_0,), dtype=out_ty)
+                drm1 = tl.zeros((BLOCK_1,), dtype=out_ty)
+
+        # Stage B: store d_res (= d_rmid) and fuse post_attention_layernorm backward without re-reading d_rmid.
+        if NEEDS_DRES:
+            tl.store(dres_ptr + base + cols0, drm0)
+            if EVEN_1:
+                tl.store(dres_ptr + base + BLOCK_0 + cols1, drm1)
+            else:
+                tl.store(dres_ptr + base + BLOCK_0 + cols1, drm1, mask=mask1)
+        if NEEDS_DO or NEEDS_DWP:
+            drm0_f = drm0.to(tl.float32)
+            drm1_f = drm1.to(tl.float32)
+            o0 = tl.load(o_ptr + base + cols0, eviction_policy="evict_first").to(tl.float32)
+            o1 = (
+                tl.load(o_ptr + base + BLOCK_0 + cols1, eviction_policy="evict_first").to(tl.float32)
+                if EVEN_1
+                else tl.load(o_ptr + base + BLOCK_0 + cols1, mask=mask1, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+            )
+            rstd_p = tl.load(rstd_post_ptr + row).to(tl.float32)
+            oh0 = o0 * rstd_p
+            oh1 = o1 * rstd_p
+            if NEEDS_DWP:
+                dwp_0 += drm0_f * oh0
+                dwp_1 += drm1_f * oh1
+            if NEEDS_DO:
+                wp0 = tl.load(w_post_ptr + cols0).to(tl.float32)
+                wp1 = (
+                    tl.load(w_post_ptr + BLOCK_0 + cols1).to(tl.float32)
+                    if EVEN_1
+                    else tl.load(w_post_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
+                )
+                gp0 = drm0_f * wp0
+                gp1 = drm1_f * wp1
+                dot_p = (tl.sum(gp0 * oh0, axis=0) + tl.sum(gp1 * oh1, axis=0)) * inv_h
+                tl.store(do_ptr + base + cols0, ((gp0 - oh0 * dot_p) * rstd_p).to(out_ty))
+                if EVEN_1:
+                    tl.store(do_ptr + base + BLOCK_0 + cols1, ((gp1 - oh1 * dot_p) * rstd_p).to(out_ty))
+                else:
+                    tl.store(do_ptr + base + BLOCK_0 + cols1, ((gp1 - oh1 * dot_p) * rstd_p).to(out_ty), mask=mask1)
+
+    part_base = pid * hidden
+    if NEEDS_DWP:
+        tl.store(dwp_part_ptr + part_base + cols0, dwp_0)
+        if EVEN_1:
+            tl.store(dwp_part_ptr + part_base + BLOCK_0 + cols1, dwp_1)
+        else:
+            tl.store(dwp_part_ptr + part_base + BLOCK_0 + cols1, dwp_1, mask=mask1)
+    if NEEDS_DW1:
+        tl.store(dw1_part_ptr + part_base + cols0, dw1_0)
+        if EVEN_1:
+            tl.store(dw1_part_ptr + part_base + BLOCK_0 + cols1, dw1_1)
+        else:
+            tl.store(dw1_part_ptr + part_base + BLOCK_0 + cols1, dw1_1, mask=mask1)
+    if NEEDS_DW2:
+        tl.store(dw2_part_ptr + part_base + cols0, dw2_0)
+        if EVEN_1:
+            tl.store(dw2_part_ptr + part_base + BLOCK_0 + cols1, dw2_1)
+        else:
+            tl.store(dw2_part_ptr + part_base + BLOCK_0 + cols1, dw2_1, mask=mask1)
+    if NEEDS_DR:
+        tl.store(dr_part_ptr + part_base + cols0, dr_0)
+        if EVEN_1:
+            tl.store(dr_part_ptr + part_base + BLOCK_0 + cols1, dr_1)
+        else:
+            tl.store(dr_part_ptr + part_base + BLOCK_0 + cols1, dr_1, mask=mask1)
+
+
+@triton.jit(do_not_specialize=["n_rows", "hidden", "rows_per_cta"])
+def _post_attn_triple_rmsnorm_bwd_kernel(
+    o_ptr,
+    r_mid_ptr,
+    rstd_post_ptr,
+    rstd_triple_ptr,
+    w_post_ptr,
+    w1_ptr,
+    w2_ptr,
+    r_scale_ptr,
+    r_root_ptr,
+    dy_rmid_ptr,
+    dy1_ptr,
+    dy2_ptr,
+    dy3_ptr,
+    do_ptr,
+    dres_ptr,
+    dwp_part_ptr,
+    dw1_part_ptr,
+    dw2_part_ptr,
+    dr_part_ptr,
+    n_rows,
+    hidden,
+    rows_per_cta,
+    HAS_DY_RMID: tl.constexpr,
+    HAS_DY1: tl.constexpr,
+    HAS_DY2: tl.constexpr,
+    HAS_DY3: tl.constexpr,
+    NEEDS_DO: tl.constexpr,
+    NEEDS_DRES: tl.constexpr,
+    NEEDS_DWP: tl.constexpr,
+    NEEDS_DW1: tl.constexpr,
+    NEEDS_DW2: tl.constexpr,
+    NEEDS_DR: tl.constexpr,
+    ALIGNED_H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """General-width fused backward for ``post_attn_norm(o) + residual`` + ``triple_rmsnorm(r_mid)``."""
+    pid = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < hidden
+    inv_h = 1.0 / hidden.to(tl.float32)
+    out_ty = o_ptr.dtype.element_ty
+    r_root = tl.load(r_root_ptr).to(tl.float32) if HAS_DY3 else 1.0
+
+    if NEEDS_DWP:
+        dwp_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    if NEEDS_DW1:
+        dw1_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    if NEEDS_DW2:
+        dw2_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    if NEEDS_DR:
+        dr_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+
+    needs_rmid_grad = NEEDS_DO or NEEDS_DRES or NEEDS_DWP
+    row_start = pid * rows_per_cta
+    row_end = tl.minimum(row_start + rows_per_cta, n_rows)
+    for row in range(row_start, row_end):
+        base = row * hidden
+        if ALIGNED_H:
+            base = tl.multiple_of(base, 8)
+        if HAS_DY1 or HAS_DY2 or HAS_DY3:
+            rm = tl.load(r_mid_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            rstd_t = tl.load(rstd_triple_ptr + row).to(tl.float32)
+            xh = rm * rstd_t
+            g = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            if HAS_DY1:
+                d = tl.load(dy1_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                if needs_rmid_grad:
+                    g += d * tl.load(w1_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+                if NEEDS_DW1:
+                    dw1_acc += d * xh
+            if HAS_DY2:
+                d = tl.load(dy2_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                if needs_rmid_grad:
+                    g += d * tl.load(w2_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+                if NEEDS_DW2:
+                    dw2_acc += d * xh
+            if HAS_DY3:
+                d = tl.load(dy3_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                ds = d * r_root
+                if needs_rmid_grad:
+                    g += ds * tl.load(r_scale_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+                if NEEDS_DR:
+                    dr_acc += ds * xh.to(out_ty).to(tl.float32)
+            if needs_rmid_grad:
+                dot_t = tl.sum(g * xh, axis=0) * inv_h
+                drm = ((g - xh * dot_t) * rstd_t).to(out_ty)
+                if HAS_DY_RMID:
+                    dr_in = tl.load(dy_rmid_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first")
+                    drm = (drm.to(tl.float32) + dr_in.to(tl.float32)).to(out_ty)
+        elif needs_rmid_grad:
+            if HAS_DY_RMID:
+                drm = tl.load(dy_rmid_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    out_ty
+                )
+            else:
+                drm = tl.zeros((BLOCK_H,), dtype=out_ty)
+
+        if NEEDS_DRES:
+            tl.store(dres_ptr + base + cols, drm, mask=mask)
+        if NEEDS_DO or NEEDS_DWP:
+            drm_f = drm.to(tl.float32)
+            o_v = tl.load(o_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            rstd_p = tl.load(rstd_post_ptr + row).to(tl.float32)
+            oh = o_v * rstd_p
+            if NEEDS_DWP:
+                dwp_acc += drm_f * oh
+            if NEEDS_DO:
+                gp = drm_f * tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+                dot_p = tl.sum(gp * oh, axis=0) * inv_h
+                tl.store(do_ptr + base + cols, ((gp - oh * dot_p) * rstd_p).to(out_ty), mask=mask)
+
+    part_base = pid * hidden
+    if NEEDS_DWP:
+        tl.store(dwp_part_ptr + part_base + cols, dwp_acc, mask=mask)
+    if NEEDS_DW1:
+        tl.store(dw1_part_ptr + part_base + cols, dw1_acc, mask=mask)
+    if NEEDS_DW2:
+        tl.store(dw2_part_ptr + part_base + cols, dw2_acc, mask=mask)
+    if NEEDS_DR:
+        tl.store(dr_part_ptr + part_base + cols, dr_acc, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_ctas", "hidden"])
@@ -2518,6 +2935,423 @@ def replay_post_attn_norm_res_add(
 ) -> torch.Tensor:
     """Zero-kernel Pass-2 replay of ``residual + post_attention_layernorm(o)``."""
     return _ReplayPostAttnNormResAdd.apply(o_stub, residual, w_post, saved_o, saved_r_mid, saved_rstd)
+
+
+def _launch_post_attn_triple_bwd(
+    o_2d: torch.Tensor,
+    r_mid_2d: torch.Tensor,
+    rstd_post: torch.Tensor,
+    rstd_triple: torch.Tensor,
+    w_post_c: torch.Tensor,
+    w1_c: torch.Tensor,
+    w2_c: torch.Tensor,
+    r_scale_c: torch.Tensor,
+    r_root_c: torch.Tensor,
+    dy_rmid: torch.Tensor | None,
+    dy1: torch.Tensor | None,
+    dy2: torch.Tensor | None,
+    dy3: torch.Tensor | None,
+    *,
+    needs_do: bool,
+    needs_dres: bool,
+    needs_dwp: bool,
+    needs_dw1: bool,
+    needs_dw2: bool,
+    needs_dr: bool,
+    orig_shape: torch.Size,
+):
+    n_rows, hidden = o_2d.shape
+    device = o_2d.device
+    do_2d = torch.empty_like(o_2d) if needs_do else o_2d
+    dres_2d = torch.empty_like(o_2d) if needs_dres else o_2d
+    dwp_out = torch.empty_like(w_post_c) if needs_dwp else None
+    dw1_out = torch.empty_like(w1_c) if needs_dw1 else None
+    dw2_out = torch.empty_like(w2_c) if needs_dw2 else None
+    dr_out = torch.empty_like(r_scale_c) if needs_dr else None
+    if n_rows == 0:
+        if dwp_out is not None:
+            dwp_out.zero_()
+        if dw1_out is not None:
+            dw1_out.zero_()
+        if dw2_out is not None:
+            dw2_out.zero_()
+        if dr_out is not None:
+            dr_out.zero_()
+        return (
+            do_2d.view(orig_shape) if needs_do else None,
+            dres_2d.view(orig_shape) if needs_dres else None,
+            dwp_out,
+            dw1_out,
+            dw2_out,
+            dr_out,
+        )
+
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    use_split = _uses_split_tile(hidden)
+    sm_count = device_sm_count(dev_idx)
+    cta_cap = sm_count * 2 if (use_split and n_rows >= 4096) else sm_count
+    min_rows = 8 if n_rows <= 4096 else 16
+    n_ctas = max(1, min(cta_cap, triton.cdiv(n_rows, min_rows)))
+    rows_per_cta = triton.cdiv(n_rows, n_ctas)
+    n_ctas = triton.cdiv(n_rows, rows_per_cta)
+
+    dwp_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=device) if needs_dwp else o_2d
+    dw1_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=device) if needs_dw1 else o_2d
+    dw2_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=device) if needs_dw2 else o_2d
+    dr_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=device) if needs_dr else o_2d
+
+    has_dy_rmid = dy_rmid is not None
+    has_dy1 = dy1 is not None
+    has_dy2 = dy2 is not None
+    has_dy3 = dy3 is not None
+    dy_rmid_2d = dy_rmid.to(o_2d.dtype).contiguous().view(n_rows, hidden) if has_dy_rmid else o_2d
+    dy1_2d = dy1.to(o_2d.dtype).contiguous().view(n_rows, hidden) if has_dy1 else o_2d
+    dy2_2d = dy2.to(o_2d.dtype).contiguous().view(n_rows, hidden) if has_dy2 else o_2d
+    dy3_2d = dy3.to(o_2d.dtype).contiguous().view(n_rows, hidden) if has_dy3 else o_2d
+
+    aligned_h = (hidden & 7) == 0
+    ptr_align = (
+        (
+            o_2d.data_ptr()
+            | r_mid_2d.data_ptr()
+            | rstd_post.data_ptr()
+            | rstd_triple.data_ptr()
+            | w_post_c.data_ptr()
+            | w1_c.data_ptr()
+            | w2_c.data_ptr()
+            | r_scale_c.data_ptr()
+            | r_root_c.data_ptr()
+            | dy_rmid_2d.data_ptr()
+            | dy1_2d.data_ptr()
+            | dy2_2d.data_ptr()
+            | dy3_2d.data_ptr()
+            | do_2d.data_ptr()
+            | dres_2d.data_ptr()
+            | dwp_part.data_ptr()
+            | dw1_part.data_ptr()
+            | dw2_part.data_ptr()
+            | dr_part.data_ptr()
+        )
+        & 15
+    ) | ((n_rows | hidden | rows_per_cta) >> 31)
+    runtime_args = (
+        o_2d,
+        r_mid_2d,
+        rstd_post,
+        rstd_triple,
+        w_post_c,
+        w1_c,
+        w2_c,
+        r_scale_c,
+        r_root_c,
+        dy_rmid_2d,
+        dy1_2d,
+        dy2_2d,
+        dy3_2d,
+        do_2d,
+        dres_2d,
+        dwp_part,
+        dw1_part,
+        dw2_part,
+        dr_part,
+        n_rows,
+        hidden,
+        rows_per_cta,
+    )
+    if use_split:
+        even_1 = (hidden - _SPLIT_BLOCK_0) == _SPLIT_BLOCK_1
+        cache_key = (
+            "g4_post_attn_triple_bwd_split",
+            dev_idx,
+            o_2d.dtype,
+            w_post_c.dtype,
+            w1_c.dtype,
+            w2_c.dtype,
+            r_scale_c.dtype,
+            r_root_c.dtype,
+            has_dy_rmid,
+            has_dy1,
+            has_dy2,
+            has_dy3,
+            needs_do,
+            needs_dres,
+            needs_dwp,
+            needs_dw1,
+            needs_dw2,
+            needs_dr,
+            aligned_h,
+            even_1,
+        )
+        if not try_direct_launch(
+            _post_attn_triple_rmsnorm_bwd_split_kernel, n_ctas, 1, 1, cache_key, dev_idx, ptr_align, runtime_args
+        ):
+            launch_triton_kernel(
+                _post_attn_triple_rmsnorm_bwd_split_kernel,
+                (n_ctas,),
+                cache_key,
+                dev_idx,
+                ptr_align,
+                runtime_args,
+                {
+                    "HAS_DY_RMID": has_dy_rmid,
+                    "HAS_DY1": has_dy1,
+                    "HAS_DY2": has_dy2,
+                    "HAS_DY3": has_dy3,
+                    "NEEDS_DO": needs_do,
+                    "NEEDS_DRES": needs_dres,
+                    "NEEDS_DWP": needs_dwp,
+                    "NEEDS_DW1": needs_dw1,
+                    "NEEDS_DW2": needs_dw2,
+                    "NEEDS_DR": needs_dr,
+                    "ALIGNED_H": aligned_h,
+                    "EVEN_1": even_1,
+                    "BLOCK_0": _SPLIT_BLOCK_0,
+                    "BLOCK_1": _SPLIT_BLOCK_1,
+                    "num_warps": 8,
+                },
+            )
+    else:
+        block_h = max(64, triton.next_power_of_2(hidden))
+        bwd_warps = 4 if block_h <= 1024 else 8
+        cache_key = (
+            "g4_post_attn_triple_bwd",
+            dev_idx,
+            o_2d.dtype,
+            w_post_c.dtype,
+            w1_c.dtype,
+            w2_c.dtype,
+            r_scale_c.dtype,
+            r_root_c.dtype,
+            has_dy_rmid,
+            has_dy1,
+            has_dy2,
+            has_dy3,
+            needs_do,
+            needs_dres,
+            needs_dwp,
+            needs_dw1,
+            needs_dw2,
+            needs_dr,
+            aligned_h,
+            block_h,
+            bwd_warps,
+        )
+        if not try_direct_launch(
+            _post_attn_triple_rmsnorm_bwd_kernel, n_ctas, 1, 1, cache_key, dev_idx, ptr_align, runtime_args
+        ):
+            launch_triton_kernel(
+                _post_attn_triple_rmsnorm_bwd_kernel,
+                (n_ctas,),
+                cache_key,
+                dev_idx,
+                ptr_align,
+                runtime_args,
+                {
+                    "HAS_DY_RMID": has_dy_rmid,
+                    "HAS_DY1": has_dy1,
+                    "HAS_DY2": has_dy2,
+                    "HAS_DY3": has_dy3,
+                    "NEEDS_DO": needs_do,
+                    "NEEDS_DRES": needs_dres,
+                    "NEEDS_DWP": needs_dwp,
+                    "NEEDS_DW1": needs_dw1,
+                    "NEEDS_DW2": needs_dw2,
+                    "NEEDS_DR": needs_dr,
+                    "ALIGNED_H": aligned_h,
+                    "BLOCK_H": block_h,
+                    "num_warps": bwd_warps,
+                },
+            )
+
+    if needs_dwp or needs_dw1 or needs_dw2 or needs_dr:
+        dwp_arg = dwp_out if dwp_out is not None else w_post_c
+        dw1_arg = dw1_out if dw1_out is not None else w1_c
+        dw2_arg = dw2_out if dw2_out is not None else w2_c
+        dr_arg = dr_out if dr_out is not None else r_scale_c
+        red_gx = triton.cdiv(hidden, _REDUCE_BLOCK_H)
+        red_align = (
+            (
+                dwp_part.data_ptr()
+                | dw1_part.data_ptr()
+                | dw2_part.data_ptr()
+                | dr_part.data_ptr()
+                | dwp_arg.data_ptr()
+                | dw1_arg.data_ptr()
+                | dw2_arg.data_ptr()
+                | dr_arg.data_ptr()
+            )
+            & 15
+        ) | ((n_ctas | hidden) >> 31)
+        red_key = (
+            "g4_reduce_4_partials",
+            dev_idx,
+            dwp_arg.dtype,
+            dw1_arg.dtype,
+            dw2_arg.dtype,
+            dr_arg.dtype,
+            needs_dwp,
+            needs_dw1,
+            needs_dw2,
+            needs_dr,
+        )
+        red_args = (dwp_part, dw1_part, dw2_part, dr_part, dwp_arg, dw1_arg, dw2_arg, dr_arg, n_ctas, hidden)
+        if not try_direct_launch(_reduce_4_partials_kernel, red_gx, 1, 1, red_key, dev_idx, red_align, red_args):
+            launch_triton_kernel(
+                _reduce_4_partials_kernel,
+                (red_gx,),
+                red_key,
+                dev_idx,
+                red_align,
+                red_args,
+                {
+                    "NEEDS_DW0": needs_dwp,
+                    "NEEDS_DW1": needs_dw1,
+                    "NEEDS_DW2": needs_dw2,
+                    "NEEDS_DW3": needs_dr,
+                    "BLOCK_C": _REDUCE_BLOCK_H,
+                    "num_warps": _REDUCE_WARPS,
+                },
+            )
+    return (
+        do_2d.view(orig_shape) if needs_do else None,
+        dres_2d.view(orig_shape) if needs_dres else None,
+        dwp_out,
+        dw1_out,
+        dw2_out,
+        dr_out,
+    )
+
+
+class _FusedPostAttnTripleRMSNorm(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        o: torch.Tensor,
+        residual: torch.Tensor,
+        w_post: torch.Tensor,
+        w_pre1: torch.Tensor,
+        w_pre2: torch.Tensor,
+        r_scale: torch.Tensor,
+        r_root: torch.Tensor,
+        eps_post: float,
+        eps_triple: float,
+    ):
+        o_c = o.contiguous()
+        res_c = residual.contiguous()
+        w_post_c = w_post.contiguous()
+        w_pre1_c = w_pre1.contiguous()
+        w_pre2_c = w_pre2.contiguous()
+        r_scale_c = r_scale.contiguous()
+        r_mid, y1, y2, y3, rstd_post, rstd_triple = fused_post_attn_triple_rmsnorm_with_rstd(
+            o_c,
+            res_c,
+            w_post_c,
+            eps_post,
+            w_pre1_c,
+            w_pre2_c,
+            eps_triple,
+            router_scale=r_scale_c,
+            router_root_size=r_root,
+        )
+        orig_shape = o_c.shape
+        hidden = orig_shape[-1]
+        n_rows = o_c.numel() // hidden if hidden > 0 else 0
+        ctx.orig_shape = orig_shape
+        if any(ctx.needs_input_grad[:6]):
+            ctx.save_for_backward(
+                o_c.view(n_rows, hidden),
+                r_mid.view(n_rows, hidden),
+                rstd_post,
+                rstd_triple,
+                w_post_c,
+                w_pre1_c,
+                w_pre2_c,
+                r_scale_c,
+                r_root,
+            )
+        return r_mid, y1, y2, y3
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dy_rmid, dy1, dy2, dy3):
+        if not any(ctx.needs_input_grad[:6]):
+            return (None,) * 9
+        o_2d, r_mid_2d, rstd_post, rstd_triple, w_post_c, w1_c, w2_c, r_scale_c, r_root_c = ctx.saved_tensors
+        do, dres, dwp, dw1, dw2, dr = _launch_post_attn_triple_bwd(
+            o_2d,
+            r_mid_2d,
+            rstd_post,
+            rstd_triple,
+            w_post_c,
+            w1_c,
+            w2_c,
+            r_scale_c,
+            r_root_c,
+            dy_rmid,
+            dy1,
+            dy2,
+            dy3,
+            needs_do=ctx.needs_input_grad[0],
+            needs_dres=ctx.needs_input_grad[1],
+            needs_dwp=ctx.needs_input_grad[2],
+            needs_dw1=ctx.needs_input_grad[3],
+            needs_dw2=ctx.needs_input_grad[4],
+            needs_dr=ctx.needs_input_grad[5],
+            orig_shape=ctx.orig_shape,
+        )
+        return do, dres, dwp, dw1, dw2, dr, None, None, None
+
+
+def fused_post_attn_triple_rmsnorm(
+    o: torch.Tensor,
+    residual: torch.Tensor,
+    w_post: torch.Tensor,
+    eps_post: float,
+    w_pre1: torch.Tensor,
+    w_pre2: torch.Tensor,
+    eps_triple: float,
+    *,
+    router_scale: torch.Tensor,
+    router_root_size: torch.Tensor | float | int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Autograd fused ``r_mid = residual + RMSNorm(o, w_post)`` + ``triple_rmsnorm(r_mid)`` in one forward launch and
+    one backward launch (+ 1-warp 4-way partial reduction)."""
+    if not torch.is_grad_enabled():
+        r_mid, y1, y2, y3, _, _ = fused_post_attn_triple_rmsnorm_with_rstd(
+            o,
+            residual,
+            w_post,
+            eps_post,
+            w_pre1,
+            w_pre2,
+            eps_triple,
+            router_scale=router_scale,
+            router_root_size=router_root_size,
+        )
+        return r_mid, y1, y2, y3
+    r_root_c = _resolve_scalar_tensor(router_root_size, o.dtype, o.device)
+    if (
+        not o.is_cuda
+        or not residual.is_cuda
+        or residual.dtype != o.dtype
+        or residual.shape != o.shape
+        or r_root_c is None
+        or o.shape[-1] <= 0
+        or o.shape[-1] > _MAX_NORM_BLOCK_H
+    ):
+        r_mid = residual + torch.nn.functional.rms_norm(o, (o.shape[-1],), w_post, eps_post)
+        y1, y2, y3 = triple_rmsnorm(
+            r_mid,
+            w_pre1,
+            w_pre2,
+            eps_triple,
+            router_scale=router_scale,
+            router_root_size=router_root_size,
+        )
+        return r_mid, y1, y2, y3
+    return _FusedPostAttnTripleRMSNorm.apply(
+        o, residual, w_post, w_pre1, w_pre2, router_scale, r_root_c, float(eps_post), float(eps_triple)
+    )
 
 
 @triton.jit(do_not_specialize=["n_rows", "width", "gate_stride", "up_stride", "out_stride"])
@@ -7221,6 +8055,10 @@ def warm_gemma4_norm_kernels(
             _FusedPostFfnNormResScale.apply(m1_w, m2_w, r, w1, w2, w3_w, rr, 1e-6, 1e-6, 1e-6, False)
         _FusedPostFfnNormResScale.apply(m1_w, m2_w, r, w1, w2, w3_w, rr, 1e-6, 1e-6, 1e-6, False).sum().backward()
         _FusedPostFfnNormResScale.apply(m1_w, m2_w, r, w1, w2, w3_w, rr, 1e-6, 1e-6, 1e-6, True).sum().backward()
+        rm_w, y1_w, y2_w, y3_w = fused_post_attn_triple_rmsnorm(
+            h, r, w3_w, 1e-6, w1, w2, 1e-6, router_scale=rs, router_root_size=rr
+        )
+        (rm_w.sum() + y1_w.sum() + y2_w.sum() + y3_w.sum()).backward()
     else:
         fused_residual_add_scale(r, h, rr).sum().backward()
     if mlp_width is not None and mlp_width > 0:

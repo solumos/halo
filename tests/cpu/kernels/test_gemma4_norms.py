@@ -15,6 +15,7 @@ import halo.hardware as hw
 from halo.hardware import begin_cuda_capture_scope, end_cuda_capture_scope, is_cuda_stream_capturing
 from halo.kernels.gemma4_norms import (
     _geglu_launch_shape,
+    _post_attn_triple_rmsnorm_bwd_split_kernel,
     _post_ffn_norm_res_scale_bwd_split_kernel,
     _qkv_norm_rotary_bwd_kernel,
     _qkv_norm_rotary_fwd_kernel,
@@ -24,6 +25,7 @@ from halo.kernels.gemma4_norms import (
     fused_geglu_packed,
     fused_kv_packed_rmsnorm,
     fused_kv_shared_rmsnorm_bhsd,
+    fused_post_attn_triple_rmsnorm,
     fused_post_attn_triple_rmsnorm_with_rstd,
     fused_qk_shared_rmsnorm_rotary,
     fused_qkv_rmsnorm_rotary,
@@ -755,6 +757,101 @@ def test_gemma4_launch_shapes_and_offline_ptx_zero_spills():
             assert ".local" not in ptx_qkv, f"SM{cc} qkv bwd hd={half_dim} spilled to .local"
             if warps == 1:
                 assert ptx_qkv.count("bar.sync") == 0, f"SM{cc} qkv bwd hd={half_dim} w=1 emitted bar.sync"
+
+
+def test_fused_post_attn_triple_rmsnorm_autograd_cpu_fallback_parity():
+    torch.manual_seed(41)
+    o = torch.randn(2, 6, 32, dtype=torch.bfloat16, requires_grad=True)
+    res = torch.randn(2, 6, 32, dtype=torch.bfloat16, requires_grad=True)
+    w_post = torch.randn(32, dtype=torch.bfloat16, requires_grad=True)
+    w1 = torch.randn(32, dtype=torch.bfloat16, requires_grad=True)
+    w2 = torch.randn(32, dtype=torch.bfloat16, requires_grad=True)
+    r_scale = torch.randn(32, dtype=torch.bfloat16, requires_grad=True)
+    r_root = torch.tensor([32**-0.5], dtype=torch.bfloat16)
+
+    r_mid, y1, y2, y3 = fused_post_attn_triple_rmsnorm(
+        o, res, w_post, 1e-6, w1, w2, 1e-6, router_scale=r_scale, router_root_size=r_root
+    )
+    g0, g1, g2, g3 = torch.randn_like(r_mid), torch.randn_like(y1), torch.randn_like(y2), torch.randn_like(y3)
+    torch.autograd.backward((r_mid, y1, y2, y3), (g0, g1, g2, g3))
+
+    o_r = o.detach().clone().requires_grad_(True)
+    res_r = res.detach().clone().requires_grad_(True)
+    wp_r = w_post.detach().clone().requires_grad_(True)
+    w1_r = w1.detach().clone().requires_grad_(True)
+    w2_r = w2.detach().clone().requires_grad_(True)
+    rs_r = r_scale.detach().clone().requires_grad_(True)
+    rm_r = res_r + torch.nn.functional.rms_norm(o_r, (32,), wp_r, 1e-6)
+    y1_r = torch.nn.functional.rms_norm(rm_r, (32,), w1_r, 1e-6)
+    y2_r = torch.nn.functional.rms_norm(rm_r, (32,), w2_r, 1e-6)
+    y3_r = torch.nn.functional.rms_norm(rm_r, (32,), None, 1e-6) * rs_r * r_root
+    torch.autograd.backward((rm_r, y1_r, y2_r, y3_r), (g0, g1, g2, g3))
+
+    assert torch.equal(r_mid, rm_r)
+    assert torch.equal(y1, y1_r)
+    assert torch.equal(y2, y2_r)
+    assert torch.equal(y3, y3_r)
+    for got, ref in (
+        (o.grad, o_r.grad),
+        (res.grad, res_r.grad),
+        (w_post.grad, wp_r.grad),
+        (w1.grad, w1_r.grad),
+        (w2.grad, w2_r.grad),
+        (r_scale.grad, rs_r.grad),
+    ):
+        torch.testing.assert_close(got, ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("cc", [90, 100, 103])
+def test_post_attn_triple_bwd_split_zero_spill_ptx(cc: int):
+    target = GPUTarget("cuda", cc, 32)
+    src = ASTSource(
+        fn=_post_attn_triple_rmsnorm_bwd_split_kernel,
+        signature={
+            "o_ptr": "*bf16",
+            "r_mid_ptr": "*bf16",
+            "rstd_post_ptr": "*fp32",
+            "rstd_triple_ptr": "*fp32",
+            "w_post_ptr": "*bf16",
+            "w1_ptr": "*bf16",
+            "w2_ptr": "*bf16",
+            "r_scale_ptr": "*bf16",
+            "r_root_ptr": "*bf16",
+            "dy_rmid_ptr": "*bf16",
+            "dy1_ptr": "*bf16",
+            "dy2_ptr": "*bf16",
+            "dy3_ptr": "*bf16",
+            "do_ptr": "*bf16",
+            "dres_ptr": "*bf16",
+            "dwp_part_ptr": "*fp32",
+            "dw1_part_ptr": "*fp32",
+            "dw2_part_ptr": "*fp32",
+            "dr_part_ptr": "*fp32",
+            "n_rows": "i32",
+            "hidden": "i32",
+            "rows_per_cta": "i32",
+        },
+        constexprs={
+            "HAS_DY_RMID": True,
+            "HAS_DY1": True,
+            "HAS_DY2": True,
+            "HAS_DY3": True,
+            "NEEDS_DO": True,
+            "NEEDS_DRES": True,
+            "NEEDS_DWP": True,
+            "NEEDS_DW1": True,
+            "NEEDS_DW2": True,
+            "NEEDS_DR": True,
+            "ALIGNED_H": True,
+            "EVEN_1": False,
+            "BLOCK_0": 2048,
+            "BLOCK_1": 1024,
+        },
+    )
+    compiled = triton.compile(src, target=target, options={"num_warps": 8})
+    ptx = compiled.asm["ptx"]
+    assert getattr(compiled, "n_spills", 0) == 0, f"SM{cc} post_attn_triple bwd split spilled CUBIN"
+    assert ".local" not in ptx, f"SM{cc} post_attn_triple bwd split spilled to .local"
 
 
 if __name__ == "__main__":
