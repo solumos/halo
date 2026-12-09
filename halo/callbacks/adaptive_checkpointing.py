@@ -480,6 +480,23 @@ def _model_has_cuda_param(model) -> bool:
     return any(p.is_cuda for p in model.parameters())
 
 
+def _model_frozen_bank_bf16_bytes(model) -> int:
+    """Total unsharded BF16 dequantized footprint of frozen NVFP4/MXFP8 expert banks resident on this rank."""
+    total = 0
+    for mod in model.modules():
+        if not getattr(mod, "has_frozen_banks", False):
+            continue
+        formats = getattr(mod, "_frozen_formats", None)
+        if not isinstance(formats, dict):
+            continue
+        for name, fmt in formats.items():
+            buf = mod._buffers.get(f"{name}_frozen_data")
+            if buf is None:
+                continue
+            total += buf.numel() * (4 if fmt == "nvfp4" else 2)
+    return total
+
+
 def build_adaptive_checkpointing_callback(
     trainer,
     context,
@@ -540,6 +557,12 @@ def build_adaptive_checkpointing_callback(
         return None
 
     total_device_bytes = rank_min([torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory])[0]
+    # On EP models whose frozen NVFP4/MXFP8 expert banks exceed device HBM when dequantized, persistent bank pinning
+    # delivers higher ms/GiB ROI than partial layer relaxation and would be cannibalized by uncheckpointing a few layers.
+    if plan_ctx.ep_group_size > 1:
+        frozen_bf16_bytes = rank_max([_model_frozen_bank_bf16_bytes(model)])[0]
+        if frozen_bf16_bytes > total_device_bytes:
+            return None
     return AdaptiveCheckpointingCallback(
         plan_ctx,
         total_device_bytes=total_device_bytes,

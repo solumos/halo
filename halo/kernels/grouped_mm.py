@@ -34,6 +34,9 @@ _SLICE_MM_FEW_EXPERTS_MIN_WIDTH = 1024
 _HYBRID_SLICE_MM_MIN_EXPERTS = 9
 _HYBRID_SLICE_MM_MAX_ROWS = 131072
 _SLICE_MM_WIDE_EXPERT_MIN_DIM = 1536
+# Extra-wide experts (min(K, N) >= 2048, e.g. Mistral Small 4 4096x2048) win cuBLASLt slice GEMM at >=2048 rows/expert.
+_SLICE_MM_EXTRA_WIDE_DIM = 2048
+_SLICE_MM_EXTRA_WIDE_ROWS_PER_EXPERT = 2048
 _ASYNC_DW_MIN_ROWS = 1024
 _ASYNC_DW_SLICE_MAX_EXPERTS = 8
 _ASYNC_DW_SLICE_MIN_ROWS = 8192
@@ -213,6 +216,15 @@ def _launch_async_dw_item(
         and len(counts) <= _ASYNC_DW_SLICE_MAX_EXPERTS
         and mat_a.shape[0] >= _ASYNC_DW_SLICE_MIN_ROWS
     )
+    use_fp32_slice_dw = (
+        not use_slice_dw
+        and counts is not None
+        and target_param.dtype == torch.float32
+        and mat_a.dtype in (torch.bfloat16, torch.float16)
+        and len(counts) <= _SLICE_MM_MAX_EXPERTS
+        and min(mat_a.shape[1], grad_output.shape[1]) >= _SLICE_MM_EXTRA_WIDE_DIM
+        and mat_a.shape[0] >= _SLICE_MM_EXTRA_WIDE_ROWS_PER_EXPERT * len(counts)
+    )
     with torch.cuda.stream(overlap_stream):
         if use_slice_dw:
             assert counts is not None
@@ -236,6 +248,40 @@ def _launch_async_dw_item(
                         if count > 0:
                             end = start + count
                             target_param.grad[expert_idx].addmm_(mat_a[start:end].t(), grad_output[start:end])
+                            start = end
+        elif use_fp32_slice_dw:
+            assert counts is not None
+            with torch.amp.autocast("cuda", enabled=False):
+                if target_param.grad is None:
+                    grad_fp32 = torch.empty(target_param.shape, dtype=torch.float32, device=dev)
+                    start = 0
+                    for expert_idx, count in enumerate(counts):
+                        if count > 0:
+                            end = start + count
+                            torch.mm(
+                                mat_a[start:end].t(),
+                                grad_output[start:end],
+                                out_dtype=torch.float32,
+                                out=grad_fp32[expert_idx],
+                            )
+                            start = end
+                        else:
+                            grad_fp32[expert_idx].zero_()
+                    target_param.grad = grad_fp32
+                    grad_fp32.record_stream(default_stream)
+                else:
+                    target_param.grad.record_stream(overlap_stream)
+                    start = 0
+                    for expert_idx, count in enumerate(counts):
+                        if count > 0:
+                            end = start + count
+                            torch.addmm(
+                                target_param.grad[expert_idx],
+                                mat_a[start:end].t(),
+                                grad_output[start:end],
+                                out_dtype=torch.float32,
+                                out=target_param.grad[expert_idx],
+                            )
                             start = end
         else:
             dw = F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs)
@@ -535,6 +581,8 @@ def _can_use_slice_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, recv_counts: tup
         return False
     if n_experts <= _SLICE_MM_FEW_EXPERTS_MAX and mat_b.shape[-1] >= _SLICE_MM_FEW_EXPERTS_MIN_WIDTH:
         min_rows = _SLICE_MM_FEW_EXPERTS_MIN_ROWS
+    elif n_experts >= _HYBRID_SLICE_MM_MIN_EXPERTS and min(mat_b.shape[1], mat_b.shape[2]) >= _SLICE_MM_EXTRA_WIDE_DIM:
+        min_rows = max(_SLICE_MM_MIN_ROWS, _SLICE_MM_EXTRA_WIDE_ROWS_PER_EXPERT * n_experts)
     else:
         min_rows = max(_SLICE_MM_MIN_ROWS, _SLICE_MM_MIN_ROWS_PER_EXPERT * n_experts)
     return (
