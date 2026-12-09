@@ -1465,7 +1465,7 @@ def _build_decoder_forward(original):
                 else:
                     hidden_states = input_norm(hidden_states)
             elif (
-                n_tokens_layer >= _MIN_MLA_REPLAY_TOKENS
+                n_tokens_layer >= _MIN_FUSED_QKV_A_TOKENS
                 and torch.is_grad_enabled()
                 and (hidden_states.requires_grad or input_norm.weight.requires_grad)
                 and _can_fuse_residual_norm(input_norm, hidden_states, hidden_states)

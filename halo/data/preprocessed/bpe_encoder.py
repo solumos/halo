@@ -49,7 +49,7 @@ _C_RUNTIME_COMMON_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_scan.c", "-O1"),
     ("bpe_doc.c", "-O1"),
     ("bpe_word.c", "-O1"),
-    ("bpe_pack.c", "-O0"),
+    ("bpe_pack.c", "-O1"),
 )
 _BUILDER_H_FILES: tuple[str, ...] = (
     "bpe_types.h",

@@ -1205,6 +1205,86 @@ def reduce_dw_part(dw_part: torch.Tensor, out_dtype: torch.dtype) -> torch.Tenso
     return out
 
 
+@triton.jit(do_not_specialize=["n_rows"])
+def _reduce_dw_pair_part_kernel(
+    dw_part_ptr,
+    db_part_ptr,
+    out_dw_ptr,
+    out_db_ptr,
+    n_rows,
+    width,
+    BLOCK_R: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+    EVEN_W: tl.constexpr,
+):
+    """Reduce two ``[n_rows, width]`` fp32 partial grad buffers into distinct output dtypes in one launch."""
+    pid = tl.program_id(0).to(tl.int64)
+    cols = pid * BLOCK_W + tl.arange(0, BLOCK_W)
+    if not EVEN_W:
+        col_mask = cols < width
+    acc_w = tl.zeros([BLOCK_W], dtype=tl.float32)
+    acc_b = tl.zeros([BLOCK_W], dtype=tl.float32)
+    for row_base in range(0, n_rows, BLOCK_R):
+        rows = row_base + tl.arange(0, BLOCK_R)
+        row_mask = rows < n_rows
+        mask = row_mask[:, None] if EVEN_W else (row_mask[:, None] & col_mask[None, :])
+        offs = rows[:, None] * width + cols[None, :]
+        acc_w += tl.sum(tl.load(dw_part_ptr + offs, mask=mask, other=0.0), axis=0)
+        acc_b += tl.sum(tl.load(db_part_ptr + offs, mask=mask, other=0.0), axis=0)
+    out_w = acc_w.to(out_dw_ptr.dtype.element_ty)
+    out_b = acc_b.to(out_db_ptr.dtype.element_ty)
+    if EVEN_W:
+        tl.store(out_dw_ptr + cols, out_w)
+        tl.store(out_db_ptr + cols, out_b)
+    else:
+        tl.store(out_dw_ptr + cols, out_w, mask=col_mask)
+        tl.store(out_db_ptr + cols, out_b, mask=col_mask)
+
+
+def reduce_dw_pair_part(
+    dw_part: torch.Tensor, db_part: torch.Tensor, dw_dtype: torch.dtype, db_dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sum two ``[n_ctas, width]`` fp32 partial buffers into ``(dw_dtype, db_dtype)`` in one launch."""
+    n_ctas, width = dw_part.shape
+    if n_ctas == 1:
+        rw, rb = dw_part[0], db_part[0]
+        return (rw if rw.dtype == dw_dtype else rw.to(dw_dtype)), (rb if rb.dtype == db_dtype else rb.to(db_dtype))
+    out_w = torch.empty((width,), device=dw_part.device, dtype=dw_dtype)
+    out_b = torch.empty((width,), device=db_part.device, dtype=db_dtype)
+    block_w, num_warps = (
+        (16, 2)
+        if (1024 <= width <= 3072 or (n_ctas <= 64 and 1024 <= width <= 6144))
+        else ((32, 2) if width > 3072 else (32, 4))
+    )
+    gx = (width + block_w - 1) // block_w
+    dev_idx = (dw_part.device.index or 0) if dw_part.device.type == "cuda" else -1
+    align_or = ((dw_part.data_ptr() | db_part.data_ptr() | out_w.data_ptr() | out_b.data_ptr()) & 15) | (
+        (n_ctas | width) >> 31
+    )
+    cache_key = (
+        _reduce_dw_pair_part_kernel,
+        dev_idx,
+        dw_part.dtype,
+        db_part.dtype,
+        dw_dtype,
+        db_dtype,
+        width,
+        block_w,
+    )
+    runtime_args = (dw_part, db_part, out_w, out_b, n_ctas, width)
+    if not try_direct_launch(_reduce_dw_pair_part_kernel, gx, 1, 1, cache_key, dev_idx, align_or, runtime_args):
+        launch_triton_kernel(
+            _reduce_dw_pair_part_kernel,
+            (gx,),
+            cache_key,
+            dev_idx,
+            align_or,
+            runtime_args,
+            {"BLOCK_R": 64, "BLOCK_W": block_w, "EVEN_W": (width % block_w) == 0, "num_warps": num_warps},
+        )
+    return out_w, out_b
+
+
 def _sm_count(device_index: int) -> int:
     return device_sm_count(device_index)
 
@@ -2377,6 +2457,8 @@ def _residual_add_rms_norm_bwd_core(
     if fuse_dw_db:
         dw_db = reduce_dw_part(dw_part, w.dtype)
         out_dw, out_db = dw_db.split((hidden, hidden), dim=0)
+    elif compute_dw and fuse_db:
+        out_dw, out_db = reduce_dw_pair_part(dw_part, db_part, w.dtype, ctx.bias_dtype)
     else:
         out_dw = reduce_dw_part(dw_part, w.dtype) if compute_dw else None
         out_db = None
@@ -2391,7 +2473,7 @@ def _residual_add_rms_norm_bwd_core(
     )
     if not has_bias:
         return base
-    if fuse_dw_db:
+    if fuse_dw_db or (compute_dw and fuse_db):
         return (*base, out_db)
     if fuse_db:
         out_db = reduce_dw_part(db_part, ctx.bias_dtype)

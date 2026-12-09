@@ -15,6 +15,7 @@ from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 MAX_FUSED_ROUTING_EXPERTS = 512
 MAX_FUSED_ROUTING_TOP_K = 32
+_LOG2_E = 1.4426950408889634
 # Saturate Hopper/Blackwell SMs (~32 warps/SM at num_warps=1) while keeping fp32 partials <= 1 MiB.
 _AUX_LOSS_FWD_TARGET_CTAS = 4096
 _AUX_LOSS_FWD_MIN_ROWS = 16
@@ -121,7 +122,7 @@ def _moe_routing_fwd_kernel(
 
         if USE_SOFTMAX:
             max_l = tl.max(logits, axis=0)
-            exp_l = tl.exp(logits - max_l)
+            exp_l = tl.math.exp2((logits - max_l) * _LOG2_E)
             if not EVEN_E:
                 exp_l = tl.where(col_mask, exp_l, 0.0)
             scores = exp_l / tl.sum(exp_l, axis=0)
@@ -230,7 +231,7 @@ def _moe_routing_bwd_kernel(
                         tl.float32
                     )
                     max_l = tl.max(logits, axis=0)
-                    exp_l = tl.exp(logits - max_l)
+                    exp_l = tl.math.exp2((logits - max_l) * _LOG2_E)
                 else:
                     logits = tl.load(
                         logits_ptr + row * row_stride + cols,
@@ -239,7 +240,7 @@ def _moe_routing_bwd_kernel(
                         eviction_policy="evict_first",
                     ).to(tl.float32)
                     max_l = tl.max(logits, axis=0)
-                    exp_l = tl.where(col_mask, tl.exp(logits - max_l), 0.0)
+                    exp_l = tl.where(col_mask, tl.math.exp2((logits - max_l) * _LOG2_E), 0.0)
                 scores = exp_l / tl.sum(exp_l, axis=0)
                 dot = 0.0
                 d_scores = tl.zeros([E_PAD], dtype=tl.float32)
@@ -581,14 +582,14 @@ def _topk_softmax_fwd_kernel(
         val_vec = tl.full([K_PAD], float("-inf"), dtype=tl.float32)
 
         for k in tl.static_range(TOP_K):
-            max_sel = tl.max(sel, axis=0)
+            max_sel, best_idx_i = tl.max(sel, axis=0, return_indices=True, return_indices_tie_break_left=True)
             if max_sel == float("-inf"):
                 best_idx = tl.argmax(avail.to(tl.int32), axis=0, tie_break_left=True).to(tl.int64)
                 val_k = tl.load(
                     logits_ptr + row * row_stride + best_idx, mask=best_idx < num_experts, other=float("-inf")
                 ).to(tl.float32)
             else:
-                best_idx = tl.argmax(sel, axis=0, tie_break_left=True).to(tl.int64)
+                best_idx = best_idx_i.to(tl.int64)
                 val_k = max_sel
             is_best = cols == best_idx
             idx_vec = tl.where(k_offs == k, best_idx, idx_vec)
@@ -597,7 +598,7 @@ def _topk_softmax_fwd_kernel(
             sel = tl.where(is_best, float("-inf"), sel)
 
         max_v = tl.max(tl.where(k_mask, val_vec, float("-inf")), axis=0)
-        exp_v = tl.where(k_mask, tl.exp(val_vec - max_v), 0.0)
+        exp_v = tl.where(k_mask, tl.math.exp2((val_vec - max_v) * _LOG2_E), 0.0)
         out_w = exp_v / tl.sum(exp_v, axis=0)
 
         base_k = row * TOP_K + k_offs
@@ -818,7 +819,7 @@ def _aux_loss_fwd_kernel(
             else:
                 z = tl.load(row_ptr, mask=col_mask, other=float("-inf"), eviction_policy="evict_first").to(tl.float32)
             max_z = tl.max(z, axis=0)
-            exp_z = tl.exp(z - max_z)
+            exp_z = tl.math.exp2((z - max_z) * _LOG2_E)
             if not EVEN_E:
                 exp_z = tl.where(col_mask, exp_z, 0.0)
             p = exp_z / tl.sum(exp_z, axis=0)
@@ -966,7 +967,7 @@ def _aux_loss_bwd_kernel(
                     tl.float32
                 )
             max_z = tl.max(z, axis=0)
-            exp_z = tl.exp(z - max_z)
+            exp_z = tl.math.exp2((z - max_z) * _LOG2_E)
             if not EVEN_E:
                 exp_z = tl.where(col_mask, exp_z, 0.0)
             p = exp_z / tl.sum(exp_z, axis=0)

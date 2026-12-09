@@ -569,6 +569,7 @@ def _causal_conv1d_bwd_kernel(
         dx_m1 = dx_0
 
     # Main owned-token loop: every t in [t_warm_end, t_end) satisfies t >= t_start + 3 >= 3.
+    mask_d = offs_d < dim
     if not HAS_SEQ_IDX:
         x_m3, x_m2, x_m1, dx_m3, dx_m2, dx_m1, dw0, dw1, dw2, dw3, db = _causal_conv1d_bwd_interior(
             x_row_ptr,
