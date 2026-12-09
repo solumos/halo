@@ -5628,16 +5628,16 @@ def _qkv_norm_rotary_bwd_kernel(
             q_tok_off = tok * q_in_st
             for h in range(h_start, h_end):
                 row_id = tok * total_heads + h
-                raw_off = q_tok_off + h.to(tl.int64) * dim
+                raw_off = q_tok_off + tl.cast(h, tl.int64) * dim
                 if ALIGNED:
                     raw_off = tl.multiple_of(raw_off, 8)
                 if HAS_DQ:
                     if IS_GH:
-                        kv_h = (h // group).to(tl.int64)
-                        g = (h - (h // group) * group).to(tl.int64)
+                        kv_h = tl.cast(h // group, tl.int64)
+                        g = tl.cast(h - (h // group) * group, tl.int64)
                         dq_off = dq_tok + kv_h * dq_skv + g * dq_sg
                     else:
-                        dq_off = dq_tok + h.to(tl.int64) * dq_sg
+                        dq_off = dq_tok + tl.cast(h, tl.int64) * dq_sg
                     if ALIGNED:
                         dq_off = tl.multiple_of(dq_off, 8)
                     dy1 = tl.load(dq_in_ptr + dq_off + cols, eviction_policy="evict_first").to(tl.float32)
@@ -5674,7 +5674,7 @@ def _qkv_norm_rotary_bwd_kernel(
                     tl.store(dq_out_ptr + raw_off + cols, zero_half, eviction_policy="evict_first")
                     tl.store(dq_out_ptr + raw_off + HALF_DIM + cols, zero_half, eviction_policy="evict_first")
         if NEEDS_DWQ:
-            dwq_row = (pid * Q_SPLITS + pid_y.to(tl.int64)) * dim
+            dwq_row = (pid * Q_SPLITS + tl.cast(pid_y, tl.int64)) * dim
             tl.store(dwq_part_ptr + dwq_row + cols, dwq1)
             tl.store(dwq_part_ptr + dwq_row + HALF_DIM + cols, dwq2)
     elif pid_y == Q_SPLITS:
@@ -5711,7 +5711,7 @@ def _qkv_norm_rotary_bwd_kernel(
             k_tok_off = tok * k_in_st + k_in_off
             for h in range(0, kv_heads):
                 k_row_id = tok * total_heads + q_heads + h
-                k_off = k_tok_off + h.to(tl.int64) * dim
+                k_off = k_tok_off + tl.cast(h, tl.int64) * dim
                 if ALIGNED:
                     k_off = tl.multiple_of(k_off, 8)
                 if IS_SHARED_KV:
@@ -5724,7 +5724,7 @@ def _qkv_norm_rotary_bwd_kernel(
                         gk1 = tl.zeros((HALF_DIM,), dtype=tl.float32)
                         gk2 = tl.zeros((HALF_DIM,), dtype=tl.float32)
                         if HAS_DK:
-                            dk_in_off = dk_tok + h.to(tl.int64) * dk_sh
+                            dk_in_off = dk_tok + tl.cast(h, tl.int64) * dk_sh
                             if ALIGNED:
                                 dk_in_off = tl.multiple_of(dk_in_off, 8)
                             dy1 = tl.load(dk_in_ptr + dk_in_off + cols, eviction_policy="evict_first").to(tl.float32)
@@ -5744,7 +5744,7 @@ def _qkv_norm_rotary_bwd_kernel(
                                 gk1 += dn1 * wk1
                                 gk2 += dn2 * wk2
                         if HAS_DV and NEEDS_DK:
-                            dv_in_off = dv_tok + h.to(tl.int64) * dv_sh
+                            dv_in_off = dv_tok + tl.cast(h, tl.int64) * dv_sh
                             if ALIGNED:
                                 dv_in_off = tl.multiple_of(dv_in_off, 8)
                             gk1 += tl.load(dv_in_ptr + dv_in_off + cols, eviction_policy="evict_first").to(tl.float32)
@@ -5768,7 +5768,7 @@ def _qkv_norm_rotary_bwd_kernel(
                         tl.store(dk_out_ptr + k_off + HALF_DIM + cols, zero_half, eviction_policy="evict_first")
                 else:
                     if HAS_DK:
-                        dk_in_off = dk_tok + h.to(tl.int64) * dk_sh
+                        dk_in_off = dk_tok + tl.cast(h, tl.int64) * dk_sh
                         if ALIGNED:
                             dk_in_off = tl.multiple_of(dk_in_off, 8)
                         dy1 = tl.load(dk_in_ptr + dk_in_off + cols, eviction_policy="evict_first").to(tl.float32)
@@ -5825,15 +5825,15 @@ def _qkv_norm_rotary_bwd_kernel(
             v_tok_off = tok * v_in_st + v_in_off
             for h in range(0, kv_heads):
                 v_row_id = tok * total_heads + q_heads + kv_heads + h
-                v_off = v_tok_off + h.to(tl.int64) * dim
+                v_off = v_tok_off + tl.cast(h, tl.int64) * dim
                 if ALIGNED:
                     v_off = tl.multiple_of(v_off, 8)
                 if HAS_DV:
-                    dv_in_off = dv_tok + h.to(tl.int64) * dv_sh
+                    dv_in_off = dv_tok + tl.cast(h, tl.int64) * dv_sh
                     if ALIGNED:
                         dv_in_off = tl.multiple_of(dv_in_off, 8)
                     if V_NORMED_MODE == 2:
-                        v_read_off = ((b * kv_heads + h.to(tl.int64)) * seq_len + s) * dim
+                        v_read_off = ((b * kv_heads + tl.cast(h, tl.int64)) * seq_len + s) * dim
                         if ALIGNED:
                             v_read_off = tl.multiple_of(v_read_off, 8)
                     else:
