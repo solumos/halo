@@ -27,6 +27,7 @@ from halo.data.collators.smpo import DataCollatorForVLMSMPO
 from halo.data.collators.vlm import PreprocessedVLMDataCollator, VLMDataCollator
 from halo.data.collators.vlm_preference import DataCollatorForVLMPreference
 from halo.env import uses_adaptive_checkpointing
+from halo.hardware import pause_recompute_replay
 from halo.kernels.lowp.frozen_bank import (
     clear_persistent_skip_replay_reserve,
     pause_frozen_bank_caches,
@@ -40,7 +41,7 @@ from halo.models.adaptive_checkpointing import (
     resolve_relaxed_layers,
     restore_checkpointing_flags,
 )
-from halo.models.attention.backend_setup import pause_recompute_replay, reset_recompute_replay_watermark
+from halo.models.attention.backend_setup import reset_recompute_replay_watermark
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import PlanContext, StepMemory, plan_budget_bytes, plan_layers
 from halo.runtime.consensus import rank_max, rank_min, reject_divergent_settings

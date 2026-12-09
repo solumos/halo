@@ -1,6 +1,7 @@
 """Host and accelerator facts. Kernel predicates read compute capability; the FLOPS table is keyed by SKU name, because
 peaks differ within one architecture."""
 
+import contextlib
 import functools
 import logging
 import math
@@ -465,3 +466,25 @@ def end_cuda_capture_scope(owned: bool) -> None:
     """Release the thread-local capture snapshot owned by :func:`begin_cuda_capture_scope`."""
     if owned:
         _capture_scope_tls.capturing = None
+
+
+_replay_pause_lock = threading.Lock()
+_replay_pause_count = 0
+
+
+@contextlib.contextmanager
+def pause_recompute_replay():
+    """Temporarily suppress Pass-1 recompute-replay allocations during memory-probe or re-baselining steps."""
+    global _replay_pause_count
+    with _replay_pause_lock:
+        _replay_pause_count += 1
+    try:
+        yield
+    finally:
+        with _replay_pause_lock:
+            _replay_pause_count = max(0, _replay_pause_count - 1)
+
+
+def is_recompute_replay_paused() -> bool:
+    """Whether Pass-1 recompute-replay allocations are temporarily suppressed."""
+    return _replay_pause_count > 0

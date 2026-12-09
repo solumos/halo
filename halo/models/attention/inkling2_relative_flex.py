@@ -21,7 +21,7 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask,
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import uses_direct_flash_replay
-from halo.hardware import is_cuda_stream_capturing, read_cuda_memory_watermarks
+from halo.hardware import is_cuda_stream_capturing, is_recompute_replay_paused, read_cuda_memory_watermarks
 from halo.kernels.inkling2_attention import (
     FactorizedRelativeBias,
     fused_inkling2_attention,
@@ -46,7 +46,6 @@ from halo.kernels.lowp.frozen_bank import (
     reserve_post_budget_replay_bytes,
     resolve_post_budget_replay_spare_bytes,
 )
-from halo.models.attention.backend_setup import is_recompute_replay_paused
 from halo.models.gradient_checkpointing import active_recompute_scope
 
 logger = logging.getLogger(__name__)
