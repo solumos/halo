@@ -489,8 +489,30 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
             lora_first = dh_cat is not None and x_lora.shape[0] >= 4096 and compute_dtype == ctx.x_dtype
             if lora_first:
                 d_x = torch.mm(dh_cat, a_cat)
-            for g_i, w_i in zip(grads_2d, base_weights, strict=True):
-                if g_i is None:
+            fused_kv = False
+            if (
+                len(grads_2d) >= 3
+                and grads_2d[1] is not None
+                and grads_2d[2] is not None
+                and grads_2d[1].dtype == grads_2d[2].dtype
+                and base_weights[1].dtype == base_weights[2].dtype == grads_2d[1].dtype
+                and base_weights[1].shape[1] == base_weights[2].shape[1]
+                and 2 * (base_weights[1].shape[0] + base_weights[2].shape[0]) <= base_weights[1].shape[1]
+            ):
+                w_kv = _try_alias_cat_dim0_no_grad(base_weights[1], base_weights[2])
+                if w_kv is None and x_lora.nbytes >= 2 * (base_weights[1].nbytes + base_weights[2].nbytes):
+                    w_kv = torch.cat((base_weights[1], base_weights[2]), dim=0)
+                if w_kv is not None:
+                    g_kv = torch.cat((grads_2d[1], grads_2d[2]), dim=1)
+                    if d_x is None:
+                        d_x = torch.mm(g_kv, w_kv)
+                    elif d_x.dtype == g_kv.dtype:
+                        d_x.addmm_(g_kv, w_kv)
+                    else:
+                        d_x.add_(torch.mm(g_kv, w_kv).to(d_x.dtype))
+                    fused_kv = True
+            for idx, (g_i, w_i) in enumerate(zip(grads_2d, base_weights, strict=True)):
+                if g_i is None or (fused_kv and idx in (1, 2)):
                     continue
                 w_m = w_i if w_i.dtype == g_i.dtype else w_i.to(g_i.dtype)
                 if d_x is None:
@@ -665,18 +687,50 @@ class _FusedAttnProjPlain(torch.autograd.Function):
                 if 0 in g_2d.stride():
                     g_2d = g_2d.contiguous()
                 grads_2d[idx] = g_2d
-                if need_x:
-                    if dx_2d is None:
-                        dx_2d = torch.mm(g_2d, w)
-                    else:
-                        dx_2d.addmm_(g_2d, w)
             d_ws: list[torch.Tensor | None] = [None, None, None, None]
+            x_2d: torch.Tensor | None = None
             if any(req and g is not None for req, g in zip(need_ws, grads_2d, strict=True)):
                 x_2d = x.reshape(-1, x.shape[-1])
                 if 0 in x_2d.stride():
                     x_2d = x_2d.contiguous()
+            kv_pair_small = (
+                grads_2d[1] is not None
+                and grads_2d[2] is not None
+                and wk.dtype == wv.dtype == x.dtype
+                and wk.shape[1] == wv.shape[1]
+                and 2 * (wk.shape[0] + wv.shape[0]) <= wk.shape[1]
+            )
+            w_kv: torch.Tensor | None = None
+            if kv_pair_small and need_x:
+                w_kv = _try_alias_cat_dim0_no_grad(wk, wv)
+                if w_kv is None and x.nbytes >= 2 * (wk.nbytes + wv.nbytes):
+                    w_kv = torch.cat((wk, wv), dim=0)
+            fuse_dw_kv = kv_pair_small and need_ws[1] and need_ws[2] and x_2d is not None
+            g_kv: torch.Tensor | None = None
+            if w_kv is not None or (
+                fuse_dw_kv
+                and grads_2d[1] is not None
+                and grads_2d[2] is not None
+                and x.nbytes >= 2 * (grads_2d[1].nbytes + grads_2d[2].nbytes)
+            ):
+                assert grads_2d[1] is not None and grads_2d[2] is not None
+                g_kv = torch.cat((grads_2d[1], grads_2d[2]), dim=1)
+            if need_x:
+                if g_kv is not None and w_kv is not None:
+                    dx_2d = torch.mm(g_kv, w_kv)
+                for idx, (g_2d, w) in enumerate(zip(grads_2d, weights, strict=True)):
+                    if g_2d is None or (g_kv is not None and w_kv is not None and idx in (1, 2)):
+                        continue
+                    if dx_2d is None:
+                        dx_2d = torch.mm(g_2d, w)
+                    else:
+                        dx_2d.addmm_(g_2d, w)
+            if x_2d is not None:
+                if fuse_dw_kv and g_kv is not None:
+                    dw_kv = torch.mm(g_kv.t(), x_2d)
+                    d_ws[1], d_ws[2] = dw_kv.split((wk.shape[0], wv.shape[0]), dim=0)
                 for idx, (g_2d, req) in enumerate(zip(grads_2d, need_ws, strict=True)):
-                    if req and g_2d is not None:
+                    if req and g_2d is not None and not (fuse_dw_kv and g_kv is not None and idx in (1, 2)):
                         d_ws[idx] = torch.mm(g_2d.t(), x_2d)
         return (None if dx_2d is None else dx_2d.view_as(x), d_ws[0], d_ws[1], d_ws[2], d_ws[3])
 
@@ -962,6 +1016,7 @@ def _fused_o_norm_gate_proj_lora_bwd(ctx, grad_out: torch.Tensor):
         write_da=need_a,
         a_param_dtype=a_param_dtype,
         rank=a_c.shape[0],
+        rstd_head_major=True,
     )
     return (
         d_x.view(ctx.orig_shape) if d_x is not None else None,
@@ -993,7 +1048,9 @@ class _FusedONormGateProjLoRA(torch.autograd.Function):
         compute_dtype = _resolve_lora_dtype(attn_output, a_param_dtype)
         a_c = a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)
         rstd_box: dict[str, torch.Tensor] = {}
-        gated, h_o = rms_norm_sigmoid_gate_lora_a(attn_output, gate_logits, a_c, eps, rstd_slot=rstd_box)
+        gated, h_o = rms_norm_sigmoid_gate_lora_a(
+            attn_output, gate_logits, a_c, eps, rstd_slot=rstd_box, rstd_head_major=True
+        )
         out, _, _, a_c_used, b_c_used, *_ = _fused_single_proj_lora_fwd_impl(
             gated.reshape(*input_shape, -1), w_base, b_base, a_w, b_w, scale, h_o, a_c
         )
@@ -1589,7 +1646,9 @@ def _project_o_norm_gate_lora(
                     if o_lease is not None:
                         o_rstd_box = {}
                 try:
-                    gated, h_o = rms_norm_sigmoid_gate_lora_a(attn_output, gate_logits, a_c, eps, rstd_slot=o_rstd_box)
+                    gated, h_o = rms_norm_sigmoid_gate_lora_a(
+                        attn_output, gate_logits, a_c, eps, rstd_slot=o_rstd_box, rstd_head_major=True
+                    )
                     gated_view = gated.reshape(*input_shape, -1)
                     o_out, _, _, a_c_used, b_c_used, *_ = _fused_single_proj_lora_fwd_impl(
                         gated_view, base_w, base_b, a_w, b_w, scale, h_o, a_c

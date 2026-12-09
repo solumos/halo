@@ -1739,6 +1739,14 @@ def triple_rmsnorm_with_rstd(
     x_2d = x_c.view(n_rows, hidden)
     y1_2d, rstd = torch.ops.aten._fused_rms_norm(x_2d, (hidden,), w1_c, eps)
     rstd_1d = rstd.reshape(n_rows)
+    if not x_2d.is_cuda:
+        xh = x_2d.float() * rstd_1d.float().unsqueeze(-1)
+        y2_2d = (xh * w2_c.float()).to(x_2d.dtype)
+        y3_2d = xh.to(x_2d.dtype)
+        if has_router:
+            y3_2d = (y3_2d.float() * r_scale_c.float()).to(x_2d.dtype)
+            y3_2d = (y3_2d.float() * r_root_c.reshape(()).float()).to(x_2d.dtype)
+        return y1_2d.view(orig_shape), y2_2d.view(orig_shape), y3_2d.view(orig_shape), rstd_1d
     y2_2d = torch.empty_like(x_2d)
     y3_2d = torch.empty_like(x_2d)
     _launch_dual_rms_scale_fwd(x_2d, rstd_1d, w2_c, r_scale_c, r_root_c, y2_2d, y3_2d, has_router)
@@ -2259,20 +2267,6 @@ def _post_attn_triple_rms_split_fwd_kernel(
         mask1 = cols1 < rem
     inv_h = 1.0 / hidden.to(tl.float32)
     out_ty = y1_ptr.dtype.element_ty
-    w_post_0 = tl.load(w_post_ptr + cols0).to(tl.float32)
-    w_pre1_0 = tl.load(w_pre1_ptr + cols0).to(tl.float32)
-    w_pre2_0 = tl.load(w_pre2_ptr + cols0).to(tl.float32)
-    rs_0 = tl.load(r_scale_ptr + cols0).to(tl.float32)
-    if EVEN_1:
-        w_post_1 = tl.load(w_post_ptr + BLOCK_0 + cols1).to(tl.float32)
-        w_pre1_1 = tl.load(w_pre1_ptr + BLOCK_0 + cols1).to(tl.float32)
-        w_pre2_1 = tl.load(w_pre2_ptr + BLOCK_0 + cols1).to(tl.float32)
-        rs_1 = tl.load(r_scale_ptr + BLOCK_0 + cols1).to(tl.float32)
-    else:
-        w_post_1 = tl.load(w_post_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
-        w_pre1_1 = tl.load(w_pre1_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
-        w_pre2_1 = tl.load(w_pre2_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
-        rs_1 = tl.load(r_scale_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
     r_root = tl.load(r_root_ptr).to(tl.float32)
 
     row_start = pid * rows_per_cta
@@ -2291,6 +2285,12 @@ def _post_attn_triple_rms_split_fwd_kernel(
         )
         rstd_post = tl.math.rsqrt((tl.sum(o0 * o0, axis=0) + tl.sum(o1 * o1, axis=0)) * inv_h + eps_post)
         tl.store(rstd_post_ptr + row, rstd_post)
+        w_post_0 = tl.load(w_post_ptr + cols0).to(tl.float32)
+        w_post_1 = (
+            tl.load(w_post_ptr + BLOCK_0 + cols1).to(tl.float32)
+            if EVEN_1
+            else tl.load(w_post_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
+        )
         hp0 = (o0 * rstd_post * w_post_0).to(out_ty)
         hp1 = (o1 * rstd_post * w_post_1).to(out_ty)
 
@@ -2316,18 +2316,28 @@ def _post_attn_triple_rms_split_fwd_kernel(
         tl.store(rstd_triple_ptr + row, rstd_t)
         xh0 = x0 * rstd_t
         xh1 = x1 * rstd_t
+        w_pre1_0 = tl.load(w_pre1_ptr + cols0).to(tl.float32)
         tl.store(y1_ptr + base + cols0, (xh0 * w_pre1_0).to(out_ty))
+        w_pre2_0 = tl.load(w_pre2_ptr + cols0).to(tl.float32)
         tl.store(y2_ptr + base + cols0, (xh0 * w_pre2_0).to(out_ty))
+        rs_0 = tl.load(r_scale_ptr + cols0).to(tl.float32)
         y3_0 = ((xh0.to(out_ty).to(tl.float32) * rs_0).to(out_ty).to(tl.float32) * r_root).to(out_ty)
         tl.store(y3_ptr + base + cols0, y3_0)
-        y3_1 = ((xh1.to(out_ty).to(tl.float32) * rs_1).to(out_ty).to(tl.float32) * r_root).to(out_ty)
         if EVEN_1:
+            w_pre1_1 = tl.load(w_pre1_ptr + BLOCK_0 + cols1).to(tl.float32)
             tl.store(y1_ptr + base + BLOCK_0 + cols1, (xh1 * w_pre1_1).to(out_ty))
+            w_pre2_1 = tl.load(w_pre2_ptr + BLOCK_0 + cols1).to(tl.float32)
             tl.store(y2_ptr + base + BLOCK_0 + cols1, (xh1 * w_pre2_1).to(out_ty))
+            rs_1 = tl.load(r_scale_ptr + BLOCK_0 + cols1).to(tl.float32)
+            y3_1 = ((xh1.to(out_ty).to(tl.float32) * rs_1).to(out_ty).to(tl.float32) * r_root).to(out_ty)
             tl.store(y3_ptr + base + BLOCK_0 + cols1, y3_1)
         else:
+            w_pre1_1 = tl.load(w_pre1_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
             tl.store(y1_ptr + base + BLOCK_0 + cols1, (xh1 * w_pre1_1).to(out_ty), mask=mask1)
+            w_pre2_1 = tl.load(w_pre2_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
             tl.store(y2_ptr + base + BLOCK_0 + cols1, (xh1 * w_pre2_1).to(out_ty), mask=mask1)
+            rs_1 = tl.load(r_scale_ptr + BLOCK_0 + cols1, mask=mask1, other=0.0).to(tl.float32)
+            y3_1 = ((xh1.to(out_ty).to(tl.float32) * rs_1).to(out_ty).to(tl.float32) * r_root).to(out_ty)
             tl.store(y3_ptr + base + BLOCK_0 + cols1, y3_1, mask=mask1)
 
 

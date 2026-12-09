@@ -358,15 +358,13 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
         hidden_states, message, self.down_proj.weight, self.forget_gate_proj.weight, self.message_gate_proj.weight
     ):
         gate_hidden = self.down_proj(fused_dual_norm_cat(hidden_states, message, eps, down_dtype))
-        forget_in = (
-            gate_hidden
-            if gate_hidden.dtype == self.forget_gate_proj.weight.dtype
-            else gate_hidden.to(self.forget_gate_proj.weight.dtype)
-        )
+        forget_dtype = self.forget_gate_proj.weight.dtype
+        msg_dtype = self.message_gate_proj.weight.dtype
+        forget_in = gate_hidden if gate_hidden.dtype == forget_dtype else gate_hidden.to(forget_dtype)
         msg_in = (
-            gate_hidden
-            if gate_hidden.dtype == self.message_gate_proj.weight.dtype
-            else gate_hidden.to(self.message_gate_proj.weight.dtype)
+            forget_in
+            if msg_dtype == forget_dtype
+            else (gate_hidden if gate_hidden.dtype == msg_dtype else gate_hidden.to(msg_dtype))
         )
         return fused_tanh_gate_blend(
             hidden_states, message, self.forget_gate_proj(forget_in), self.message_gate_proj(msg_in)
@@ -425,7 +423,11 @@ def _apply_message_gate_rms_norm_cast(
         down_dtype = down_w.dtype
         gate_hidden = gate.down_proj(fused_dual_norm_cat(hidden_states, message, gate_eps, down_dtype))
         forget_in = gate_hidden if gate_hidden.dtype == forget_w.dtype else gate_hidden.to(forget_w.dtype)
-        msg_in = gate_hidden if gate_hidden.dtype == msg_w.dtype else gate_hidden.to(msg_w.dtype)
+        msg_in = (
+            forget_in
+            if msg_w.dtype == forget_w.dtype
+            else (gate_hidden if gate_hidden.dtype == msg_w.dtype else gate_hidden.to(msg_w.dtype))
+        )
         norm_eps = getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-6))
         return fused_tanh_gate_blend_rms_norm(
             hidden_states,

@@ -14,6 +14,9 @@ from triton.compiler import ASTSource
 from halo.kernels.mla_rotary import (
     _mla_qkv_rope_scale_expand_bwd_kernel,
     _mla_qkv_rope_scale_expand_fwd_kernel,
+    _pack_dw_kv_b,
+    _pack_dw_kv_b_kernel,
+    _split_w_kv_b_kernel,
 )
 from halo.models.attention import backend_setup as backend_setup_mod
 from halo.models.families import mistral4 as mistral4_family
@@ -574,6 +577,91 @@ def test_mla_unified_fwd_sm90_sm100_sm103_zero_spills(capability, zero_copy_v, s
     assert ".local" not in compiled.asm["ptx"], (
         f"SM{capability} unified MLA fwd (skip_q={skip_q}, unit_scale={eff_unit_scale}) spilled to .local"
     )
+
+
+def test_pack_dw_kv_b_cpu_fallback_parity():
+    """CPU fallback of _pack_dw_kv_b matches torch.cat((dw_k, dw_v), dim=1).view_as(w_kv_b)."""
+    torch.manual_seed(11)
+    num_heads, d_nope, d_v, kv_rank = 4, 16, 32, 64
+    dw_k = torch.randn(num_heads, d_nope, kv_rank, dtype=torch.bfloat16)
+    dw_v = torch.randn(num_heads, d_v, kv_rank, dtype=torch.bfloat16)
+    out = _pack_dw_kv_b(dw_k, dw_v, num_heads, d_nope, d_v, (num_heads * (d_nope + d_v), kv_rank))
+    ref = torch.cat((dw_k, dw_v), dim=1).view(num_heads * (d_nope + d_v), kv_rank)
+    assert torch.equal(out, ref)
+
+
+@pytest.mark.parametrize("capability", [90, 100, 103])
+def test_wave_s8_57_mla_coalesced_bwd_and_split_pack_zero_ptx_spills(capability: int):
+    """Coalesced 256B dk_out bwd and BLOCK_R=16 split/pack kernels compile with zero .local spills on SM90/100/103."""
+    target = GPUTarget("cuda", capability, 32)
+    bwd_src = ASTSource(
+        fn=_mla_qkv_rope_scale_expand_bwd_kernel,
+        signature={
+            "dq_out_ptr": "*bf16",
+            "dk_out_ptr": "*bf16",
+            "dv_out_ptr": "*bf16",
+            "cos_ptr": "*bf16",
+            "sin_ptr": "*bf16",
+            "pos_ptr": "*i64",
+            "dq_ptr": "*bf16",
+            "dkv_b_ptr": "*bf16",
+            "dk_rot_ptr": "*bf16",
+            "seq_len": "i32",
+            "seq_shift": "i32",
+            "cos_b_stride": "i64",
+            "cos_s_stride": "i64",
+            "sin_b_stride": "i64",
+            "sin_s_stride": "i64",
+            "pos_b_stride": "i64",
+            "pos_s_stride": "i64",
+            "beta": "fp32",
+            "orig_max_pe": "fp32",
+        },
+        constexprs={
+            "NUM_HEADS": 32,
+            "D_NOPE": 64,
+            "D_ROPE": 64,
+            "D_V": 128,
+            "INTERLEAVE": True,
+            "SINGLE_BATCH": True,
+            "SKIP_DV_COPY": True,
+            "EVEN_DIMS": True,
+            "EVEN_REDUCE": True,
+            "HEAD_TILE": 32,
+            "N_HEAD_TILES": 1,
+            "REDUCE_TILE": 32,
+            "BLOCK_NOPE": 64,
+            "BLOCK_ROPE_HALF": 32,
+            "BLOCK_V": 128,
+            "UNIFIED": True,
+            "POW2_SEQ": False,
+            "IN_PLACE_DQ": True,
+            "UNIT_SCALE": True,
+        },
+    )
+    compiled_bwd = triton.compile(bwd_src, target=target, options={"num_warps": 4})
+    assert ".local" not in compiled_bwd.asm["ptx"], f"SM{capability} coalesced MLA bwd spilled to .local"
+
+    for fn, sig in (
+        (
+            _split_w_kv_b_kernel,
+            {"w_ptr": "*bf16", "wk_ptr": "*bf16", "wv_ptr": "*bf16", "d_nope": "i32", "d_v": "i32", "kv_rank": "i32"},
+        ),
+        (
+            _pack_dw_kv_b_kernel,
+            {
+                "dwk_ptr": "*bf16",
+                "dwv_ptr": "*bf16",
+                "dw_ptr": "*bf16",
+                "d_nope": "i32",
+                "d_v": "i32",
+                "kv_rank": "i32",
+            },
+        ),
+    ):
+        src = ASTSource(fn=fn, signature=sig, constexprs={"BLOCK_R": 16, "BLOCK_K": 512, "EVEN_K": True})
+        comp = triton.compile(src, target=target, options={"num_warps": 4})
+        assert ".local" not in comp.asm["ptx"], f"SM{capability} {fn.__name__} spilled to .local"
 
 
 if __name__ == "__main__":

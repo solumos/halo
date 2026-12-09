@@ -1612,6 +1612,7 @@ def _rms_norm_sigmoid_gate_lora_a_fwd_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_R: tl.constexpr,
+    RSTD_HEAD_MAJOR: tl.constexpr = False,
 ):
     # Fuses per-head weightless RMSNorm + sigmoid gate with o_proj's low-rank lora_A GEMM (h = out @ A^T) on Tensor
     # Cores in one pass over [T, H], splitting heads across SPLIT_H CTAs at short T for full SM saturation.
@@ -1632,7 +1633,8 @@ def _rms_norm_sigmoid_gate_lora_a_fwd_kernel(
         x = tl.load(x_ptr + ptrs, mask=m_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         rstd = tl.rsqrt(tl.sum(x * x, axis=1) * inv_head_dim + eps)
         if WRITE_RSTD:
-            tl.store(rstd_ptr + m_offs * n_heads + head, rstd, mask=in_m)
+            rstd_offs = (head * n_tokens + m_offs) if RSTD_HEAD_MAJOR else (m_offs * n_heads + head)
+            tl.store(rstd_ptr + rstd_offs, rstd, mask=in_m)
         normed = (x * rstd[:, None]).to(out_dtype).to(tl.float32)
         g = tl.load(gate_ptr + ptrs, mask=m_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         sig = tl.sigmoid(g).to(out_dtype).to(tl.float32)
@@ -1669,6 +1671,58 @@ def _rms_norm_sigmoid_gate_lora_a_fwd_kernel(
         )
 
 
+@triton.jit
+def _bwd_o_norm_gate_head_step(
+    grad_ptr,
+    x_ptr,
+    gate_ptr,
+    rstd_ptr,
+    dx_ptr,
+    dgate_ptr,
+    dh_tile,
+    da_acc,
+    m_offs,
+    in_m,
+    m_mask,
+    d_offs,
+    head,
+    n_tokens,
+    n_heads,
+    hidden,
+    inv_head_dim,
+    x_dtype: tl.constexpr,
+    WRITE_X: tl.constexpr,
+    WRITE_GATE: tl.constexpr,
+    WRITE_DA: tl.constexpr,
+    RSTD_HEAD_MAJOR: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    col_base = head * BLOCK_D
+    ptrs = m_offs[:, None] * hidden + (col_base + d_offs[None, :])
+    x = tl.load(x_ptr + ptrs, mask=m_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    g = tl.load(gate_ptr + ptrs, mask=m_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    rstd_offs = (head * n_tokens + m_offs) if RSTD_HEAD_MAJOR else (m_offs * n_heads + head)
+    rstd = tl.load(rstd_ptr + rstd_offs, mask=in_m, other=0.0, eviction_policy="evict_first")
+    sig = tl.sigmoid(g).to(x_dtype).to(tl.float32)
+    normed = (x * rstd[:, None]).to(x_dtype).to(tl.float32)
+    if WRITE_X or WRITE_GATE:
+        grad = tl.load(grad_ptr + ptrs, mask=m_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        gs = grad * sig
+        if WRITE_X:
+            coeff = rstd * rstd * rstd * (tl.sum(gs * x, axis=1) * inv_head_dim)
+            dx = gs * rstd[:, None] - x * coeff[:, None]
+            tl.store(dx_ptr + ptrs, dx.to(dx_ptr.dtype.element_ty), mask=m_mask, eviction_policy="evict_first")
+        if WRITE_GATE:
+            dgate = gs * normed * (1.0 - sig)
+            tl.store(
+                dgate_ptr + ptrs, dgate.to(dgate_ptr.dtype.element_ty), mask=m_mask, eviction_policy="evict_first"
+            )
+    if WRITE_DA:
+        gated_tile = (normed * sig).to(x_dtype)
+        da_acc = tl.dot(tl.trans(dh_tile), gated_tile, acc=da_acc)
+    return da_acc
+
+
 @triton.jit(do_not_specialize=["n_tokens", "toks_per_cta"])
 def _rms_norm_sigmoid_gate_bwd_lora_da_kernel(
     grad_ptr,
@@ -1692,45 +1746,32 @@ def _rms_norm_sigmoid_gate_bwd_lora_da_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_R: tl.constexpr,
+    RSTD_HEAD_MAJOR: tl.constexpr = False,
+    H_PACK: tl.constexpr = 1,
 ):
     """Fused backward for ``rms_norm_sigmoid_gate`` + LoRA ``o_proj`` ``dA = dh.T @ gated`` without saving ``gated``."""
     split_id = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1).to(tl.int64)
+    head0 = tl.program_id(1).to(tl.int64) * H_PACK
     t_start = split_id * toks_per_cta
     t_end = tl.minimum(t_start + toks_per_cta, n_tokens)
-    col_base = head * BLOCK_D
     d_offs = tl.arange(0, BLOCK_D)
     r_offs = tl.arange(0, BLOCK_R)
     in_r = r_offs < rank
-    x_dtype = x_ptr.dtype.element_ty
+    x_dtype: tl.constexpr = x_ptr.dtype.element_ty
     if WRITE_DA:
-        da_acc = tl.zeros((BLOCK_R, BLOCK_D), dtype=tl.float32)
+        da0 = tl.zeros((BLOCK_R, BLOCK_D), dtype=tl.float32)
+        if H_PACK >= 2:
+            da1 = tl.zeros((BLOCK_R, BLOCK_D), dtype=tl.float32)
+        if H_PACK >= 4:
+            da2 = tl.zeros((BLOCK_R, BLOCK_D), dtype=tl.float32)
+            da3 = tl.zeros((BLOCK_R, BLOCK_D), dtype=tl.float32)
 
     t = t_start
     while t < t_end:
         m_offs = t + tl.arange(0, BLOCK_M)
         in_m = m_offs < t_end
         m_mask = in_m[:, None]
-        ptrs = m_offs[:, None] * hidden + (col_base + d_offs[None, :])
-        x = tl.load(x_ptr + ptrs, mask=m_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        g = tl.load(gate_ptr + ptrs, mask=m_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        rstd = tl.load(rstd_ptr + m_offs * n_heads + head, mask=in_m, other=0.0, eviction_policy="evict_first")
-        sig = tl.sigmoid(g).to(x_dtype).to(tl.float32)
-        normed = (x * rstd[:, None]).to(x_dtype).to(tl.float32)
-        if WRITE_X or WRITE_GATE:
-            grad = tl.load(grad_ptr + ptrs, mask=m_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            gs = grad * sig
-            if WRITE_X:
-                coeff = rstd * rstd * rstd * (tl.sum(gs * x, axis=1) * inv_head_dim)
-                dx = gs * rstd[:, None] - x * coeff[:, None]
-                tl.store(dx_ptr + ptrs, dx.to(dx_ptr.dtype.element_ty), mask=m_mask, eviction_policy="evict_first")
-            if WRITE_GATE:
-                dgate = gs * normed * (1.0 - sig)
-                tl.store(
-                    dgate_ptr + ptrs, dgate.to(dgate_ptr.dtype.element_ty), mask=m_mask, eviction_policy="evict_first"
-                )
         if WRITE_DA:
-            gated_tile = (normed * sig).to(x_dtype)
             dh_mask = m_mask if EVEN_R else (m_mask & in_r[None, :])
             dh_tile = tl.load(
                 dh_ptr + m_offs[:, None] * rank + r_offs[None, :],
@@ -1738,16 +1779,262 @@ def _rms_norm_sigmoid_gate_bwd_lora_da_kernel(
                 other=0.0,
                 eviction_policy="evict_last",
             ).to(x_dtype)
-            da_acc = tl.dot(tl.trans(dh_tile), gated_tile, acc=da_acc)
+            da0 = _bwd_o_norm_gate_head_step(
+                grad_ptr,
+                x_ptr,
+                gate_ptr,
+                rstd_ptr,
+                dx_ptr,
+                dgate_ptr,
+                dh_tile,
+                da0,
+                m_offs,
+                in_m,
+                m_mask,
+                d_offs,
+                head0,
+                n_tokens,
+                n_heads,
+                hidden,
+                inv_head_dim,
+                x_dtype,
+                WRITE_X,
+                WRITE_GATE,
+                True,
+                RSTD_HEAD_MAJOR,
+                BLOCK_D,
+            )
+            if H_PACK >= 2:
+                da1 = _bwd_o_norm_gate_head_step(
+                    grad_ptr,
+                    x_ptr,
+                    gate_ptr,
+                    rstd_ptr,
+                    dx_ptr,
+                    dgate_ptr,
+                    dh_tile,
+                    da1,
+                    m_offs,
+                    in_m,
+                    m_mask,
+                    d_offs,
+                    head0 + 1,
+                    n_tokens,
+                    n_heads,
+                    hidden,
+                    inv_head_dim,
+                    x_dtype,
+                    WRITE_X,
+                    WRITE_GATE,
+                    True,
+                    RSTD_HEAD_MAJOR,
+                    BLOCK_D,
+                )
+            if H_PACK >= 4:
+                da2 = _bwd_o_norm_gate_head_step(
+                    grad_ptr,
+                    x_ptr,
+                    gate_ptr,
+                    rstd_ptr,
+                    dx_ptr,
+                    dgate_ptr,
+                    dh_tile,
+                    da2,
+                    m_offs,
+                    in_m,
+                    m_mask,
+                    d_offs,
+                    head0 + 2,
+                    n_tokens,
+                    n_heads,
+                    hidden,
+                    inv_head_dim,
+                    x_dtype,
+                    WRITE_X,
+                    WRITE_GATE,
+                    True,
+                    RSTD_HEAD_MAJOR,
+                    BLOCK_D,
+                )
+                da3 = _bwd_o_norm_gate_head_step(
+                    grad_ptr,
+                    x_ptr,
+                    gate_ptr,
+                    rstd_ptr,
+                    dx_ptr,
+                    dgate_ptr,
+                    dh_tile,
+                    da3,
+                    m_offs,
+                    in_m,
+                    m_mask,
+                    d_offs,
+                    head0 + 3,
+                    n_tokens,
+                    n_heads,
+                    hidden,
+                    inv_head_dim,
+                    x_dtype,
+                    WRITE_X,
+                    WRITE_GATE,
+                    True,
+                    RSTD_HEAD_MAJOR,
+                    BLOCK_D,
+                )
+        else:
+            _bwd_o_norm_gate_head_step(
+                grad_ptr,
+                x_ptr,
+                gate_ptr,
+                rstd_ptr,
+                dx_ptr,
+                dgate_ptr,
+                0.0,
+                0.0,
+                m_offs,
+                in_m,
+                m_mask,
+                d_offs,
+                head0,
+                n_tokens,
+                n_heads,
+                hidden,
+                inv_head_dim,
+                x_dtype,
+                WRITE_X,
+                WRITE_GATE,
+                False,
+                RSTD_HEAD_MAJOR,
+                BLOCK_D,
+            )
+            if H_PACK >= 2:
+                _bwd_o_norm_gate_head_step(
+                    grad_ptr,
+                    x_ptr,
+                    gate_ptr,
+                    rstd_ptr,
+                    dx_ptr,
+                    dgate_ptr,
+                    0.0,
+                    0.0,
+                    m_offs,
+                    in_m,
+                    m_mask,
+                    d_offs,
+                    head0 + 1,
+                    n_tokens,
+                    n_heads,
+                    hidden,
+                    inv_head_dim,
+                    x_dtype,
+                    WRITE_X,
+                    WRITE_GATE,
+                    False,
+                    RSTD_HEAD_MAJOR,
+                    BLOCK_D,
+                )
+            if H_PACK >= 4:
+                _bwd_o_norm_gate_head_step(
+                    grad_ptr,
+                    x_ptr,
+                    gate_ptr,
+                    rstd_ptr,
+                    dx_ptr,
+                    dgate_ptr,
+                    0.0,
+                    0.0,
+                    m_offs,
+                    in_m,
+                    m_mask,
+                    d_offs,
+                    head0 + 2,
+                    n_tokens,
+                    n_heads,
+                    hidden,
+                    inv_head_dim,
+                    x_dtype,
+                    WRITE_X,
+                    WRITE_GATE,
+                    False,
+                    RSTD_HEAD_MAJOR,
+                    BLOCK_D,
+                )
+                _bwd_o_norm_gate_head_step(
+                    grad_ptr,
+                    x_ptr,
+                    gate_ptr,
+                    rstd_ptr,
+                    dx_ptr,
+                    dgate_ptr,
+                    0.0,
+                    0.0,
+                    m_offs,
+                    in_m,
+                    m_mask,
+                    d_offs,
+                    head0 + 3,
+                    n_tokens,
+                    n_heads,
+                    hidden,
+                    inv_head_dim,
+                    x_dtype,
+                    WRITE_X,
+                    WRITE_GATE,
+                    False,
+                    RSTD_HEAD_MAJOR,
+                    BLOCK_D,
+                )
         t += BLOCK_M
 
     if WRITE_DA:
         da_base = split_id * rank * hidden
-        da_ptrs = da_base + r_offs[:, None] * hidden + (col_base + d_offs[None, :])
+        da_r_offs = da_base + r_offs[:, None] * hidden
         if EVEN_R:
-            tl.store(da_part_ptr + da_ptrs, da_acc, eviction_policy="evict_first")
+            tl.store(da_part_ptr + da_r_offs + (head0 * BLOCK_D + d_offs[None, :]), da0, eviction_policy="evict_first")
+            if H_PACK >= 2:
+                tl.store(
+                    da_part_ptr + da_r_offs + ((head0 + 1) * BLOCK_D + d_offs[None, :]),
+                    da1,
+                    eviction_policy="evict_first",
+                )
+            if H_PACK >= 4:
+                tl.store(
+                    da_part_ptr + da_r_offs + ((head0 + 2) * BLOCK_D + d_offs[None, :]),
+                    da2,
+                    eviction_policy="evict_first",
+                )
+                tl.store(
+                    da_part_ptr + da_r_offs + ((head0 + 3) * BLOCK_D + d_offs[None, :]),
+                    da3,
+                    eviction_policy="evict_first",
+                )
         else:
-            tl.store(da_part_ptr + da_ptrs, da_acc, mask=in_r[:, None], eviction_policy="evict_first")
+            tl.store(
+                da_part_ptr + da_r_offs + (head0 * BLOCK_D + d_offs[None, :]),
+                da0,
+                mask=in_r[:, None],
+                eviction_policy="evict_first",
+            )
+            if H_PACK >= 2:
+                tl.store(
+                    da_part_ptr + da_r_offs + ((head0 + 1) * BLOCK_D + d_offs[None, :]),
+                    da1,
+                    mask=in_r[:, None],
+                    eviction_policy="evict_first",
+                )
+            if H_PACK >= 4:
+                tl.store(
+                    da_part_ptr + da_r_offs + ((head0 + 2) * BLOCK_D + d_offs[None, :]),
+                    da2,
+                    mask=in_r[:, None],
+                    eviction_policy="evict_first",
+                )
+                tl.store(
+                    da_part_ptr + da_r_offs + ((head0 + 3) * BLOCK_D + d_offs[None, :]),
+                    da3,
+                    mask=in_r[:, None],
+                    eviction_policy="evict_first",
+                )
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -3298,19 +3585,31 @@ class _InputScaledRMSNorm(torch.autograd.Function):
         rstd = torch.empty(n_rows, device=x_2d.device, dtype=torch.float32)
         block, single_pass, num_warps = _norm_launch(hidden)
         if n_rows > 0:
-            _input_scaled_rms_norm_fwd_kernel[(n_rows,)](
-                x_2d,
-                w_1d,
-                out,
-                rstd,
-                n_rows,
-                hidden,
-                1.0 / hidden,
-                eps,
-                SINGLE_PASS=single_pass,
-                BLOCK=block,
-                num_warps=num_warps,
+            dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
+            align_or = ((x_2d.data_ptr() | w_1d.data_ptr() | out.data_ptr() | rstd.data_ptr()) & 15) | (
+                (n_rows | hidden) >> 31
             )
+            key = (
+                _input_scaled_rms_norm_fwd_kernel,
+                dev_idx,
+                x_2d.dtype,
+                w_1d.dtype,
+                hidden,
+                single_pass,
+                block,
+                num_warps,
+            )
+            args = (x_2d, w_1d, out, rstd, n_rows, hidden, 1.0 / hidden, eps)
+            if not try_direct_launch(_input_scaled_rms_norm_fwd_kernel, n_rows, 1, 1, key, dev_idx, align_or, args):
+                launch_triton_kernel(
+                    _input_scaled_rms_norm_fwd_kernel,
+                    (n_rows,),
+                    key,
+                    dev_idx,
+                    align_or,
+                    args,
+                    {"SINGLE_PASS": single_pass, "BLOCK": block, "num_warps": num_warps},
+                )
         ctx.save_for_backward(x_2d, w_1d, rstd)
         ctx.weight_shape = weight.shape
         return out
@@ -3327,19 +3626,34 @@ class _InputScaledRMSNorm(torch.autograd.Function):
             dx = torch.empty_like(x_2d)
             block, single_pass, num_warps = _norm_launch(hidden)
             if n_rows > 0:
-                _input_scaled_rms_norm_bwd_kernel[(n_rows,)](
-                    grad_2d,
-                    x_2d,
-                    w_1d,
-                    rstd,
-                    dx,
-                    n_rows,
+                dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
+                align_or = (
+                    (grad_2d.data_ptr() | x_2d.data_ptr() | w_1d.data_ptr() | rstd.data_ptr() | dx.data_ptr()) & 15
+                ) | ((n_rows | hidden) >> 31)
+                key = (
+                    _input_scaled_rms_norm_bwd_kernel,
+                    dev_idx,
+                    grad_2d.dtype,
+                    x_2d.dtype,
+                    w_1d.dtype,
                     hidden,
-                    1.0 / hidden,
-                    SINGLE_PASS=single_pass,
-                    BLOCK=block,
-                    num_warps=num_warps,
+                    single_pass,
+                    block,
+                    num_warps,
                 )
+                args = (grad_2d, x_2d, w_1d, rstd, dx, n_rows, hidden, 1.0 / hidden)
+                if not try_direct_launch(
+                    _input_scaled_rms_norm_bwd_kernel, n_rows, 1, 1, key, dev_idx, align_or, args
+                ):
+                    launch_triton_kernel(
+                        _input_scaled_rms_norm_bwd_kernel,
+                        (n_rows,),
+                        key,
+                        dev_idx,
+                        align_or,
+                        args,
+                        {"SINGLE_PASS": single_pass, "BLOCK": block, "num_warps": num_warps},
+                    )
         dweight = None
         if ctx.needs_input_grad[1]:
             scale = (1.0 + w_1d).float()
@@ -3377,10 +3691,17 @@ class _ResidualGateMix(torch.autograd.Function):
         out = torch.empty_like(res_2d)
         block = min(_RESIDUAL_BLOCK, triton.next_power_of_2(hidden))
         if n_rows > 0:
-            grid = (n_rows, triton.cdiv(hidden, block))
-            _residual_gate_fwd_kernel[grid](
-                res_2d, hid_2d, gate_1d, out, n_rows, hidden, temperature, eps, BLOCK=block
+            gy = triton.cdiv(hidden, block)
+            dev_idx = (res_2d.device.index or 0) if res_2d.is_cuda else -1
+            align_or = ((res_2d.data_ptr() | hid_2d.data_ptr() | gate_1d.data_ptr() | out.data_ptr()) & 15) | (
+                (n_rows | hidden) >> 31
             )
+            key = (_residual_gate_fwd_kernel, dev_idx, res_2d.dtype, hid_2d.dtype, gate_1d.dtype, hidden, block)
+            args = (res_2d, hid_2d, gate_1d, out, n_rows, hidden, temperature, eps)
+            if not try_direct_launch(_residual_gate_fwd_kernel, n_rows, gy, 1, key, dev_idx, align_or, args):
+                launch_triton_kernel(
+                    _residual_gate_fwd_kernel, (n_rows, gy), key, dev_idx, align_or, args, {"BLOCK": block}
+                )
         if ctx.needs_input_grad[2]:
             ctx.save_for_backward(gate_1d, res_2d, hid_2d)
         else:
@@ -3406,20 +3727,34 @@ class _ResidualGateMix(torch.autograd.Function):
         if write_res or write_hid:
             block = min(_RESIDUAL_BLOCK, triton.next_power_of_2(hidden))
             if n_rows > 0:
-                grid = (n_rows, triton.cdiv(hidden, block))
-                _residual_gate_bwd_kernel[grid](
-                    grad_2d,
-                    gate_1d,
-                    d_res,
-                    d_hid,
-                    n_rows,
-                    hidden,
-                    ctx.temperature,
-                    ctx.eps,
-                    WRITE_RES=write_res,
-                    WRITE_HID=write_hid,
-                    BLOCK=block,
+                gy = triton.cdiv(hidden, block)
+                dev_idx = (grad_2d.device.index or 0) if grad_2d.is_cuda else -1
+                align_or = ((grad_2d.data_ptr() | gate_1d.data_ptr() | d_res.data_ptr() | d_hid.data_ptr()) & 15) | (
+                    (n_rows | hidden) >> 31
                 )
+                key = (
+                    _residual_gate_bwd_kernel,
+                    dev_idx,
+                    grad_2d.dtype,
+                    gate_1d.dtype,
+                    d_res.dtype,
+                    d_hid.dtype,
+                    hidden,
+                    write_res,
+                    write_hid,
+                    block,
+                )
+                args = (grad_2d, gate_1d, d_res, d_hid, n_rows, hidden, ctx.temperature, ctx.eps)
+                if not try_direct_launch(_residual_gate_bwd_kernel, n_rows, gy, 1, key, dev_idx, align_or, args):
+                    launch_triton_kernel(
+                        _residual_gate_bwd_kernel,
+                        (n_rows, gy),
+                        key,
+                        dev_idx,
+                        align_or,
+                        args,
+                        {"WRITE_RES": write_res, "WRITE_HID": write_hid, "BLOCK": block},
+                    )
         d_gate = None
         if ctx.needs_input_grad[2]:
             res_2d, hid_2d = saved[1], saved[2]
@@ -3459,22 +3794,32 @@ class _RMSNormResidualGate(torch.autograd.Function):
         rstd = torch.empty(n_rows, device=x_2d.device, dtype=torch.float32)
         block, single_pass, num_warps = _norm_launch(hidden)
         if n_rows > 0:
-            _rms_norm_residual_gate_fwd_kernel[(n_rows,)](
-                res_2d,
-                x_2d,
-                gate_1d,
-                out,
-                rstd,
-                n_rows,
+            dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
+            align_or = (
+                (res_2d.data_ptr() | x_2d.data_ptr() | gate_1d.data_ptr() | out.data_ptr() | rstd.data_ptr()) & 15
+            ) | ((n_rows | hidden) >> 31)
+            key = (
+                _rms_norm_residual_gate_fwd_kernel,
+                dev_idx,
+                res_2d.dtype,
+                x_2d.dtype,
+                gate_1d.dtype,
                 hidden,
-                1.0 / hidden,
-                temperature,
-                gate_eps,
-                norm_eps,
-                SINGLE_PASS=single_pass,
-                BLOCK=block,
-                num_warps=num_warps,
+                single_pass,
+                block,
+                num_warps,
             )
+            args = (res_2d, x_2d, gate_1d, out, rstd, n_rows, hidden, 1.0 / hidden, temperature, gate_eps, norm_eps)
+            if not try_direct_launch(_rms_norm_residual_gate_fwd_kernel, n_rows, 1, 1, key, dev_idx, align_or, args):
+                launch_triton_kernel(
+                    _rms_norm_residual_gate_fwd_kernel,
+                    (n_rows,),
+                    key,
+                    dev_idx,
+                    align_or,
+                    args,
+                    {"SINGLE_PASS": single_pass, "BLOCK": block, "num_warps": num_warps},
+                )
         if ctx.needs_input_grad[2]:
             ctx.save_for_backward(x_2d, rstd, gate_1d, res_2d)
         else:
@@ -3499,7 +3844,34 @@ class _RMSNormResidualGate(torch.autograd.Function):
         if write_res or write_x:
             block, single_pass, num_warps = _norm_launch(hidden)
             if n_rows > 0:
-                _rms_norm_residual_gate_bwd_kernel[(n_rows,)](
+                dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
+                align_or = (
+                    (
+                        grad_2d.data_ptr()
+                        | x_2d.data_ptr()
+                        | rstd.data_ptr()
+                        | gate_1d.data_ptr()
+                        | d_res.data_ptr()
+                        | d_x.data_ptr()
+                    )
+                    & 15
+                ) | ((n_rows | hidden) >> 31)
+                key = (
+                    _rms_norm_residual_gate_bwd_kernel,
+                    dev_idx,
+                    grad_2d.dtype,
+                    x_2d.dtype,
+                    gate_1d.dtype,
+                    d_res.dtype,
+                    d_x.dtype,
+                    hidden,
+                    write_res,
+                    write_x,
+                    single_pass,
+                    block,
+                    num_warps,
+                )
+                args = (
                     grad_2d,
                     x_2d,
                     rstd,
@@ -3511,12 +3883,25 @@ class _RMSNormResidualGate(torch.autograd.Function):
                     1.0 / hidden,
                     ctx.temperature,
                     ctx.gate_eps,
-                    WRITE_RES=write_res,
-                    WRITE_X=write_x,
-                    SINGLE_PASS=single_pass,
-                    BLOCK=block,
-                    num_warps=num_warps,
                 )
+                if not try_direct_launch(
+                    _rms_norm_residual_gate_bwd_kernel, n_rows, 1, 1, key, dev_idx, align_or, args
+                ):
+                    launch_triton_kernel(
+                        _rms_norm_residual_gate_bwd_kernel,
+                        (n_rows,),
+                        key,
+                        dev_idx,
+                        align_or,
+                        args,
+                        {
+                            "WRITE_RES": write_res,
+                            "WRITE_X": write_x,
+                            "SINGLE_PASS": single_pass,
+                            "BLOCK": block,
+                            "num_warps": num_warps,
+                        },
+                    )
         d_gate = None
         if ctx.needs_input_grad[2]:
             res_2d = saved[3]
@@ -4450,6 +4835,7 @@ def _rms_norm_sigmoid_gate_lora_a_fwd_impl(
     *,
     write_rstd: bool,
     split_h: int | None = None,
+    rstd_head_major: bool = False,
 ):
     head_dim = x.shape[-1]
     n_heads = x.shape[-2]
@@ -4481,7 +4867,7 @@ def _rms_norm_sigmoid_gate_lora_a_fwd_impl(
     align_or = (
         (x_2d.data_ptr() | g_2d.data_ptr() | a_2d.data_ptr() | out.data_ptr() | h_buf.data_ptr() | rstd_arg.data_ptr())
         & 15
-    ) | ((n_heads | hidden | rank) >> 31)
+    ) | ((n_tokens | n_heads | hidden | rank) >> 31)
     key = (
         _rms_norm_sigmoid_gate_lora_a_fwd_kernel,
         dev_idx,
@@ -4499,6 +4885,7 @@ def _rms_norm_sigmoid_gate_lora_a_fwd_impl(
         block_m,
         head_dim,
         block_r,
+        rstd_head_major,
     )
     args = (x_2d, g_2d, a_2d, out, h_buf, rstd_arg, n_tokens, n_heads, hidden, rank, 1.0 / head_dim, eps)
     if not try_direct_launch(
@@ -4518,6 +4905,7 @@ def _rms_norm_sigmoid_gate_lora_a_fwd_impl(
                 "BLOCK_M": block_m,
                 "BLOCK_D": head_dim,
                 "BLOCK_R": block_r,
+                "RSTD_HEAD_MAJOR": rstd_head_major,
                 "num_warps": 4,
             },
         )
@@ -4539,6 +4927,7 @@ def rms_norm_sigmoid_gate_bwd_lora_da(
     write_da: bool,
     a_param_dtype: torch.dtype,
     rank: int,
+    rstd_head_major: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Fused 1-pass backward for ``rms_norm_sigmoid_gate`` + LoRA ``o_proj`` ``dA`` without saving ``gated``."""
     n_tokens, hidden = x_2d.shape
@@ -4560,9 +4949,17 @@ def rms_norm_sigmoid_gate_bwd_lora_da(
     block_m = 32
     block_r = max(16, triton.next_power_of_2(rank))
     even_r = rank == block_r
-    n_splits = min(8, triton.cdiv(n_tokens, block_m))
+    if write_da and head_dim <= 128 and block_r <= 16 and (n_heads % 4 == 0):
+        h_pack = 4
+    elif write_da and head_dim <= 128 and block_r <= 32 and (n_heads % 2 == 0):
+        h_pack = 2
+    else:
+        h_pack = 1
+    num_warps = 8 if h_pack >= 2 else 4
+    n_splits = min(16 if h_pack >= 4 else 8, triton.cdiv(n_tokens, block_m))
     toks_per_cta = triton.cdiv(n_tokens, n_splits)
     n_splits = triton.cdiv(n_tokens, toks_per_cta)
+    head_groups = n_heads // h_pack
     da_part = torch.empty((n_splits, rank, hidden), device=x_2d.device, dtype=torch.float32) if write_da else x_2d
     dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
     align_or = (
@@ -4598,6 +4995,9 @@ def rms_norm_sigmoid_gate_bwd_lora_da(
         block_m,
         head_dim,
         block_r,
+        rstd_head_major,
+        h_pack,
+        num_warps,
     )
     args = (
         grad_c,
@@ -4616,11 +5016,11 @@ def rms_norm_sigmoid_gate_bwd_lora_da(
         toks_per_cta,
     )
     if not try_direct_launch(
-        _rms_norm_sigmoid_gate_bwd_lora_da_kernel, n_splits, n_heads, 1, key, dev_idx, align_or, args
+        _rms_norm_sigmoid_gate_bwd_lora_da_kernel, n_splits, head_groups, 1, key, dev_idx, align_or, args
     ):
         launch_triton_kernel(
             _rms_norm_sigmoid_gate_bwd_lora_da_kernel,
-            (n_splits, n_heads),
+            (n_splits, head_groups),
             key,
             dev_idx,
             align_or,
@@ -4633,7 +5033,9 @@ def rms_norm_sigmoid_gate_bwd_lora_da(
                 "BLOCK_M": block_m,
                 "BLOCK_D": head_dim,
                 "BLOCK_R": block_r,
-                "num_warps": 4,
+                "RSTD_HEAD_MAJOR": rstd_head_major,
+                "H_PACK": h_pack,
+                "num_warps": num_warps,
             },
         )
     d_a = None
@@ -6018,15 +6420,24 @@ def rms_norm_sigmoid_gate_lora_a(
     *,
     split_h: int | None = None,
     rstd_slot: dict | None = None,
+    rstd_head_major: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused weightless per-head RMSNorm + sigmoid gate + detached ``h = out @ a_c.t()`` for ``o_proj`` LoRA."""
     if not torch.is_grad_enabled():
         _, _, out, h_out, rstd, _, _, _ = _rms_norm_sigmoid_gate_lora_a_fwd_impl(
-            x, gate_logits, a_c, eps, write_rstd=rstd_slot is not None, split_h=split_h
+            x,
+            gate_logits,
+            a_c,
+            eps,
+            write_rstd=rstd_slot is not None,
+            split_h=split_h,
+            rstd_head_major=rstd_head_major,
         )
         if rstd_slot is not None and rstd is not None:
             rstd_slot["rstd"] = rstd
         return out.view(x.shape), h_out
+    if rstd_head_major:
+        raise ValueError("rms_norm_sigmoid_gate_lora_a(rstd_head_major=True) is only supported under torch.no_grad()")
     return _RMSNormSigmoidGateWithLoRAA.apply(x, gate_logits, a_c, eps, split_h)
 
 
@@ -6779,7 +7190,9 @@ def build_muse_spark_warmup_units(
                     g = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype)
                     a_w = torch.zeros(r, nq * hd, device=device, dtype=dtype)
                     with torch.no_grad():
-                        _rms_norm_sigmoid_gate_lora_a_fwd_impl(q, g, a_w, e, split_h=sh, write_rstd=True)
+                        _rms_norm_sigmoid_gate_lora_a_fwd_impl(
+                            q, g, a_w, e, split_h=sh, write_rstd=True, rstd_head_major=True
+                        )
 
                 _warm_o_lora_split_fwd._halo_warmup_weight = 9
                 units.append(_warm_o_lora_split_fwd)
@@ -6816,6 +7229,7 @@ def build_muse_spark_warmup_units(
                         write_da=True,
                         a_param_dtype=torch.float32,
                         rank=r,
+                        rstd_head_major=True,
                     )
 
             _warm_o_lora_bwd_da._halo_warmup_weight = 10

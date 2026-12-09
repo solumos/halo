@@ -2616,7 +2616,7 @@ def _dual_split_launch_shape(d_q: int, d_kv: int, d_rot: int) -> tuple[int, int,
     block_kv = max(32, triton.next_power_of_2(d_kv))
     block_rot = max(16, triton.next_power_of_2(d_rot))
     max_block = max(block_q, block_kv, block_rot)
-    num_warps = 4 if max_block <= 1024 else (8 if max_block <= 4096 else 16)
+    num_warps = 2 if max_block <= 1024 else (8 if max_block <= 4096 else 16)
     return block_q, block_kv, block_rot, num_warps
 
 

@@ -1543,5 +1543,66 @@ def test_muse_glimmer_non_reentrant_same_arity_proj_replay(monkeypatch):
     torch.testing.assert_close(wb_p.grad, wb_r.grad, rtol=1e-5, atol=1e-5)
 
 
+def test_tiny_kv_pair_fusion_contig_and_lora_parity():
+    """Fusing adjacent tiny (k, v) projections matches independent F.linear + LoRA and returns contiguous outputs."""
+    torch.manual_seed(29)
+    # 4 * (16 + 16) = 128 <= 256 and T=96 gives x.nbytes = 96*256*4 >= 2 * (16+16)*256*4.
+    bsz, seq, hidden = 2, 48, 256
+    dq, dk, dv, dg = 128, 16, 16, 128
+    x0 = torch.randn(bsz, seq, hidden, dtype=torch.float32)
+    ws = [torch.randn(d, hidden, dtype=torch.float32) for d in (dq, dk, dv, dg)]
+    cs = [torch.randn(bsz, seq, d, dtype=torch.float32) for d in (dq, dk, dv, dg)]
+
+    # 1. Full-SFT _FusedContigMultiProjLinear
+    x_ref = x0.clone().requires_grad_(True)
+    ws_ref = [w.clone().requires_grad_(True) for w in ws]
+    outs_ref = tuple(torch.nn.functional.linear(x_ref, w) for w in ws_ref)
+    sum((o * c).sum() for o, c in zip(outs_ref, cs, strict=True)).backward()
+
+    x_fus = x0.clone().requires_grad_(True)
+    ws_fus = [w.clone().requires_grad_(True) for w in ws]
+    outs_fus = family._FusedContigMultiProjLinear.apply(x_fus, *ws_fus)
+    assert all(o.is_contiguous() for o in outs_fus)
+    sum((o * c).sum() for o, c in zip(outs_fus, cs, strict=True)).backward()
+
+    for o_f, o_r in zip(outs_fus, outs_ref, strict=True):
+        torch.testing.assert_close(o_f, o_r, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(x_fus.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+    for w_f, w_r in zip(ws_fus, ws_ref, strict=True):
+        assert w_f.grad is not None and w_f.grad.is_contiguous()
+        torch.testing.assert_close(w_f.grad, w_r.grad, rtol=1e-5, atol=1e-5)
+
+    # 2. LoRA _FusedMultiProjLoRA
+    rank = 8
+    scales = (0.5, 1.0, 0.25, 1.0)
+    as0 = [torch.randn(rank, hidden, dtype=torch.float32) for _ in range(4)]
+    bs0 = [torch.randn(d, rank, dtype=torch.float32) for d in (dq, dk, dv, dg)]
+
+    xl_ref = x0.clone().requires_grad_(True)
+    as_ref = [a.clone().requires_grad_(True) for a in as0]
+    bs_ref = [b.clone().requires_grad_(True) for b in bs0]
+    ol_ref = tuple(
+        torch.nn.functional.linear(xl_ref, w)
+        + s * torch.nn.functional.linear(torch.nn.functional.linear(xl_ref, a), b)
+        for w, a, b, s in zip(ws, as_ref, bs_ref, scales, strict=True)
+    )
+    sum((o * c).sum() for o, c in zip(ol_ref, cs, strict=True)).backward()
+
+    xl_fus = x0.clone().requires_grad_(True)
+    as_fus = [a.clone().requires_grad_(True) for a in as0]
+    bs_fus = [b.clone().requires_grad_(True) for b in bs0]
+    ol_fus = family._FusedMultiProjLoRA.apply(xl_fus, scales, 0, *ws, *as_fus, *bs_fus)
+    assert all(o.is_contiguous() for o in ol_fus)
+    sum((o * c).sum() for o, c in zip(ol_fus, cs, strict=True)).backward()
+
+    for o_f, o_r in zip(ol_fus, ol_ref, strict=True):
+        torch.testing.assert_close(o_f, o_r, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(xl_fus.grad, xl_ref.grad, rtol=1e-5, atol=1e-5)
+    for a_f, a_r in zip(as_fus, as_ref, strict=True):
+        torch.testing.assert_close(a_f.grad, a_r.grad, rtol=1e-5, atol=1e-5)
+    for b_f, b_r in zip(bs_fus, bs_ref, strict=True):
+        torch.testing.assert_close(b_f.grad, b_r.grad, rtol=1e-5, atol=1e-5)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

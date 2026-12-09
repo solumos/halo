@@ -659,19 +659,32 @@ def _launch_unweighted_rms_norm_fwd(
     block_d = triton.next_power_of_2(max(dim, 16))
     block_r = _block_rows(block_d)
     if n_rows > 0 and dim > 0:
-        grid = (triton.cdiv(n_rows, block_r),)
-        _unweighted_rms_norm_fwd_kernel[grid](
-            x,
-            out,
-            inv_rms,
-            n_rows,
+        gx = triton.cdiv(n_rows, block_r)
+        dev_idx = (x.device.index or 0) if x.is_cuda else -1
+        align_or = ((x.data_ptr() | out.data_ptr() | inv_rms.data_ptr()) & 15) | ((n_rows | dim) >> 31)
+        even_d = dim == block_d
+        key = (
+            _unweighted_rms_norm_fwd_kernel,
+            dev_idx,
+            x.dtype,
+            inv_rms.dtype,
             dim,
-            eps,
-            SAVE_INV_RMS=save_inv_rms,
-            EVEN_D=dim == block_d,
-            BLOCK_R=block_r,
-            BLOCK_D=block_d,
+            save_inv_rms,
+            even_d,
+            block_r,
+            block_d,
         )
+        args = (x, out, inv_rms, n_rows, dim, eps)
+        if not try_direct_launch(_unweighted_rms_norm_fwd_kernel, gx, 1, 1, key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _unweighted_rms_norm_fwd_kernel,
+                (gx,),
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {"SAVE_INV_RMS": save_inv_rms, "EVEN_D": even_d, "BLOCK_R": block_r, "BLOCK_D": block_d},
+            )
     return out, inv_rms, block_d, block_r
 
 
@@ -698,18 +711,33 @@ class _FusedUnweightedRMSNorm(torch.autograd.Function):
         dy = grad_output.contiguous().view(n_rows, dim)
         dx = torch.empty_like(out)
         if n_rows > 0 and dim > 0:
-            grid = (triton.cdiv(n_rows, ctx.block_r),)
-            _unweighted_rms_norm_bwd_kernel[grid](
-                out,
-                inv_rms,
-                dy,
-                dx,
-                n_rows,
-                dim,
-                EVEN_D=dim == ctx.block_d,
-                BLOCK_R=ctx.block_r,
-                BLOCK_D=ctx.block_d,
+            gx = triton.cdiv(n_rows, ctx.block_r)
+            dev_idx = (out.device.index or 0) if out.is_cuda else -1
+            align_or = ((out.data_ptr() | inv_rms.data_ptr() | dy.data_ptr() | dx.data_ptr()) & 15) | (
+                (n_rows | dim) >> 31
             )
+            even_d = dim == ctx.block_d
+            key = (
+                _unweighted_rms_norm_bwd_kernel,
+                dev_idx,
+                out.dtype,
+                dy.dtype,
+                dim,
+                even_d,
+                ctx.block_r,
+                ctx.block_d,
+            )
+            args = (out, inv_rms, dy, dx, n_rows, dim)
+            if not try_direct_launch(_unweighted_rms_norm_bwd_kernel, gx, 1, 1, key, dev_idx, align_or, args):
+                launch_triton_kernel(
+                    _unweighted_rms_norm_bwd_kernel,
+                    (gx,),
+                    key,
+                    dev_idx,
+                    align_or,
+                    args,
+                    {"EVEN_D": even_d, "BLOCK_R": ctx.block_r, "BLOCK_D": ctx.block_d},
+                )
         return dx.view(ctx.orig_shape), None
 
 

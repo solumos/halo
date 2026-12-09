@@ -654,14 +654,20 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
                 False,
             )
 
-    _store_opt_mask(k_out_tok_ptr + q_rows[:, None] + nope_off[None, :], k_nope, nope_mask, EVEN_DIMS, False)
     if EVEN_DIMS:
         kr_all = tl.reshape(tl.permute(tl.join(kr1, kr2), (1, 0)), (2 * BLOCK_ROPE_HALF,))
-        tl.store(
-            k_out_tok_ptr + q_rows[:, None] + D_NOPE + rot_cols_all[None, :],
-            tl.broadcast_to(kr_all[None, :], (HEAD_TILE, 2 * BLOCK_ROPE_HALF)),
-        )
+        if D_NOPE == D_ROPE:
+            kr_bcast = tl.broadcast_to(kr_all[None, :], (HEAD_TILE, D_ROPE))
+            k_full = tl.reshape(tl.permute(tl.join(k_nope.to(out_dtype), kr_bcast), (0, 2, 1)), (HEAD_TILE, D_Q))
+            tl.store(k_out_tok_ptr + q_rows[:, None] + tl.arange(0, D_Q)[None, :], k_full)
+        else:
+            _store_opt_mask(k_out_tok_ptr + q_rows[:, None] + nope_off[None, :], k_nope, nope_mask, EVEN_DIMS, False)
+            tl.store(
+                k_out_tok_ptr + q_rows[:, None] + D_NOPE + rot_cols_all[None, :],
+                tl.broadcast_to(kr_all[None, :], (HEAD_TILE, 2 * BLOCK_ROPE_HALF)),
+            )
     else:
+        _store_opt_mask(k_out_tok_ptr + q_rows[:, None] + nope_off[None, :], k_nope, nope_mask, EVEN_DIMS, False)
         _store_opt_mask(
             k_out_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :],
             tl.broadcast_to(kr1[None, :], (HEAD_TILE, BLOCK_ROPE_HALF)),
@@ -783,9 +789,27 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
 
     token_heads = token * NUM_HEADS
     dk_tok_ptr = dk_out_ptr + token_heads * D_Q
+    dkv_b_tok_ptr = dkv_b_ptr + token_heads * D_KV_OUT
+    COALESCED_DK: tl.constexpr = UNIFIED and EVEN_DIMS and EVEN_REDUCE and (D_NOPE == D_ROPE)
 
     if UNIFIED or role == N_HEAD_TILES:
-        if EVEN_DIMS and EVEN_REDUCE:
+        if COALESCED_DK:
+            # Single contiguous 256B load of [dk_nope | dk_rot] per head; store dk_nope immediately and reduce dk_rot.
+            acc_all = tl.zeros((2 * BLOCK_ROPE_HALF,), dtype=tl.float32)
+            full_cols = tl.arange(0, D_Q)
+            nope_cols_r = tl.arange(0, D_NOPE)
+            for h_start in tl.static_range(0, NUM_HEADS, REDUCE_TILE):
+                r_heads = h_start + tl.arange(0, REDUCE_TILE)
+                dk_full = tl.load(
+                    dk_tok_ptr + (r_heads * D_Q)[:, None] + full_cols[None, :], eviction_policy="evict_first"
+                )
+                dk_nope_tile, dk_rot_tile = tl.split(
+                    tl.permute(tl.reshape(dk_full, (REDUCE_TILE, 2, D_NOPE)), (0, 2, 1))
+                )
+                tl.store(dkv_b_tok_ptr + (r_heads * D_KV_OUT)[:, None] + nope_cols_r[None, :], dk_nope_tile)
+                acc_all += tl.sum(dk_rot_tile.to(tl.float32), axis=0)
+            acc1, acc2 = tl.split(tl.permute(tl.reshape(acc_all, (2, BLOCK_ROPE_HALF)), (1, 0)))
+        elif EVEN_DIMS and EVEN_REDUCE:
             # Coalesce both rotary halves into one 128-bit load and a single axis-0 reduction (1 bar.sync vs 2).
             acc_all = tl.zeros((2 * BLOCK_ROPE_HALF,), dtype=tl.float32)
             for h_start in tl.static_range(0, NUM_HEADS, REDUCE_TILE):
@@ -842,7 +866,6 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
 
     dq_out_tok_ptr = dq_out_ptr + token_heads * D_Q
     dq_tok_ptr = dq_ptr + token_heads * D_Q
-    dkv_b_tok_ptr = dkv_b_ptr + token_heads * D_KV_OUT
 
     heads = tl.arange(0, HEAD_TILE) if UNIFIED else (role * HEAD_TILE + tl.arange(0, HEAD_TILE))
     h_mask = heads < NUM_HEADS
@@ -940,8 +963,9 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
             dq_tok_ptr + q_rows[:, None] + D_NOPE + HALF_ROPE + j[None, :], dq2, j_mask_2d, EVEN_DIMS, SKIP_DV_COPY
         )
 
-    dk_nope = _load_opt_mask(dk_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True)
-    _store_opt_mask(dkv_b_tok_ptr + kv_rows[:, None] + nope_off[None, :], dk_nope, nope_mask, EVEN_DIMS, False)
+    if not COALESCED_DK:
+        dk_nope = _load_opt_mask(dk_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True)
+        _store_opt_mask(dkv_b_tok_ptr + kv_rows[:, None] + nope_off[None, :], dk_nope, nope_mask, EVEN_DIMS, False)
 
     if not SKIP_DV_COPY:
         dv_tok_ptr = dv_out_ptr + token_heads * D_V
@@ -961,6 +985,355 @@ def _prepare_bs_strides(tensor: torch.Tensor, *, has_feature_dim: bool = False) 
     if has_feature_dim and t.ndim == 2:
         return t, 0, (0 if t.shape[0] == 1 else t.stride(0))
     return t, (0 if t.shape[0] == 1 else t.stride(0)), (0 if t.shape[1] == 1 else t.stride(1))
+
+
+def _launch_mla_q_rope_scale_fwd(
+    q_c: torch.Tensor,
+    cos_t: torch.Tensor,
+    sin_t: torch.Tensor,
+    pos_t: torch.Tensor,
+    out: torch.Tensor,
+    n_tokens: int,
+    seq_len: int,
+    num_heads: int,
+    strides: tuple[int, int, int, int, int, int],
+    d_nope: int,
+    d_rope: int,
+    beta: float,
+    orig_max_pe: float,
+    interleave: bool,
+) -> None:
+    cos_b_s, cos_s_s, sin_b_s, sin_s_s, pos_b_s, pos_s_s = strides
+    block_nope = max(16, triton.next_power_of_2(d_nope))
+    block_rope_half = max(16, triton.next_power_of_2(d_rope // 2))
+    gy = triton.cdiv(num_heads, _Q_HEAD_TILE)
+    dev_idx = (q_c.device.index or 0) if q_c.is_cuda else -1
+    align_or = ((q_c.data_ptr() | cos_t.data_ptr() | sin_t.data_ptr() | pos_t.data_ptr() | out.data_ptr()) & 15) | (
+        (n_tokens | seq_len | num_heads | cos_b_s | cos_s_s | sin_b_s | sin_s_s | pos_b_s | pos_s_s | d_nope | d_rope)
+        >> 31
+    )
+    key = (
+        _mla_q_rope_scale_fwd_kernel,
+        dev_idx,
+        q_c.dtype,
+        cos_t.dtype,
+        sin_t.dtype,
+        pos_t.dtype,
+        d_nope,
+        d_rope,
+        interleave,
+        _Q_HEAD_TILE,
+        block_nope,
+        block_rope_half,
+    )
+    args = (
+        q_c,
+        cos_t,
+        sin_t,
+        pos_t,
+        out,
+        n_tokens,
+        seq_len,
+        num_heads,
+        cos_b_s,
+        cos_s_s,
+        sin_b_s,
+        sin_s_s,
+        pos_b_s,
+        pos_s_s,
+        d_nope,
+        d_rope,
+        float(beta),
+        float(orig_max_pe),
+    )
+    if not try_direct_launch(_mla_q_rope_scale_fwd_kernel, n_tokens, gy, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _mla_q_rope_scale_fwd_kernel,
+            (n_tokens, gy),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "INTERLEAVE": interleave,
+                "HEAD_TILE": _Q_HEAD_TILE,
+                "BLOCK_NOPE": block_nope,
+                "BLOCK_ROPE_HALF": block_rope_half,
+                "num_warps": 4,
+            },
+        )
+
+
+def _launch_mla_q_rope_scale_bwd(
+    dy: torch.Tensor,
+    cos_t: torch.Tensor,
+    sin_t: torch.Tensor,
+    pos_t: torch.Tensor,
+    dq: torch.Tensor,
+    n_tokens: int,
+    seq_len: int,
+    num_heads: int,
+    strides: tuple[int, int, int, int, int, int],
+    d_nope: int,
+    d_rope: int,
+    beta: float,
+    orig_max_pe: float,
+    interleave: bool,
+) -> None:
+    cos_b_s, cos_s_s, sin_b_s, sin_s_s, pos_b_s, pos_s_s = strides
+    block_nope = max(16, triton.next_power_of_2(d_nope))
+    block_rope_half = max(16, triton.next_power_of_2(d_rope // 2))
+    gy = triton.cdiv(num_heads, _Q_HEAD_TILE)
+    dev_idx = (dy.device.index or 0) if dy.is_cuda else -1
+    align_or = ((dy.data_ptr() | cos_t.data_ptr() | sin_t.data_ptr() | pos_t.data_ptr() | dq.data_ptr()) & 15) | (
+        (n_tokens | seq_len | num_heads | cos_b_s | cos_s_s | sin_b_s | sin_s_s | pos_b_s | pos_s_s | d_nope | d_rope)
+        >> 31
+    )
+    key = (
+        _mla_q_rope_scale_bwd_kernel,
+        dev_idx,
+        dy.dtype,
+        cos_t.dtype,
+        sin_t.dtype,
+        pos_t.dtype,
+        d_nope,
+        d_rope,
+        interleave,
+        _Q_HEAD_TILE,
+        block_nope,
+        block_rope_half,
+    )
+    args = (
+        dy,
+        cos_t,
+        sin_t,
+        pos_t,
+        dq,
+        n_tokens,
+        seq_len,
+        num_heads,
+        cos_b_s,
+        cos_s_s,
+        sin_b_s,
+        sin_s_s,
+        pos_b_s,
+        pos_s_s,
+        d_nope,
+        d_rope,
+        float(beta),
+        float(orig_max_pe),
+    )
+    if not try_direct_launch(_mla_q_rope_scale_bwd_kernel, n_tokens, gy, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _mla_q_rope_scale_bwd_kernel,
+            (n_tokens, gy),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "INTERLEAVE": interleave,
+                "HEAD_TILE": _Q_HEAD_TILE,
+                "BLOCK_NOPE": block_nope,
+                "BLOCK_ROPE_HALF": block_rope_half,
+                "num_warps": 4,
+            },
+        )
+
+
+def _launch_mla_kv_rope_expand_fwd(
+    kv_b_c: torch.Tensor,
+    k_rot_t: torch.Tensor,
+    cos_t: torch.Tensor,
+    sin_t: torch.Tensor,
+    k_out: torch.Tensor,
+    v_out: torch.Tensor,
+    n_tokens: int,
+    seq_len: int,
+    num_heads: int,
+    kr_b_s: int,
+    kr_s_s: int,
+    cos_b_s: int,
+    cos_s_s: int,
+    sin_b_s: int,
+    sin_s_s: int,
+    d_nope: int,
+    d_rope: int,
+    d_v: int,
+    interleave: bool,
+) -> None:
+    block_nope = max(16, triton.next_power_of_2(d_nope))
+    block_rope_half = max(16, triton.next_power_of_2(d_rope // 2))
+    block_v = max(16, triton.next_power_of_2(d_v))
+    gy = triton.cdiv(num_heads, _KV_HEAD_TILE)
+    dev_idx = (kv_b_c.device.index or 0) if kv_b_c.is_cuda else -1
+    align_or = (
+        (
+            kv_b_c.data_ptr()
+            | k_rot_t.data_ptr()
+            | cos_t.data_ptr()
+            | sin_t.data_ptr()
+            | k_out.data_ptr()
+            | v_out.data_ptr()
+        )
+        & 15
+    ) | (
+        (
+            n_tokens
+            | seq_len
+            | num_heads
+            | kr_b_s
+            | kr_s_s
+            | cos_b_s
+            | cos_s_s
+            | sin_b_s
+            | sin_s_s
+            | d_nope
+            | d_rope
+            | d_v
+        )
+        >> 31
+    )
+    key = (
+        _mla_kv_rope_expand_fwd_kernel,
+        dev_idx,
+        kv_b_c.dtype,
+        k_rot_t.dtype,
+        cos_t.dtype,
+        sin_t.dtype,
+        d_nope,
+        d_rope,
+        d_v,
+        interleave,
+        _KV_HEAD_TILE,
+        block_nope,
+        block_rope_half,
+        block_v,
+    )
+    args = (
+        kv_b_c,
+        k_rot_t,
+        cos_t,
+        sin_t,
+        k_out,
+        v_out,
+        n_tokens,
+        seq_len,
+        num_heads,
+        kr_b_s,
+        kr_s_s,
+        cos_b_s,
+        cos_s_s,
+        sin_b_s,
+        sin_s_s,
+        d_nope,
+        d_rope,
+        d_v,
+    )
+    if not try_direct_launch(_mla_kv_rope_expand_fwd_kernel, n_tokens, gy, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _mla_kv_rope_expand_fwd_kernel,
+            (n_tokens, gy),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "INTERLEAVE": interleave,
+                "HEAD_TILE": _KV_HEAD_TILE,
+                "BLOCK_NOPE": block_nope,
+                "BLOCK_ROPE_HALF": block_rope_half,
+                "BLOCK_V": block_v,
+                "num_warps": 4,
+            },
+        )
+
+
+def _launch_mla_kv_rope_expand_bwd(
+    dk: torch.Tensor,
+    dv: torch.Tensor,
+    cos_t: torch.Tensor,
+    sin_t: torch.Tensor,
+    dkv_b: torch.Tensor,
+    dk_rot_flat: torch.Tensor,
+    n_tokens: int,
+    seq_len: int,
+    num_heads: int,
+    cos_b_s: int,
+    cos_s_s: int,
+    sin_b_s: int,
+    sin_s_s: int,
+    d_nope: int,
+    d_rope: int,
+    d_v: int,
+    interleave: bool,
+) -> None:
+    block_nope = max(16, triton.next_power_of_2(d_nope))
+    block_rope_half = max(16, triton.next_power_of_2(d_rope // 2))
+    block_v = max(16, triton.next_power_of_2(d_v))
+    dev_idx = (dk.device.index or 0) if dk.is_cuda else -1
+    align_or = (
+        (
+            dk.data_ptr()
+            | dv.data_ptr()
+            | cos_t.data_ptr()
+            | sin_t.data_ptr()
+            | dkv_b.data_ptr()
+            | dk_rot_flat.data_ptr()
+        )
+        & 15
+    ) | ((n_tokens | seq_len | num_heads | cos_b_s | cos_s_s | sin_b_s | sin_s_s | d_nope | d_rope | d_v) >> 31)
+    key = (
+        _mla_kv_rope_expand_bwd_kernel,
+        dev_idx,
+        dk.dtype,
+        dv.dtype,
+        cos_t.dtype,
+        sin_t.dtype,
+        d_nope,
+        d_rope,
+        d_v,
+        interleave,
+        _KV_HEAD_TILE,
+        block_nope,
+        block_rope_half,
+        block_v,
+    )
+    args = (
+        dk,
+        dv,
+        cos_t,
+        sin_t,
+        dkv_b,
+        dk_rot_flat,
+        n_tokens,
+        seq_len,
+        num_heads,
+        cos_b_s,
+        cos_s_s,
+        sin_b_s,
+        sin_s_s,
+        d_nope,
+        d_rope,
+        d_v,
+    )
+    if not try_direct_launch(_mla_kv_rope_expand_bwd_kernel, n_tokens, 1, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _mla_kv_rope_expand_bwd_kernel,
+            (n_tokens,),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "INTERLEAVE": interleave,
+                "HEAD_TILE": _KV_HEAD_TILE,
+                "BLOCK_NOPE": block_nope,
+                "BLOCK_ROPE_HALF": block_rope_half,
+                "BLOCK_V": block_v,
+                "num_warps": 4,
+            },
+        )
 
 
 class _MlaQRopeScale(torch.autograd.Function):
@@ -984,7 +1357,8 @@ class _MlaQRopeScale(torch.autograd.Function):
         sin_t, sin_b_s, sin_s_s = _prepare_bs_strides(sin, has_feature_dim=True)
         pos_t, pos_b_s, pos_s_s = _prepare_bs_strides(position_ids)
         out = torch.empty_like(q_c)
-        _mla_q_rope_scale_fwd_kernel[(n_tokens, triton.cdiv(num_heads, _Q_HEAD_TILE))](
+        strides = (cos_b_s, cos_s_s, sin_b_s, sin_s_s, pos_b_s, pos_s_s)
+        _launch_mla_q_rope_scale_fwd(
             q_c,
             cos_t,
             sin_t,
@@ -993,24 +1367,15 @@ class _MlaQRopeScale(torch.autograd.Function):
             n_tokens,
             seq_len,
             num_heads,
-            cos_b_s,
-            cos_s_s,
-            sin_b_s,
-            sin_s_s,
-            pos_b_s,
-            pos_s_s,
+            strides,
             d_nope,
             d_rope,
-            float(beta),
-            float(orig_max_pe),
-            INTERLEAVE=interleave,
-            HEAD_TILE=_Q_HEAD_TILE,
-            BLOCK_NOPE=max(16, triton.next_power_of_2(d_nope)),
-            BLOCK_ROPE_HALF=max(16, triton.next_power_of_2(d_rope // 2)),
-            num_warps=4,
+            beta,
+            orig_max_pe,
+            interleave,
         )
         ctx.save_for_backward(cos_t, sin_t, pos_t)
-        ctx.strides = (cos_b_s, cos_s_s, sin_b_s, sin_s_s, pos_b_s, pos_s_s)
+        ctx.strides = strides
         ctx.dims = (d_nope, d_rope, float(beta), float(orig_max_pe), interleave)
         return out
 
@@ -1018,13 +1383,12 @@ class _MlaQRopeScale(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         cos_t, sin_t, pos_t = ctx.saved_tensors
-        cos_b_s, cos_s_s, sin_b_s, sin_s_s, pos_b_s, pos_s_s = ctx.strides
         d_nope, d_rope, beta, orig_max_pe, interleave = ctx.dims
         batch_size, seq_len, num_heads, _ = grad_out.shape
         n_tokens = batch_size * seq_len
         dy = grad_out.contiguous()
         dq = torch.empty_like(dy)
-        _mla_q_rope_scale_bwd_kernel[(n_tokens, triton.cdiv(num_heads, _Q_HEAD_TILE))](
+        _launch_mla_q_rope_scale_bwd(
             dy,
             cos_t,
             sin_t,
@@ -1033,21 +1397,12 @@ class _MlaQRopeScale(torch.autograd.Function):
             n_tokens,
             seq_len,
             num_heads,
-            cos_b_s,
-            cos_s_s,
-            sin_b_s,
-            sin_s_s,
-            pos_b_s,
-            pos_s_s,
+            ctx.strides,
             d_nope,
             d_rope,
             beta,
             orig_max_pe,
-            INTERLEAVE=interleave,
-            HEAD_TILE=_Q_HEAD_TILE,
-            BLOCK_NOPE=max(16, triton.next_power_of_2(d_nope)),
-            BLOCK_ROPE_HALF=max(16, triton.next_power_of_2(d_rope // 2)),
-            num_warps=4,
+            interleave,
         )
         return dq, None, None, None, None, None, None, None, None
 
@@ -1073,7 +1428,7 @@ class _MlaKvRopeExpand(torch.autograd.Function):
         sin_t, sin_b_s, sin_s_s = _prepare_bs_strides(sin, has_feature_dim=True)
         k_out = kv_b_c.new_empty(batch_size, seq_len, num_heads, d_nope + d_rope)
         v_out = kv_b_c.new_empty(batch_size, seq_len, num_heads, d_v)
-        _mla_kv_rope_expand_fwd_kernel[(n_tokens, triton.cdiv(num_heads, _KV_HEAD_TILE))](
+        _launch_mla_kv_rope_expand_fwd(
             kv_b_c,
             k_rot_t,
             cos_t,
@@ -1092,12 +1447,7 @@ class _MlaKvRopeExpand(torch.autograd.Function):
             d_nope,
             d_rope,
             d_v,
-            INTERLEAVE=interleave,
-            HEAD_TILE=_KV_HEAD_TILE,
-            BLOCK_NOPE=max(16, triton.next_power_of_2(d_nope)),
-            BLOCK_ROPE_HALF=max(16, triton.next_power_of_2(d_rope // 2)),
-            BLOCK_V=max(16, triton.next_power_of_2(d_v)),
-            num_warps=4,
+            interleave,
         )
         ctx.save_for_backward(cos_t, sin_t)
         ctx.strides = (cos_b_s, cos_s_s, sin_b_s, sin_s_s)
@@ -1117,7 +1467,7 @@ class _MlaKvRopeExpand(torch.autograd.Function):
         dv = grad_v.contiguous()
         dkv_b = dk.new_empty(batch_size, seq_len, num_heads, d_nope + d_v)
         dk_rot = dk.new_empty(n_tokens, d_rope)
-        _mla_kv_rope_expand_bwd_kernel[(n_tokens,)](
+        _launch_mla_kv_rope_expand_bwd(
             dk,
             dv,
             cos_t,
@@ -1134,12 +1484,7 @@ class _MlaKvRopeExpand(torch.autograd.Function):
             d_nope,
             d_rope,
             d_v,
-            INTERLEAVE=interleave,
-            HEAD_TILE=_KV_HEAD_TILE,
-            BLOCK_NOPE=max(16, triton.next_power_of_2(d_nope)),
-            BLOCK_ROPE_HALF=max(16, triton.next_power_of_2(d_rope // 2)),
-            BLOCK_V=max(16, triton.next_power_of_2(d_v)),
-            num_warps=4,
+            interleave,
         )
         return dkv_b, dk_rot.view(ctx.k_rot_shape), None, None, None, None, None, None
 
@@ -1572,9 +1917,6 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
                 None,
             )
 
-        block_nope = max(16, triton.next_power_of_2(d_nope))
-        block_rope_half = max(16, triton.next_power_of_2(d_rope // 2))
-
         dq = None
         if need_q:
             d_q = d_nope + d_rope
@@ -1588,7 +1930,7 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
                 dy = dy_c
             n_tokens = batch_size * seq_len
             dq = torch.empty_like(dy)
-            _mla_q_rope_scale_bwd_kernel[(n_tokens, triton.cdiv(num_heads, _Q_HEAD_TILE))](
+            _launch_mla_q_rope_scale_bwd(
                 dy,
                 cos_t,
                 sin_t,
@@ -1597,21 +1939,12 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
                 n_tokens,
                 seq_len,
                 num_heads,
-                cos_b_s,
-                cos_s_s,
-                sin_b_s,
-                sin_s_s,
-                pos_b_s,
-                pos_s_s,
+                ctx.strides,
                 d_nope,
                 d_rope,
                 beta,
                 orig_max_pe,
-                INTERLEAVE=interleave,
-                HEAD_TILE=_Q_HEAD_TILE,
-                BLOCK_NOPE=block_nope,
-                BLOCK_ROPE_HALF=block_rope_half,
-                num_warps=4,
+                interleave,
             )
 
         dkv_b = dk_rot = None
@@ -1627,7 +1960,7 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
             dv = grad_v.contiguous() if grad_v is not None else ref.new_zeros(batch_size, seq_len, num_heads, d_v)
             dkv_b = dk.new_empty(batch_size, seq_len, num_heads, d_nope + d_v)
             dk_rot_flat = dk.new_empty(n_tokens, d_rope)
-            _mla_kv_rope_expand_bwd_kernel[(n_tokens,)](
+            _launch_mla_kv_rope_expand_bwd(
                 dk,
                 dv,
                 cos_t,
@@ -1644,12 +1977,7 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
                 d_nope,
                 d_rope,
                 d_v,
-                INTERLEAVE=interleave,
-                HEAD_TILE=_KV_HEAD_TILE,
-                BLOCK_NOPE=block_nope,
-                BLOCK_ROPE_HALF=block_rope_half,
-                BLOCK_V=max(16, triton.next_power_of_2(d_v)),
-                num_warps=4,
+                interleave,
             )
             dk_rot = dk_rot_flat.view(ctx.k_rot_shape)
         return (
@@ -1772,59 +2100,133 @@ def _split_w_kv_b_kernel(
     d_nope,
     d_v,
     kv_rank,
+    BLOCK_R: tl.constexpr,
     BLOCK_K: tl.constexpr,
     EVEN_K: tl.constexpr,
 ):
     """Single-pass coalesced unpack of contiguous ``w_kv_b [H, d_nope + d_v, kv_rank]`` into ``w_k`` and ``w_v``."""
     h = tl.program_id(0).to(tl.int64)
-    local_r = tl.program_id(1).to(tl.int64)
+    r_start = tl.program_id(1).to(tl.int64) * BLOCK_R
     d_kv = d_nope + d_v
-    src_base = (h * d_kv + local_r) * kv_rank
-    is_k = local_r < d_nope
-    dst_base = (h * d_nope + local_r) * kv_rank if is_k else (h * d_v + (local_r - d_nope)) * kv_rank
-    offs = tl.arange(0, BLOCK_K)
+    is_k = r_start < d_nope
+    r_offs = tl.arange(0, BLOCK_R)[:, None]
+    src_rows = (h * d_kv + r_start + r_offs) * kv_rank
+    dst_rows = (h * d_nope + r_start + r_offs) * kv_rank if is_k else (h * d_v + (r_start - d_nope) + r_offs) * kv_rank
+    offs = tl.arange(0, BLOCK_K)[None, :]
     for col in range(0, kv_rank, BLOCK_K):
         c = col + offs
         if EVEN_K:
-            vals = tl.load(w_ptr + src_base + c, eviction_policy="evict_first")
+            vals = tl.load(w_ptr + src_rows + c, eviction_policy="evict_first")
             if is_k:
-                tl.store(wk_ptr + dst_base + c, vals)
+                tl.store(wk_ptr + dst_rows + c, vals)
             else:
-                tl.store(wv_ptr + dst_base + c, vals)
+                tl.store(wv_ptr + dst_rows + c, vals)
         else:
             mask = c < kv_rank
-            vals = tl.load(w_ptr + src_base + c, mask=mask, other=0, eviction_policy="evict_first")
+            vals = tl.load(w_ptr + src_rows + c, mask=mask, other=0, eviction_policy="evict_first")
             if is_k:
-                tl.store(wk_ptr + dst_base + c, vals, mask=mask)
+                tl.store(wk_ptr + dst_rows + c, vals, mask=mask)
             else:
-                tl.store(wv_ptr + dst_base + c, vals, mask=mask)
+                tl.store(wv_ptr + dst_rows + c, vals, mask=mask)
+
+
+@triton.jit(do_not_specialize=["d_nope", "d_v", "kv_rank"])
+def _pack_dw_kv_b_kernel(
+    dwk_ptr,
+    dwv_ptr,
+    dw_ptr,
+    d_nope,
+    d_v,
+    kv_rank,
+    BLOCK_R: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    EVEN_K: tl.constexpr,
+):
+    """Single-pass coalesced pack of ``dw_k [H, d_nope, kv_rank]`` and ``dw_v [H, d_v, kv_rank]`` into ``d_w_kv_b``."""
+    h = tl.program_id(0).to(tl.int64)
+    r_start = tl.program_id(1).to(tl.int64) * BLOCK_R
+    d_kv = d_nope + d_v
+    is_k = r_start < d_nope
+    r_offs = tl.arange(0, BLOCK_R)[:, None]
+    src_rows = (h * d_nope + r_start + r_offs) * kv_rank if is_k else (h * d_v + (r_start - d_nope) + r_offs) * kv_rank
+    dst_rows = (h * d_kv + r_start + r_offs) * kv_rank
+    offs = tl.arange(0, BLOCK_K)[None, :]
+    for col in range(0, kv_rank, BLOCK_K):
+        c = col + offs
+        if EVEN_K:
+            vals = (
+                tl.load(dwk_ptr + src_rows + c, eviction_policy="evict_first")
+                if is_k
+                else tl.load(dwv_ptr + src_rows + c, eviction_policy="evict_first")
+            )
+            tl.store(dw_ptr + dst_rows + c, vals)
+        else:
+            mask = c < kv_rank
+            vals = (
+                tl.load(dwk_ptr + src_rows + c, mask=mask, other=0, eviction_policy="evict_first")
+                if is_k
+                else tl.load(dwv_ptr + src_rows + c, mask=mask, other=0, eviction_policy="evict_first")
+            )
+            tl.store(dw_ptr + dst_rows + c, vals, mask=mask)
 
 
 def _split_w_kv_b(w_kv_b: torch.Tensor, num_heads: int, d_nope: int, d_v: int) -> tuple[torch.Tensor, torch.Tensor]:
     kv_rank = w_kv_b.shape[-1]
     wk = w_kv_b.new_empty(num_heads * d_nope, kv_rank)
     wv = w_kv_b.new_empty(num_heads * d_v, kv_rank)
+    block_r = 16 if (d_nope % 16 == 0 and d_v % 16 == 0) else 1
+    gy = (d_nope + d_v) // block_r
     block_k = min(512, max(64, triton.next_power_of_2(kv_rank)))
     even_k = kv_rank % block_k == 0
     dev_idx = (w_kv_b.device.index or 0) if w_kv_b.device.type == "cuda" else -1
     align_or = ((w_kv_b.data_ptr() | wk.data_ptr() | wv.data_ptr()) & 15) | (
         (num_heads * (d_nope + d_v) * kv_rank) >> 31
     )
-    cache_key = (_split_w_kv_b_kernel, dev_idx, w_kv_b.dtype, block_k, even_k)
+    cache_key = (_split_w_kv_b_kernel, dev_idx, w_kv_b.dtype, block_r, block_k, even_k)
     runtime_args = (w_kv_b, wk, wv, d_nope, d_v, kv_rank)
-    if not try_direct_launch(
-        _split_w_kv_b_kernel, num_heads, d_nope + d_v, 1, cache_key, dev_idx, align_or, runtime_args
-    ):
+    if not try_direct_launch(_split_w_kv_b_kernel, num_heads, gy, 1, cache_key, dev_idx, align_or, runtime_args):
         launch_triton_kernel(
             _split_w_kv_b_kernel,
-            (num_heads, d_nope + d_v),
+            (num_heads, gy),
             cache_key,
             dev_idx,
             align_or,
             runtime_args,
-            {"BLOCK_K": block_k, "EVEN_K": even_k, "num_warps": 4},
+            {"BLOCK_R": block_r, "BLOCK_K": block_k, "EVEN_K": even_k, "num_warps": 4},
         )
     return wk, wv
+
+
+def _pack_dw_kv_b(
+    dw_k: torch.Tensor, dw_v: torch.Tensor, num_heads: int, d_nope: int, d_v: int, out_shape: tuple[int, ...]
+) -> torch.Tensor:
+    if not dw_k.is_cuda:
+        return torch.cat((dw_k, dw_v), dim=1).view(out_shape)
+    kv_rank = dw_k.shape[-1]
+    dw_k_c = dw_k.contiguous()
+    dw_v_c = dw_v.contiguous()
+    dw = dw_k_c.new_empty(out_shape)
+    block_r = 16 if (d_nope % 16 == 0 and d_v % 16 == 0) else 1
+    gy = (d_nope + d_v) // block_r
+    block_k = min(512, max(64, triton.next_power_of_2(kv_rank)))
+    even_k = kv_rank % block_k == 0
+    dev_idx = dw_k_c.device.index or 0
+    align_or = ((dw_k_c.data_ptr() | dw_v_c.data_ptr() | dw.data_ptr()) & 15) | (
+        (num_heads * (d_nope + d_v) * kv_rank) >> 31
+    )
+    cache_key = (_pack_dw_kv_b_kernel, dev_idx, dw_k_c.dtype, dw_v_c.dtype, block_r, block_k, even_k)
+    runtime_args = (dw_k_c, dw_v_c, dw, d_nope, d_v, kv_rank)
+    if not try_direct_launch(_pack_dw_kv_b_kernel, num_heads, gy, 1, cache_key, dev_idx, align_or, runtime_args):
+        launch_triton_kernel(
+            _pack_dw_kv_b_kernel,
+            (num_heads, gy),
+            cache_key,
+            dev_idx,
+            align_or,
+            runtime_args,
+            {"BLOCK_R": block_r, "BLOCK_K": block_k, "EVEN_K": even_k, "num_warps": 4},
+        )
+    return dw
 
 
 def _mla_kv_proj_bwd_core(
@@ -1960,7 +2362,8 @@ def _mla_kv_proj_bwd_core(
             if need_kv_in:
                 d_kv_normed = d_kv_2d.view(batch_size, seq_len, kv_rank)
             if need_w_kv:
-                d_w_kv_b = torch.cat((dw_k, dw_v), dim=1).view_as(w_kv_b)
+                assert dw_k is not None
+                d_w_kv_b = _pack_dw_kv_b(dw_k, dw_v, num_heads, d_nope, d_v, w_kv_b.shape)
         return dq, d_kv_normed, d_w_kv_b, (dk_rot if need_k_rot else None)
 
     batch_size, seq_len, kv_rank = kv_normed.shape
@@ -1968,13 +2371,10 @@ def _mla_kv_proj_bwd_core(
     n_tokens = batch_size * seq_len
     dq = None
     if need_q:
-        cos_b_s, cos_s_s, sin_b_s, sin_s_s, pos_b_s, pos_s_s = strides
-        block_nope = max(16, triton.next_power_of_2(d_nope))
-        block_rope_half = max(16, triton.next_power_of_2(d_rope // 2))
         dy_c = grad_q.contiguous()
         dy = dy_c.view(batch_size, seq_len, num_heads, d_nope + d_rope) if dy_c.ndim == 3 else dy_c
         dq = torch.empty_like(dy)
-        _mla_q_rope_scale_bwd_kernel[(n_tokens, triton.cdiv(num_heads, _Q_HEAD_TILE))](
+        _launch_mla_q_rope_scale_bwd(
             dy,
             cos_t,
             sin_t,
@@ -1983,21 +2383,12 @@ def _mla_kv_proj_bwd_core(
             n_tokens,
             seq_len,
             num_heads,
-            cos_b_s,
-            cos_s_s,
-            sin_b_s,
-            sin_s_s,
-            pos_b_s,
-            pos_s_s,
+            strides,
             d_nope,
             d_rope,
             beta,
             orig_max_pe,
-            INTERLEAVE=interleave,
-            HEAD_TILE=_Q_HEAD_TILE,
-            BLOCK_NOPE=block_nope,
-            BLOCK_ROPE_HALF=block_rope_half,
-            num_warps=4,
+            interleave,
         )
     d_kv_normed = None
     d_w_kv_b = None
@@ -2039,15 +2430,14 @@ def _mla_kv_proj_bwd_core(
                 if dv_2d is not None
                 else w_kv_b.new_zeros(num_heads, d_v, kv_rank)
             )
-            d_w_kv_b = torch.cat((dw_k, dw_v), dim=1).view_as(w_kv_b)
+            d_w_kv_b = _pack_dw_kv_b(dw_k, dw_v, num_heads, d_nope, d_v, w_kv_b.shape)
         if need_k_rot:
             if grad_k is not None:
                 dk_c = grad_k if grad_k.is_contiguous() else grad_k.contiguous()
                 dv_tmp = dk_c.new_zeros(batch_size, seq_len, num_heads, d_v)
                 dkv_b_tmp = dk_c.new_empty(batch_size, seq_len, num_heads, d_nope + d_v)
                 dk_rot_flat = dk_c.new_empty(n_tokens, d_rope)
-                block_rope_half = max(16, triton.next_power_of_2(d_rope // 2))
-                _mla_kv_rope_expand_bwd_kernel[(n_tokens,)](
+                _launch_mla_kv_rope_expand_bwd(
                     dk_c,
                     dv_tmp,
                     cos_t,
@@ -2064,12 +2454,7 @@ def _mla_kv_proj_bwd_core(
                     d_nope,
                     d_rope,
                     d_v,
-                    INTERLEAVE=interleave,
-                    HEAD_TILE=_KV_HEAD_TILE,
-                    BLOCK_NOPE=max(16, triton.next_power_of_2(d_nope)),
-                    BLOCK_ROPE_HALF=block_rope_half,
-                    BLOCK_V=max(16, triton.next_power_of_2(d_v)),
-                    num_warps=4,
+                    interleave,
                 )
                 dk_rot = dk_rot_flat.view(k_rot_shape)
             else:
@@ -2535,11 +2920,19 @@ def warm_mla_rotary_kernels(
                             loss = q_out.sum() + k_out.sum() + v_out.sum()
                             torch.autograd.grad(loss, (q_base, kv_b, k_rot))
                 if warm_fused:
-                    _split_w_kv_b(
+                    wk_w, wv_w = _split_w_kv_b(
                         torch.zeros(num_heads * (d_nope + d_v), 512, device=device, dtype=dtype),
                         num_heads,
                         d_nope,
                         d_v,
+                    )
+                    _pack_dw_kv_b(
+                        wk_w.view(num_heads, d_nope, 512),
+                        wv_w.view(num_heads, d_v, 512),
+                        num_heads,
+                        d_nope,
+                        d_v,
+                        (num_heads * (d_nope + d_v), 512),
                     )
                     kv_normed = torch.zeros(bsz, seq_len, 16, device=device, dtype=dtype, requires_grad=True)
                     w_kv_b = torch.zeros(

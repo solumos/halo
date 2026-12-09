@@ -76,6 +76,8 @@ def _residual_tiled_launch(
         return True, False, 256, 1, 1, 1
     if num_q == 1 and max_blocks == 1 and (hidden % 512) == 0:
         return True, False, 512, 1, 1, 4
+    if num_q == 1 and max_blocks == 1 and (hidden % 256) == 0:
+        return True, False, 256, 1, 1, 2
     return True, False, 128, 1, 1, 1
 
 
@@ -87,15 +89,21 @@ def _residual_fused_launch(
         block_h = triton.next_power_of_2(max(hidden, 16))
         num_warps = 16 if block_h >= 8192 else (8 if block_h >= 4096 else 4)
         return True, block_h, num_warps
+    if num_q == 4 and not fuse_rms_norm and hidden >= 128 and (hidden % 128) == 0:
+        return False, 128, 1
     block_h = min(256, _single_cta_block_h(hidden)) if (num_q > 1 and fuse_rms_norm) else _single_cta_block_h(hidden)
     return False, block_h, 4
 
 
-def _dual_norm_launch(hidden: int) -> tuple[bool, int, int]:
+def _dual_norm_launch(hidden: int) -> tuple[bool, bool, int, int, int]:
+    p0 = 1 << (hidden.bit_length() - 1) if hidden > 0 else 1
+    p1 = hidden - p0
+    if hidden <= _SINGLE_TILE_MAX_H and 256 <= p1 < p0 <= 4096 and (p1 & (p1 - 1)) == 0:
+        return True, True, p0, p1, 8 if p0 >= 2048 else 4
     if hidden <= _DUAL_NORM_SINGLE_PASS_MAX_H:
         block_h = triton.next_power_of_2(max(hidden, 16))
-        return True, block_h, 8 if block_h >= 2048 else 4
-    return False, _RESIDUAL_MAX_BLOCK_H, 4
+        return True, False, block_h, 1, 8 if block_h >= 2048 else 4
+    return False, False, _RESIDUAL_MAX_BLOCK_H, 1, 4
 
 
 def _q_pad(num_queries: int) -> int:
@@ -5711,6 +5719,8 @@ def _dual_norm_cat_fwd_kernel(
     eps,
     SINGLE_PASS: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    SPLIT_TILE: tl.constexpr = False,
+    BLOCK_H1: tl.constexpr = 1,
 ):
     """Unweighted RMSNorm of ``a`` and ``b`` concatenated along the last dim into ``out``."""
     row = tl.program_id(0).to(tl.int64)
@@ -5719,7 +5729,22 @@ def _dual_norm_cat_fwd_kernel(
     out_b_base = out_a_base + hidden
     out_dtype = out_ptr.dtype.element_ty
 
-    if SINGLE_PASS:
+    if SPLIT_TILE:
+        c0 = tl.arange(0, BLOCK_H)
+        c1 = BLOCK_H + tl.arange(0, BLOCK_H1)
+        a0 = tl.load(a_ptr + in_base + c0, eviction_policy="evict_first").to(tl.float32)
+        a1 = tl.load(a_ptr + in_base + c1, eviction_policy="evict_first").to(tl.float32)
+        b0 = tl.load(b_ptr + in_base + c0, eviction_policy="evict_first").to(tl.float32)
+        b1 = tl.load(b_ptr + in_base + c1, eviction_policy="evict_first").to(tl.float32)
+        rstd_a = tl.rsqrt((tl.sum(a0 * a0, axis=0) + tl.sum(a1 * a1, axis=0)) / hidden + eps)
+        rstd_b = tl.rsqrt((tl.sum(b0 * b0, axis=0) + tl.sum(b1 * b1, axis=0)) / hidden + eps)
+        tl.store(rstd_a_ptr + row, rstd_a)
+        tl.store(rstd_b_ptr + row, rstd_b)
+        tl.store(out_ptr + out_a_base + c0, (a0 * rstd_a).to(out_dtype))
+        tl.store(out_ptr + out_a_base + c1, (a1 * rstd_a).to(out_dtype))
+        tl.store(out_ptr + out_b_base + c0, (b0 * rstd_b).to(out_dtype))
+        tl.store(out_ptr + out_b_base + c1, (b1 * rstd_b).to(out_dtype))
+    elif SINGLE_PASS:
         cols = tl.arange(0, BLOCK_H)
         in_col = cols < hidden
         a = tl.load(a_ptr + in_base + cols, mask=in_col, other=0.0).to(tl.float32)
@@ -5767,6 +5792,8 @@ def _dual_norm_cat_bwd_kernel(
     hidden,
     SINGLE_PASS: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    SPLIT_TILE: tl.constexpr = False,
+    BLOCK_H1: tl.constexpr = 1,
 ):
     """Unweighted RMSNorm backward for both concatenated halves."""
     row = tl.program_id(0).to(tl.int64)
@@ -5776,7 +5803,26 @@ def _dual_norm_cat_bwd_kernel(
     rstd_a = tl.load(rstd_a_ptr + row)
     rstd_b = tl.load(rstd_b_ptr + row)
 
-    if SINGLE_PASS:
+    if SPLIT_TILE:
+        c0 = tl.arange(0, BLOCK_H)
+        c1 = BLOCK_H + tl.arange(0, BLOCK_H1)
+        a0 = tl.load(a_ptr + in_base + c0, eviction_policy="evict_first").to(tl.float32)
+        a1 = tl.load(a_ptr + in_base + c1, eviction_policy="evict_first").to(tl.float32)
+        b0 = tl.load(b_ptr + in_base + c0, eviction_policy="evict_first").to(tl.float32)
+        b1 = tl.load(b_ptr + in_base + c1, eviction_policy="evict_first").to(tl.float32)
+        ga0 = tl.load(grad_out_ptr + out_a_base + c0, eviction_policy="evict_first").to(tl.float32)
+        ga1 = tl.load(grad_out_ptr + out_a_base + c1, eviction_policy="evict_first").to(tl.float32)
+        gb0 = tl.load(grad_out_ptr + out_b_base + c0, eviction_policy="evict_first").to(tl.float32)
+        gb1 = tl.load(grad_out_ptr + out_b_base + c1, eviction_policy="evict_first").to(tl.float32)
+        coeff_a = rstd_a * rstd_a * rstd_a * (tl.sum(ga0 * a0, axis=0) + tl.sum(ga1 * a1, axis=0)) / hidden
+        coeff_b = rstd_b * rstd_b * rstd_b * (tl.sum(gb0 * b0, axis=0) + tl.sum(gb1 * b1, axis=0)) / hidden
+        da_dtype = da_ptr.dtype.element_ty
+        db_dtype = db_ptr.dtype.element_ty
+        tl.store(da_ptr + in_base + c0, (ga0 * rstd_a - a0 * coeff_a).to(da_dtype), eviction_policy="evict_first")
+        tl.store(da_ptr + in_base + c1, (ga1 * rstd_a - a1 * coeff_a).to(da_dtype), eviction_policy="evict_first")
+        tl.store(db_ptr + in_base + c0, (gb0 * rstd_b - b0 * coeff_b).to(db_dtype), eviction_policy="evict_first")
+        tl.store(db_ptr + in_base + c1, (gb1 * rstd_b - b1 * coeff_b).to(db_dtype), eviction_policy="evict_first")
+    elif SINGLE_PASS:
         cols = tl.arange(0, BLOCK_H)
         in_col = cols < hidden
         a = tl.load(a_ptr + in_base + cols, mask=in_col, other=0.0).to(tl.float32)
@@ -5825,20 +5871,41 @@ class _DualNormCatFunction(torch.autograd.Function):
         rstd_a = torch.empty((num_rows,), device=a.device, dtype=torch.float32)
         rstd_b = torch.empty((num_rows,), device=a.device, dtype=torch.float32)
         if num_rows > 0:
-            single_pass, block_h, num_warps = _dual_norm_launch(hidden)
-            _dual_norm_cat_fwd_kernel[(num_rows,)](
-                a_2d,
-                b_2d,
-                out,
-                rstd_a,
-                rstd_b,
-                num_rows,
+            single_pass, split_tile, block_h, block_h1, num_warps = _dual_norm_launch(hidden)
+            dev_idx = (a_2d.device.index or 0) if a_2d.is_cuda else -1
+            align_or = (
+                (a_2d.data_ptr() | b_2d.data_ptr() | out.data_ptr() | rstd_a.data_ptr() | rstd_b.data_ptr()) & 15
+            ) | ((num_rows | hidden) >> 31)
+            key = (
+                _dual_norm_cat_fwd_kernel,
+                dev_idx,
+                a_2d.dtype,
+                b_2d.dtype,
+                out_dtype,
                 hidden,
-                eps,
-                SINGLE_PASS=single_pass,
-                BLOCK_H=block_h,
-                num_warps=num_warps,
+                single_pass,
+                split_tile,
+                block_h,
+                block_h1,
+                num_warps,
             )
+            args = (a_2d, b_2d, out, rstd_a, rstd_b, num_rows, hidden, eps)
+            if not try_direct_launch(_dual_norm_cat_fwd_kernel, num_rows, 1, 1, key, dev_idx, align_or, args):
+                launch_triton_kernel(
+                    _dual_norm_cat_fwd_kernel,
+                    (num_rows,),
+                    key,
+                    dev_idx,
+                    align_or,
+                    args,
+                    {
+                        "SINGLE_PASS": single_pass,
+                        "BLOCK_H": block_h,
+                        "SPLIT_TILE": split_tile,
+                        "BLOCK_H1": block_h1,
+                        "num_warps": num_warps,
+                    },
+                )
         ctx.save_for_backward(a_2d, b_2d, rstd_a, rstd_b)
         ctx.shapes = (a.shape, b.shape, num_rows, hidden)
         return out.reshape(*lead_shape, 2 * hidden)
@@ -5852,21 +5919,50 @@ class _DualNormCatFunction(torch.autograd.Function):
         db = torch.empty_like(b_2d)
         if num_rows > 0:
             grad_2d = grad_out.contiguous().reshape(num_rows, 2 * hidden)
-            single_pass, block_h, num_warps = _dual_norm_launch(hidden)
-            _dual_norm_cat_bwd_kernel[(num_rows,)](
-                a_2d,
-                b_2d,
-                grad_2d,
-                rstd_a,
-                rstd_b,
-                da,
-                db,
-                num_rows,
+            single_pass, split_tile, block_h, block_h1, num_warps = _dual_norm_launch(hidden)
+            dev_idx = (a_2d.device.index or 0) if a_2d.is_cuda else -1
+            align_or = (
+                (
+                    a_2d.data_ptr()
+                    | b_2d.data_ptr()
+                    | grad_2d.data_ptr()
+                    | rstd_a.data_ptr()
+                    | rstd_b.data_ptr()
+                    | da.data_ptr()
+                    | db.data_ptr()
+                )
+                & 15
+            ) | ((num_rows | hidden) >> 31)
+            key = (
+                _dual_norm_cat_bwd_kernel,
+                dev_idx,
+                a_2d.dtype,
+                b_2d.dtype,
+                grad_2d.dtype,
                 hidden,
-                SINGLE_PASS=single_pass,
-                BLOCK_H=block_h,
-                num_warps=num_warps,
+                single_pass,
+                split_tile,
+                block_h,
+                block_h1,
+                num_warps,
             )
+            args = (a_2d, b_2d, grad_2d, rstd_a, rstd_b, da, db, num_rows, hidden)
+            if not try_direct_launch(_dual_norm_cat_bwd_kernel, num_rows, 1, 1, key, dev_idx, align_or, args):
+                launch_triton_kernel(
+                    _dual_norm_cat_bwd_kernel,
+                    (num_rows,),
+                    key,
+                    dev_idx,
+                    align_or,
+                    args,
+                    {
+                        "SINGLE_PASS": single_pass,
+                        "BLOCK_H": block_h,
+                        "SPLIT_TILE": split_tile,
+                        "BLOCK_H1": block_h1,
+                        "num_warps": num_warps,
+                    },
+                )
         return (
             da.reshape(a_shape) if ctx.needs_input_grad[0] else None,
             db.reshape(b_shape) if ctx.needs_input_grad[1] else None,
@@ -5925,9 +6021,32 @@ class _TanhGateBlendFunction(torch.autograd.Function):
         n_elements = hidden_c.numel()
         out = torch.empty(hidden_c.shape, device=hidden_c.device, dtype=torch.float32)
         if n_elements > 0:
-            _tanh_gate_blend_fwd_kernel[(triton.cdiv(n_elements, _BLEND_BLOCK),)](
-                hidden_c, message_c, forget_c, msg_logits_c, out, n_elements, BLOCK=_BLEND_BLOCK
+            gx = triton.cdiv(n_elements, _BLEND_BLOCK)
+            dev_idx = (hidden_c.device.index or 0) if hidden_c.is_cuda else -1
+            align_or = (
+                (
+                    hidden_c.data_ptr()
+                    | message_c.data_ptr()
+                    | forget_c.data_ptr()
+                    | msg_logits_c.data_ptr()
+                    | out.data_ptr()
+                )
+                & 15
+            ) | (n_elements >> 31)
+            key = (
+                _tanh_gate_blend_fwd_kernel,
+                dev_idx,
+                hidden_c.dtype,
+                message_c.dtype,
+                forget_c.dtype,
+                msg_logits_c.dtype,
+                _BLEND_BLOCK,
             )
+            args = (hidden_c, message_c, forget_c, msg_logits_c, out, n_elements)
+            if not try_direct_launch(_tanh_gate_blend_fwd_kernel, gx, 1, 1, key, dev_idx, align_or, args):
+                launch_triton_kernel(
+                    _tanh_gate_blend_fwd_kernel, (gx,), key, dev_idx, align_or, args, {"BLOCK": _BLEND_BLOCK}
+                )
         ctx.save_for_backward(hidden_c, message_c, forget_c, msg_logits_c)
         return out
 
@@ -5941,19 +6060,38 @@ class _TanhGateBlendFunction(torch.autograd.Function):
         df = torch.empty_like(forget_c)
         dm = torch.empty_like(msg_logits_c)
         if n_elements > 0:
-            _tanh_gate_blend_bwd_kernel[(triton.cdiv(n_elements, _BLEND_BLOCK),)](
-                hidden_c,
-                message_c,
-                forget_c,
-                msg_logits_c,
-                grad_out.contiguous(),
-                dh,
-                dmsg,
-                df,
-                dm,
-                n_elements,
-                BLOCK=_BLEND_BLOCK,
+            grad_c = grad_out.contiguous()
+            gx = triton.cdiv(n_elements, _BLEND_BLOCK)
+            dev_idx = (hidden_c.device.index or 0) if hidden_c.is_cuda else -1
+            align_or = (
+                (
+                    hidden_c.data_ptr()
+                    | message_c.data_ptr()
+                    | forget_c.data_ptr()
+                    | msg_logits_c.data_ptr()
+                    | grad_c.data_ptr()
+                    | dh.data_ptr()
+                    | dmsg.data_ptr()
+                    | df.data_ptr()
+                    | dm.data_ptr()
+                )
+                & 15
+            ) | (n_elements >> 31)
+            key = (
+                _tanh_gate_blend_bwd_kernel,
+                dev_idx,
+                hidden_c.dtype,
+                message_c.dtype,
+                forget_c.dtype,
+                msg_logits_c.dtype,
+                grad_c.dtype,
+                _BLEND_BLOCK,
             )
+            args = (hidden_c, message_c, forget_c, msg_logits_c, grad_c, dh, dmsg, df, dm, n_elements)
+            if not try_direct_launch(_tanh_gate_blend_bwd_kernel, gx, 1, 1, key, dev_idx, align_or, args):
+                launch_triton_kernel(
+                    _tanh_gate_blend_bwd_kernel, (gx,), key, dev_idx, align_or, args, {"BLOCK": _BLEND_BLOCK}
+                )
         return (
             dh if ctx.needs_input_grad[0] else None,
             dmsg if ctx.needs_input_grad[1] else None,
@@ -5977,6 +6115,8 @@ def _tanh_gate_blend_rms_norm_fwd_kernel(
     SAVE_RSTD: tl.constexpr,
     SINGLE_PASS: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    SPLIT_TILE: tl.constexpr = False,
+    BLOCK_H1: tl.constexpr = 1,
 ):
     """Fused ``RMSNorm((1 - tanh(f)) * h + tanh(m) * msg, w).to(out_dtype)`` without materializing fp32 ``blended``."""
     row = tl.program_id(0).to(tl.int64)
@@ -5986,7 +6126,27 @@ def _tanh_gate_blend_rms_norm_fwd_kernel(
     out_dtype = out_ptr.dtype.element_ty
     inv_h = 1.0 / hidden
 
-    if SINGLE_PASS:
+    if SPLIT_TILE:
+        c0 = tl.arange(0, BLOCK_H)
+        c1 = BLOCK_H + tl.arange(0, BLOCK_H1)
+        h0 = tl.load(h_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
+        h1 = tl.load(h_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
+        msg0 = tl.load(msg_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
+        msg1 = tl.load(msg_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
+        tf0 = tanh(tl.load(f_ptr + base + c0, eviction_policy="evict_first").to(tl.float32))
+        tf1 = tanh(tl.load(f_ptr + base + c1, eviction_policy="evict_first").to(tl.float32))
+        tm0 = tanh(tl.load(m_ptr + base + c0, eviction_policy="evict_first").to(tl.float32))
+        tm1 = tanh(tl.load(m_ptr + base + c1, eviction_policy="evict_first").to(tl.float32))
+        y0 = (1.0 - tf0) * h0 + tm0 * msg0
+        y1 = (1.0 - tf1) * h1 + tm1 * msg1
+        rstd = tl.rsqrt((tl.sum(y0 * y0, axis=0) + tl.sum(y1 * y1, axis=0)) * inv_h + eps)
+        if SAVE_RSTD:
+            tl.store(rstd_ptr + row, rstd)
+        w0 = tl.load(w_ptr + c0).to(tl.float32)
+        w1 = tl.load(w_ptr + c1).to(tl.float32)
+        tl.store(out_ptr + base + c0, (y0 * rstd * w0).to(out_dtype))
+        tl.store(out_ptr + base + c1, (y1 * rstd * w1).to(out_dtype))
+    elif SINGLE_PASS:
         cols = tl.arange(0, BLOCK_H)
         in_col = cols < hidden
         h = tl.load(h_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
@@ -6053,6 +6213,8 @@ def _tanh_gate_blend_rms_norm_bwd_kernel(
     SINGLE_PASS: tl.constexpr,
     BLOCK_H: tl.constexpr,
     DNW_STRIPES: tl.constexpr,
+    SPLIT_TILE: tl.constexpr = False,
+    BLOCK_H1: tl.constexpr = 1,
 ):
     """Fused backward recomputing ``y`` in registers so fp32 ``blended`` is never saved."""
     row = tl.program_id(0).to(tl.int64)
@@ -6063,7 +6225,57 @@ def _tanh_gate_blend_rms_norm_bwd_kernel(
     rstd = tl.load(rstd_ptr + row).to(tl.float32)
     stripe_base = (row % DNW_STRIPES) * hidden
 
-    if SINGLE_PASS:
+    if SPLIT_TILE:
+        c0 = tl.arange(0, BLOCK_H)
+        c1 = BLOCK_H + tl.arange(0, BLOCK_H1)
+        h0 = tl.load(h_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
+        h1 = tl.load(h_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
+        msg0 = tl.load(msg_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
+        msg1 = tl.load(msg_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
+        tf0 = tanh(tl.load(f_ptr + base + c0, eviction_policy="evict_first").to(tl.float32))
+        tf1 = tanh(tl.load(f_ptr + base + c1, eviction_policy="evict_first").to(tl.float32))
+        tm0 = tanh(tl.load(m_ptr + base + c0, eviction_policy="evict_first").to(tl.float32))
+        tm1 = tanh(tl.load(m_ptr + base + c1, eviction_policy="evict_first").to(tl.float32))
+        y0 = (1.0 - tf0) * h0 + tm0 * msg0
+        y1 = (1.0 - tf1) * h1 + tm1 * msg1
+        dy0 = tl.load(dy_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
+        dy1 = tl.load(dy_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
+        if NEED_W:
+            tl.atomic_add(dw_part_ptr + stripe_base + c0, dy0 * (y0 * rstd))
+            tl.atomic_add(dw_part_ptr + stripe_base + c1, dy1 * (y1 * rstd))
+        if NEED_H or NEED_MSG or NEED_F or NEED_M:
+            w0 = tl.load(w_ptr + c0).to(tl.float32)
+            w1 = tl.load(w_ptr + c1).to(tl.float32)
+            dy_w0 = dy0 * w0
+            dy_w1 = dy1 * w1
+            coeff = rstd * rstd * rstd * ((tl.sum(dy_w0 * y0, axis=0) + tl.sum(dy_w1 * y1, axis=0)) * inv_h)
+            dy_y0 = dy_w0 * rstd - y0 * coeff
+            dy_y1 = dy_w1 * rstd - y1 * coeff
+            if NEED_H:
+                dh_dtype = dh_ptr.dtype.element_ty
+                tl.store(dh_ptr + base + c0, (dy_y0 * (1.0 - tf0)).to(dh_dtype), eviction_policy="evict_first")
+                tl.store(dh_ptr + base + c1, (dy_y1 * (1.0 - tf1)).to(dh_dtype), eviction_policy="evict_first")
+            if NEED_MSG:
+                dmsg_dtype = dmsg_ptr.dtype.element_ty
+                tl.store(dmsg_ptr + base + c0, (dy_y0 * tm0).to(dmsg_dtype), eviction_policy="evict_first")
+                tl.store(dmsg_ptr + base + c1, (dy_y1 * tm1).to(dmsg_dtype), eviction_policy="evict_first")
+            if NEED_F:
+                df_dtype = df_ptr.dtype.element_ty
+                tl.store(
+                    df_ptr + base + c0, (-dy_y0 * h0 * (1.0 - tf0 * tf0)).to(df_dtype), eviction_policy="evict_first"
+                )
+                tl.store(
+                    df_ptr + base + c1, (-dy_y1 * h1 * (1.0 - tf1 * tf1)).to(df_dtype), eviction_policy="evict_first"
+                )
+            if NEED_M:
+                dm_dtype = dm_ptr.dtype.element_ty
+                tl.store(
+                    dm_ptr + base + c0, (dy_y0 * msg0 * (1.0 - tm0 * tm0)).to(dm_dtype), eviction_policy="evict_first"
+                )
+                tl.store(
+                    dm_ptr + base + c1, (dy_y1 * msg1 * (1.0 - tm1 * tm1)).to(dm_dtype), eviction_policy="evict_first"
+                )
+    elif SINGLE_PASS:
         cols = tl.arange(0, BLOCK_H)
         in_col = cols < hidden
         h = tl.load(h_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
@@ -6196,24 +6408,56 @@ def _launch_tanh_gate_blend_rms_norm_fwd(
     out = torch.empty((num_rows, h_dim), device=hidden.device, dtype=out_dtype)
     rstd = torch.empty((num_rows,), device=hidden.device, dtype=torch.float32) if save_rstd else None
     if num_rows > 0:
-        single_pass, block_h, num_warps = _dual_norm_launch(h_dim)
+        single_pass, split_tile, block_h, block_h1, num_warps = _dual_norm_launch(h_dim)
         rstd_arg = rstd if rstd is not None else out
-        _tanh_gate_blend_rms_norm_fwd_kernel[(num_rows,)](
-            h_2d,
-            msg_2d,
-            f_2d,
-            m_2d,
-            w_1d,
-            out,
-            rstd_arg,
-            num_rows,
-            h_dim,
-            float(eps),
-            SAVE_RSTD=save_rstd,
-            SINGLE_PASS=single_pass,
-            BLOCK_H=block_h,
-            num_warps=num_warps,
+        dev_idx = (h_2d.device.index or 0) if h_2d.is_cuda else -1
+        align_or = (
+            (
+                h_2d.data_ptr()
+                | msg_2d.data_ptr()
+                | f_2d.data_ptr()
+                | m_2d.data_ptr()
+                | w_1d.data_ptr()
+                | out.data_ptr()
+                | rstd_arg.data_ptr()
+            )
+            & 15
+        ) | ((num_rows | h_dim) >> 31)
+        key = (
+            _tanh_gate_blend_rms_norm_fwd_kernel,
+            dev_idx,
+            h_2d.dtype,
+            msg_2d.dtype,
+            f_2d.dtype,
+            m_2d.dtype,
+            w_1d.dtype,
+            out_dtype,
+            rstd_arg.dtype,
+            save_rstd,
+            single_pass,
+            split_tile,
+            block_h,
+            block_h1,
+            num_warps,
         )
+        args = (h_2d, msg_2d, f_2d, m_2d, w_1d, out, rstd_arg, num_rows, h_dim, float(eps))
+        if not try_direct_launch(_tanh_gate_blend_rms_norm_fwd_kernel, num_rows, 1, 1, key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _tanh_gate_blend_rms_norm_fwd_kernel,
+                (num_rows,),
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {
+                    "SAVE_RSTD": save_rstd,
+                    "SINGLE_PASS": single_pass,
+                    "BLOCK_H": block_h,
+                    "SPLIT_TILE": split_tile,
+                    "BLOCK_H1": block_h1,
+                    "num_warps": num_warps,
+                },
+            )
     return out.reshape(*lead_shape, h_dim), h_2d, msg_2d, f_2d, m_2d, w_1d, rstd, num_rows, h_dim
 
 
@@ -6261,32 +6505,72 @@ class _TanhGateBlendRmsNormFunction(torch.autograd.Function):
         dw_part = torch.zeros((_DNW_STRIPES, h_dim), device=h_2d.device, dtype=torch.float32) if need_w else w_1d
         if num_rows > 0:
             dy_2d = grad_out.contiguous().reshape(num_rows, h_dim)
-            single_pass, block_h, num_warps = _dual_norm_launch(h_dim)
-            _tanh_gate_blend_rms_norm_bwd_kernel[(num_rows,)](
-                h_2d,
-                msg_2d,
-                f_2d,
-                m_2d,
-                w_1d,
-                rstd,
-                dy_2d,
-                dh,
-                dmsg,
-                df,
-                dm,
-                dw_part,
-                num_rows,
-                h_dim,
-                NEED_H=need_h,
-                NEED_MSG=need_msg,
-                NEED_F=need_f,
-                NEED_M=need_m,
-                NEED_W=need_w,
-                SINGLE_PASS=single_pass,
-                BLOCK_H=block_h,
-                DNW_STRIPES=_DNW_STRIPES,
-                num_warps=num_warps,
+            single_pass, split_tile, block_h, block_h1, num_warps = _dual_norm_launch(h_dim)
+            dev_idx = (h_2d.device.index or 0) if h_2d.is_cuda else -1
+            align_or = (
+                (
+                    h_2d.data_ptr()
+                    | msg_2d.data_ptr()
+                    | f_2d.data_ptr()
+                    | m_2d.data_ptr()
+                    | w_1d.data_ptr()
+                    | rstd.data_ptr()
+                    | dy_2d.data_ptr()
+                    | dh.data_ptr()
+                    | dmsg.data_ptr()
+                    | df.data_ptr()
+                    | dm.data_ptr()
+                    | dw_part.data_ptr()
+                )
+                & 15
+            ) | ((num_rows | h_dim) >> 31)
+            key = (
+                _tanh_gate_blend_rms_norm_bwd_kernel,
+                dev_idx,
+                h_2d.dtype,
+                msg_2d.dtype,
+                f_2d.dtype,
+                m_2d.dtype,
+                w_1d.dtype,
+                dy_2d.dtype,
+                dw_part.dtype,
+                need_h,
+                need_msg,
+                need_f,
+                need_m,
+                need_w,
+                single_pass,
+                split_tile,
+                block_h,
+                block_h1,
+                _DNW_STRIPES,
+                num_warps,
             )
+            args = (h_2d, msg_2d, f_2d, m_2d, w_1d, rstd, dy_2d, dh, dmsg, df, dm, dw_part, num_rows, h_dim)
+            if not try_direct_launch(
+                _tanh_gate_blend_rms_norm_bwd_kernel, num_rows, 1, 1, key, dev_idx, align_or, args
+            ):
+                launch_triton_kernel(
+                    _tanh_gate_blend_rms_norm_bwd_kernel,
+                    (num_rows,),
+                    key,
+                    dev_idx,
+                    align_or,
+                    args,
+                    {
+                        "NEED_H": need_h,
+                        "NEED_MSG": need_msg,
+                        "NEED_F": need_f,
+                        "NEED_M": need_m,
+                        "NEED_W": need_w,
+                        "SINGLE_PASS": single_pass,
+                        "BLOCK_H": block_h,
+                        "DNW_STRIPES": _DNW_STRIPES,
+                        "SPLIT_TILE": split_tile,
+                        "BLOCK_H1": block_h1,
+                        "num_warps": num_warps,
+                    },
+                )
         dw = dw_part.sum(dim=0).to(w_1d.dtype).reshape(w_shape) if need_w else None
         return (
             dh.reshape(h_shape) if need_h else None,

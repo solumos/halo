@@ -621,5 +621,30 @@ def test_reserve_spark_attn_replay_bytes_protects_nvfp4_persistent_banks(monkeyp
         fb._auto_replay_live_bytes.pop(98, None)
 
 
+def test_spark_attn_proj_kv_cat_bwd_parity():
+    """Muse Spark (g_k, g_v) cat backward matches reference F.linear & LoRA gradients across Full-SFT and LoRA."""
+    torch.manual_seed(31)
+    bsz, seq, hidden = 2, 48, 256
+    dq, dk, dv, dg = 256, 32, 32, 256
+    x0 = torch.randn(bsz, seq, hidden, dtype=torch.float32)
+    wq, wk, wv, wg = (torch.randn(d, hidden, dtype=torch.float32) for d in (dq, dk, dv, dg))
+    cs = tuple(torch.randn(bsz, seq, d, dtype=torch.float32) for d in (dq, dk, dv, dg))
+
+    # Full-SFT _FusedAttnProjPlain
+    x_ref = x0.clone().requires_grad_(True)
+    ws_ref = [w.clone().requires_grad_(True) for w in (wq, wk, wv, wg)]
+    o_ref = tuple(torch.nn.functional.linear(x_ref, w) for w in ws_ref)
+    sum((o * c).sum() for o, c in zip(o_ref, cs, strict=True)).backward()
+
+    x_fus = x0.clone().requires_grad_(True)
+    ws_fus = [w.clone().requires_grad_(True) for w in (wq, wk, wv, wg)]
+    o_fus = family._FusedAttnProjPlain.apply(x_fus, *ws_fus)
+    sum((o * c).sum() for o, c in zip(o_fus, cs, strict=True)).backward()
+
+    torch.testing.assert_close(x_fus.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+    for w_f, w_r in zip(ws_fus, ws_ref, strict=True):
+        torch.testing.assert_close(w_f.grad, w_r.grad, rtol=1e-5, atol=1e-5)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

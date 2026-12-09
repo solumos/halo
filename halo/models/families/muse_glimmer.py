@@ -554,10 +554,54 @@ class _FusedMultiProjLinear(torch.autograd.Function):
         return (dx, *d_weights)
 
 
+def _try_fuse_tiny_pair_w(w0: torch.Tensor, w1: torch.Tensor, x_nbytes: int) -> torch.Tensor | None:
+    """Return a contiguous ``[n0 + n1, in_dim]`` weight for adjacent tiny projections when fusing saves HBM traffic."""
+    if (
+        w0.ndim != 2
+        or w1.ndim != 2
+        or w0.shape[1] != w1.shape[1]
+        or w0.dtype != w1.dtype
+        or w0.device != w1.device
+        or 4 * (w0.shape[0] + w1.shape[0]) > w0.shape[1]
+    ):
+        return None
+    w_cat = _try_alias_cat_dim0_no_grad(w0, w1)
+    if w_cat is not None:
+        return w_cat
+    if x_nbytes >= 2 * (w0.nbytes + w1.nbytes):
+        return torch.cat((w0, w1), dim=0)
+    return None
+
+
+def _project_contig_multi_fwd(x: torch.Tensor, weights: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
+    """Run independent contiguous ``F.linear`` forwards, fusing adjacent tiny pairs (e.g. Glimmer ``k=256, v=256``)."""
+    out_prefix = x.shape[:-1]
+    x_2d = x.reshape(-1, x.shape[-1])
+    x_nbytes = x_2d.nbytes
+    outs: list[torch.Tensor] = []
+    idx = 0
+    n_w = len(weights)
+    while idx < n_w:
+        if idx + 1 < n_w:
+            w0, w1 = weights[idx], weights[idx + 1]
+            if w0.dtype == x_2d.dtype:
+                w_cat = _try_fuse_tiny_pair_w(w0, w1, x_nbytes)
+                if w_cat is not None:
+                    out_pair = F.linear(x_2d, w_cat)
+                    n0, n1 = w0.shape[0], w1.shape[0]
+                    outs.append(out_pair[:, :n0].contiguous().view(*out_prefix, n0))
+                    outs.append(out_pair[:, n0:].contiguous().view(*out_prefix, n1))
+                    idx += 2
+                    continue
+        outs.append(F.linear(x, weights[idx]))
+        idx += 1
+    return tuple(outs)
+
+
 class _FusedContigMultiProjLinear(torch.autograd.Function):
-    """Non-stacking multi-projection linear: runs independent contiguous ``F.linear`` forwards (zero split-view
-    copies) while fusing backward into one ``mm`` + ``addmm_`` chain (eliminating 3 ``AddBackward0`` kernels and
-    transient ``dx`` buffers per attention layer) followed by back-to-back ``dW`` GEMMs while ``x_2d`` stays L2-hot."""
+    """Non-stacking multi-projection linear: runs independent contiguous ``F.linear`` forwards (fusing tiny ``k/v``
+    pairs while keeping every output contiguous) and fuses backward into one ``mm`` + ``addmm_`` chain + back-to-back
+    ``dW`` GEMMs while ``x_2d`` stays L2-hot."""
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, *weights: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -566,7 +610,7 @@ class _FusedContigMultiProjLinear(torch.autograd.Function):
         replayed = _try_replay_multi_proj(spec, "contig_multi", x, weights)
         if replayed is not None:
             return replayed
-        result = tuple(F.linear(x, w) for w in weights)
+        result = _project_contig_multi_fwd(x, weights)
         if spec is not None and spec[0] == "stash":
             stash, stub_mask = spec[1], spec[2]
             stash["kind"] = "contig_multi"
@@ -580,32 +624,77 @@ class _FusedContigMultiProjLinear(torch.autograd.Function):
         x, weights = saved[0], saved[1:]
         needs_x = ctx.needs_input_grad[0]
         needs_w_all = ctx.needs_input_grad[1:]
-        g_2ds: list[torch.Tensor | None] = []
-        dx_2d: torch.Tensor | None = None
-        for grad, w in zip(grads, weights, strict=True):
-            if grad is None:
-                g_2ds.append(None)
+        n_w = len(weights)
+        g_2ds: list[torch.Tensor | None] = [None] * n_w
+        for idx, (grad, w) in enumerate(zip(grads, weights, strict=True)):
+            if grad is None or not (needs_x or needs_w_all[idx]):
                 continue
             if grad.dtype != x.dtype:
                 grad = grad.to(x.dtype)
             g_2d = grad.reshape(-1, w.shape[0])
             if 0 in g_2d.stride():
                 g_2d = g_2d.contiguous()
-            g_2ds.append(g_2d)
-            if needs_x:
-                if dx_2d is None:
-                    dx_2d = torch.mm(g_2d, w)
-                else:
-                    dx_2d.addmm_(g_2d, w)
+            g_2ds[idx] = g_2d
+
         x_2d: torch.Tensor | None = None
-        if any(needs_w_all):
+        if any(req and g is not None for req, g in zip(needs_w_all, g_2ds, strict=True)):
             x_2d = x.reshape(-1, x.shape[-1])
             if 0 in x_2d.stride():
                 x_2d = x_2d.contiguous()
-        d_weights = [
-            torch.mm(g_2d.T, x_2d) if (needs_w and g_2d is not None and x_2d is not None) else None
-            for g_2d, needs_w in zip(g_2ds, needs_w_all, strict=True)
-        ]
+
+        dx_2d: torch.Tensor | None = None
+        d_weights: list[torch.Tensor | None] = [None] * n_w
+        x_nbytes = x.nbytes
+        idx = 0
+        while idx < n_w:
+            g0 = g_2ds[idx]
+            if idx + 1 < n_w and g0 is not None and g_2ds[idx + 1] is not None:
+                w0, w1 = weights[idx], weights[idx + 1]
+                g1 = g_2ds[idx + 1]
+                assert g1 is not None
+                pair_small = (
+                    w0.ndim == 2
+                    and w1.ndim == 2
+                    and w0.shape[1] == w1.shape[1]
+                    and w0.dtype == w1.dtype == x.dtype
+                    and 4 * (w0.shape[0] + w1.shape[0]) <= w0.shape[1]
+                )
+                w_cat = _try_fuse_tiny_pair_w(w0, w1, x_nbytes) if (pair_small and needs_x) else None
+                fuse_dw = pair_small and needs_w_all[idx] and needs_w_all[idx + 1] and x_2d is not None
+                if w_cat is not None or (fuse_dw and x_nbytes >= 2 * (g0.nbytes + g1.nbytes)):
+                    g_pair = torch.cat((g0, g1), dim=1)
+                    if needs_x:
+                        if w_cat is not None:
+                            if dx_2d is None:
+                                dx_2d = torch.mm(g_pair, w_cat)
+                            else:
+                                dx_2d.addmm_(g_pair, w_cat)
+                        else:
+                            for g_i, w_i in ((g0, w0), (g1, w1)):
+                                if dx_2d is None:
+                                    dx_2d = torch.mm(g_i, w_i)
+                                else:
+                                    dx_2d.addmm_(g_i, w_i)
+                    if fuse_dw:
+                        assert x_2d is not None
+                        dw_pair = torch.mm(g_pair.T, x_2d)
+                        d_weights[idx], d_weights[idx + 1] = dw_pair.split((w0.shape[0], w1.shape[0]), dim=0)
+                    else:
+                        if needs_w_all[idx] and x_2d is not None:
+                            d_weights[idx] = torch.mm(g0.T, x_2d)
+                        if needs_w_all[idx + 1] and x_2d is not None:
+                            d_weights[idx + 1] = torch.mm(g1.T, x_2d)
+                    idx += 2
+                    continue
+            if g0 is not None:
+                if needs_x:
+                    if dx_2d is None:
+                        dx_2d = torch.mm(g0, weights[idx])
+                    else:
+                        dx_2d.addmm_(g0, weights[idx])
+                if needs_w_all[idx] and x_2d is not None:
+                    d_weights[idx] = torch.mm(g0.T, x_2d)
+            idx += 1
         dx = dx_2d.view(x.shape) if dx_2d is not None else None
         return (dx, *d_weights)
 
@@ -676,13 +765,38 @@ class _FusedMultiProjLoRA(torch.autograd.Function):
         h_all = F.linear(x_lora, a_cat)
         h_parts = h_all.split(ranks, dim=-1)
 
-        outs = []
-        b_cast = []
+        outs: list[torch.Tensor] = []
+        b_cast = [b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype) for b_w in lora_b]
         use_lora_first = x_2d.shape[0] >= _LORA_FIRST_MIN_ROWS
         zero_1 = _cached_zero_1(x_2d.device, x_2d.dtype) if use_lora_first else None
-        for w_base, h_i, b_w, scale_i in zip(base_w, h_parts, lora_b, scales, strict=True):
-            b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
-            b_cast.append(b_c)
+        x_nbytes = x_2d.nbytes
+        idx = 0
+        while idx < k:
+            w_base, h_i, b_c, scale_i = base_w[idx], h_parts[idx], b_cast[idx], scales[idx]
+            if (
+                idx + 1 < k
+                and use_lora_first
+                and b_c.dtype == x_2d.dtype == w_base.dtype
+                and b_cast[idx + 1].dtype == x_2d.dtype == base_w[idx + 1].dtype
+            ):
+                w_cat = _try_fuse_tiny_pair_w(w_base, base_w[idx + 1], x_nbytes)
+                if w_cat is not None:
+                    n0, n1 = w_base.shape[0], base_w[idx + 1].shape[0]
+                    out_pair = x_2d.new_empty((x_2d.shape[0], n0 + n1))
+                    if scale_i == 1.0:
+                        torch.mm(h_i, b_c.t(), out=out_pair[:, :n0])
+                    else:
+                        torch.addmm(zero_1, h_i, b_c.t(), beta=0.0, alpha=scale_i, out=out_pair[:, :n0])
+                    h_next, b_next, scale_next = h_parts[idx + 1], b_cast[idx + 1], scales[idx + 1]
+                    if scale_next == 1.0:
+                        torch.mm(h_next, b_next.t(), out=out_pair[:, n0:])
+                    else:
+                        torch.addmm(zero_1, h_next, b_next.t(), beta=0.0, alpha=scale_next, out=out_pair[:, n0:])
+                    out_pair.addmm_(x_2d, w_cat.t())
+                    outs.append(out_pair[:, :n0].contiguous().view(*out_prefix, n0))
+                    outs.append(out_pair[:, n0:].contiguous().view(*out_prefix, n1))
+                    idx += 2
+                    continue
             if use_lora_first and b_c.dtype == x_2d.dtype == w_base.dtype:
                 out_i = (
                     torch.mm(h_i, b_c.t())
@@ -697,9 +811,22 @@ class _FusedMultiProjLoRA(torch.autograd.Function):
                 else:
                     out_i = out_i + (F.linear(h_i, b_c) * scale_i).to(out_i.dtype)
             outs.append(out_i.view(*out_prefix, w_base.shape[0]))
-        for w_f in frozen_w:
+            idx += 1
+        f_idx = 0
+        while f_idx < n_frozen:
+            w_f = frozen_w[f_idx]
+            if f_idx + 1 < n_frozen and w_f.dtype == x_2d.dtype == frozen_w[f_idx + 1].dtype:
+                w_cat = _try_fuse_tiny_pair_w(w_f, frozen_w[f_idx + 1], x_nbytes)
+                if w_cat is not None:
+                    out_pair = F.linear(x_2d, w_cat)
+                    n0, n1 = w_f.shape[0], frozen_w[f_idx + 1].shape[0]
+                    outs.append(out_pair[:, :n0].contiguous().view(*out_prefix, n0))
+                    outs.append(out_pair[:, n0:].contiguous().view(*out_prefix, n1))
+                    f_idx += 2
+                    continue
             x_f = x_2d if x_2d.dtype == w_f.dtype else x_2d.to(w_f.dtype)
             outs.append(F.linear(x_f, w_f).view(*out_prefix, w_f.shape[0]))
+            f_idx += 1
         ctx.save_for_backward(x_lora, h_all, a_cat, *base_w, *b_cast, *frozen_w)
         ctx.k = k
         ctx.n_frozen = n_frozen
@@ -801,6 +928,8 @@ class _FusedMultiProjLoRA(torch.autograd.Function):
         if need_x:
             x_dtype = ctx.x_dtype
             dx_2d: torch.Tensor | None = None
+            x_nbytes = x_lora.nbytes
+            n_all = len(all_base_weights)
             if (
                 dh_cat is not None
                 and x_lora.shape[0] >= _LORA_FIRST_MIN_ROWS
@@ -808,22 +937,54 @@ class _FusedMultiProjLoRA(torch.autograd.Function):
                 and all(w.dtype == compute_dtype for w in all_base_weights)
             ):
                 dx_2d = torch.mm(dh_cat, a_cat)
-                for g_2d, w_base in zip(grads_2d, all_base_weights, strict=True):
-                    if g_2d is None:
-                        continue
-                    g_c = g_2d if g_2d.dtype == w_base.dtype else g_2d.to(w_base.dtype)
-                    dx_2d.addmm_(g_c, w_base)
-            else:
-                for g_2d, w_base in zip(grads_2d, all_base_weights, strict=True):
-                    if g_2d is None:
-                        continue
-                    g_c = g_2d if g_2d.dtype == w_base.dtype else g_2d.to(w_base.dtype)
-                    if dx_2d is None:
-                        dx_2d = torch.mm(g_c, w_base)
-                    elif w_base.dtype == dx_2d.dtype:
+                idx = 0
+                while idx < n_all:
+                    g0 = grads_2d[idx]
+                    if idx + 1 < n_all and g0 is not None and grads_2d[idx + 1] is not None:
+                        w_cat = _try_fuse_tiny_pair_w(all_base_weights[idx], all_base_weights[idx + 1], x_nbytes)
+                        if w_cat is not None:
+                            g1 = grads_2d[idx + 1]
+                            assert g1 is not None
+                            g0_c = g0 if g0.dtype == w_cat.dtype else g0.to(w_cat.dtype)
+                            g1_c = g1 if g1.dtype == w_cat.dtype else g1.to(w_cat.dtype)
+                            dx_2d.addmm_(torch.cat((g0_c, g1_c), dim=1), w_cat)
+                            idx += 2
+                            continue
+                    if g0 is not None:
+                        w_base = all_base_weights[idx]
+                        g_c = g0 if g0.dtype == w_base.dtype else g0.to(w_base.dtype)
                         dx_2d.addmm_(g_c, w_base)
-                    else:
-                        dx_2d = dx_2d + torch.mm(g_c, w_base).to(dx_2d.dtype)
+                    idx += 1
+            else:
+                idx = 0
+                while idx < n_all:
+                    g0 = grads_2d[idx]
+                    if idx + 1 < n_all and g0 is not None and grads_2d[idx + 1] is not None:
+                        w_cat = _try_fuse_tiny_pair_w(all_base_weights[idx], all_base_weights[idx + 1], x_nbytes)
+                        if w_cat is not None:
+                            g1 = grads_2d[idx + 1]
+                            assert g1 is not None
+                            g0_c = g0 if g0.dtype == w_cat.dtype else g0.to(w_cat.dtype)
+                            g1_c = g1 if g1.dtype == w_cat.dtype else g1.to(w_cat.dtype)
+                            g_pair = torch.cat((g0_c, g1_c), dim=1)
+                            if dx_2d is None:
+                                dx_2d = torch.mm(g_pair, w_cat)
+                            elif w_cat.dtype == dx_2d.dtype:
+                                dx_2d.addmm_(g_pair, w_cat)
+                            else:
+                                dx_2d = dx_2d + torch.mm(g_pair, w_cat).to(dx_2d.dtype)
+                            idx += 2
+                            continue
+                    if g0 is not None:
+                        w_base = all_base_weights[idx]
+                        g_c = g0 if g0.dtype == w_base.dtype else g0.to(w_base.dtype)
+                        if dx_2d is None:
+                            dx_2d = torch.mm(g_c, w_base)
+                        elif w_base.dtype == dx_2d.dtype:
+                            dx_2d.addmm_(g_c, w_base)
+                        else:
+                            dx_2d = dx_2d + torch.mm(g_c, w_base).to(dx_2d.dtype)
+                    idx += 1
                 if dh_cat is not None:
                     if dx_2d is not None and compute_dtype == dx_2d.dtype:
                         dx_2d.addmm_(dh_cat, a_cat)
@@ -1867,7 +2028,7 @@ def _project_attn_qkv_gate(
             if torch.is_grad_enabled():
                 with _scoped_proj_replay(replay_spec):
                     return _FusedContigMultiProjLinear.apply(x_tp, *local_weights)
-            result = tuple(F.linear(x_tp, lw) for lw in local_weights)
+            result = _project_contig_multi_fwd(x_tp, local_weights)
             if replay_spec is not None and replay_spec[0] == "stash":
                 stash, stub_mask = replay_spec[1], replay_spec[2]
                 stash["kind"] = "contig_multi"
@@ -1879,7 +2040,7 @@ def _project_attn_qkv_gate(
         if torch.is_grad_enabled():
             with _scoped_proj_replay(replay_spec):
                 return _FusedContigMultiProjLinear.apply(hidden_states, *weights)
-        result = tuple(F.linear(hidden_states, w) for w in weights)
+        result = _project_contig_multi_fwd(hidden_states, weights)
         if replay_spec is not None and replay_spec[0] == "stash":
             stash, stub_mask = replay_spec[1], replay_spec[2]
             stash["kind"] = "contig_multi"
