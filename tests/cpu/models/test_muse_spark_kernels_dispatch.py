@@ -586,7 +586,8 @@ def test_reserve_spark_attn_replay_bytes_protects_nvfp4_persistent_banks(monkeyp
     fake_dev = SimpleNamespace(type="cuda", index=98)
     fallback_calls: list[tuple[object, int, int]] = []
 
-    def _fake_fallback(dev, nbytes, *, reserve_margin_bytes=0):
+    def _fake_fallback(dev, nbytes, *, reserve_margin_bytes=0, min_free_bytes=None):
+        del min_free_bytes
         fallback_calls.append((dev, nbytes, reserve_margin_bytes))
         return "bf16_lease"
 

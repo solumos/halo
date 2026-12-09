@@ -1142,7 +1142,7 @@ def test_attn_fusion_plan_hit_live_weights_and_invalidation():
 
     res = inkling2_family._try_run_attn_fusion_plan(plan, x, key, mod_refs)
     assert res is not None
-    raw_outs, o_spec, _, _ = res
+    raw_outs, o_spec, _, _, _, _ = res
     assert o_spec is not None
     ref_outs = (q_lin(x), k_lin(x), sink_lin(x), gate_lin(x))
     for got, ref in zip(raw_outs, ref_outs, strict=True):
@@ -1944,7 +1944,8 @@ def test_inkling2_proj_replay_exact_parity_and_lease_cleanup():
                 self.released = True
                 live_leases[0] -= self.nbytes
 
-    def fake_reserve(_device, nbytes: int):
+    def fake_reserve(_device, nbytes: int, *, reserve_margin_bytes: int = 0):
+        del reserve_margin_bytes
         return _FakeLease(nbytes) if nbytes > 0 else None
 
     # 1. _FusedFrozenBaseLoraLinear Pass-1 stash -> Pass-2 replay vs eager.

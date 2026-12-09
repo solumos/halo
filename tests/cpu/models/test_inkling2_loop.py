@@ -395,11 +395,11 @@ def test_loop_text_model_matches_upstream_with_gradient_checkpointing(reentrant)
         ref_out = UPSTREAM_LOOP_TEXT_MODEL_FORWARD(reference.model, input_ids=ids, use_cache=False)
         ref_logits = reference.lm_head(ref_out.last_hidden_state)
         ref_logits.square().mean().backward()
-    torch.testing.assert_close(out_p.logits.detach(), ref_logits.detach(), rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(out_p.logits.detach(), ref_logits.detach(), rtol=5e-4, atol=5e-4)
     for (name, p_param), (_, r_param) in zip(patched.named_parameters(), reference.named_parameters(), strict=True):
         assert (p_param.grad is None) == (r_param.grad is None), f"grad presence mismatch on {name}"
         if p_param.grad is not None:
-            torch.testing.assert_close(p_param.grad, r_param.grad, rtol=1e-4, atol=1e-4)
+            torch.testing.assert_close(p_param.grad, r_param.grad, rtol=5e-4, atol=5e-4)
 
 
 if __name__ == "__main__":

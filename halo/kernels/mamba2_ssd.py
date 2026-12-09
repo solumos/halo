@@ -107,7 +107,9 @@ def _tile_dim(size: int, cap: int = 64) -> int:
 
 def _resolve_head_tile(nheads: int, heads_per_group: int, batch: int, nchunks: int) -> int:
     """Group-shared head-loop tile for S2/S5/B1/B5; aligned with ``warm_mamba2_ssd_kernels``."""
-    if nheads < 8 or batch * nchunks * nheads < 1024:
+    # Empirically verified on H200: H_TILE=4 wins 1.22x on short seqs (B*C<=16) where CTA count is low,
+    # while H_TILE=1 wins ~9% on long seqs (B*C>16) where SM occupancy and pipelining dominate.
+    if nheads < 8 or batch * nchunks > 16:
         return 1
     if heads_per_group % 4 == 0:
         return 4
@@ -3278,8 +3280,8 @@ def warm_mamba2_ssd_kernels(
     both fp32 and model-dtype ``A``/``D``/``dt_bias`` so no training step compiles mid-run. Rank-local."""
     length = 2 * chunk_size
     options = {"device": device, "requires_grad": True}
-    # Warm both block_h=4 / H_TILE=1 (small-batch occupancy) and block_h=8 / H_TILE=4 (8k+) variants.
-    warm_b8 = max(16, triton.cdiv(128, triton.cdiv(nheads, 8)), triton.cdiv(1024, nheads)) if nheads >= 8 else 1
+    # Warm both short-seq (H_TILE=4, block_h=4) and long-seq (H_TILE=1, block_h=8) variants.
+    warm_b8 = max(17, triton.cdiv(128, triton.cdiv(nheads, 8))) if nheads >= 8 else 1
     warm_len1 = chunk_size if nheads >= 512 else length
     warm_shapes = ((1, warm_len1), (warm_b8, chunk_size)) if nheads >= 8 else ((1, length),)
     for param_dtype in dict.fromkeys((torch.float32, dtype)):
