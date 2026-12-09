@@ -231,7 +231,7 @@ int bpe_encode_word_long(
     uint8_t hi = 0;
     for (size_t i = 0; i < wlen; i++) hi |= word[i];
     int is_ascii = ((hi & 0x80u) == 0u);
-    if (m->direct_vocab != NULL && (m->ignore_merges || is_ascii)) {
+    if (m->direct_vocab != NULL && m->ignore_merges) {
         int32_t direct_id = -1;
         if (bpe_direct_vocab_lookup(
                 m->direct_vocab, m->direct_seg_mask, m->direct_seg_shift, m->direct_seg_and,

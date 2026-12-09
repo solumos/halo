@@ -21,7 +21,7 @@ from torch.autograd.function import once_differentiable
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations.flash_attention import flash_attention_forward
 
-from halo.env import env_flag, uses_direct_flash_replay, uses_ep_async_dw, uses_mamba2_replay
+from halo.env import env_flag, uses_direct_flash_replay, uses_mamba2_replay
 from halo.hardware import begin_cuda_capture_scope, end_cuda_capture_scope, is_cuda_stream_capturing
 from halo.kernels.causal_conv1d import (
     causal_conv1d,
@@ -87,7 +87,10 @@ from halo.models.recompute_terminal import (
     is_plain_replay_linear,
     is_recompute_skip_target,
     linear_or_skip_recompute,
+    run_with_shared_overlap,
+    scoped_shared_overlap,
     set_recompute_skip_target_id,
+    supports_shared_experts_overlap,
     try_alias_cat_dim0_no_grad,
 )
 from halo.models.row_documents import row_documents
@@ -2176,83 +2179,6 @@ def _patch_gated_rms_norm() -> None:
     patch_layer_forward(norm_cls, forward)
 
 
-_shared_overlap_stream_lock = threading.Lock()
-_shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
-_shared_sync_queued_tasks: set[tuple[int, int]] = set()
-_nemotron_shared_overlap_tls = threading.local()
-
-
-def _get_shared_overlap_stream(device: torch.device) -> torch.cuda.Stream:
-    """Dedicated per-device CUDA stream for Nemotron ``shared_experts`` overlap so it never collides with
-    ``grouped_mm``'s EP ``dW`` stream and never stalls expert ``dW`` mid-layer."""
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    stream = _shared_overlap_streams.get(dev_idx)
-    if stream is not None:
-        return stream
-    with _shared_overlap_stream_lock:
-        stream = _shared_overlap_streams.get(dev_idx)
-        if stream is None:
-            stream = torch.cuda.Stream(device=dev_idx)
-            _shared_overlap_streams[dev_idx] = stream
-        return stream
-
-
-def _sync_shared_overlap_stream_on_backward_exit(device: torch.device) -> None:
-    task_id = torch._C._current_graph_task_id()
-    if task_id == -1:
-        return
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    key = (task_id, dev_idx)
-    with _shared_overlap_stream_lock:
-        if key in _shared_sync_queued_tasks:
-            return
-        _shared_sync_queued_tasks.add(key)
-
-    def _sync_cb() -> None:
-        with _shared_overlap_stream_lock:
-            _shared_sync_queued_tasks.discard(key)
-            stream = _shared_overlap_streams.get(dev_idx)
-        if stream is not None:
-            torch.cuda.current_stream(dev_idx).wait_stream(stream)
-
-    torch.autograd.Variable._execution_engine.queue_callback(_sync_cb)
-
-
-# Above 16k tokens, running shared_experts on a side stream fragments the CUDA caching allocator across streams,
-# starving Pass-1 Mamba-2/MoE replay at 8192x6 (job-2107: reserved 134.9 GiB, +520 ms); <=16k keeps full wins
-# (1024x1=218ms, 8192x1=498ms 2.216x) with zero allocator bloat.
-_NEMOTRON_SHARED_OVERLAP_MAX_TOKENS = 16384
-
-
-def _can_overlap_nemotron_shared(shared_mod: nn.Module, x: torch.Tensor) -> bool:
-    if (
-        not isinstance(shared_mod, nemotron_modeling.NemotronHMLP)
-        or not x.is_cuda
-        or x.numel() == 0
-        or (x.ndim >= 2 and x.shape[-1] > 0 and (x.numel() // x.shape[-1]) > _NEMOTRON_SHARED_OVERLAP_MAX_TOKENS)
-        or not uses_ep_async_dw()
-        or torch.compiler.is_compiling()
-        or torch.is_anomaly_enabled()
-        or torch.is_inference_mode_enabled()
-        or torch.are_deterministic_algorithms_enabled()
-        or is_cuda_stream_capturing()
-        or is_adaptive_probe_active()
-        or _has_module_hooks(shared_mod)
-    ):
-        return False
-    for sub in shared_mod.modules():
-        if sub is not shared_mod and _has_module_hooks(sub):
-            return False
-    for p in shared_mod.parameters():
-        if type(p.data) is not torch.Tensor or hasattr(p, "_local_tensor"):
-            return False
-        if getattr(p, "_backward_hooks", None) or getattr(p, "_post_accumulate_grad_hooks", None):
-            return False
-        if p.grad is not None and type(p.grad) is not torch.Tensor:
-            return False
-    return True
-
-
 def _patch_mlp_relu2() -> None:
     """Fused ``relu2`` for ``NemotronHMLP`` (shared expert and dense MLP blocks) on CUDA."""
     mlp_cls = nemotron_modeling.NemotronHMLP
@@ -2357,37 +2283,7 @@ def _patch_mlp_relu2() -> None:
 
     @functools.wraps(original_forward)
     def forward(self, x):
-        ov = getattr(_nemotron_shared_overlap_tls, "state", None)
-        if ov is not None and ov[1] == id(self):
-            kind = ov[0]
-            if kind == "precomputed":
-                _nemotron_shared_overlap_tls.state = None
-                _, _, orig_x_id, shared_out, _side, ev_fwd = ov
-                cur = torch.cuda.current_stream(x.device)
-                cur.wait_event(ev_fwd)
-                if id(x) == orig_x_id:
-                    shared_out.record_stream(cur)
-                    return shared_out
-                return _mlp_body(self, x)
-            if kind == "recompute_stream":
-                _nemotron_shared_overlap_tls.state = None
-                _, _, side = ov
-                cur = torch.cuda.current_stream(x.device)
-                side.wait_stream(cur)
-                x.record_stream(side)
-                for p in self.parameters():
-                    if p.grad is not None:
-                        p.grad.record_stream(side)
-                ev_fwd = torch.cuda.Event()
-                try:
-                    with torch.cuda.stream(side):
-                        out = _mlp_body(self, x)
-                finally:
-                    ev_fwd.record(side)
-                    cur.wait_event(ev_fwd)
-                out.record_stream(cur)
-                return out
-        return _mlp_body(self, x)
+        return run_with_shared_overlap(self, x, _mlp_body)
 
     setattr(forward, _FUSED_FORWARD_ATTR, True)
     patch_layer_forward(mlp_cls, forward)
@@ -3670,108 +3566,67 @@ def _patch_block_and_model() -> None:
                     prev_latent_skip = getattr(_nemotron_latent_skip_tls, "state", None)
                     if latent_skip_state is not None:
                         _nemotron_latent_skip_tls.state = latent_skip_state
-                    prev_shared_ov = getattr(_nemotron_shared_overlap_tls, "state", None)
-                    shared_ov_ev: torch.cuda.Event | None = None
-                    shared_ov_side: torch.cuda.Stream | None = None
                     shared_mod = getattr(self.mixer, "shared_experts", None)
-                    if (
+                    can_overlap_shared = (
                         shared_mod is not None
                         and getattr(self.mixer, "ep_size", 1) > 1
                         and not hasattr(self.mixer, "shared_expert_gate")
-                        and _can_overlap_nemotron_shared(shared_mod, hidden_states)
-                    ):
-                        is_recomp_bwd = (
-                            scope is not None and scope.is_recompute and scope.is_reentrant and torch.is_grad_enabled()
+                        and supports_shared_experts_overlap(
+                            shared_mod, hidden_states, expected_types=(nemotron_modeling.NemotronHMLP,)
                         )
-                        is_prelaunch_fwd = (
-                            scope is None or (scope.is_reentrant and not scope.is_recompute)
-                        ) and not env_flag("HALO_EP_SHARED_OVERLAP")
-                        sync_t = (
-                            layer_in
-                            if layer_in.requires_grad
-                            else (residual if residual.requires_grad else hidden_states)
-                        )
-                        sync_ok = (not torch.is_grad_enabled()) or sync_t.requires_grad
-                        if sync_ok and (is_prelaunch_fwd or is_recomp_bwd):
-                            shared_ov_side = _get_shared_overlap_stream(hidden_states.device)
-                            if is_prelaunch_fwd:
-                                cur = torch.cuda.current_stream(hidden_states.device)
-                                shared_ov_side.wait_stream(cur)
-                                hidden_states.record_stream(shared_ov_side)
-                                for p in shared_mod.parameters():
-                                    if p.grad is not None:
-                                        p.grad.record_stream(shared_ov_side)
-                                shared_ov_ev = torch.cuda.Event()
-                                try:
-                                    with torch.cuda.stream(shared_ov_side):
-                                        pre_shared_out = shared_mod(hidden_states)
-                                    shared_ov_ev.record(shared_ov_side)
-                                except BaseException:
-                                    shared_ov_ev.record(shared_ov_side)
-                                    cur.wait_event(shared_ov_ev)
-                                    raise
-                                _nemotron_shared_overlap_tls.state = (
-                                    "precomputed",
-                                    id(shared_mod),
-                                    id(hidden_states),
-                                    pre_shared_out,
-                                    shared_ov_side,
-                                    shared_ov_ev,
-                                )
-                            else:
-                                _nemotron_shared_overlap_tls.state = (
-                                    "recompute_stream",
-                                    id(shared_mod),
-                                    shared_ov_side,
-                                )
-                            if torch.is_grad_enabled():
-                                _ov_side = shared_ov_side
-                                _ov_dev = hidden_states.device
-
-                                def _sync_shared_bwd(
-                                    grad,
-                                    _s=_ov_side,
-                                    _d=_ov_dev,
-                                ):
-                                    torch.cuda.current_stream(_d).wait_stream(_s)
-                                    _sync_shared_overlap_stream_on_backward_exit(_d)
-                                    return grad
-
-                                sync_t.register_hook(_sync_shared_bwd)
+                    )
+                    is_recomp_bwd = (
+                        can_overlap_shared
+                        and scope is not None
+                        and scope.is_recompute
+                        and scope.is_reentrant
+                        and torch.is_grad_enabled()
+                    )
+                    is_prelaunch_fwd = (
+                        can_overlap_shared
+                        and (scope is None or (scope.is_reentrant and not scope.is_recompute))
+                        and not env_flag("HALO_EP_SHARED_OVERLAP")
+                    )
+                    sync_t = (
+                        layer_in if layer_in.requires_grad else (residual if residual.requires_grad else hidden_states)
+                    )
                     try:
-                        if gmm_slot is not None and scope is not None:
-                            margins = getattr(_nemotron_replay_tls, "margins", None)
-                            up_margin = (
-                                margins["tier2"] if margins is not None else _MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES
-                            )
-                            down_margin = (
-                                margins["tier4"] if margins is not None else _MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES
-                            )
-
-                            def _reserve_gmm(
-                                call_idx: int,
-                                dev: torch.device,
-                                nbytes: int,
-                                _up: int = up_margin,
-                                _down: int = down_margin,
-                            ):
-                                return _reserve_nemotron_replay_bytes(
-                                    dev, nbytes, reserve_margin_bytes=_up if call_idx == 0 else _down
+                        with scoped_shared_overlap(
+                            shared_mod if can_overlap_shared else None,
+                            hidden_states,
+                            sync_t,
+                            is_prelaunch_fwd=is_prelaunch_fwd,
+                            is_recomp_bwd=is_recomp_bwd,
+                        ):
+                            if gmm_slot is not None and scope is not None:
+                                margins = getattr(_nemotron_replay_tls, "margins", None)
+                                up_margin = (
+                                    margins["tier2"] if margins is not None else _MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES
+                                )
+                                down_margin = (
+                                    margins["tier4"] if margins is not None else _MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES
                                 )
 
-                            with grouped_mm_output_replay(
-                                gmm_slot,
-                                is_recompute=scope.is_recompute,
-                                call_reserve_fn=_reserve_gmm,
-                            ):
+                                def _reserve_gmm(
+                                    call_idx: int,
+                                    dev: torch.device,
+                                    nbytes: int,
+                                    _up: int = up_margin,
+                                    _down: int = down_margin,
+                                ):
+                                    return _reserve_nemotron_replay_bytes(
+                                        dev, nbytes, reserve_margin_bytes=_up if call_idx == 0 else _down
+                                    )
+
+                                with grouped_mm_output_replay(
+                                    gmm_slot,
+                                    is_recompute=scope.is_recompute,
+                                    call_reserve_fn=_reserve_gmm,
+                                ):
+                                    hidden_states = self.mixer(hidden_states)
+                            else:
                                 hidden_states = self.mixer(hidden_states)
-                        else:
-                            hidden_states = self.mixer(hidden_states)
                     finally:
-                        leftover = getattr(_nemotron_shared_overlap_tls, "state", None)
-                        if leftover is not None and leftover is not prev_shared_ov and shared_ov_ev is not None:
-                            torch.cuda.current_stream(hidden_states.device).wait_event(shared_ov_ev)
-                        _nemotron_shared_overlap_tls.state = prev_shared_ov
                         if latent_skip_state is not None:
                             _nemotron_latent_skip_tls.state = prev_latent_skip
             finally:

@@ -13,17 +13,27 @@ import torch.utils.checkpoint as torch_checkpoint
 from torch import nn
 from torch.autograd.function import once_differentiable
 
+from halo.env import uses_ep_async_dw
 from halo.hardware import is_cuda_stream_capturing
+from halo.models.adaptive_checkpointing import is_adaptive_probe_active
 
 NO_RNG_CKPT_ATTR = "_halo_no_rng_ckpt"
 _SAFE_HOOKS_CACHE_ATTR = "_halo_chaining_safe_hooks_cache"
 _NN_MODULE = nn.modules.module
 _PLAIN_REPLAY_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+# Above 16k tokens, running shared_experts on a side stream fragments the CUDA caching allocator across streams
+# on tight-HBM EP4 layers; <=16k keeps full forward/backward overlap with zero allocator bloat.
+SHARED_OVERLAP_MAX_TOKENS = 16384
 
 # Per-thread target id of the terminal nn.Linear skipping its forward GEMM in reentrant checkpoint recompute.
 _skip_terminal_tls = threading.local()
 # Per-thread override for ``_FusedGluMLP`` Pass-1 replay reservation (e.g. Mistral 4 ``(3, 8)`` cap ratio).
 _glu_replay_reserve_tls = threading.local()
+# Per-device dedicated CUDA streams and thread-local handoff for EP ``shared_experts`` overlap.
+_shared_overlap_stream_lock = threading.Lock()
+_shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
+_shared_sync_queued_tasks: set[tuple[int, int]] = set()
+_shared_overlap_tls = threading.local()
 
 
 def get_glu_replay_reserve_fn() -> Callable | None:
@@ -40,6 +50,194 @@ def scoped_glu_replay_reserve(reserve_fn: Callable | None):
         yield
     finally:
         _glu_replay_reserve_tls.reserve_fn = prev
+
+
+def _has_module_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or module._backward_hooks
+        or module._backward_pre_hooks
+        or module._state_dict_hooks
+        or module._state_dict_pre_hooks
+    )
+
+
+def get_shared_overlap_stream(device: torch.device) -> torch.cuda.Stream:
+    """Return the dedicated per-device CUDA stream for EP ``shared_experts`` overlap."""
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _shared_overlap_streams.get(dev_idx)
+    if stream is not None:
+        return stream
+    with _shared_overlap_stream_lock:
+        stream = _shared_overlap_streams.get(dev_idx)
+        if stream is None:
+            stream = torch.cuda.Stream(device=dev_idx)
+            _shared_overlap_streams[dev_idx] = stream
+        return stream
+
+
+def _sync_shared_overlap_stream_on_backward_exit(device: torch.device) -> None:
+    task_id = torch._C._current_graph_task_id()
+    if task_id == -1:
+        return
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (task_id, dev_idx)
+    with _shared_overlap_stream_lock:
+        if key in _shared_sync_queued_tasks:
+            return
+        _shared_sync_queued_tasks.add(key)
+
+    def _sync_cb() -> None:
+        with _shared_overlap_stream_lock:
+            _shared_sync_queued_tasks.discard(key)
+            stream = _shared_overlap_streams.get(dev_idx)
+        if stream is not None:
+            torch.cuda.current_stream(dev_idx).wait_stream(stream)
+
+    torch.autograd.Variable._execution_engine.queue_callback(_sync_cb)
+
+
+def supports_shared_experts_overlap(
+    shared_mod: nn.Module | None,
+    x: torch.Tensor,
+    *,
+    expected_types: tuple[type, ...],
+) -> bool:
+    """True when ``shared_mod`` can overlap on a dedicated CUDA stream alongside EP routed experts."""
+    if (
+        shared_mod is None
+        or not isinstance(shared_mod, expected_types)
+        or not x.is_cuda
+        or x.numel() == 0
+        or (x.ndim >= 2 and x.shape[-1] > 0 and (x.numel() // x.shape[-1]) > SHARED_OVERLAP_MAX_TOKENS)
+        or not uses_ep_async_dw()
+        or torch.compiler.is_compiling()
+        or torch.is_anomaly_enabled()
+        or torch.is_inference_mode_enabled()
+        or torch.are_deterministic_algorithms_enabled()
+        or is_cuda_stream_capturing()
+        or is_adaptive_probe_active()
+        or _NN_MODULE._global_forward_hooks
+        or _NN_MODULE._global_forward_pre_hooks
+        or _NN_MODULE._global_backward_hooks
+        or _NN_MODULE._global_backward_pre_hooks
+        or _has_module_hooks(shared_mod)
+    ):
+        return False
+    for sub in shared_mod.modules():
+        if sub is not shared_mod and _has_module_hooks(sub):
+            return False
+        if (isinstance(sub, nn.modules.dropout._DropoutNd) and sub.p > 0) or getattr(
+            sub, "stochastic_rounding", False
+        ):
+            return False
+    for p in shared_mod.parameters():
+        if type(p.data) is not torch.Tensor or hasattr(p, "_local_tensor"):
+            return False
+        if getattr(p, "_backward_hooks", None) or getattr(p, "_post_accumulate_grad_hooks", None):
+            return False
+        if p.grad is not None and type(p.grad) is not torch.Tensor:
+            return False
+    return True
+
+
+def run_with_shared_overlap(module: nn.Module, x: torch.Tensor, body_fn: Callable, *args) -> torch.Tensor:
+    """Consume a prelaunched ``shared_experts`` output or run ``body_fn`` on the dedicated overlap stream."""
+    ov = getattr(_shared_overlap_tls, "state", None)
+    if ov is not None and ov[1] == id(module):
+        kind = ov[0]
+        if kind == "precomputed":
+            _shared_overlap_tls.state = None
+            _, _, orig_x_id, shared_out, _side, ev_fwd = ov
+            cur = torch.cuda.current_stream(x.device)
+            cur.wait_event(ev_fwd)
+            if id(x) == orig_x_id:
+                shared_out.record_stream(cur)
+                return shared_out
+            return body_fn(module, x, *args)
+        if kind == "recompute_stream":
+            _shared_overlap_tls.state = None
+            _, _, side = ov
+            cur = torch.cuda.current_stream(x.device)
+            side.wait_stream(cur)
+            x.record_stream(side)
+            for p in module.parameters():
+                if p.grad is not None:
+                    p.grad.record_stream(side)
+            ev_fwd = torch.cuda.Event()
+            try:
+                with torch.cuda.stream(side):
+                    out = body_fn(module, x, *args)
+            finally:
+                ev_fwd.record(side)
+                cur.wait_event(ev_fwd)
+            out.record_stream(cur)
+            return out
+    return body_fn(module, x, *args)
+
+
+@contextlib.contextmanager
+def scoped_shared_overlap(
+    shared_mod: nn.Module | None,
+    hidden_states: torch.Tensor,
+    sync_t: torch.Tensor,
+    *,
+    is_prelaunch_fwd: bool,
+    is_recomp_bwd: bool,
+):
+    """Prelaunch ``shared_mod`` on the dedicated overlap stream (Pass 1 / uncheckpointed) or route its Pass-2
+    recompute onto that stream, syncing backward on ``sync_t`` and at backward exit."""
+    sync_ok = (not torch.is_grad_enabled()) or sync_t.requires_grad
+    if shared_mod is None or not sync_ok or not (is_prelaunch_fwd or is_recomp_bwd):
+        yield
+        return
+    prev_ov = getattr(_shared_overlap_tls, "state", None)
+    ov_ev: torch.cuda.Event | None = None
+    ov_side = get_shared_overlap_stream(hidden_states.device)
+    try:
+        if is_prelaunch_fwd:
+            cur = torch.cuda.current_stream(hidden_states.device)
+            ov_side.wait_stream(cur)
+            hidden_states.record_stream(ov_side)
+            for p in shared_mod.parameters():
+                if p.grad is not None:
+                    p.grad.record_stream(ov_side)
+            ov_ev = torch.cuda.Event()
+            try:
+                with torch.cuda.stream(ov_side):
+                    pre_shared_out = shared_mod(hidden_states)
+                ov_ev.record(ov_side)
+            except BaseException:
+                ov_ev.record(ov_side)
+                cur.wait_event(ov_ev)
+                raise
+            _shared_overlap_tls.state = (
+                "precomputed",
+                id(shared_mod),
+                id(hidden_states),
+                pre_shared_out,
+                ov_side,
+                ov_ev,
+            )
+        else:
+            _shared_overlap_tls.state = ("recompute_stream", id(shared_mod), ov_side)
+        if torch.is_grad_enabled():
+            _ov_side = ov_side
+            _ov_dev = hidden_states.device
+
+            def _sync_shared_bwd(grad, _s=_ov_side, _d=_ov_dev):
+                torch.cuda.current_stream(_d).wait_stream(_s)
+                _sync_shared_overlap_stream_on_backward_exit(_d)
+                return grad
+
+            sync_t.register_hook(_sync_shared_bwd)
+        yield
+    finally:
+        leftover = getattr(_shared_overlap_tls, "state", None)
+        if leftover is not None and leftover is not prev_ov and ov_ev is not None:
+            torch.cuda.current_stream(hidden_states.device).wait_event(ov_ev)
+        _shared_overlap_tls.state = prev_ov
 
 
 class SkipFwdLinear(torch.autograd.Function):

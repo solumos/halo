@@ -15,8 +15,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define STREAM_TAIL_SUB_PARTS 4
-
 static int pread_full(int fd, uint8_t *dst, size_t n, size_t off) {
     size_t done = 0;
     while (done < n) {
@@ -388,23 +386,6 @@ static int32_t find_first_page_for_row(const StreamPage *pages, int32_t num_page
 }
 
 typedef struct {
-    int32_t  *ids;
-    int32_t  *doc_offs;
-    int64_t   num_ids;
-    int32_t   num_docs;
-    int       has_empty_doc;
-    FbVec     fb;
-    FbByteBuf fb_buf;
-} StreamTailSubResult;
-
-typedef struct {
-    int32_t             batch_idx;
-    int32_t             num_docs;
-    int32_t             remaining;
-    StreamTailSubResult parts[STREAM_TAIL_SUB_PARTS];
-} StreamTailBatchState;
-
-typedef struct {
     const BpeModel       *model;
     int                   fd;
     const StreamPage     *pages;
@@ -422,12 +403,6 @@ typedef struct {
     int32_t               num_jobs;
     int32_t               next_job;
 
-    /* Split tail batches for packed IPC mode (eliminates straggler core idle tail). */
-    StreamTailBatchState *tail_batches;
-    int32_t               num_tail_batches;
-    int32_t               total_subs;
-    int32_t               next_sub;
-
     /* Per-batch fallback UTF-8 byte buffers (non-NULL only when a batch hits fallbacks). */
     FbByteBuf            *batch_fb_bufs;
 
@@ -437,14 +412,6 @@ typedef struct {
     int32_t               next_worker_id;
     int32_t               err;
 } StreamEncodeCtx;
-
-static void free_stream_tail_sub_result(StreamTailSubResult *sr) {
-    free(sr->ids);
-    free(sr->doc_offs);
-    fbvec_free(&sr->fb);
-    free(sr->fb_buf.data);
-    memset(sr, 0, sizeof(*sr));
-}
 
 static int encode_stream_row_range(
     StreamEncodeCtx *ctx,
@@ -546,100 +513,6 @@ static int encode_stream_packed_batch(
         free(fb_buf.data);
         if (ctx->ipc != NULL) {
             if (bpe_try_drain_ipc_shard(ctx->ipc, res, b, pack_slab) != 0) return -3;
-        }
-    }
-    return 0;
-}
-
-static int merge_and_finish_stream_tail_batch(
-    StreamEncodeCtx *ctx,
-    StreamTailBatchState *tb,
-    IdVec *scratch_ids,
-    int32_t *scratch_offs,
-    BfdScratch *bfd_sc,
-    BpeWorkerSlab *pack_slab
-) {
-    BpeBatchesResult *res = ctx->res;
-    int64_t total_ids = 0;
-    int32_t total_fb = 0;
-    int64_t total_fb_bytes = 0;
-    int has_empty = 0;
-    for (int k = 0; k < STREAM_TAIL_SUB_PARTS; k++) {
-        total_ids += tb->parts[k].num_ids;
-        total_fb += tb->parts[k].fb.len;
-        total_fb_bytes += tb->parts[k].fb_buf.len;
-        has_empty |= tb->parts[k].has_empty_doc;
-    }
-    if (total_ids > INT32_MAX - 16) return -1;
-
-    scratch_ids->len = 0;
-    if (total_ids > scratch_ids->cap && idvec_reserve(scratch_ids, total_ids) != 0) return -1;
-
-    FbVec merged_fb = {0};
-    merged_fb.track_chunk = 1;
-    FbByteBuf merged_fb_buf = {0};
-    if (total_fb > 0) {
-        merged_fb.doc_idx = (int32_t *)malloc((size_t)total_fb * sizeof(int32_t));
-        merged_fb.insert_pos = (int32_t *)malloc((size_t)total_fb * sizeof(int32_t));
-        merged_fb.byte_start = (int64_t *)malloc((size_t)total_fb * sizeof(int64_t));
-        merged_fb.byte_end = (int64_t *)malloc((size_t)total_fb * sizeof(int64_t));
-        merged_fb.chunk_idx = (int32_t *)malloc((size_t)total_fb * sizeof(int32_t));
-        merged_fb_buf.data = (uint8_t *)malloc((size_t)(total_fb_bytes > 0 ? total_fb_bytes : 1));
-        if (!merged_fb.doc_idx || !merged_fb.insert_pos || !merged_fb.byte_start ||
-            !merged_fb.byte_end || !merged_fb.chunk_idx || !merged_fb_buf.data) {
-            fbvec_free(&merged_fb);
-            free(merged_fb_buf.data);
-            return -1;
-        }
-        merged_fb.cap = total_fb;
-        merged_fb_buf.cap = total_fb_bytes > 0 ? total_fb_bytes : 1;
-    }
-
-    int32_t id_base = 0;
-    int32_t doc_base = 0;
-    int32_t fb_base = 0;
-    scratch_offs[0] = 0;
-    for (int k = 0; k < STREAM_TAIL_SUB_PARTS; k++) {
-        StreamTailSubResult *sr = &tb->parts[k];
-        if (sr->num_ids > 0) {
-            memcpy(scratch_ids->data + id_base, sr->ids, (size_t)sr->num_ids * sizeof(int32_t));
-        }
-        for (int32_t d = 1; d <= sr->num_docs; d++) {
-            scratch_offs[doc_base + d] = id_base + sr->doc_offs[d];
-        }
-        int64_t fb_byte_base = merged_fb_buf.len;
-        if (sr->fb_buf.len > 0) {
-            memcpy(merged_fb_buf.data + fb_byte_base, sr->fb_buf.data, (size_t)sr->fb_buf.len);
-            merged_fb_buf.len += sr->fb_buf.len;
-        }
-        for (int32_t f = 0; f < sr->fb.len; f++) {
-            merged_fb.doc_idx[fb_base + f] = doc_base + sr->fb.doc_idx[f];
-            merged_fb.insert_pos[fb_base + f] = sr->fb.insert_pos[f];
-            merged_fb.byte_start[fb_base + f] = fb_byte_base + sr->fb.byte_start[f];
-            merged_fb.byte_end[fb_base + f] = fb_byte_base + sr->fb.byte_end[f];
-            merged_fb.chunk_idx[fb_base + f] = sr->fb.chunk_idx[f];
-        }
-        fb_base += sr->fb.len;
-        id_base += (int32_t)sr->num_ids;
-        doc_base += sr->num_docs;
-        free_stream_tail_sub_result(sr);
-    }
-    scratch_ids->len = total_ids;
-    merged_fb.len = fb_base;
-    int had_fb = (fb_base > 0);
-    if (bpe_finish_encoded_batch(
-            res, &res->batches[tb->batch_idx], scratch_ids, scratch_offs, tb->num_docs,
-            &merged_fb, has_empty, bfd_sc, pack_slab
-        ) != 0) {
-        free(merged_fb_buf.data);
-        return -1;
-    }
-    if (had_fb) {
-        ctx->batch_fb_bufs[tb->batch_idx] = merged_fb_buf;
-    } else {
-        free(merged_fb_buf.data);
-        if (ctx->ipc != NULL) {
-            if (bpe_try_drain_ipc_shard(ctx->ipc, res, tb->batch_idx, pack_slab) != 0) return -3;
         }
     }
     return 0;
@@ -794,6 +667,11 @@ static void *stream_encode_worker(void *arg) {
             __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
             return NULL;
         }
+        {
+            int64_t init_cap = (int64_t)ctx->batch_size * 1024;
+            if (init_cap > 4 * 1024 * 1024) init_cap = 4 * 1024 * 1024;
+            if (init_cap > 0) (void)idvec_reserve(&scratch_ids, init_cap);
+        }
         BpeWorkerSlab *pack_slab = &slab;
         if (ctx->ipc != NULL) {
             int32_t nf = bpe_ipc_num_files(ctx->ipc);
@@ -811,67 +689,6 @@ static void *stream_encode_worker(void *arg) {
                     if (rc != 0) {
                         int32_t expected = 0;
                         __atomic_compare_exchange_n(&ctx->err, &expected, rc, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-                        break;
-                    }
-                }
-            }
-            for (;;) {
-                if (__atomic_load_n(&ctx->err, __ATOMIC_ACQUIRE) != 0) break;
-                int32_t s_idx = __atomic_fetch_add(&ctx->next_sub, 1, __ATOMIC_RELAXED);
-                if (s_idx >= ctx->total_subs) break;
-
-                int32_t t = s_idx / STREAM_TAIL_SUB_PARTS;
-                int32_t part = s_idx % STREAM_TAIL_SUB_PARTS;
-                StreamTailBatchState *tb = &ctx->tail_batches[t];
-                int32_t b = tb->batch_idx;
-                int64_t b_start = (int64_t)b * (int64_t)ctx->batch_size;
-                int32_t d0 = (int32_t)(((int64_t)tb->num_docs * part) / STREAM_TAIL_SUB_PARTS);
-                int32_t d1 = (int32_t)(((int64_t)tb->num_docs * (part + 1)) / STREAM_TAIL_SUB_PARTS);
-                int32_t sub_docs = d1 - d0;
-
-                int32_t *sub_offs = (int32_t *)malloc(((size_t)sub_docs + 1u) * sizeof(int32_t));
-                if (!sub_offs) {
-                    int32_t expected = 0;
-                    __atomic_compare_exchange_n(&ctx->err, &expected, -1, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-                    break;
-                }
-                IdVec sub_ids = {0};
-                FbVec sub_fb = {0};
-                sub_fb.track_chunk = 1;
-                FbByteBuf sub_fb_buf = {0};
-                int has_empty_doc = 0;
-                int32_t got_docs = 0;
-                int rc = encode_stream_row_range(
-                    ctx, cache, &wp, b_start + d0, b_start + d1, &sub_ids, sub_offs,
-                    &sub_fb, &sub_fb_buf, &has_empty_doc, &got_docs
-                );
-                if (rc != 0 || __atomic_load_n(&ctx->err, __ATOMIC_ACQUIRE) != 0) {
-                    free(sub_ids.data);
-                    free(sub_offs);
-                    fbvec_free(&sub_fb);
-                    free(sub_fb_buf.data);
-                    if (rc != 0) {
-                        int32_t expected = 0;
-                        __atomic_compare_exchange_n(&ctx->err, &expected, rc, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-                    }
-                    break;
-                }
-                StreamTailSubResult *sr = &tb->parts[part];
-                sr->ids = sub_ids.data;
-                sr->doc_offs = sub_offs;
-                sr->num_ids = sub_ids.len;
-                sr->num_docs = got_docs;
-                sr->has_empty_doc = has_empty_doc;
-                sr->fb = sub_fb;
-                sr->fb_buf = sub_fb_buf;
-
-                if (__atomic_sub_fetch(&tb->remaining, 1, __ATOMIC_ACQ_REL) == 0) {
-                    int mrc = merge_and_finish_stream_tail_batch(
-                        ctx, tb, &scratch_ids, scratch_offs, &bfd_sc, pack_slab
-                    );
-                    if (mrc != 0) {
-                        int32_t expected = 0;
-                        __atomic_compare_exchange_n(&ctx->err, &expected, mrc, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
                         break;
                     }
                 }
@@ -1260,31 +1077,6 @@ static BpeBatchesResult *bpe_encode_parquet_impl(
         goto cleanup_phase1;
     }
 
-    StreamTailBatchState *tail_batches = NULL;
-    int32_t num_tail_batches = 0;
-    if (pack_mode != 0 && ipc != NULL && workers > 1 && num_slots > workers) {
-        int32_t nf = bpe_ipc_num_files(ipc);
-        if (nf > 0) {
-            tail_batches = (StreamTailBatchState *)calloc((size_t)nf, sizeof(StreamTailBatchState));
-            if (!tail_batches) {
-                free(batch_fb_bufs);
-                scan_err = -1;
-                goto cleanup_phase1;
-            }
-            for (int32_t si = 0; si < nf; si++) {
-                int32_t tb_idx = bpe_ipc_reserve_tail_batch(ipc, si);
-                if (tb_idx < 0) continue;
-                int64_t r0 = (int64_t)tb_idx * (int64_t)batch_size;
-                int64_t r1 = r0 + (int64_t)batch_size;
-                if (r1 > total_rows) r1 = total_rows;
-                tail_batches[num_tail_batches].batch_idx = tb_idx;
-                tail_batches[num_tail_batches].num_docs = (int32_t)(r1 - r0);
-                tail_batches[num_tail_batches].remaining = STREAM_TAIL_SUB_PARTS;
-                num_tail_batches++;
-            }
-        }
-    }
-
     size_t slot_stride = (FAST_CACHE_SLOTS * sizeof(FastWordSlot) + WORD_CACHE_SLOTS * sizeof(WordCacheSlot) + 63u) & ~(size_t)63u;
     uint8_t *slot_pool = NULL;
     if (workers > 1) {
@@ -1315,9 +1107,6 @@ static BpeBatchesResult *bpe_encode_parquet_impl(
     ectx.jobs = jobs;
     ectx.job_order = job_order;
     ectx.num_jobs = num_slots;
-    ectx.tail_batches = tail_batches;
-    ectx.num_tail_batches = num_tail_batches;
-    ectx.total_subs = num_tail_batches * STREAM_TAIL_SUB_PARTS;
     ectx.batch_fb_bufs = batch_fb_bufs;
     ectx.slot_pool = slot_pool;
     ectx.slot_stride = slot_stride;
@@ -1338,14 +1127,6 @@ static BpeBatchesResult *bpe_encode_parquet_impl(
         for (int32_t w = 0; w < spawned; w++) pthread_join(tids[w], NULL);
     }
 
-    if (tail_batches != NULL) {
-        for (int32_t t = 0; t < num_tail_batches; t++) {
-            for (int k = 0; k < STREAM_TAIL_SUB_PARTS; k++) {
-                free_stream_tail_sub_result(&tail_batches[t].parts[k]);
-            }
-        }
-        free(tail_batches);
-    }
     free(slot_pool);
     free(jobs);
     free(job_order);

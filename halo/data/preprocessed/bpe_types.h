@@ -826,11 +826,6 @@ int bpe_encode_word_slow(
 );
 
 /* bpe_dfa_slow.c */
-size_t bpe_next_pretoken_qwen3_llama3(
-    const uint8_t *s, size_t p, size_t end, int max_digits, int has_nfc
-);
-size_t bpe_next_pretoken_o200k(const uint8_t *s, size_t p, size_t end, int has_nfc);
-size_t bpe_next_pretoken_tekken(const uint8_t *s, size_t p, size_t end, int has_nfc);
 size_t bpe_next_pretoken_qwen3_llama3_slow(
     const uint8_t *s, size_t p, size_t end, int max_digits, int has_nfc
 );

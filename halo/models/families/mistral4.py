@@ -17,7 +17,7 @@ from torch.autograd.function import once_differentiable
 from transformers.integrations.flash_attention import flash_attention_forward
 from transformers.modeling_outputs import MoeModelOutputWithPast
 
-from halo.env import env_flag, uses_direct_flash_replay
+from halo.env import env_flag, uses_direct_flash_replay, uses_ep_async_dw
 from halo.hardware import begin_cuda_capture_scope, end_cuda_capture_scope, is_cuda_stream_capturing
 from halo.kernels.grouped_mm import grouped_mm_output_replay
 from halo.kernels.mla_rotary import (
@@ -58,6 +58,7 @@ from halo.models.attention.backend_setup import (
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import active_kernel_warmup_scope, register_kernel_warmup
 from halo.models.recompute_terminal import (
+    SHARED_OVERLAP_MAX_TOKENS,
     ReplayDualLinear,
     ReplayLinear,
     SkipFwdLinearZeroAlloc,
@@ -67,8 +68,11 @@ from halo.models.recompute_terminal import (
     is_plain_replay_linear,
     is_recompute_skip_target,
     linear_or_skip_recompute,
+    run_with_shared_overlap,
     scoped_glu_replay_reserve,
+    scoped_shared_overlap,
     set_recompute_skip_target_id,
+    supports_shared_experts_overlap,
 )
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
@@ -1377,6 +1381,7 @@ def _build_decoder_forward(original):
                 **kwargs,
             )
         input_norm = self.input_layernorm
+        layer_in = hidden_states
         scope = active_recompute_scope()
         n_tokens_layer = (
             hidden_states.numel() // hidden_states.shape[-1]
@@ -1646,8 +1651,41 @@ def _build_decoder_forward(original):
             )
             else None
         )
+        shared_mod = getattr(self.mlp, "shared_experts", None)
+        can_overlap_shared = (
+            shared_mod is not None
+            and getattr(self.mlp, "ep_size", 1) > 1
+            and not hasattr(self.mlp, "shared_expert_gate")
+            and supports_shared_experts_overlap(
+                shared_mod,
+                hidden_states,
+                expected_types=(_UPSTREAM_MISTRAL4_MLP_CLS, mistral4_modeling.Mistral4MLP),
+            )
+        )
+        is_recomp_bwd = (
+            can_overlap_shared
+            and scope is not None
+            and scope.is_recompute
+            and scope.is_reentrant
+            and torch.is_grad_enabled()
+        )
+        is_prelaunch_fwd = (
+            can_overlap_shared
+            and (scope is None or (scope.is_reentrant and not scope.is_recompute))
+            and not env_flag("HALO_EP_SHARED_OVERLAP")
+        )
+        sync_t = layer_in if layer_in.requires_grad else (residual if residual.requires_grad else hidden_states)
         try:
-            with scoped_glu_replay_reserve(_reserve_mistral4_tier1_replay_bytes):
+            with (
+                scoped_glu_replay_reserve(_reserve_mistral4_tier1_replay_bytes),
+                scoped_shared_overlap(
+                    shared_mod if can_overlap_shared else None,
+                    hidden_states,
+                    sync_t,
+                    is_prelaunch_fwd=is_prelaunch_fwd,
+                    is_recomp_bwd=is_recomp_bwd,
+                ),
+            ):
                 if gmm_replay_slot is not None and scope is not None:
                     with grouped_mm_output_replay(
                         gmm_replay_slot,
@@ -1727,8 +1765,7 @@ def patch_mistral4_mlp() -> None:
         return
     original = mlp_cls.forward
 
-    @functools.wraps(original)
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def _mlp_body(self, x: torch.Tensor) -> torch.Tensor:
         scope = active_recompute_scope()
         n_tokens = x.numel() // x.shape[-1] if x.ndim >= 2 and x.shape[-1] > 0 else 0
         can_replay_gu = (
@@ -1772,6 +1809,10 @@ def patch_mistral4_mlp() -> None:
         if is_recompute_skip_target(self.down_proj):
             return linear_or_skip_recompute(self.down_proj, self.act_fn(self.gate_proj(x)) * self.up_proj(x))
         return original(self, x)
+
+    @functools.wraps(original)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return run_with_shared_overlap(self, x, _mlp_body)
 
     setattr(forward, _MLP_FORWARD_ATTR, True)
     patch_layer_forward(mlp_cls, forward)
@@ -1943,7 +1984,9 @@ def _build_model_forward(original):
         # sequence length (S>=8k -> Tier 0 8k..32k FLOP/B; 4k<=S<8k -> Tier 1 ~4k FLOP/B; 2k<=S<4k -> Tier 2 ~2k;
         # S<2k -> Tier 3a ~1k FLOP/B).
         fa_tier = 0 if seq_len_eff >= 8192 else (1 if seq_len_eff >= 4096 else (2 if seq_len_eff >= 2048 else 3))
-        shared_overlap = env_flag("HALO_EP_SHARED_OVERLAP")
+        shared_overlap = env_flag("HALO_EP_SHARED_OVERLAP") or (
+            uses_ep_async_dw() and n_tokens_model <= SHARED_OVERLAP_MAX_TOKENS
+        )
         t0_suffix = [0] * (n_layers + 1)
         t1_suffix = [0] * (n_layers + 1)
         t2_suffix = [0] * (n_layers + 1)
@@ -1976,7 +2019,7 @@ def _build_model_forward(original):
                 cur_fa = fa_b_per_layer[layer_idx]
                 # Tier 1 protects remaining layers' Tier-0 FA4 when S>=8k.
                 tier1_margin = rem_t0
-                # Under HALO_EP_SHARED_OVERLAP=1, shared_fn runs before routed grouped_mm so cur_shared is already live.
+                # Under shared_experts overlap, shared_fn runs before routed grouped_mm so cur_shared is already live.
                 cur_shared_after_gmm = 0 if shared_overlap else cur_shared
                 # Tier 2 (gmm_down) protects remaining layers' Tier 0+1 + current layer's post-gmm shared_gu.
                 gmm_down_margin = rem_t0 + rem_t1 + cur_shared_after_gmm

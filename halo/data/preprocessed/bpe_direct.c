@@ -180,8 +180,9 @@ void *bpe_direct_decode_worker(void *arg) {
 #endif
         if (dlen > 0) {
             if (t->verify_merges) {
-                if (dlen <= 1 || dlen > STACK_BPE_LIMIT) continue;
-                int32_t syms[STACK_BPE_LIMIT];
+                /* Direct vocab under verify_merges targets the 4..16-byte ASCII fast-miss window. */
+                if (dlen < 4 || dlen > 16) continue;
+                int32_t syms[16];
                 const BpeModel *m = t->model;
                 int out_n;
                 uint8_t hi = 0;
@@ -189,10 +190,8 @@ void *bpe_direct_decode_worker(void *arg) {
                     for (int j = 0; j < dlen; j++) hi |= dec_buf.buf[j];
                 }
                 if ((hi & 0x80u) == 0u && m->ascii_pair != NULL) {
-                    if (dlen <= 3) continue;
                     out_n = bpe_merge_stack_ascii(m, dec_buf.buf, dlen, syms);
                 } else {
-                    /* Optional cache under verify_merges: skip non-ASCII tokens (halves load time & L3 footprint). */
                     continue;
                 }
                 if (out_n != 1 || syms[0] != vs->recs[i].id) continue;

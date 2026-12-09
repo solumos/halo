@@ -681,16 +681,16 @@ BpeModel *bpe_model_create(
         bpe_team_run(&team, team_ascii_pair_fn, &ap_ctx);
     }
 
-    /* 4. Build direct raw-byte vocab table only when required (ignore_merges == 1). */
-    if (!m->ignore_merges) {
-        for (int32_t t = 0; t < v_nslices; t++) {
-            free(vtasks[t].recs);
-            vtasks[t].recs = NULL;
-        }
-    } else {
+    /* 4. Build direct raw-byte vocab table: full exact table when ignore_merges, or merge-verified
+     * 4..16-byte ASCII table otherwise so private worker cache misses resolve in O(1) without merging. */
 #ifdef BPE_NO_DIRECT_VOCAB
-        goto fail_all;
+    if (m->ignore_merges) goto fail_all;
+    for (int32_t t = 0; t < v_nslices; t++) {
+        free(vtasks[t].recs);
+        vtasks[t].recs = NULL;
+    }
 #else
+    {
         DirectDecodeTask dtasks[16];
         memset(dtasks, 0, sizeof(dtasks));
         for (int32_t t = 0; t < v_nslices; t++) {
@@ -699,7 +699,7 @@ BpeModel *bpe_model_create(
             dtasks[t].cp_to_byte = is_sp_mode ? NULL : cp_to_byte;
             dtasks[t].model = m;
             dtasks[t].is_sp_mode = is_sp_mode;
-            dtasks[t].verify_merges = is_sp_mode ? 1 : 0;
+            dtasks[t].verify_merges = (m->ignore_merges && !is_sp_mode) ? 0 : 1;
         }
         DirectPhaseCtx dp_ctx = {dtasks, v_nslices, NULL};
         bpe_team_run(&team, team_direct_decode_fn, &dp_ctx);
@@ -798,8 +798,8 @@ BpeModel *bpe_model_create(
                 vtasks[t].recs = NULL;
             }
         }
-#endif /* BPE_NO_DIRECT_VOCAB */
     }
+#endif /* BPE_NO_DIRECT_VOCAB */
 
     bpe_team_destroy(&team);
     free(v_map);

@@ -38,6 +38,7 @@ from halo.models.recompute_terminal import (
     get_glu_replay_reserve_fn,
     is_plain_replay_linear,
     linear_or_skip_recompute,
+    run_with_shared_overlap,
     try_alias_cat_dim0_no_grad,
 )
 
@@ -409,7 +410,7 @@ def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
 
 def _fused_glu_forward(self, x: torch.Tensor) -> torch.Tensor:
     """`down(act(gate(x)) * up(x))` with the activation and multiply in one kernel."""
-    return _fused_glu_dispatch(self, x, getattr(self, _GLU_MUL_ATTR))
+    return run_with_shared_overlap(self, x, _fused_glu_dispatch, getattr(self, _GLU_MUL_ATTR))
 
 
 def _fused_glu_mlp_class(original: type) -> type:
@@ -425,7 +426,7 @@ def _fused_glu_mlp_class(original: type) -> type:
             glu = getattr(self, _GLU_MUL_ATTR)
             if glu is None:
                 return original.forward(self, x)
-            return _fused_glu_dispatch(self, x, glu)
+            return run_with_shared_overlap(self, x, _fused_glu_dispatch, glu)
 
     return _rebrand(_FusedGluMLP, original, "glu_mlp")
 

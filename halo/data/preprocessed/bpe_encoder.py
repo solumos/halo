@@ -36,27 +36,27 @@ from halo.hardware import available_cpu_count
 logger = logging.getLogger(__name__)
 
 _C_DIR = Path(__file__).parent
-_C_SHARED_STACK_UNIT: tuple[str, str] = ("bpe_stack_merge.c", "-O1")
+_C_SHARED_STACK_UNIT: tuple[str, str] = ("bpe_stack_merge.c", "-O2")
 # Builder TUs link into a small builder .so first so bpe_model_create overlaps runtime encoder compiles.
 _C_BUILDER_ONLY_UNITS: tuple[tuple[str, str], ...] = (
-    ("bpe_model.c", "-O0"),
-    ("bpe_tables.c", "-O0"),
-    ("bpe_merges.c", "-O0"),
-    ("bpe_json.c", "-O0"),
     ("bpe_direct.c", "-O1"),
+    ("bpe_tables.c", "-O1"),
+    ("bpe_merges.c", "-O1"),
+    ("bpe_json.c", "-O1"),
+    ("bpe_model.c", "-O0"),
 )
 # Heaviest TUs launch first so cold-compile stragglers finish before tokenizer load returns.
 _C_RUNTIME_COMMON_UNITS: tuple[tuple[str, str], ...] = (
-    ("bpe_word.c", "-O1"),
-    ("bpe_parquet_stream.c", "-O0"),
-    ("bpe_batches.c", "-O0"),
-    ("bpe_bfd_pack.c", "-O1"),
-    ("bpe_scan.c", "-O1"),
     ("../sources/parquet_snappy.c", "-O2"),
+    ("bpe_parquet_stream.c", "-O1"),
+    ("bpe_word.c", "-O1"),
+    ("bpe_scan.c", "-O1"),
+    ("bpe_doc.c", "-O1"),
+    ("bpe_bfd_pack.c", "-O1"),
+    ("../sources/parquet_decode.c", "-O1"),
+    ("../sources/parquet_thrift.c", "-O1"),
+    ("bpe_batches.c", "-O0"),
     ("bpe_pack.c", "-O0"),
-    ("bpe_doc.c", "-O0"),
-    ("../sources/parquet_decode.c", "-O0"),
-    ("../sources/parquet_thrift.c", "-O0"),
 )
 _BUILDER_H_FILES: tuple[str, ...] = (
     "bpe_types.h",
@@ -210,6 +210,9 @@ class _SplitBpeLibs:
 
     def has_failed(self) -> bool:
         return self._runtime_done and self._runtime is None
+
+    def is_runtime_ready(self) -> bool:
+        return self._runtime_done
 
     def attach_runtime_thread(self, thread: threading.Thread) -> None:
         with self._lock:
@@ -1095,7 +1098,7 @@ def _compile_and_load_split_bpe(
     builder_flags = extra_flags if needs_direct else (*extra_flags, "-DBPE_NO_DIRECT_VOCAB")
     builder_only_paths = [(_C_DIR / name, opt) for name, opt in active_builder_only]
     stack_unit_path = (_C_DIR / _C_SHARED_STACK_UNIT[0], _C_SHARED_STACK_UNIT[1])
-    builder_unit_paths = [*builder_only_paths, stack_unit_path] if needs_direct else list(builder_only_paths)
+    builder_unit_paths = [stack_unit_path, *builder_only_paths] if needs_direct else list(builder_only_paths)
     runtime_only_paths = [(_C_DIR / name, opt) for name, opt in (*family_units, *_C_RUNTIME_COMMON_UNITS)]
     runtime_all_paths = [*runtime_only_paths, stack_unit_path]
     builder_hdr_paths = [_C_DIR / name for name in _BUILDER_H_FILES]
@@ -1131,7 +1134,7 @@ def _compile_and_load_split_bpe(
         runtime_lib = _load_existing_so(runtime_so_path, _configure_runtime_signatures, f"{label} runtime")
         if runtime_lib is None:
             return None
-        builder_units = (*active_builder_only, _C_SHARED_STACK_UNIT) if needs_direct else active_builder_only
+        builder_units = (_C_SHARED_STACK_UNIT, *active_builder_only) if needs_direct else active_builder_only
         builder_lib = _compile_and_load_so(
             f"{so_prefix}-b",
             builder_units,
@@ -1172,20 +1175,26 @@ def _compile_and_load_split_bpe(
     builder_tmp_path = f"{builder_so_path}.{tag}.tmp.so"
     builder_only_objs = [f"{builder_so_path}.{tag}.{idx}.o" for idx in range(len(builder_only_paths))]
     stack_obj_path = f"{builder_so_path}.{tag}.stack.o"
-    builder_obj_paths = [*builder_only_objs, stack_obj_path] if needs_direct else list(builder_only_objs)
+    builder_obj_paths = [stack_obj_path, *builder_only_objs] if needs_direct else list(builder_only_objs)
     runtime_compile_paths = runtime_only_paths if needs_direct else runtime_all_paths
     runtime_obj_paths = [f"{runtime_so_path}.{tag}.{idx}.o" for idx in range(len(runtime_compile_paths))]
+    rt_o2_units = [u for u in runtime_compile_paths if u[1] == "-O2"]
+    rt_o2_objs = [obj for u, obj in zip(runtime_compile_paths, runtime_obj_paths, strict=True) if u[1] == "-O2"]
+    rt_rest_units = [u for u in runtime_compile_paths if u[1] != "-O2"]
+    rt_rest_objs = [obj for u, obj in zip(runtime_compile_paths, runtime_obj_paths, strict=True) if u[1] != "-O2"]
     builder_procs: list[subprocess.Popen[bytes]] = []
     runtime_procs = []
     builder_replaced = False
     handed_off = False
     try:
-        # Spawn runtime TUs first so the -O2 family encoder straggler starts on CPU 0 immediately.
-        runtime_procs = _spawn_compile_units(
-            compiler, compiler_lean_flags, runtime_compile_paths, runtime_obj_paths, extra_flags
-        )
+        # Spawn -O2 runtime stragglers first, then builder TUs so bpe_model_create starts ASAP without
+        # queuing behind lightweight -O1/-O0 runtime TUs.
+        runtime_procs = _spawn_compile_units(compiler, compiler_lean_flags, rt_o2_units, rt_o2_objs, extra_flags)
         builder_procs = _spawn_compile_units(
             compiler, compiler_lean_flags, builder_unit_paths, builder_obj_paths, builder_flags
+        )
+        runtime_procs.extend(
+            _spawn_compile_units(compiler, compiler_lean_flags, rt_rest_units, rt_rest_objs, extra_flags)
         )
 
         builder_err = _wait_compile_procs(builder_procs)
@@ -1347,7 +1356,7 @@ def _load_native_library_for(
     if _load_native_library is not _DEFAULT_LOAD_NATIVE_LIBRARY:
         return _load_native_library()
     fam, eff_nfc = _normalize_family_cap(family_key, has_nfc)
-    eff_direct = bool(needs_direct)
+    eff_direct = True
     if fam == 0 and eff_nfc and eff_direct:
         return _load_native_library()
     if _native_lib is False:
@@ -3877,6 +3886,12 @@ def _build_from_parsed(
         )
         base_addr = int(raw_arr.ctypes.data)
 
+        # Leave 2 cores uncontended for the in-flight -O2 runtime encoder/snappy compile + link.
+        model_threads = (
+            max(1, num_threads - 2)
+            if isinstance(lib, _SplitBpeLibs) and not lib.is_runtime_ready() and num_threads >= 4
+            else num_threads
+        )
         model_ptr = builder_lib.bpe_model_create(
             base_addr + v0,
             v1 - v0,
@@ -3891,7 +3906,7 @@ def _build_from_parsed(
             len(added_bytes),
             num_vocab_added,
             inline_simple_added,
-            num_threads,
+            model_threads,
         )
         if not model_ptr:
             if isinstance(lib, _SplitBpeLibs):
