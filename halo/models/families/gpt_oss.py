@@ -584,8 +584,15 @@ class _FusedStackedQKVAndHalfRoPE(torch.autograd.Function):
         if (bq is None) != (bk is None) or (bq is None) != (bv is None):
             raise ValueError("_FusedStackedQKVAndHalfRoPE requires biases to be all present or all None")
         with torch.amp.autocast(x.device.type, enabled=False):
-            w_cat = torch.cat((wq, wk, wv), dim=0)
-            b_cat = torch.cat((bq, bk, bv), dim=0) if bq is not None else None
+            w_cat = try_alias_cat_dim0_no_grad(wq, wk, wv)
+            if w_cat is None:
+                w_cat = torch.cat((wq, wk, wv), dim=0)
+            if bq is not None:
+                b_cat = try_alias_cat_dim0_no_grad(bq, bk, bv)
+                if b_cat is None:
+                    b_cat = torch.cat((bq, bk, bv), dim=0)
+            else:
+                b_cat = None
             qkv = F.linear(x, w_cat, b_cat)
             del w_cat, b_cat
         dq, dk = wq.shape[0], wk.shape[0]
@@ -1877,8 +1884,15 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                             hidden_states, wq, wk, wv, bq, bk, bv, cos, sin, self.head_dim
                         )
                 else:
-                    w_cat = torch.cat((wq, wk, wv), dim=0)
-                    b_cat = torch.cat((bq, bk, bv), dim=0) if bq is not None else None
+                    w_cat = try_alias_cat_dim0_no_grad(wq, wk, wv)
+                    if w_cat is None:
+                        w_cat = torch.cat((wq, wk, wv), dim=0)
+                    if bq is not None:
+                        b_cat = try_alias_cat_dim0_no_grad(bq, bk, bv)
+                        if b_cat is None:
+                            b_cat = torch.cat((bq, bk, bv), dim=0)
+                    else:
+                        b_cat = None
                     qkv = F.linear(hidden_states, w_cat, b_cat)
                     del w_cat, b_cat
                     dq, dk = wq.shape[0], wk.shape[0]

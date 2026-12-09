@@ -302,40 +302,58 @@ class FusedDualLinear(torch.autograd.Function):
         return dx, dw1, dw2
 
 
-def can_alias_cat_dim0(w1: torch.Tensor, w2: torch.Tensor) -> bool:
-    """True when two 2-D plain weights sit back-to-back in one storage so dim-0 concat needs no copy."""
+def can_alias_cat_dim0(*tensors: torch.Tensor) -> bool:
+    """True when ``>= 2`` 1-D or 2-D plain tensors sit back-to-back in one storage so dim-0 concat needs no copy."""
+    if len(tensors) < 2:
+        return False
+    first = tensors[0]
+    ndim = first.ndim
     if (
-        type(w1.data) is not torch.Tensor
-        or type(w2.data) is not torch.Tensor
-        or hasattr(w1, "_local_tensor")
-        or hasattr(w2, "_local_tensor")
-        or not (w1.is_contiguous() and w2.is_contiguous())
-        or w1.ndim != 2
-        or w2.ndim != 2
-        or w1.numel() <= 0
-        or w2.numel() <= 0
-        or w1.shape[1] != w2.shape[1]
-        or w1.dtype != w2.dtype
-        or w1.device != w2.device
+        ndim not in (1, 2)
+        or type(first.data) is not torch.Tensor
+        or hasattr(first, "_local_tensor")
+        or not first.is_contiguous()
+        or first.numel() <= 0
     ):
         return False
-    storage = w1.untyped_storage()
-    if storage.data_ptr() != w2.untyped_storage().data_ptr() or w1.data_ptr() + w1.nbytes != w2.data_ptr():
-        return False
-    needed_bytes = (w1.storage_offset() + w1.numel() + w2.numel()) * w1.element_size()
-    return storage.nbytes() >= needed_bytes
+    storage = first.untyped_storage()
+    storage_ptr = storage.data_ptr()
+    expected_ptr = first.data_ptr() + first.nbytes
+    total_numel = first.numel()
+    tail_shape = first.shape[1:]
+    dtype = first.dtype
+    device = first.device
+    for t in tensors[1:]:
+        if (
+            t.ndim != ndim
+            or type(t.data) is not torch.Tensor
+            or hasattr(t, "_local_tensor")
+            or not t.is_contiguous()
+            or t.numel() <= 0
+            or t.shape[1:] != tail_shape
+            or t.dtype != dtype
+            or t.device != device
+            or t.untyped_storage().data_ptr() != storage_ptr
+            or t.data_ptr() != expected_ptr
+        ):
+            return False
+        expected_ptr += t.nbytes
+        total_numel += t.numel()
+    return storage.nbytes() >= (first.storage_offset() + total_numel) * first.element_size()
 
 
-def try_alias_cat_dim0_no_grad(w1: torch.Tensor, w2: torch.Tensor) -> torch.Tensor | None:
-    """Zero-copy dim-0 concatenation view under ``no_grad`` when two 2-D weights sit back-to-back."""
-    if torch.is_grad_enabled() or not can_alias_cat_dim0(w1, w2):
+def try_alias_cat_dim0_no_grad(*tensors: torch.Tensor) -> torch.Tensor | None:
+    """Zero-copy dim-0 concatenation view under ``no_grad`` when 1-D or 2-D tensors sit back-to-back."""
+    if torch.is_grad_enabled() or not can_alias_cat_dim0(*tensors):
         return None
-    out = torch.empty((0,), dtype=w1.dtype, device=w1.device)
+    first = tensors[0]
+    total_dim0 = sum(t.shape[0] for t in tensors)
+    out = torch.empty((0,), dtype=first.dtype, device=first.device)
     out.set_(
-        w1.untyped_storage(),
-        w1.storage_offset(),
-        (w1.shape[0] + w2.shape[0], w1.shape[1]),
-        (w1.shape[1], 1),
+        first.untyped_storage(),
+        first.storage_offset(),
+        (total_dim0, *first.shape[1:]),
+        (first.shape[1], 1) if first.ndim == 2 else (1,),
     )
     return out
 

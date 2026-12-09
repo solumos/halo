@@ -1171,7 +1171,7 @@ def reduce_dw_part(dw_part: torch.Tensor, out_dtype: torch.dtype) -> torch.Tenso
         row0 = dw_part[0]
         return row0 if row0.dtype == out_dtype else row0.to(out_dtype)
     out = torch.empty((width,), device=dw_part.device, dtype=out_dtype)
-    block_w, num_warps = (8, 2) if 1024 <= width <= 2048 else ((16, 2) if width > 2048 else (32, 4))
+    block_w, num_warps = (16, 2) if 1024 <= width <= 2048 else ((32, 2) if width > 2048 else (32, 4))
     gx = (width + block_w - 1) // block_w
     dev_idx = (dw_part.device.index or 0) if dw_part.device.type == "cuda" else -1
     align_or = ((dw_part.data_ptr() | out.data_ptr()) & 15) | ((n_ctas | width) >> 31)
@@ -1245,10 +1245,9 @@ def _bwd_grid_cached(
     if not compute_dw:
         return block_m, triton.cdiv(n_rows, block_m)
     sm_count = _sm_count(dev_index) if dev_index >= 0 else 1
-    # Cap CTA count and keep min_rows >= 16 so dw_part stays <= ~4 MiB at H=4096 (<= 1 MiB at 1k) and
-    # _reduce_dw_part_kernel runs in <= 4-8 iterations even for narrow dual_rms widths.
+    # Scale min_rows (4/8/16) with n_rows so 1k-4k saturate all SMs while dw_part stays <= ~5 MiB in L2.
     ctas_per_sm = min(max_ctas_per_sm, 8 if num_warps <= 4 else (4 if num_warps == 8 else 2))
-    min_rows = max(block_m, 16)
+    min_rows = max(block_m, 4 if n_rows <= 2048 else (8 if n_rows <= 8192 else 16))
     raw_rows = max(min_rows, triton.cdiv(n_rows, sm_count * ctas_per_sm))
     rows_per_cta = triton.cdiv(raw_rows, block_m) * block_m
     return rows_per_cta, triton.cdiv(n_rows, rows_per_cta)

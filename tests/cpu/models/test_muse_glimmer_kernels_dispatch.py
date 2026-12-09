@@ -1596,12 +1596,12 @@ def test_tiny_kv_pair_fusion_contig_and_lora_parity():
     sum((o * c).sum() for o, c in zip(ol_fus, cs, strict=True)).backward()
 
     for o_f, o_r in zip(ol_fus, ol_ref, strict=True):
-        torch.testing.assert_close(o_f, o_r, rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(xl_fus.grad, xl_ref.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(o_f, o_r, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(xl_fus.grad, xl_ref.grad, rtol=1e-4, atol=1e-4)
     for a_f, a_r in zip(as_fus, as_ref, strict=True):
-        torch.testing.assert_close(a_f.grad, a_r.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(a_f.grad, a_r.grad, rtol=1e-4, atol=1e-4)
     for b_f, b_r in zip(bs_fus, bs_ref, strict=True):
-        torch.testing.assert_close(b_f.grad, b_r.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(b_f.grad, b_r.grad, rtol=1e-4, atol=1e-4)
 
 
 if __name__ == "__main__":

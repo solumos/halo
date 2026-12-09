@@ -1485,7 +1485,11 @@ def _softcap_scale_ce_kernel(
         y_beaten = x_y_eff_log2 != x_y_eff_log2
         for start in range(0, full_end, BLOCK_SIZE):
             tile_ptr = row_ptr + start
-            x = tl.load(tile_ptr + offs, eviction_policy="evict_first").to(tl.float32)
+            x = (
+                tl.load(tile_ptr + offs).to(tl.float32)
+                if HAS_GRADIENTS
+                else tl.load(tile_ptr + offs, eviction_policy="evict_first").to(tl.float32)
+            )
             x_eff = softcap_log2 * _fast_tanh(x * inv_softcap) if HAS_SOFTCAP else x * logit_scale_log2
             blk_max = tl.max(x_eff, axis=0)
             if RETURN_PREDICTED_TOKENS:
@@ -1506,7 +1510,11 @@ def _softcap_scale_ce_kernel(
         if full_end < valid_cols:
             tile_ptr = row_ptr + full_end
             mask = offs < (valid_cols - full_end)
-            x = tl.load(tile_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            x = (
+                tl.load(tile_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+                if HAS_GRADIENTS
+                else tl.load(tile_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            )
             x_eff = softcap_log2 * _fast_tanh(x * inv_softcap) if HAS_SOFTCAP else x * logit_scale_log2
             x_masked = tl.where(mask, x_eff, -float("inf"))
             blk_max = tl.max(x_masked, axis=0)
@@ -2059,7 +2067,6 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 dev_idx_flce = device.index if device.index is not None else torch.cuda.current_device()
                 flce_key = (
                     dev_idx_flce,
-                    full_logits_bytes,
                     hidden_size,
                     vocab_size,
                     h_mm.element_size(),
@@ -3252,10 +3259,23 @@ def _build_active_row_maps_sync_free(mask_flat: torch.Tensor, n_active: int) -> 
     active_idx = torch.empty((n_active,), dtype=torch.int64, device=mask_flat.device)
     inv_idx = torch.empty((n_rows,), dtype=torch.int32, device=mask_flat.device)
     if n_rows > 0:
-        grid = (triton.cdiv(n_rows, _COMPACT_SCATTER_BLOCK),)
-        _scatter_valid_indices_kernel[grid](
-            mask_u8, pos, active_idx, inv_idx, n_rows, BLOCK_SIZE=_COMPACT_SCATTER_BLOCK
+        gx = triton.cdiv(n_rows, _COMPACT_SCATTER_BLOCK)
+        dev_idx = (mask_u8.device.index or 0) if mask_u8.is_cuda else -1
+        align_or = ((mask_u8.data_ptr() | pos.data_ptr() | active_idx.data_ptr() | inv_idx.data_ptr()) & 15) | (
+            n_rows >> 31
         )
+        key = (_scatter_valid_indices_kernel, dev_idx, _COMPACT_SCATTER_BLOCK)
+        args = (mask_u8, pos, active_idx, inv_idx, n_rows)
+        if not try_direct_launch(_scatter_valid_indices_kernel, gx, 1, 1, key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _scatter_valid_indices_kernel,
+                (gx,),
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {"BLOCK_SIZE": _COMPACT_SCATTER_BLOCK},
+            )
     return active_idx, inv_idx
 
 

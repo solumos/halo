@@ -184,17 +184,23 @@ def _triton_masked_histogram_into(
                 {"BLOCK_N": _PRIVATIZED_BLOCK_N, "NUM_BINS": num_bins, "OUT_DTYPE": tl_dtype},
             )
         return out
-    grid = (triton.cdiv(n_elements, _SCATTER_BLOCK_N),)
-    _scatter_repeated_masked_histogram_kernel[grid](
-        flat,
-        mask_flat,
-        out,
-        n_elements,
-        num_tokens,
-        top_k,
-        BLOCK_N=_SCATTER_BLOCK_N,
-        OUT_DTYPE=tl_dtype,
+    gx = triton.cdiv(n_elements, _SCATTER_BLOCK_N)
+    dev_idx = (flat.device.index or 0) if flat.device.type == "cuda" else -1
+    key = (_scatter_repeated_masked_histogram_kernel, dev_idx, flat.dtype, mask_flat.dtype, out.dtype, top_k)
+    align_or = ((flat.data_ptr() | mask_flat.data_ptr() | out.data_ptr()) & 15) | (
+        (n_elements | num_tokens | top_k) >> 31
     )
+    args = (flat, mask_flat, out, n_elements, num_tokens, top_k)
+    if not try_direct_launch(_scatter_repeated_masked_histogram_kernel, gx, 1, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _scatter_repeated_masked_histogram_kernel,
+            (gx,),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {"BLOCK_N": _SCATTER_BLOCK_N, "OUT_DTYPE": tl_dtype},
+        )
     return out
 
 
@@ -225,16 +231,22 @@ def _triton_histogram_into(
             )
         return out
     w_flat = flat if weights is None else (weights if weights.is_contiguous() else weights.contiguous())
-    grid = (triton.cdiv(n_elements, _SCATTER_BLOCK_N),)
-    _scatter_histogram_kernel[grid](
-        flat,
-        w_flat,
-        out,
-        n_elements,
-        BLOCK_N=_SCATTER_BLOCK_N,
-        HAS_WEIGHTS=weights is not None,
-        OUT_DTYPE=tl_dtype,
-    )
+    gx = triton.cdiv(n_elements, _SCATTER_BLOCK_N)
+    dev_idx = (flat.device.index or 0) if flat.device.type == "cuda" else -1
+    has_weights = weights is not None
+    key = (_scatter_histogram_kernel, dev_idx, flat.dtype, w_flat.dtype, out.dtype, has_weights)
+    align_or = ((flat.data_ptr() | w_flat.data_ptr() | out.data_ptr()) & 15) | (n_elements >> 31)
+    args = (flat, w_flat, out, n_elements)
+    if not try_direct_launch(_scatter_histogram_kernel, gx, 1, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _scatter_histogram_kernel,
+            (gx,),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {"BLOCK_N": _SCATTER_BLOCK_N, "HAS_WEIGHTS": has_weights, "OUT_DTYPE": tl_dtype},
+        )
     return out
 
 

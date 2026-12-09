@@ -56,10 +56,12 @@ def _stage_layer_offs(offsets: list[int], device: torch.device) -> torch.Tensor:
 
 
 def _routing_rows_per_cta(n_tokens: int, *, backward: bool = False) -> int:
-    if backward and n_tokens >= 16384:
+    if n_tokens >= 16384:
         return 8
-    if (backward and n_tokens >= 4096) or (not backward and n_tokens >= 16384):
+    if n_tokens >= 4096:
         return 4
+    if not backward and n_tokens >= 2048:
+        return 2
     return 1
 
 
