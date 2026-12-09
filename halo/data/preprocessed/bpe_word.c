@@ -311,38 +311,72 @@ int bpe_encode_word_slow(
     int32_t syms[16];
     int n = 0;
     int is_ascii = (((w0 | w1) & 0x8080808080808080ULL) == 0ULL);
-    if (wlen == 2u && is_ascii && m->ascii_pair != NULL && !m->ignore_merges) {
-        AsciiPairMerge ap = m->ascii_pair[((uint32_t)word[0] << 7) | (uint32_t)word[1]];
-        if (ap.rank != UINT32_MAX) {
-            syms[0] = ap.merged;
-            n = 1;
-        } else {
-            syms[0] = is_sp ? m->sp_ascii_to_id[word[0]] : m->byte_to_id[word[0]];
-            syms[1] = is_sp ? m->sp_ascii_to_id[word[1]] : m->byte_to_id[word[1]];
-            n = 2;
-        }
-    } else if (m->direct_vocab != NULL && (m->ignore_merges || (wlen >= 4u && is_ascii))) {
-        int32_t direct_id = -1;
-        if (bpe_direct_vocab_lookup(
-                m->direct_vocab, m->direct_seg_mask, m->direct_seg_shift, m->direct_seg_and,
-                m->direct_arena, word, wlen, &direct_id
-            )) {
-            syms[0] = direct_id;
-            n = 1;
+    FastWordSlot *sh_slot = NULL;
+    if (wlen >= 2u && wlen <= 8u && m->shared_fast != NULL) {
+        sh_slot = &m->shared_fast[(uint32_t)h & SHARED_FAST_MASK];
+        uint32_t smeta = __atomic_load_n(&sh_slot->meta, __ATOMIC_ACQUIRE);
+        if (smeta != 0u && smeta != 0xFFFFFFFFu &&
+            (smeta >> FAST_META_LEN_SHIFT) == (uint32_t)wlen && sh_slot->k0 == w0) {
+            syms[0] = (int32_t)(smeta & FAST_META_VAL0_MASK);
+            if (smeta & FAST_META_PAIR_BIT) {
+                syms[1] = sh_slot->val1;
+                n = 2;
+            } else {
+                n = 1;
+            }
+            sh_slot = NULL;
         }
     }
     if (n == 0) {
-        if (is_ascii && m->ascii_pair != NULL) {
-            n = bpe_merge_stack_ascii(m, word, (int)wlen, syms);
-        } else if (is_sp) {
+        if (wlen == 2u && is_ascii && m->ascii_pair != NULL && !m->ignore_merges) {
+            AsciiPairMerge ap = m->ascii_pair[((uint32_t)word[0] << 7) | (uint32_t)word[1]];
+            if (ap.rank != UINT32_MAX) {
+                syms[0] = ap.merged;
+                n = 1;
+            } else {
+                syms[0] = is_sp ? m->sp_ascii_to_id[word[0]] : m->byte_to_id[word[0]];
+                syms[1] = is_sp ? m->sp_ascii_to_id[word[1]] : m->byte_to_id[word[1]];
+                n = 2;
+            }
+        } else if (m->direct_vocab != NULL && (m->ignore_merges || (wlen >= 4u && is_ascii))) {
+            int32_t direct_id = -1;
+            if (bpe_direct_vocab_lookup(
+                    m->direct_vocab, m->direct_seg_mask, m->direct_seg_shift, m->direct_seg_and,
+                    m->direct_arena, word, wlen, &direct_id
+                )) {
+                syms[0] = direct_id;
+                n = 1;
+            }
+        }
+        if (n == 0) {
+            if (is_ascii && m->ascii_pair != NULL) {
+                n = bpe_merge_stack_ascii(m, word, (int)wlen, syms);
+            } else if (is_sp) {
 #if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
-            n = bpe_merge_stack_ids(m, syms, (int)bpe_sp_map_initial_symbols(m, word, wlen, syms));
+                n = bpe_merge_stack_ids(m, syms, (int)bpe_sp_map_initial_symbols(m, word, wlen, syms));
 #else
-            return -1;
+                return -1;
 #endif
-        } else {
-            for (size_t i = 0; i < wlen; i++) syms[i] = m->byte_to_id[word[i]];
-            n = bpe_merge_stack_ids(m, syms, (int)wlen);
+            } else {
+                for (size_t i = 0; i < wlen; i++) syms[i] = m->byte_to_id[word[i]];
+                n = bpe_merge_stack_ids(m, syms, (int)wlen);
+            }
+        }
+        if (sh_slot != NULL && (unsigned)(n - 1) <= 1u &&
+            syms[0] >= 0 && (uint32_t)syms[0] <= FAST_META_VAL0_MASK) {
+            if (__atomic_load_n(&sh_slot->meta, __ATOMIC_RELAXED) == 0u) {
+                uint32_t expected = 0u;
+                if (__atomic_compare_exchange_n(
+                        &sh_slot->meta, &expected, 0xFFFFFFFFu, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED
+                    )) {
+                    sh_slot->k0 = w0;
+                    sh_slot->val1 = (n == 2) ? syms[1] : 0;
+                    uint32_t fmeta = ((uint32_t)wlen << FAST_META_LEN_SHIFT)
+                        | (n == 2 ? FAST_META_PAIR_BIT : 0u)
+                        | (uint32_t)syms[0];
+                    __atomic_store_n(&sh_slot->meta, fmeta, __ATOMIC_RELEASE);
+                }
+            }
         }
     }
     if (idvec_reserve(out, (int64_t)n) != 0) return -1;

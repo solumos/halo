@@ -191,6 +191,12 @@ def uses_ep_slice_mm() -> bool:
     return env_flag("HALO_EP_SLICE_MM", True)
 
 
+def uses_ep_async_dw() -> bool:
+    """Whether plain bf16 leaf expert weight gradients and parallel dense MLP branches overlap with DeepEP on a shared
+    side CUDA stream."""
+    return env_flag("HALO_EP_ASYNC_DW", True)
+
+
 def uses_fused_moe_routing() -> bool:
     """Whether single-group ``EPGroupLimitedMoELayerBase`` routing uses the fused Triton kernel on CUDA."""
     return env_flag("HALO_FUSED_MOE_ROUTING", True)

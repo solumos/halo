@@ -7,10 +7,12 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from torch.autograd import Function
 
-from halo.env import uses_ep_slice_mm
+from halo.env import uses_ep_async_dw, uses_ep_slice_mm
+from halo.hardware import is_cuda_stream_capturing
 
 # torch's grouped GEMM reads every operand's trailing stride as a multiple of this; a rank or width below it is refused
 # with a stride error at the first matmul, not at construction.
@@ -25,14 +27,146 @@ GROUPED_MM_SMALL_TILE_DIM = 128
 # Gemma 4 M=704) regress under sequential launches vs F.grouped_mm.
 _SLICE_MM_MAX_EXPERTS = 32
 _SLICE_MM_MIN_ROWS = 16384
-_SLICE_MM_MIN_ROWS_PER_EXPERT = 3072
+_SLICE_MM_MIN_ROWS_PER_EXPERT = 6144
 _SLICE_MM_FEW_EXPERTS_MAX = 4
 _SLICE_MM_FEW_EXPERTS_MIN_ROWS = 4096
 _SLICE_MM_FEW_EXPERTS_MIN_WIDTH = 1024
 _HYBRID_SLICE_MM_MIN_EXPERTS = 9
 _HYBRID_SLICE_MM_MAX_ROWS = 131072
 _SLICE_MM_WIDE_EXPERT_MIN_DIM = 1536
+_ASYNC_DW_MIN_ROWS = 1024
+_ASYNC_DW_RING_SIZE = 2
 _grouped_mm_replay_tls = threading.local()
+_overlap_stream_lock = threading.Lock()
+_overlap_streams: dict[int, torch.cuda.Stream] = {}
+_dw_ring_events: dict[int, list[torch.cuda.Event]] = {}
+_dw_ring_cursors: dict[int, int] = {}
+_dw_sync_queued_tasks: set[tuple[int, int]] = set()
+_async_dw_pending_params: dict[int, set[int]] = {}
+
+
+def get_ep_overlap_stream(device: torch.device) -> torch.cuda.Stream:
+    """Shared per-device side CUDA stream for overlapping expert ``dW`` GEMMs and parallel dense FFNs with DeepEP."""
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _overlap_streams.get(dev_idx)
+    if stream is not None:
+        return stream
+    with _overlap_stream_lock:
+        stream = _overlap_streams.get(dev_idx)
+        if stream is None:
+            stream = torch.cuda.Stream(device=dev_idx)
+            _overlap_streams[dev_idx] = stream
+            _dw_ring_events[dev_idx] = [torch.cuda.Event() for _ in range(_ASYNC_DW_RING_SIZE)]
+            _dw_ring_cursors[dev_idx] = 0
+        return stream
+
+
+def sync_ep_overlap_stream_on_backward_exit(device: torch.device) -> None:
+    """Register a one-shot autograd final callback syncing the current stream with ``get_ep_overlap_stream(device)``."""
+    task_id = torch._C._current_graph_task_id()
+    if task_id == -1:
+        return
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (task_id, dev_idx)
+    with _overlap_stream_lock:
+        if key in _dw_sync_queued_tasks:
+            return
+        _dw_sync_queued_tasks.add(key)
+
+    def _sync_cb() -> None:
+        with _overlap_stream_lock:
+            _dw_sync_queued_tasks.discard(key)
+            _async_dw_pending_params.pop(dev_idx, None)
+            stream = _overlap_streams.get(dev_idx)
+        if stream is not None:
+            torch.cuda.current_stream(dev_idx).wait_stream(stream)
+
+    torch.autograd.Variable._execution_engine.queue_callback(_sync_cb)
+
+
+def _sync_if_async_dw_pending(mat_b: torch.Tensor | None) -> None:
+    if mat_b is None or not mat_b.is_cuda:
+        return
+    dev_idx = mat_b.device.index if mat_b.device.index is not None else torch.cuda.current_device()
+    with _overlap_stream_lock:
+        pending = _async_dw_pending_params.get(dev_idx)
+        if not pending or id(mat_b) not in pending:
+            return
+        pending.discard(id(mat_b))
+        stream = _overlap_streams.get(dev_idx)
+    if stream is not None:
+        torch.cuda.current_stream(dev_idx).wait_stream(stream)
+
+
+def _can_async_grouped_mm_dw(
+    mat_b: torch.Tensor | None,
+    mat_a: torch.Tensor | None,
+    grad_output: torch.Tensor,
+    offs: torch.Tensor | None,
+    *,
+    allow_async_dw: bool,
+) -> bool:
+    return (
+        allow_async_dw
+        and offs is not None
+        and mat_a is not None
+        and mat_b is not None
+        and mat_a.is_cuda
+        and mat_a.shape[0] >= _ASYNC_DW_MIN_ROWS
+        and mat_b.ndim == 3
+        and mat_b.shape[0] >= 2
+        and mat_b.is_leaf
+        and type(mat_b) is nn.Parameter
+        and mat_b.requires_grad
+        and mat_b.dtype == mat_a.dtype == grad_output.dtype
+        and not hasattr(mat_b, "_local_tensor")
+        and not mat_b._backward_hooks
+        and not getattr(mat_b, "_post_accumulate_grad_hooks", None)
+        and uses_ep_async_dw()
+        and not torch.compiler.is_compiling()
+        and not is_cuda_stream_capturing()
+        and not torch.is_deterministic_algorithms_enabled()
+        and not torch.is_anomaly_enabled()
+        and torch._C._current_graph_task_id() != -1
+    )
+
+
+def _enqueue_async_grouped_mm_dw(
+    mat_a: torch.Tensor,
+    mat_b: torch.Tensor,
+    grad_output: torch.Tensor,
+    offs: torch.Tensor,
+) -> None:
+    """Launch ``dW = F.grouped_mm(mat_a.T, grad_output, offs)`` on the shared overlap stream and accumulate into
+    ``mat_b.grad`` (caller returns ``None`` for ``grad_b`` so autograd skips ``AccumulateGrad`` on default stream)."""
+    dev = mat_a.device
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    overlap_stream = get_ep_overlap_stream(dev)
+    default_stream = torch.cuda.current_stream(dev)
+    sync_ep_overlap_stream_on_backward_exit(dev)
+
+    with _overlap_stream_lock:
+        ring = _dw_ring_events[dev_idx]
+        cursor = _dw_ring_cursors[dev_idx]
+        ev = ring[cursor]
+        _dw_ring_cursors[dev_idx] = (cursor + 1) % _ASYNC_DW_RING_SIZE
+        _async_dw_pending_params.setdefault(dev_idx, set()).add(id(mat_b))
+
+    # Bound live (mat_a, grad_output) memory across layers to at most _ASYNC_DW_RING_SIZE in-flight dW GEMMs.
+    default_stream.wait_event(ev)
+    overlap_stream.wait_stream(default_stream)
+    mat_a.record_stream(overlap_stream)
+    grad_output.record_stream(overlap_stream)
+    offs.record_stream(overlap_stream)
+    with torch.cuda.stream(overlap_stream):
+        dw = F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs)
+        if mat_b.grad is None:
+            mat_b.grad = dw
+        else:
+            mat_b.grad.record_stream(overlap_stream)
+            mat_b.grad.add_(dw)
+        dw.record_stream(default_stream)
+        ev.record(overlap_stream)
 
 
 def _materialize_broadcast_grad(grad_output: torch.Tensor) -> torch.Tensor:
@@ -80,6 +214,8 @@ def _slice_grouped_mm_backward(
     mat_b_device: torch.device,
     needs_a: bool,
     needs_b: bool,
+    offs: torch.Tensor | None = None,
+    allow_async_dw: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     if not needs_a and not needs_b:
         return None, None
@@ -89,38 +225,67 @@ def _slice_grouped_mm_backward(
         if needs_a
         else None
     )
-    grad_b = torch.empty(mat_b_shape, dtype=mat_b_dtype, device=mat_b_device) if needs_b else None
+    use_grouped_dw = needs_b and offs is not None and grad_output.shape[0] > 0 and mat_a is not None
+    grad_b = (
+        None
+        if use_grouped_dw
+        else (torch.empty(mat_b_shape, dtype=mat_b_dtype, device=mat_b_device) if needs_b else None)
+    )
     if grad_output.shape[0] == 0:
         if grad_b is not None:
+            _sync_if_async_dw_pending(mat_b)
             grad_b.zero_()
     else:
         with torch.amp.autocast("cuda", enabled=False):
-            start = 0
-            for expert_idx, count in enumerate(counts):
-                if count > 0:
-                    end = start + count
-                    go_slice = grad_output[start:end]
-                    if grad_a is not None:
-                        torch.mm(go_slice, mat_b[expert_idx].t(), out=grad_a[start:end])
-                    if grad_b is not None:
-                        torch.mm(mat_a[start:end].t(), go_slice, out=grad_b[expert_idx])
-                    start = end
-                elif grad_b is not None:
-                    grad_b[expert_idx].zero_()
+            if grad_a is not None or grad_b is not None:
+                if grad_b is not None:
+                    _sync_if_async_dw_pending(mat_b)
+                start = 0
+                for expert_idx, count in enumerate(counts):
+                    if count > 0:
+                        end = start + count
+                        go_slice = grad_output[start:end]
+                        if grad_a is not None:
+                            torch.mm(go_slice, mat_b[expert_idx].t(), out=grad_a[start:end])
+                        if grad_b is not None:
+                            torch.mm(mat_a[start:end].t(), go_slice, out=grad_b[expert_idx])
+                        start = end
+                    elif grad_b is not None:
+                        grad_b[expert_idx].zero_()
+        if use_grouped_dw:
+            assert mat_a is not None and offs is not None
+            if _can_async_grouped_mm_dw(mat_b, mat_a, grad_output, offs, allow_async_dw=allow_async_dw):
+                assert mat_b is not None
+                _enqueue_async_grouped_mm_dw(mat_a, mat_b, grad_output, offs)
+                grad_b = None
+            else:
+                _sync_if_async_dw_pending(mat_b)
+                grad_b = F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs)
     return grad_a, grad_b
 
 
 class _SliceGroupedMMFunction(Function):
-    """Contiguous per-expert ``torch.mm`` over host-known ``counts``, avoiding ``grouped_mm`` tile regressions at
-    large row counts with few local experts. Empty experts receive exact zero weight gradients."""
+    """Contiguous per-expert ``torch.mm`` over host-known ``counts`` for forward and ``dX``, with single-launch
+    ``F.grouped_mm`` (and optional side-stream overlap) for ``dW`` when ``offs`` is available."""
 
     @staticmethod
-    def forward(ctx, mat_a: torch.Tensor, mat_b: torch.Tensor, counts: tuple[int, ...]) -> torch.Tensor:
+    def forward(
+        ctx,
+        mat_a: torch.Tensor,
+        mat_b: torch.Tensor,
+        counts: tuple[int, ...],
+        offs: torch.Tensor | None = None,
+        allow_async_dw: bool = False,
+    ) -> torch.Tensor:
+        if offs is not None and offs.dtype != torch.int32:
+            offs = offs.to(torch.int32)
         ctx.save_for_backward(
             mat_a if mat_b.requires_grad else None,
-            mat_b if mat_a.requires_grad else None,
+            mat_b if (mat_a.requires_grad or mat_b.requires_grad) else None,
+            offs,
         )
         ctx.counts = counts
+        ctx.allow_async_dw = allow_async_dw
         ctx.mat_b_shape = mat_b.shape
         ctx.mat_b_dtype = mat_b.dtype
         ctx.mat_b_device = mat_b.device
@@ -128,7 +293,7 @@ class _SliceGroupedMMFunction(Function):
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        mat_a, mat_b = ctx.saved_tensors
+        mat_a, mat_b, offs = ctx.saved_tensors
         grad_a, grad_b = _slice_grouped_mm_backward(
             grad_output,
             mat_a,
@@ -139,23 +304,34 @@ class _SliceGroupedMMFunction(Function):
             ctx.mat_b_device,
             ctx.needs_input_grad[0],
             ctx.needs_input_grad[1],
+            offs=offs,
+            allow_async_dw=ctx.allow_async_dw,
         )
-        return grad_a, grad_b, None
+        return grad_a, grad_b, None, None, None
 
 
 class _HybridSliceGroupedMMFunction(Function):
-    """Uses ``F.grouped_mm`` for forward (faster at 8 < E <= 32 and M < 131072) and per-expert ``torch.mm`` slices
-    for backward dX/dW, keeping no-grad and grad forwards bit-identical."""
+    """Uses ``F.grouped_mm`` for forward (and ``dW``) and per-expert ``torch.mm`` slices for backward ``dX``, keeping
+    no-grad and grad forwards bit-identical."""
 
     @staticmethod
-    def forward(ctx, mat_a: torch.Tensor, mat_b: torch.Tensor, offs, counts: tuple[int, ...]) -> torch.Tensor:
+    def forward(
+        ctx,
+        mat_a: torch.Tensor,
+        mat_b: torch.Tensor,
+        offs,
+        counts: tuple[int, ...],
+        allow_async_dw: bool = False,
+    ) -> torch.Tensor:
         if offs is not None and offs.dtype != torch.int32:
             offs = offs.to(torch.int32)
         ctx.save_for_backward(
             mat_a if mat_b.requires_grad else None,
-            mat_b if mat_a.requires_grad else None,
+            mat_b if (mat_a.requires_grad or mat_b.requires_grad) else None,
+            offs,
         )
         ctx.counts = counts
+        ctx.allow_async_dw = allow_async_dw
         ctx.mat_b_shape = mat_b.shape
         ctx.mat_b_dtype = mat_b.dtype
         ctx.mat_b_device = mat_b.device
@@ -163,7 +339,7 @@ class _HybridSliceGroupedMMFunction(Function):
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        mat_a, mat_b = ctx.saved_tensors
+        mat_a, mat_b, offs = ctx.saved_tensors
         grad_a, grad_b = _slice_grouped_mm_backward(
             grad_output,
             mat_a,
@@ -174,8 +350,10 @@ class _HybridSliceGroupedMMFunction(Function):
             ctx.mat_b_device,
             ctx.needs_input_grad[0],
             ctx.needs_input_grad[1],
+            offs=offs,
+            allow_async_dw=ctx.allow_async_dw,
         )
-        return grad_a, grad_b, None, None
+        return grad_a, grad_b, None, None, None
 
 
 class _GroupedMMFunction(Function):
@@ -183,23 +361,30 @@ class _GroupedMMFunction(Function):
     inside the expert compute's ``autocast`` scope, and ``backward`` hands ``grad_output`` on uncast."""
 
     @staticmethod
-    def forward(ctx, mat_a, mat_b, offs):
+    def forward(ctx, mat_a, mat_b, offs, allow_async_dw: bool = False):
         if offs is not None and offs.dtype != torch.int32:
             offs = offs.to(torch.int32)
         ctx.save_for_backward(
             mat_a if mat_b.requires_grad else None,
-            mat_b if mat_a.requires_grad else None,
+            mat_b if (mat_a.requires_grad or mat_b.requires_grad) else None,
             offs,
         )
+        ctx.allow_async_dw = allow_async_dw
         return F.grouped_mm(mat_a, mat_b, offs=offs)
 
     @staticmethod
     def backward(ctx, grad_output):
         mat_a, mat_b, offs = ctx.saved_tensors
-        grad_mat_a, grad_mat_b = grouped_mm_grads(
-            mat_a, mat_b, grad_output, offs, ctx.needs_input_grad[0], ctx.needs_input_grad[1]
-        )
-        return grad_mat_a, grad_mat_b, None
+        needs_a, needs_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        if needs_b and _can_async_grouped_mm_dw(mat_b, mat_a, grad_output, offs, allow_async_dw=ctx.allow_async_dw):
+            go_m = _materialize_broadcast_grad(grad_output)
+            grad_a = F.grouped_mm(go_m, mat_b.transpose(-2, -1), offs=offs) if needs_a else None
+            _enqueue_async_grouped_mm_dw(mat_a, mat_b, go_m, offs)
+            return grad_a, None, None, None
+        if needs_b:
+            _sync_if_async_dw_pending(mat_b)
+        grad_mat_a, grad_mat_b = grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a, needs_b)
+        return grad_mat_a, grad_mat_b, None, None
 
 
 def _can_use_slice_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, recv_counts: tuple[int, ...] | None) -> bool:
@@ -243,13 +428,23 @@ class _ReplaySliceGroupedMMFunction(Function):
 
     @staticmethod
     def forward(
-        ctx, mat_a: torch.Tensor, mat_b: torch.Tensor, saved_out: torch.Tensor, counts: tuple[int, ...]
+        ctx,
+        mat_a: torch.Tensor,
+        mat_b: torch.Tensor,
+        saved_out: torch.Tensor,
+        counts: tuple[int, ...],
+        offs: torch.Tensor | None = None,
+        allow_async_dw: bool = False,
     ) -> torch.Tensor:
+        if offs is not None and offs.dtype != torch.int32:
+            offs = offs.to(torch.int32)
         ctx.save_for_backward(
             mat_a if mat_b.requires_grad else None,
-            mat_b if mat_a.requires_grad else None,
+            mat_b if (mat_a.requires_grad or mat_b.requires_grad) else None,
+            offs,
         )
         ctx.counts = counts
+        ctx.allow_async_dw = allow_async_dw
         ctx.mat_b_shape = mat_b.shape
         ctx.mat_b_dtype = mat_b.dtype
         ctx.mat_b_device = mat_b.device
@@ -260,7 +455,7 @@ class _ReplaySliceGroupedMMFunction(Function):
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        mat_a, mat_b = ctx.saved_tensors
+        mat_a, mat_b, offs = ctx.saved_tensors
         grad_a, grad_b = _slice_grouped_mm_backward(
             grad_output,
             mat_a,
@@ -271,22 +466,32 @@ class _ReplaySliceGroupedMMFunction(Function):
             ctx.mat_b_device,
             ctx.needs_input_grad[0],
             ctx.needs_input_grad[1],
+            offs=offs,
+            allow_async_dw=ctx.allow_async_dw,
         )
-        return grad_a, grad_b, None, None
+        return grad_a, grad_b, None, None, None, None
 
 
 class _ReplayGroupedMMFunction(Function):
     """Replay Pass-1 ``grouped_mm`` output during Pass-2 recompute while keeping exact ``grouped_mm_grads`` backward."""
 
     @staticmethod
-    def forward(ctx, mat_a: torch.Tensor, mat_b: torch.Tensor, offs, saved_out: torch.Tensor) -> torch.Tensor:
+    def forward(
+        ctx,
+        mat_a: torch.Tensor,
+        mat_b: torch.Tensor,
+        offs,
+        saved_out: torch.Tensor,
+        allow_async_dw: bool = False,
+    ) -> torch.Tensor:
         if offs is not None and offs.dtype != torch.int32:
             offs = offs.to(torch.int32)
         ctx.save_for_backward(
             mat_a if mat_b.requires_grad else None,
-            mat_b if mat_a.requires_grad else None,
+            mat_b if (mat_a.requires_grad or mat_b.requires_grad) else None,
             offs,
         )
+        ctx.allow_async_dw = allow_async_dw
         out = saved_out.detach()
         if out.device.type == "cuda":
             out.record_stream(torch.cuda.current_stream(out.device))
@@ -295,10 +500,16 @@ class _ReplayGroupedMMFunction(Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         mat_a, mat_b, offs = ctx.saved_tensors
-        grad_mat_a, grad_mat_b = grouped_mm_grads(
-            mat_a, mat_b, grad_output, offs, ctx.needs_input_grad[0], ctx.needs_input_grad[1]
-        )
-        return grad_mat_a, grad_mat_b, None, None
+        needs_a, needs_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        if needs_b and _can_async_grouped_mm_dw(mat_b, mat_a, grad_output, offs, allow_async_dw=ctx.allow_async_dw):
+            go_m = _materialize_broadcast_grad(grad_output)
+            grad_a = F.grouped_mm(go_m, mat_b.transpose(-2, -1), offs=offs) if needs_a else None
+            _enqueue_async_grouped_mm_dw(mat_a, mat_b, go_m, offs)
+            return grad_a, None, None, None, None
+        if needs_b:
+            _sync_if_async_dw_pending(mat_b)
+        grad_mat_a, grad_mat_b = grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a, needs_b)
+        return grad_mat_a, grad_mat_b, None, None, None
 
 
 def _release_replay_entries(entries: Any) -> None:
@@ -346,6 +557,7 @@ def grouped_mm_output_replay(
 
 
 def _run_grouped_mm_eager(mat_a, mat_b, *, offs=None, recv_counts: tuple[int, ...] | None = None):
+    allow_async_dw = recv_counts is not None
     if _can_use_slice_mm(mat_a, mat_b, recv_counts):
         assert recv_counts is not None
         if _uses_hybrid_slice_mm(mat_a, recv_counts, offs):
@@ -353,15 +565,15 @@ def _run_grouped_mm_eager(mat_a, mat_b, *, offs=None, recv_counts: tuple[int, ..
                 if offs is not None and offs.dtype != torch.int32:
                     offs = offs.to(torch.int32)
                 return F.grouped_mm(mat_a, mat_b, offs=offs)
-            return _HybridSliceGroupedMMFunction.apply(mat_a, mat_b, offs, recv_counts)
+            return _HybridSliceGroupedMMFunction.apply(mat_a, mat_b, offs, recv_counts, allow_async_dw)
         if not torch.is_grad_enabled() or not (mat_a.requires_grad or mat_b.requires_grad):
             return _slice_grouped_mm_forward(mat_a, mat_b, recv_counts)
-        return _SliceGroupedMMFunction.apply(mat_a, mat_b, recv_counts)
+        return _SliceGroupedMMFunction.apply(mat_a, mat_b, recv_counts, offs, allow_async_dw)
     if not torch.is_grad_enabled() or not (mat_a.requires_grad or mat_b.requires_grad):
         if offs is not None and offs.dtype != torch.int32:
             offs = offs.to(torch.int32)
         return F.grouped_mm(mat_a, mat_b, offs=offs)
-    return _GroupedMMFunction.apply(mat_a, mat_b, offs)
+    return _GroupedMMFunction.apply(mat_a, mat_b, offs, allow_async_dw)
 
 
 def grouped_mm(mat_a, mat_b, *, offs=None, recv_counts: tuple[int, ...] | None = None):
@@ -391,8 +603,10 @@ def grouped_mm(mat_a, mat_b, *, offs=None, recv_counts: tuple[int, ...] | None =
                     ):
                         if _can_use_slice_mm(mat_a, mat_b, recv_counts):
                             assert recv_counts is not None
-                            return _ReplaySliceGroupedMMFunction.apply(mat_a, mat_b, saved_out, recv_counts)
-                        return _ReplayGroupedMMFunction.apply(mat_a, mat_b, offs, saved_out)
+                            return _ReplaySliceGroupedMMFunction.apply(
+                                mat_a, mat_b, saved_out, recv_counts, offs, True
+                            )
+                        return _ReplayGroupedMMFunction.apply(mat_a, mat_b, offs, saved_out, recv_counts is not None)
         elif not torch.is_grad_enabled():
             out = _run_grouped_mm_eager(mat_a, mat_b, offs=offs, recv_counts=recv_counts)
             call_reserve_fn = replay_state.get("call_reserve_fn")

@@ -16,6 +16,7 @@ from transformers.models.gemma4 import modeling_gemma4
 
 from halo.env import (
     uses_direct_flash_replay,
+    uses_ep_async_dw,
     uses_gemma4_fused_gate_up,
     uses_gemma4_fused_layer,
     uses_gemma4_fused_qkv_sep,
@@ -73,7 +74,11 @@ from halo.kernels.gemma4_norms import (
     triple_rmsnorm_with_rstd,
     warm_gemma4_norm_kernels,
 )
-from halo.kernels.grouped_mm import grouped_mm_output_replay
+from halo.kernels.grouped_mm import (
+    get_ep_overlap_stream,
+    grouped_mm_output_replay,
+    sync_ep_overlap_stream_on_backward_exit,
+)
 from halo.kernels.rms_norm import (
     fused_rms_norm_with_rstd,
     replay_fused_rms_norm_with_residual,
@@ -3229,30 +3234,94 @@ def _gemma4_decoder_layer_forward_impl(
                     router_root_size=r_root,
                     return_residual=True,
                 )
-        mlp_out = _run_gemma4_mlp(
-            self.mlp,
-            mlp_in,
-            fused_layer=fused_layer,
-            scope=scope,
-            scope_resolved=True,
-            can_replay=can_replay_runtime,
+        can_overlap_mlp = (
+            residual.is_cuda
+            and getattr(self.experts, "ep_size", 1) > 1
+            and uses_ep_async_dw()
+            and not (scope is not None and (scope.is_recompute or not scope.is_reentrant))
+            and not torch.compiler.is_compiling()
+            and not is_cuda_stream_capturing()
+            and not torch.is_deterministic_algorithms_enabled()
+            and not torch.is_anomaly_enabled()
+            and not any(_has_module_hooks(m) for m in self.mlp.modules())
+            and (not torch.is_grad_enabled() or residual.requires_grad)
+            and all(
+                p.dtype == mlp_in.dtype
+                and type(p.data) is torch.Tensor
+                and not hasattr(p, "_local_tensor")
+                and not p._backward_hooks
+                and not getattr(p, "_post_accumulate_grad_hooks", None)
+                and (not torch.is_grad_enabled() or p.grad is None)
+                for p in self.mlp.parameters()
+            )
         )
-        _, top_k_weights, top_k_index = _router_project_and_select(
-            self.router,
-            router_scaled.reshape(-1, router_scaled.shape[-1]),
-            fused_layer=fused_layer,
-            scope=scope,
-            can_replay_runtime=can_replay_runtime,
-        )
-        moe_out = _run_gemma4_experts(
-            self,
-            moe_in.reshape(-1, moe_in.shape[-1]),
-            top_k_index,
-            top_k_weights,
-            scope=scope,
-            scope_resolved=True,
-            can_replay_runtime=can_replay_runtime,
-        ).reshape(residual.shape)
+        if can_overlap_mlp:
+            side = get_ep_overlap_stream(mlp_in.device)
+            current = torch.cuda.current_stream(mlp_in.device)
+            side.wait_stream(current)
+            mlp_in.record_stream(side)
+            # Launch dense MLP on the shared overlap stream BEFORE router+experts so it overlaps DeepEP host sync
+            # and NVLink dispatch/combine in forward, and DeepEPCombineBackward in backward.
+            with torch.cuda.stream(side):
+                mlp_out = _run_gemma4_mlp(
+                    self.mlp,
+                    mlp_in,
+                    fused_layer=fused_layer,
+                    scope=scope,
+                    scope_resolved=True,
+                    can_replay=can_replay_runtime,
+                )
+            _, top_k_weights, top_k_index = _router_project_and_select(
+                self.router,
+                router_scaled.reshape(-1, router_scaled.shape[-1]),
+                fused_layer=fused_layer,
+                scope=scope,
+                can_replay_runtime=can_replay_runtime,
+            )
+            moe_out = _run_gemma4_experts(
+                self,
+                moe_in.reshape(-1, moe_in.shape[-1]),
+                top_k_index,
+                top_k_weights,
+                scope=scope,
+                scope_resolved=True,
+                can_replay_runtime=can_replay_runtime,
+            ).reshape(residual.shape)
+            current.wait_stream(side)
+            mlp_out.record_stream(current)
+            if torch.is_grad_enabled() and residual.requires_grad:
+                dev = residual.device
+
+                def _sync_mlp_bwd(_grad: torch.Tensor) -> None:
+                    torch.cuda.current_stream(dev).wait_stream(side)
+                    sync_ep_overlap_stream_on_backward_exit(dev)
+
+                residual.register_hook(_sync_mlp_bwd)
+        else:
+            mlp_out = _run_gemma4_mlp(
+                self.mlp,
+                mlp_in,
+                fused_layer=fused_layer,
+                scope=scope,
+                scope_resolved=True,
+                can_replay=can_replay_runtime,
+            )
+            _, top_k_weights, top_k_index = _router_project_and_select(
+                self.router,
+                router_scaled.reshape(-1, router_scaled.shape[-1]),
+                fused_layer=fused_layer,
+                scope=scope,
+                can_replay_runtime=can_replay_runtime,
+            )
+            moe_out = _run_gemma4_experts(
+                self,
+                moe_in.reshape(-1, moe_in.shape[-1]),
+                top_k_index,
+                top_k_weights,
+                scope=scope,
+                scope_resolved=True,
+                can_replay_runtime=can_replay_runtime,
+            ).reshape(residual.shape)
         if (
             post_ffn_eps is not None
             and type(mlp_out) is torch.Tensor

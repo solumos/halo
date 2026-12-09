@@ -2843,5 +2843,83 @@ def test_o200k_and_tekken_inline_chunks_and_block64_boundaries(family: str, igno
         enc.close()
 
 
+@pytest.mark.parametrize("seq_length", [1, 64, 65, 512, 4096, 4097])
+@pytest.mark.parametrize("split_overflow", [True, False])
+def test_c_bfd_bitset_matches_trl_segment_tree_boundaries(seq_length: int, split_overflow: bool) -> None:
+    """Verify the 520-byte 2-level bitset BFD (seq_length <= 4096) and segment tree (> 4096) match TRL bit-for-bit."""
+    rng = random.Random(1000 + seq_length + (1 if split_overflow else 0))
+    # Mix boundary lengths (1, 63, 64, 65, seq_length-1, seq_length, >seq_length) to exercise word-0 and word-63 masks.
+    special = [1, 2, 63, 64, 65, max(1, seq_length - 64), max(1, seq_length - 1), seq_length, seq_length + 7]
+    lengths = [length for length in special if length > 0]
+    lengths.extend(rng.randint(1, min(seq_length + 32, seq_length * 2)) for _ in range(96))
+    rows = [list(range(i * 1000, i * 1000 + length)) for i, length in enumerate(lengths)]
+
+    arr = pa.array(rows, type=pa.list_(pa.int32()))
+    overflow = "split" if split_overflow else "truncate"
+    expected = _pack_bfd(pa.Table.from_arrays([arr], names=["input_ids"]), seq_length, overflow)
+    got = pack_bfd_list_array(arr, seq_length, split_overflow=split_overflow)
+    assert got is not None
+    assert got["input_ids"].to_pylist() == expected["input_ids"].to_pylist(), (
+        f"BFD mismatch at seq_length={seq_length} split_overflow={split_overflow}"
+    )
+
+
+@pytest.mark.parametrize("family", ["qwen3", "llama3", "o200k", "tekken"])
+def test_c_bpe_shared_fast_multithread_parity_without_direct_vocab(family: str) -> None:
+    """Verify ignore_merges=False (direct_vocab skipped, lock-free L3 shared_fast enabled) matches HF under MT."""
+    tok = _build_real_bpe_backend(_REGEX_BY_NAME[family], ignore_merges=False, nfc=(family == "qwen3"))
+    enc = build_native_bpe_encoder(tok, num_threads=8)
+    assert enc is not None
+    words = [
+        "the",
+        "and",
+        "function",
+        "return",
+        "hello",
+        "world",
+        "import",
+        "class",
+        "123",
+        "4567",
+        "2026",
+        "  ",
+        "\n\n",
+        "foo_bar",
+        "café",
+        "naïve",
+        "🚀",
+        "a",
+        "ab",
+        "abc",
+        "abcd",
+        "abcde",
+        "abcdef",
+        "abcdefg",
+        "abcdefgh",
+        "abcdefghi",
+    ]
+    rng = random.Random(2026)
+    docs = [" ".join(rng.choices(words, k=rng.randint(8, 32))) for _ in range(128)]
+    try:
+        table, kept = enc.encode_column_batches_mt(
+            pa.array(docs, type=pa.string()),
+            tok,
+            batch_size=16,
+            eos_id=None,
+            append_eos=False,
+            truncate=False,
+            max_length=4096,
+            packing_strategy=None,
+            include_attention_mask=False,
+            num_threads=8,
+        )
+        assert kept == len(docs)
+        got = table["input_ids"].to_pylist()
+        for doc, actual in zip(docs, got, strict=True):
+            assert actual == tok.encode(doc, add_special_tokens=False).ids
+    finally:
+        enc.close()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -12,12 +12,14 @@ import torch
 from halo.env import env_pinned
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.grouped_mm import (
+    _ASYNC_DW_MIN_ROWS,
     _HYBRID_SLICE_MM_MAX_ROWS,
     _HYBRID_SLICE_MM_MIN_EXPERTS,
     _SLICE_MM_MAX_EXPERTS,
     _SLICE_MM_MIN_ROWS,
     _SLICE_MM_MIN_ROWS_PER_EXPERT,
     _SLICE_MM_WIDE_EXPERT_MIN_DIM,
+    _can_async_grouped_mm_dw,
     _can_use_slice_mm,
     _ReplaySliceGroupedMMFunction,
     _slice_grouped_mm_forward,
@@ -158,10 +160,10 @@ class TestSliceGroupedMM(unittest.TestCase):
                 _can_use_slice_mm(_FakeCudaTensor((49152, 2688)), _FakeCudaTensor((32, 2688, 1856)), (1536,) * 32)
             )
             self.assertFalse(
-                _can_use_slice_mm(_FakeCudaTensor((65536, 2688)), _FakeCudaTensor((32, 2688, 1856)), (2048,) * 32)
+                _can_use_slice_mm(_FakeCudaTensor((98304, 2688)), _FakeCudaTensor((32, 2688, 1856)), (3072,) * 32)
             )
             self.assertTrue(
-                _can_use_slice_mm(_FakeCudaTensor((98304, 2688)), _FakeCudaTensor((32, 2688, 1856)), (3072,) * 32)
+                _can_use_slice_mm(_FakeCudaTensor((196608, 2688)), _FakeCudaTensor((32, 2688, 1856)), (6144,) * 32)
             )
             # Narrow E=16 experts (e.g. Gemma 4 H=2816, M=704 gate_up=(2816, 1408) / down=(704, 2816)) stay on
             # F.grouped_mm, while wide E=16 and E=32 experts (e.g. Nemotron-H H=4096, M=1856) use slice_mm.
@@ -337,6 +339,33 @@ class TestSliceGroupedMM(unittest.TestCase):
             self.assertEqual(len(leases), 1)
             self.assertEqual(leases[0].released, 1)
             self.assertNotIn("gmm_outputs", slot)
+
+    def test_async_dw_gating_guards_ep1_and_autograd_grad(self) -> None:
+        mat_a = torch.empty((_ASYNC_DW_MIN_ROWS, 16), dtype=torch.bfloat16)
+        grad_out = torch.empty((_ASYNC_DW_MIN_ROWS, 16), dtype=torch.bfloat16)
+        mat_b = torch.nn.Parameter(torch.empty((4, 16, 16), dtype=torch.bfloat16))
+        offs = torch.tensor([256, 512, 768, 1024], dtype=torch.int32)
+        with (
+            patch.object(torch.Tensor, "is_cuda", property(lambda _self: True)),
+            patch("torch._C._current_graph_task_id", return_value=42),
+            env_pinned("HALO_EP_ASYNC_DW", "1"),
+        ):
+            # Explicit EP>1 opt-in required: ep1 (fsdp_shard_ep1_experts) & _warm_expert_gemm pass allow_async_dw=False.
+            self.assertFalse(_can_async_grouped_mm_dw(mat_b, mat_a, grad_out, offs, allow_async_dw=False))
+            self.assertTrue(_can_async_grouped_mm_dw(mat_b, mat_a, grad_out, offs, allow_async_dw=True))
+            # Plain Tensor (non-Parameter) or non-leaf or single-expert or short-M must be rejected.
+            self.assertFalse(_can_async_grouped_mm_dw(mat_b.detach(), mat_a, grad_out, offs, allow_async_dw=True))
+            self.assertFalse(_can_async_grouped_mm_dw(mat_b * 1.0, mat_a, grad_out, offs, allow_async_dw=True))
+            self.assertFalse(_can_async_grouped_mm_dw(mat_b, mat_a[:512], grad_out[:512], offs, allow_async_dw=True))
+            self.assertFalse(_can_async_grouped_mm_dw(mat_b, mat_a, grad_out, None, allow_async_dw=True))
+            # Parameter with hook must be rejected.
+            h = mat_b.register_hook(lambda g: g)
+            try:
+                self.assertFalse(_can_async_grouped_mm_dw(mat_b, mat_a, grad_out, offs, allow_async_dw=True))
+            finally:
+                h.remove()
+            with env_pinned("HALO_EP_ASYNC_DW", "0"):
+                self.assertFalse(_can_async_grouped_mm_dw(mat_b, mat_a, grad_out, offs, allow_async_dw=True))
 
 
 if __name__ == "__main__":

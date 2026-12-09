@@ -72,6 +72,7 @@ from halo.models.recompute_terminal import (
     ReplayBiasedLinear,
     SkipFwdLinearZeroAlloc,
     add_or_skip_recompute,
+    can_alias_cat_dim0,
     has_only_chaining_safe_hooks,
     install_rng_free_ckpt,
     is_plain_replay_biased_linear,
@@ -501,8 +502,14 @@ class _FusedStackedQKVLinear(torch.autograd.Function):
         bk: torch.Tensor | None,
         bv: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        w_cat = torch.cat((wq, wk, wv), dim=0)
-        b_cat = torch.cat((bq, bk, bv), dim=0) if bq is not None else None
+        w_cat = try_alias_cat_dim0_no_grad(wq, wk, wv)
+        if w_cat is None:
+            w_cat = torch.cat((wq, wk, wv), dim=0)
+        b_cat = None
+        if bq is not None:
+            b_cat = try_alias_cat_dim0_no_grad(bq, bk, bv)
+            if b_cat is None:
+                b_cat = torch.cat((bq, bk, bv), dim=0)
         qkv = F.linear(x, w_cat, b_cat)
         del w_cat, b_cat
         dq, dk = wq.shape[0], wk.shape[0]
@@ -1809,10 +1816,17 @@ def _can_use_fused_qkv_weights(module: nn.Module, hidden_states: torch.Tensor) -
     )
 
 
+def _has_zero_copy_qkv(module: nn.Module) -> bool:
+    wq, wk, wv = module.q_proj.weight, module.k_proj.weight, module.v_proj.weight
+    if not can_alias_cat_dim0(wq, wk, wv):
+        return False
+    bq, bk, bv = module.q_proj.bias, module.k_proj.bias, module.v_proj.bias
+    return bq is None or can_alias_cat_dim0(bq, bk, bv)
+
+
 def _can_use_fused_qkv(module: nn.Module, hidden_states: torch.Tensor) -> bool:
-    return (
-        _can_use_fused_qkv_weights(module, hidden_states)
-        and hidden_states.numel() // hidden_states.shape[-1] >= _FUSED_QKV_MIN_ROWS
+    return _can_use_fused_qkv_weights(module, hidden_states) and (
+        hidden_states.numel() // hidden_states.shape[-1] >= _FUSED_QKV_MIN_ROWS or _has_zero_copy_qkv(module)
     )
 
 
@@ -1869,6 +1883,7 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
             and len(input_shape) == 2
             and input_shape[0] * input_shape[1] < _FUSED_QKV_MIN_ROWS
             and _can_use_fused_qkv_weights(self, hidden_states)
+            and not _has_zero_copy_qkv(self)
         ):
             wq, wk, wv = self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
             q_heads = wq.shape[0] // self.head_dim
@@ -2073,8 +2088,14 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                 if not replayed_stacked:
                     q_raw, k_raw, v_raw = _FusedStackedQKVLinear.apply(hidden_states, wq, wk, wv, bq, bk, bv)
             else:
-                w_cat = torch.cat((wq, wk, wv), dim=0)
-                b_cat = torch.cat((bq, bk, bv), dim=0) if bq is not None else None
+                w_cat = try_alias_cat_dim0_no_grad(wq, wk, wv)
+                if w_cat is None:
+                    w_cat = torch.cat((wq, wk, wv), dim=0)
+                b_cat = None
+                if bq is not None:
+                    b_cat = try_alias_cat_dim0_no_grad(bq, bk, bv)
+                    if b_cat is None:
+                        b_cat = torch.cat((bq, bk, bv), dim=0)
                 qkv = F.linear(hidden_states, w_cat, b_cat)
                 dq, dk = wq.shape[0], wk.shape[0]
                 q_raw, k_raw, v_raw = qkv[..., :dq], qkv[..., dq : dq + dk], qkv[..., dq + dk :].contiguous()

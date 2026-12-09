@@ -200,6 +200,22 @@ typedef struct {
     int32_t  merged;
 } AsciiPairMerge;
 
+/* 16-byte direct-mapped slot (4 slots per 64B cache line) for 2..8-byte 1- or 2-token words.
+ * meta packs [31:28]=key_len (2..8; 0=empty; 0xFFFFFFFFu=write-once claim in shared_fast),
+ * [27]=is_pair, [26:0]=val0 (< 2^27). */
+#define FAST_META_LEN_SHIFT  28u
+#define FAST_META_PAIR_SHIFT 27u
+#define FAST_META_PAIR_BIT   (1u << FAST_META_PAIR_SHIFT)
+#define FAST_META_VAL0_MASK  0x07FFFFFFu
+#define SHARED_FAST_SLOTS    65536u
+#define SHARED_FAST_MASK     (SHARED_FAST_SLOTS - 1u)
+
+typedef struct {
+    uint64_t k0;
+    uint32_t meta;
+    int32_t  val1;
+} FastWordSlot;
+
 typedef struct {
     int32_t    regex_mode;
     int32_t    ignore_merges;
@@ -230,6 +246,8 @@ typedef struct {
     uint32_t   direct_seg_and;
     uint8_t   *direct_arena;
     size_t     direct_arena_len;
+    /* 1 MiB lock-free write-once L3 shared cache for 2..8B words when ignore_merges == 0. */
+    FastWordSlot *shared_fast;
 
     /* Fused per-byte fast scan flags: bit 0 = added-token start, bit 1 = byte >= 0x80. */
     uint8_t    scan_flags[256];
@@ -252,19 +270,6 @@ typedef struct {
     uint8_t   *added_arena;
     int32_t    num_added;
 } BpeModel;
-
-/* 16-byte direct-mapped slot (4 slots per 64B cache line) for 2..8-byte 1- or 2-token words.
- * meta packs [31:28]=key_len (2..8; 0=empty), [27]=is_pair, [26:0]=val0 (< 2^27). */
-#define FAST_META_LEN_SHIFT  28u
-#define FAST_META_PAIR_SHIFT 27u
-#define FAST_META_PAIR_BIT   (1u << FAST_META_PAIR_SHIFT)
-#define FAST_META_VAL0_MASK  0x07FFFFFFu
-
-typedef struct {
-    uint64_t k0;
-    uint32_t meta;
-    int32_t  val1;
-} FastWordSlot;
 
 /* 32-byte slot (2 slots per 64B cache line). key_len == 0 marks an empty slot.
  * For key_len <= 16, k0/k1 store the raw zero-padded key; for key_len > 16, k0 stores

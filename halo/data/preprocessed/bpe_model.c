@@ -56,6 +56,7 @@ void bpe_model_free(BpeModel *m) {
     free(m->merges);
     free(m->direct_vocab);
     free(m->direct_arena);
+    free(m->shared_fast);
     free(m->added_entries);
     free(m->added_arena);
     free(m);
@@ -679,8 +680,15 @@ BpeModel *bpe_model_create(
         bpe_team_run(&team, team_ascii_pair_fn, &ap_ctx);
     }
 
-    /* 4. Build direct raw-byte vocab table (merge-verified for SP-BPE and ignore_merges == 0). */
-    {
+    /* 4. Build direct raw-byte vocab table only when required (ignore_merges == 1); otherwise allocate a 1 MiB
+     * lock-free write-once L3 shared word cache so cold workers share merged 2..8B words without upfront 200K merges. */
+    if (!m->ignore_merges) {
+        for (int32_t t = 0; t < v_nslices; t++) {
+            free(vtasks[t].recs);
+            vtasks[t].recs = NULL;
+        }
+        m->shared_fast = (FastWordSlot *)calloc(SHARED_FAST_SLOTS, sizeof(FastWordSlot));
+    } else {
         DirectDecodeTask dtasks[16];
         memset(dtasks, 0, sizeof(dtasks));
         for (int32_t t = 0; t < v_nslices; t++) {
@@ -689,7 +697,7 @@ BpeModel *bpe_model_create(
             dtasks[t].cp_to_byte = is_sp_mode ? NULL : cp_to_byte;
             dtasks[t].model = m;
             dtasks[t].is_sp_mode = is_sp_mode;
-            dtasks[t].verify_merges = (is_sp_mode || !m->ignore_merges) ? 1 : 0;
+            dtasks[t].verify_merges = is_sp_mode ? 1 : 0;
         }
         DirectPhaseCtx dp_ctx = {dtasks, v_nslices, NULL};
         bpe_team_run(&team, team_direct_decode_fn, &dp_ctx);
