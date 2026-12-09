@@ -640,6 +640,7 @@ def test_residual_rms_bwd_16w_native_w_has_zero_spills(capability, compute_db, e
             "COMPUTE_DX": True,
             "COMPUTE_DW": True,
             "COMPUTE_DB": compute_db,
+            "FUSED_DW_DB": compute_db,
         },
     )
     compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 16})

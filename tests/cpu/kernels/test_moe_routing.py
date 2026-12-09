@@ -343,7 +343,14 @@ print("INTERP_TOPK_AND_AUX_PASS")
             for fn, sig, constexprs in (
                 (
                     _topk_softmax_fwd_kernel,
-                    {"logits_ptr": "*bf16", "topk_idx_ptr": "*i64", "topk_weights_ptr": "*bf16", "num_experts": "i32"},
+                    {
+                        "logits_ptr": "*bf16",
+                        "topk_idx_ptr": "*i64",
+                        "topk_weights_ptr": "*bf16",
+                        "n_tokens": "i32",
+                        "rows_per_cta": "i32",
+                        "num_experts": "i32",
+                    },
                     {"TOP_K": 4, "K_PAD": 4, "E_PAD": 32, "EVEN_E": True},
                 ),
                 (
@@ -353,6 +360,8 @@ print("INTERP_TOPK_AND_AUX_PASS")
                         "topk_idx_ptr": "*i64",
                         "topk_weights_ptr": "*bf16",
                         "grad_logits_ptr": "*bf16",
+                        "n_tokens": "i32",
+                        "rows_per_cta": "i32",
                         "num_experts": "i32",
                     },
                     {"TOP_K": 4, "E_PAD": 32, "EVEN_E": True},
