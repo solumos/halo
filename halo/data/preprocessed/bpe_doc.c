@@ -10,34 +10,6 @@ static inline int is_safe_boundary(const uint8_t *s, size_t b, size_t end) {
            (ASCII_CLASS[prev] & CC_ALNUM) != 0 && (ASCII_CLASS[next] & CC_LETTER) != 0;
 }
 
-static inline int is_safe_window_cut(const BpeModel *m, const uint8_t *s, size_t b, size_t end) {
-    if (b == 0 || b >= end) return 0;
-    uint8_t prev = s[b - 1];
-    if (prev >= 0x80u || (ASCII_CLASS[prev] & CC_ALNUM) == 0) return 0;
-    uint8_t curr = s[b];
-    if (curr == ' ') {
-        if (b + 1 >= end || s[b + 1] >= 0x80u || (ASCII_CLASS[s[b + 1]] & CC_LETTER) == 0) return 0;
-#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
-        if (m->regex_mode == BPE_REGEX_SP_REPLACE_SPACE && m->sp_u_left_ok[prev]) return 0;
-#else
-        (void)m;
-#endif
-        return 1;
-    }
-    if (curr == '\n') {
-#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
-        if (m->regex_mode == BPE_REGEX_SP_REPLACE_SPACE &&
-            (m->sp_cross[prev]['\n' >> 6] & (1ULL << ('\n' & 63u)))) {
-            return 0;
-        }
-#else
-        (void)m;
-#endif
-        return 1;
-    }
-    return 0;
-}
-
 static inline int encode_segment(
     const BpeModel *m, BpeWorkerCache *cache,
     const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len, int has_nfc
@@ -142,45 +114,6 @@ static int encode_piece_no_added(
     return 0;
 }
 
-/* Return 1 if [0, cut) encoded >= cap tokens cleanly without added tokens or unhandled UTF-8/NFC,
- * 0 to fall through to full-document scan, or -1 on error. */
-static int try_encode_capped_window(
-    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t dlen,
-    int32_t cap, int eff_nfc, int skip_added, int64_t doc_id_start, IdVec *ids
-) {
-    if (cap <= 0 || cap > (1 << 20)) return 0;
-    size_t target = (size_t)cap * 8u;
-    if (target < 4096u) target = 4096u;
-    size_t pad = (size_t)m->max_added_len + 1u;
-    if (dlen <= target + pad + 4096u) return 0;
-    size_t cut = 0;
-    size_t search_lim = target + 4096u;
-    if (search_lim >= dlen) search_lim = dlen - 1u;
-    for (size_t p = target; p < search_lim; p++) {
-        if (is_safe_window_cut(m, s, p, dlen)) {
-            cut = p;
-            break;
-        }
-    }
-    if (cut == 0) return 0;
-    size_t scan_end = cut + pad;
-    if (scan_end > dlen) scan_end = dlen;
-    size_t w_uh = scan_end, w_apos = 0, w_alen = 0;
-    int32_t w_aid = -1;
-    int w_found = bpe_scan_document(
-        m, s, scan_end, eff_nfc, skip_added, &w_uh, &w_apos, &w_alen, &w_aid
-    );
-    if ((w_found && w_apos < cut) || w_uh < cut) return 0;
-    int64_t stop_at = doc_id_start + (int64_t)cap;
-    if (encode_segment(m, cache, s, 0, cut, ids, stop_at, eff_nfc) != 0) return -1;
-    if (ids->len >= stop_at) {
-        ids->len = stop_at;
-        return 1;
-    }
-    ids->len = doc_id_start;
-    return 0;
-}
-
 int bpe_encode_one_doc_flags(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, int64_t b0, int64_t b1,
     int32_t doc_idx, int32_t chunk_id, int32_t eos_id, int32_t cap, int32_t flags,
@@ -198,19 +131,6 @@ int bpe_encode_one_doc_flags(
         } else {
             *has_empty_doc = 1;
         }
-        if (ids->len > INT32_MAX - 16) return -1;
-        doc_offs[doc_idx + 1] = (int32_t)ids->len;
-        return 0;
-    }
-
-    int w_rc = try_encode_capped_window(m, cache, s, dlen, cap, eff_nfc, skip_added, doc_id_start, ids);
-    if (w_rc < 0) return -1;
-    if (w_rc > 0) {
-        if (eos_id >= 0) {
-            if (idvec_reserve(ids, 1) != 0) return -1;
-            ids->data[ids->len++] = eos_id;
-        }
-        if (ids->len == doc_id_start) *has_empty_doc = 1;
         if (ids->len > INT32_MAX - 16) return -1;
         doc_offs[doc_idx + 1] = (int32_t)ids->len;
         return 0;
@@ -386,10 +306,6 @@ int bpe_encode_span_for_chat(
     int64_t doc_id_start = ids->len;
     int eff_nfc = (flags & BPE_FLAG_SKIP_NFC) ? 0 : m->has_nfc;
     int skip_added = (flags & BPE_FLAG_SKIP_ADDED) ? 1 : 0;
-
-    int w_rc = try_encode_capped_window(m, cache, s, dlen, cap, eff_nfc, skip_added, doc_id_start, ids);
-    if (w_rc < 0) return -1;
-    if (w_rc > 0) return (ids->len > INT32_MAX - 16) ? -1 : 0;
 
     size_t first_uh = dlen, add_pos = 0, add_len = 0;
     int32_t add_id = -1;

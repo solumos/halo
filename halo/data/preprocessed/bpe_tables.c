@@ -129,7 +129,6 @@ int bpe_build_added_tokens(
         int32_t s0 = added_offsets[i], s1 = added_offsets[i + 1];
         if (s1 <= s0) return -1;
         uint32_t alen = (uint32_t)(s1 - s0);
-        if (alen > m->max_added_len) m->max_added_len = alen;
         uint8_t b0 = m->added_arena[s0];
         m->added_entries[i].off = (uint32_t)s0;
         m->added_entries[i].len = alen;
