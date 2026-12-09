@@ -99,7 +99,11 @@ class LazyParquetTable(InMemoryTable):
         self._lazy_num_rows = int(parquet_file.metadata.num_rows)
         self._materialized: pa.Table | None = None
         self._materialize_lock = threading.Lock()
-        super().__init__(arrow_schema.empty_table())
+        self._initializing_tid = threading.get_ident()
+        try:
+            super().__init__(arrow_schema.empty_table())
+        finally:
+            self._initializing_tid = 0
 
     @property
     def is_materialized(self) -> bool:
@@ -121,13 +125,21 @@ class LazyParquetTable(InMemoryTable):
             if self._deferred_cast_schema is not None and tbl.schema != self._deferred_cast_schema:
                 tbl = tbl.cast(self._deferred_cast_schema)
             self._stub_table = tbl
-            IndexedTableMixin.__init__(self, tbl)
+            self._initializing_tid = threading.get_ident()
+            try:
+                IndexedTableMixin.__init__(self, tbl)
+            finally:
+                self._initializing_tid = 0
             # Publish _materialized strictly last so lock-free readers only see fully indexed state.
             self._materialized = tbl
             return tbl
 
     @property
     def table(self) -> pa.Table:
+        if self._materialized is not None:
+            return self._materialized
+        if self._initializing_tid == threading.get_ident():
+            return self._stub_table
         return self._materialize()
 
     @table.setter
