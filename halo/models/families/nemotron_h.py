@@ -124,6 +124,8 @@ _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES = 12 * 1024**3
 _INTER_LAYER_CHAIN_MAX_EXTRA_BYTES = 4 * 1024**3
 _NEMOTRON_LINEAR_REPLAY_MIN_TOKENS = 1024
 _NEMOTRON_GMM_REPLAY_MIN_TOKENS = 1024
+_NEMOTRON_RECOMPUTE_DROP_MIN_TOKENS = 8192
+_NEMOTRON_RELU2_DROP_MIN_BYTES = 32 << 20
 _NEMOTRON_REPLAY_CAP_RATIO = (3, 8)
 _MOE_GMM_REPLAY_RESERVE_MARGIN_BYTES = 4 * 1024**3
 _NEMOTRON_SUFFIX_COUNTS_ATTR = "_halo_nemotron_suffix_counts"
@@ -2588,8 +2590,13 @@ def _patch_mlp_relu2() -> None:
                         up_out = self.up_proj(x)
                 else:
                     up_out = self.up_proj(x)
+            skip_down = is_recompute_skip_target(self.down_proj)
+            unckpt_drop_relu2 = (active_recompute_scope() is None or is_adaptive_probe_active()) and (
+                up_out.nbytes >= _NEMOTRON_RELU2_DROP_MIN_BYTES or is_adaptive_probe_active()
+            )
             if (
-                is_plain_replay_linear(self.down_proj, up_out)
+                (skip_down or unckpt_drop_relu2)
+                and is_plain_replay_linear(self.down_proj, up_out)
                 and uses_fused_relu2_kernel()
                 and torch.is_grad_enabled()
                 and not torch.is_anomaly_enabled()
@@ -2597,9 +2604,7 @@ def _patch_mlp_relu2() -> None:
                 and not torch.is_inference_mode_enabled()
                 and (up_out.requires_grad or self.down_proj.weight.requires_grad)
             ):
-                return fused_relu2_down_proj(
-                    up_out, self.down_proj.weight, skip_fwd=is_recompute_skip_target(self.down_proj)
-                )
+                return fused_relu2_down_proj(up_out, self.down_proj.weight, skip_fwd=skip_down)
             return _linear_or_skip_recompute_with_lora(self.down_proj, fused_relu2(up_out))
         if is_recompute_skip_target(self.down_proj):
             return _linear_or_skip_recompute_with_lora(self.down_proj, self.act_fn(self.up_proj(x)))
@@ -3774,6 +3779,10 @@ def _patch_block_and_model() -> None:
                 (scope is None or is_adaptive_probe_active())
                 and torch.is_grad_enabled()
                 and hidden_states.is_cuda
+                and (
+                    (hidden_states.numel() // hidden_states.shape[-1]) >= _NEMOTRON_RECOMPUTE_DROP_MIN_TOKENS
+                    or is_adaptive_probe_active()
+                )
                 and not torch.compiler.is_compiling()
                 and not torch.is_inference_mode_enabled()
                 and not torch.is_anomaly_enabled()

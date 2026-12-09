@@ -35,9 +35,9 @@ logger = logging.getLogger(__name__)
 # Tokens the expert-kernel warmup runs. The kernels do not specialize on their row count
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
-# Minimum routed token rows before fusing GLU/ReLU^2 + down_proj to drop act [N, M]; below this threshold act is small
-# and unfused down_proj overlaps its async dW with GLU backward without extra HBM write traffic.
-_FUSED_GLU_DOWN_MIN_ROWS = 16384
+# Minimum intermediate activation bytes (N * M * elem_size) before fusing GLU/ReLU^2 + down_proj to drop act [N, M];
+# below this threshold act is small and unfused down_proj overlaps its async dW with GLU backward without recompute.
+_FUSED_GLU_DOWN_MIN_ACT_BYTES = 80 << 20
 
 
 def _wire_padded_hidden(layer: object, hidden: int) -> int | None:
@@ -395,6 +395,9 @@ class EPExpertComputeMixin:
         raw_down = getattr(self, "down_proj", None)
         if raw_down is None or not raw_down.is_cuda or hasattr(raw_down, "_local_tensor"):
             return None
+        act_bytes = probe.shape[0] * raw_down.shape[1] * output_dtype.itemsize
+        if act_bytes < _FUSED_GLU_DOWN_MIN_ACT_BYTES and not is_grouped_mm_replay_active():
+            return None
         has_lora = bool(self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs)
         if has_lora:
             if getattr(self.expert_lora_dropout, "p", 0.0) != 0.0 or is_grouped_mm_replay_active():
@@ -416,8 +419,6 @@ class EPExpertComputeMixin:
                 float(self.expert_lora_scaling),
             )
         if not (raw_down.requires_grad or is_grouped_mm_replay_active()):
-            return None
-        if probe.shape[0] < _FUSED_GLU_DOWN_MIN_ROWS and not is_grouped_mm_replay_active():
             return None
         return raw_down.to(output_dtype), None, None, 1.0
 

@@ -2944,9 +2944,13 @@ def _run_gemma4_mlp(
                         margin_bytes=_GEMMA4_TIER2_REPLAY_MARGIN_BYTES,
                     )
                 skip_down = is_recompute_skip_target(mlp.down_proj)
+                use_fused_geglu_down = skip_down or (
+                    unckpt_mlp
+                    and ((x.numel() // x.shape[-1]) >= _GEMMA4_RECOMPUTE_DROP_MIN_TOKENS or is_adaptive_probe_active())
+                )
                 if (
                     torch.is_grad_enabled()
-                    and (unckpt_mlp or skip_down)
+                    and use_fused_geglu_down
                     and not torch.compiler.is_compiling()
                     and not torch.is_anomaly_enabled()
                     and is_plain_replay_linear(mlp.down_proj, x)
