@@ -1614,6 +1614,7 @@ def test_cudagraph_guards_zero_cache_and_o_proj_token_floor(monkeypatch):
     family.apply_muse_glimmer_patches()
     model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).float().train()
     backbone = model.model.language_model
+    orig_attn_impl = backbone.config._attn_implementation
     backbone.config._attn_implementation = "flash_attention_3"
     layers = backbone.layers[: backbone.config.num_hidden_layers]
 
@@ -1710,6 +1711,7 @@ def test_cudagraph_guards_zero_cache_and_o_proj_token_floor(monkeypatch):
 
     # o_proj backward recompute stays disabled below _O_PROJ_RECOMP_MIN_TOKENS (8192).
     assert family._O_PROJ_RECOMP_MIN_TOKENS == 8192
+    backbone.config._attn_implementation = orig_attn_impl
     seen_capture_o: list[bool] = []
     orig_attn_fwd = layers[0].self_attn.forward
     monkeypatch.setattr(
