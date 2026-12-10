@@ -11,6 +11,7 @@ import logging
 import math
 import threading
 import weakref
+from collections.abc import Callable
 from types import MappingProxyType
 from typing import NamedTuple
 

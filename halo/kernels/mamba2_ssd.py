@@ -1863,10 +1863,7 @@ def _chunk_cumsum_bwd_kernel(
         other=0.0,
         eviction_policy="evict_first",
     ).to(tl.float32)
-    if HAS_DT_BIAS:
-        dt_pre = dt_raw + dt_bias_val
-    else:
-        dt_pre = dt_raw
+    dt_pre = dt_raw + dt_bias_val if HAS_DT_BIAS else dt_raw
 
     if HAS_DT_LIMIT:
         dt_sp = (

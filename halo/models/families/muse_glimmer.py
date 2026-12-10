@@ -4132,13 +4132,11 @@ def _can_cudagraph_glimmer_trunk(
         for mod in layer.modules():
             if isinstance(mod, nn.modules.dropout._DropoutNd) and mod.p > 0.0:
                 return False
-    if not position_ids_was_none and (
-        not isinstance(position_ids, torch.Tensor)
-        or position_ids.ndim != 2
-        or flash_utils._is_packed_sequence(position_ids, hidden_states.shape[0])
-    ):
-        return False
-    return True
+    return position_ids_was_none or (
+        isinstance(position_ids, torch.Tensor)
+        and position_ids.ndim == 2
+        and not flash_utils._is_packed_sequence(position_ids, hidden_states.shape[0])
+    )
 
 
 def _run_graphed_callable_guarded(
