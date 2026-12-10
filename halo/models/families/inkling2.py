@@ -4130,12 +4130,13 @@ def _try_run_graphed_loop_trunk(
     sample_embeds = inputs_embeds.detach().clone().requires_grad_(inputs_embeds.requires_grad)
     sample_pos = position_ids.detach().clone()
     try:
-        graphed = torch.cuda.make_graphed_callables(
-            wrapper,
-            (sample_embeds, sample_pos),
-            num_warmup_iters=2,
-            allow_unused_input=True,
-        )
+        with torch.autograd.graph.set_warn_on_accumulate_grad_stream_mismatch(False):
+            graphed = torch.cuda.make_graphed_callables(
+                wrapper,
+                (sample_embeds, sample_pos),
+                num_warmup_iters=2,
+                allow_unused_input=True,
+            )
     except Exception as exc:
         state["failed"] = True
         for p in trainable:
