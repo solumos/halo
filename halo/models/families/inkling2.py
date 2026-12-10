@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import inspect
+import logging
 import math
 import threading
 import weakref
@@ -22,7 +23,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from torch.autograd.function import once_differentiable
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.env import uses_direct_flash_replay
+from halo.env import env_flag, uses_direct_flash_replay
 from halo.hardware import (
     begin_cuda_capture_scope,
     end_cuda_capture_scope,
@@ -97,6 +98,9 @@ from halo.models.gradient_checkpointing import active_recompute_scope, patch_lay
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
 
 # ``Inkling2TopKRouter``'s renormalization floor.
 _TOPK_WEIGHT_NORM_EPS = 1e-20
@@ -3707,9 +3711,458 @@ def _prepare_loop_text_model_inputs(
     return inputs_embeds, position_ids, causal_mask_mapping, relative_distance_mapping, conv_mask, frozen_embed_leaf
 
 
+_LOOP_CUDAGRAPH_MAX_TOKENS = 4096
+_LOOP_CUDAGRAPH_MIN_FREE_BYTES = 18 * (1 << 30)
+_loop_cudagraph_state: weakref.WeakKeyDictionary[nn.Module, dict] = weakref.WeakKeyDictionary()
+
+
+def _run_loop_trunk(
+    model,
+    inputs_embeds: torch.Tensor,
+    position_ids: torch.Tensor,
+    causal_mask_mapping: dict,
+    relative_distance_mapping: dict,
+    conv_mask: torch.Tensor | None,
+    frozen_embed_leaf: bool,
+    extra_kwargs: dict,
+) -> torch.Tensor:
+    loop_start = model.config.loop_layer_index_start
+    loop_end = model.config.loop_layer_index_end
+    num_loop_layers = loop_end - loop_start
+    loop_num_passes = model.config.loop_num_passes
+    grad_enabled = torch.is_grad_enabled()
+
+    # Build execution schedule of layers so rem_calls and prev/next MLP refs match the exact unrolled loop order.
+    exec_layers: list[nn.Module] = list(model.layers[:loop_start])
+    for _ in range(loop_num_passes):
+        exec_layers.extend(model.layers[loop_start:loop_end])
+    exec_layers.extend(model.layers[loop_end:])
+    total_calls = len(exec_layers)
+    mlp_refs = [None if (m := getattr(lay, "mlp", None)) is None else weakref.ref(m) for lay in exec_layers]
+
+    if grad_enabled:
+        for dec in model.layers:
+            if getattr(dec, "gradient_checkpointing", False):
+                _maybe_disable_ckpt_rng_state(dec)
+
+    hidden_states = inputs_embeds
+    blocks: list[torch.Tensor] = []
+    call_idx = 0
+
+    # Pre-loop layers
+    for layer_idx, decoder_layer in enumerate(model.layers[:loop_start]):
+        if blocks and blocks[-1].device != hidden_states.device:
+            blocks = [b.to(hidden_states.device) for b in blocks]
+        spec = _LoopCallSpec(
+            len(blocks),
+            rem_calls=total_calls - 1 - call_idx,
+            prev_mlp_ref=mlp_refs[call_idx - 1] if call_idx > 0 else None,
+            next_mlp_ref=mlp_refs[call_idx + 1] if call_idx + 1 < total_calls else None,
+        )
+        call_idx += 1
+        if layer_idx == 0 and frozen_embed_leaf:
+            new_hidden_states = decoder_layer(
+                hidden_states,
+                *blocks,
+                attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+                relative_distance=relative_distance_mapping[decoder_layer.attention_type],
+                conv_mask=conv_mask,
+                cache=None,
+                position_ids=position_ids,
+                _detach_frozen_input=True,
+                _loop_spec=spec,
+                **extra_kwargs,
+            )
+        else:
+            new_hidden_states = decoder_layer(
+                hidden_states,
+                *blocks,
+                attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+                relative_distance=relative_distance_mapping[decoder_layer.attention_type],
+                conv_mask=conv_mask,
+                cache=None,
+                position_ids=position_ids,
+                _loop_spec=spec,
+                **extra_kwargs,
+            )
+        if decoder_layer.is_block_boundary:
+            if layer_idx == 0 and frozen_embed_leaf and not blocks and new_hidden_states.requires_grad:
+                blocks.append(hidden_states.detach())
+            else:
+                blocks.append(hidden_states)
+        hidden_states = new_hidden_states
+
+    pre_loop_hidden_states = hidden_states
+    pre_loop_blocks = tuple(blocks)
+    num_pre_loop_blocks = len(pre_loop_blocks)
+
+    # Pass 0 over loop layers (messages=None)
+    for decoder_layer in model.layers[loop_start:loop_end]:
+        if blocks and blocks[-1].device != hidden_states.device:
+            blocks = [b.to(hidden_states.device) for b in blocks]
+        spec = _LoopCallSpec(
+            len(blocks),
+            rem_calls=total_calls - 1 - call_idx,
+            prev_mlp_ref=mlp_refs[call_idx - 1] if call_idx > 0 else None,
+            next_mlp_ref=mlp_refs[call_idx + 1] if call_idx + 1 < total_calls else None,
+        )
+        call_idx += 1
+        new_hidden_states = decoder_layer(
+            hidden_states,
+            *blocks,
+            attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+            relative_distance=relative_distance_mapping[decoder_layer.attention_type],
+            conv_mask=conv_mask,
+            cache=None,
+            position_ids=position_ids,
+            _loop_spec=spec,
+            **extra_kwargs,
+        )
+        if decoder_layer.is_block_boundary:
+            blocks.append(hidden_states)
+        hidden_states = new_hidden_states
+
+    # Passes 1..loop_num_passes-1: restart from pre-loop states with messages from previous pass.
+    can_defer_msg_model = (
+        model.gradient_checkpointing
+        and model.training
+        and grad_enabled
+        and (not hidden_states.is_cuda or hidden_states.shape[0] * hidden_states.shape[1] >= 2048)
+        and getattr(model, "_get_fsdp_state", None) is None
+        and "forward" not in model.message_input.__dict__
+        and not hasattr(model.message_input.query, "_local_tensor")
+        and not _has_module_hooks(model.message_input)
+        and not _has_module_hooks(model.message_input.norm)
+        and not torch.nn.modules.module._global_forward_hooks
+        and not torch.nn.modules.module._global_forward_pre_hooks
+    )
+    msg_input_ref = weakref.ref(model.message_input) if can_defer_msg_model else None
+    for loop_idx in range(1, loop_num_passes):
+        previous_blocks = tuple(blocks[num_pre_loop_blocks + 1 :])
+        previous_hidden_states = hidden_states
+        hidden_states = pre_loop_hidden_states
+        blocks = list(pre_loop_blocks)
+        cache_offset = model.config.num_hidden_layers + (loop_idx - 1) * num_loop_layers - loop_start
+        for loop_layer_idx, decoder_layer in enumerate(model.layers[loop_start:loop_end]):
+            if blocks and blocks[-1].device != hidden_states.device:
+                blocks = [b.to(hidden_states.device) for b in blocks]
+            msg_grad_safe = (
+                not model.message_input.query.requires_grad
+                or hidden_states.requires_grad
+                or previous_hidden_states.requires_grad
+                or any(b.requires_grad for b in blocks)
+                or any(b.requires_grad for b in previous_blocks)
+            )
+            defer_msg = (
+                can_defer_msg_model
+                and msg_grad_safe
+                and getattr(decoder_layer, "gradient_checkpointing", False)
+                and getattr(decoder_layer, "_get_fsdp_state", None) is None
+            )
+            if defer_msg:
+                prev_h = (
+                    previous_hidden_states
+                    if previous_hidden_states.device == hidden_states.device
+                    else previous_hidden_states.to(hidden_states.device)
+                )
+                prev_bs = (
+                    previous_blocks
+                    if (not previous_blocks or previous_blocks[-1].device == hidden_states.device)
+                    else tuple(b.to(hidden_states.device) for b in previous_blocks)
+                )
+                spec = _LoopCallSpec(
+                    len(blocks),
+                    has_messages=False,
+                    num_prev_blocks=len(prev_bs),
+                    message_input_ref=msg_input_ref,
+                    loop_layer_idx=loop_layer_idx,
+                    rem_calls=total_calls - 1 - call_idx,
+                    prev_mlp_ref=mlp_refs[call_idx - 1] if call_idx > 0 else None,
+                    next_mlp_ref=mlp_refs[call_idx + 1] if call_idx + 1 < total_calls else None,
+                )
+                call_idx += 1
+                new_hidden_states = decoder_layer(
+                    hidden_states,
+                    *blocks,
+                    prev_h,
+                    *prev_bs,
+                    attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+                    relative_distance=relative_distance_mapping[decoder_layer.attention_type],
+                    conv_mask=conv_mask,
+                    cache=None,
+                    cache_offset=cache_offset,
+                    position_ids=position_ids,
+                    _loop_spec=spec,
+                    **extra_kwargs,
+                )
+            else:
+                messages = model.message_input(previous_blocks, previous_hidden_states, loop_layer_idx)
+                spec = _LoopCallSpec(
+                    len(blocks),
+                    has_messages=True,
+                    rem_calls=total_calls - 1 - call_idx,
+                    prev_mlp_ref=mlp_refs[call_idx - 1] if call_idx > 0 else None,
+                    next_mlp_ref=mlp_refs[call_idx + 1] if call_idx + 1 < total_calls else None,
+                )
+                call_idx += 1
+                new_hidden_states = decoder_layer(
+                    hidden_states,
+                    *blocks,
+                    messages,
+                    attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+                    relative_distance=relative_distance_mapping[decoder_layer.attention_type],
+                    conv_mask=conv_mask,
+                    cache=None,
+                    cache_offset=cache_offset,
+                    position_ids=position_ids,
+                    _loop_spec=spec,
+                    **extra_kwargs,
+                )
+            if decoder_layer.is_block_boundary:
+                blocks.append(hidden_states)
+            hidden_states = new_hidden_states
+
+    # Post-loop layers
+    for decoder_layer in model.layers[loop_end:]:
+        if blocks and blocks[-1].device != hidden_states.device:
+            blocks = [b.to(hidden_states.device) for b in blocks]
+        spec = _LoopCallSpec(
+            len(blocks),
+            rem_calls=total_calls - 1 - call_idx,
+            prev_mlp_ref=mlp_refs[call_idx - 1] if call_idx > 0 else None,
+            next_mlp_ref=mlp_refs[call_idx + 1] if call_idx + 1 < total_calls else None,
+        )
+        call_idx += 1
+        new_hidden_states = decoder_layer(
+            hidden_states,
+            *blocks,
+            attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+            relative_distance=relative_distance_mapping[decoder_layer.attention_type],
+            conv_mask=conv_mask,
+            cache=None,
+            position_ids=position_ids,
+            _loop_spec=spec,
+            **extra_kwargs,
+        )
+        if decoder_layer.is_block_boundary:
+            blocks.append(hidden_states)
+        hidden_states = new_hidden_states
+
+    if blocks and blocks[-1].device != hidden_states.device:
+        blocks = [b.to(hidden_states.device) for b in blocks]
+    (hidden_states,), _ = _apply_residual_rms_norm_cast(
+        model.final_input, (model.norm,), tuple(blocks), hidden_states, inputs_embeds.dtype
+    )
+    return hidden_states
+
+
+class _LoopTrunkGraphModule(nn.Module):
+    """Thin nn.Module view exposing exactly the decoder trunk parameters for ``make_graphed_callables``."""
+
+    def __init__(
+        self,
+        model: nn.Module,
+        causal_mask_mapping: dict,
+        relative_distance_mapping: dict,
+        frozen_embed_leaf: bool,
+        is_arange_pos: bool,
+        pos_restarts: bool,
+        extra_kwargs: dict,
+    ) -> None:
+        super().__init__()
+        self.layers = model.layers
+        self.message_input = model.message_input
+        self.final_input = model.final_input
+        self.norm = model.norm
+        self._model_ref = weakref.ref(model)
+        self._causal_mask_mapping = causal_mask_mapping
+        self._relative_distance_mapping = relative_distance_mapping
+        self._frozen_embed_leaf = frozen_embed_leaf
+        self._is_arange_pos = is_arange_pos
+        self._pos_restarts = pos_restarts
+        self._extra_kwargs = extra_kwargs
+
+    def forward(self, inputs_embeds: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        model = self._model_ref()
+        assert model is not None
+        setattr(position_ids, POSITION_IS_ARANGE_ATTR, self._is_arange_pos)
+        setattr(position_ids, POSITION_RESTARTS_ATTR, self._pos_restarts)
+        return _run_loop_trunk(
+            model,
+            inputs_embeds,
+            position_ids,
+            self._causal_mask_mapping,
+            self._relative_distance_mapping,
+            None,
+            self._frozen_embed_leaf,
+            self._extra_kwargs,
+        )
+
+
+def _can_cudagraph_loop_trunk(
+    model: nn.Module,
+    inputs_embeds: torch.Tensor,
+    position_ids: torch.Tensor | None,
+    causal_mask_mapping: dict,
+    conv_mask: torch.Tensor | None,
+    extra_kwargs: dict,
+) -> bool:
+    if (
+        not env_flag("HALO_INKLING2_LOOP_CUDAGRAPH", default=True)
+        or not inputs_embeds.is_cuda
+        or not model.training
+        or not torch.is_grad_enabled()
+        or is_adaptive_probe_active()
+        or is_cuda_stream_capturing()
+        or torch.compiler.is_compiling()
+        or torch.is_anomaly_enabled()
+        or conv_mask is not None
+        or not isinstance(position_ids, torch.Tensor)
+        or not position_ids.is_cuda
+        or position_ids.ndim != 2
+        or any(v is not None for v in causal_mask_mapping.values())
+        or any(isinstance(v, torch.Tensor) for v in extra_kwargs.values())
+        or inputs_embeds.shape[0] * inputs_embeds.shape[1] > _LOOP_CUDAGRAPH_MAX_TOKENS
+        or getattr(model, "_get_fsdp_state", None) is not None
+        or torch.nn.modules.module._global_forward_hooks
+        or torch.nn.modules.module._global_forward_pre_hooks
+        or torch.nn.modules.module._global_backward_hooks
+        or torch.nn.modules.module._global_backward_pre_hooks
+    ):
+        return False
+    if (
+        torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+        and torch.distributed.get_world_size() > 1
+    ):
+        return False
+    for sub in (model.message_input, model.final_input, model.norm):
+        if _has_subtree_hooks(sub) or getattr(sub, "_get_fsdp_state", None) is not None:
+            return False
+    for layer in model.layers:
+        if (
+            getattr(layer, "gradient_checkpointing", False)
+            or is_subblock_checkpointed(layer, "attn")
+            or is_subblock_checkpointed(layer, "mlp")
+            or getattr(layer, "_get_fsdp_state", None) is not None
+            or _has_subtree_hooks(layer)
+        ):
+            return False
+        mlp = getattr(layer, "mlp", None)
+        if mlp is not None:
+            if getattr(mlp, "has_frozen_banks", False) or getattr(mlp, "ep_size", 1) > 1:
+                return False
+            if hasattr(mlp, "_use_grouped_mm") and not getattr(mlp, "_use_grouped_mm", False):
+                return False
+        for mod in layer.modules():
+            if isinstance(mod, nn.Dropout) and mod.p > 0.0:
+                return False
+    return True
+
+
+def _try_run_graphed_loop_trunk(
+    model: nn.Module,
+    inputs_embeds: torch.Tensor,
+    position_ids: torch.Tensor,
+    causal_mask_mapping: dict,
+    relative_distance_mapping: dict,
+    frozen_embed_leaf: bool,
+    extra_kwargs: dict,
+) -> torch.Tensor | None:
+    state = _loop_cudagraph_state.get(model)
+    if state is None:
+        state = {"failed": False, "key": None, "graphed": None, "seen": {}}
+        _loop_cudagraph_state[model] = state
+    if state["failed"]:
+        return None
+    is_arange_pos = bool(getattr(position_ids, POSITION_IS_ARANGE_ATTR, False))
+    pos_restarts = bool(getattr(position_ids, POSITION_RESTARTS_ATTR, False))
+    if inputs_embeds.shape[0] != 1 and pos_restarts:
+        return None
+    trunk_roots = (model.layers, model.message_input, model.final_input, model.norm)
+    trainable = [p for root in trunk_roots for p in root.parameters() if p.requires_grad]
+    if not trainable:
+        return None
+    autocast_on = torch.is_autocast_enabled("cuda")
+    autocast_dt = torch.get_autocast_dtype("cuda") if autocast_on else None
+    key = (
+        tuple(inputs_embeds.shape),
+        inputs_embeds.dtype,
+        inputs_embeds.device,
+        inputs_embeds.requires_grad,
+        tuple(position_ids.shape),
+        position_ids.dtype,
+        is_arange_pos,
+        pos_restarts,
+        frozen_embed_leaf,
+        autocast_on,
+        autocast_dt,
+        tuple((id(p), p.data_ptr()) for p in trainable),
+    )
+    if state["key"] == key and state["graphed"] is not None:
+        return state["graphed"](inputs_embeds, position_ids)
+
+    # Require one eager uncheckpointed pass on this shape to compile/warm all Triton & cuBLAS kernels before capture.
+    seen = state["seen"].get(key, 0)
+    if seen < 1:
+        state["seen"][key] = seen + 1
+        return None
+    if any(p.grad is not None for p in trainable):
+        return None
+    dev = inputs_embeds.device
+    free_bytes, _ = torch.cuda.mem_get_info(dev)
+    if free_bytes < _LOOP_CUDAGRAPH_MIN_FREE_BYTES:
+        return None
+
+    # Release any prior graph before capturing a new shape so at most one graph pool exists.
+    state["key"] = None
+    state["graphed"] = None
+    wrapper = _LoopTrunkGraphModule(
+        model,
+        causal_mask_mapping,
+        relative_distance_mapping,
+        frozen_embed_leaf,
+        is_arange_pos,
+        pos_restarts,
+        extra_kwargs,
+    )
+    rng_state = torch.cuda.get_rng_state(dev)
+    sample_embeds = inputs_embeds.detach().clone().requires_grad_(inputs_embeds.requires_grad)
+    sample_pos = position_ids.detach().clone()
+    try:
+        graphed = torch.cuda.make_graphed_callables(
+            wrapper,
+            (sample_embeds, sample_pos),
+            num_warmup_iters=2,
+            allow_unused_input=True,
+        )
+    except Exception as exc:
+        state["failed"] = True
+        for p in trainable:
+            p.grad = None
+        torch.cuda.set_rng_state(rng_state, dev)
+        if is_global_main_process():
+            logger.info(
+                f"Inkling2 loop trunk CUDA graph capture skipped for shape {tuple(inputs_embeds.shape)}: {type(exc).__name__}: {exc}"
+            )
+        return None
+    for p in trainable:
+        p.grad = None
+    torch.cuda.set_rng_state(rng_state, dev)
+    state["key"] = key
+    state["graphed"] = graphed
+    if is_global_main_process():
+        logger.info(
+            f"Inkling2 loop trunk CUDA graph captured for shape {tuple(inputs_embeds.shape)} "
+            f"({len(trainable)} trainable params)."
+        )
+    return graphed(inputs_embeds, position_ids)
+
+
 def _loop_text_model_forward(upstream):
     """Zero-copy block-state loop model forward with RNG-free GC, deferred in-checkpoint ``message_input`` (saves
-    24x ``[B, L, 4, H]`` fp32 checkpoint pins on single-GPU/non-FSDP LoRA), and fused final residual norm."""
+    24x ``[B, L, 4, H]`` fp32 checkpoint pins on single-GPU/non-FSDP LoRA), whole-trunk CUDA Graph capture on
+    uncheckpointed single-GPU runs, and fused final residual norm."""
 
     @takes_legacy_cache_names
     @functools.wraps(upstream)
@@ -3749,232 +4202,27 @@ def _loop_text_model_forward(upstream):
         inputs_embeds, position_ids, causal_mask_mapping, relative_distance_mapping, conv_mask, frozen_embed_leaf = (
             _prepare_loop_text_model_inputs(self, input_ids, attention_mask, position_ids, inputs_embeds)
         )
-        loop_start = self.config.loop_layer_index_start
-        loop_end = self.config.loop_layer_index_end
-        num_loop_layers = loop_end - loop_start
-        loop_num_passes = self.config.loop_num_passes
-        grad_enabled = torch.is_grad_enabled()
-
-        # Build execution schedule of layers so rem_calls and prev/next MLP refs match the exact unrolled loop order.
-        exec_layers: list[nn.Module] = list(self.layers[:loop_start])
-        for _ in range(loop_num_passes):
-            exec_layers.extend(self.layers[loop_start:loop_end])
-        exec_layers.extend(self.layers[loop_end:])
-        total_calls = len(exec_layers)
-        mlp_refs = [None if (m := getattr(lay, "mlp", None)) is None else weakref.ref(m) for lay in exec_layers]
-
-        if grad_enabled:
-            for dec in self.layers:
-                if getattr(dec, "gradient_checkpointing", False):
-                    _maybe_disable_ckpt_rng_state(dec)
-
-        hidden_states = inputs_embeds
-        blocks: list[torch.Tensor] = []
-        call_idx = 0
-
-        # Pre-loop layers
-        for layer_idx, decoder_layer in enumerate(self.layers[:loop_start]):
-            if blocks and blocks[-1].device != hidden_states.device:
-                blocks = [b.to(hidden_states.device) for b in blocks]
-            spec = _LoopCallSpec(
-                len(blocks),
-                rem_calls=total_calls - 1 - call_idx,
-                prev_mlp_ref=mlp_refs[call_idx - 1] if call_idx > 0 else None,
-                next_mlp_ref=mlp_refs[call_idx + 1] if call_idx + 1 < total_calls else None,
+        if _can_cudagraph_loop_trunk(self, inputs_embeds, position_ids, causal_mask_mapping, conv_mask, kwargs):
+            graphed_out = _try_run_graphed_loop_trunk(
+                self,
+                inputs_embeds,
+                position_ids,
+                causal_mask_mapping,
+                relative_distance_mapping,
+                frozen_embed_leaf,
+                kwargs,
             )
-            call_idx += 1
-            if layer_idx == 0 and frozen_embed_leaf:
-                new_hidden_states = decoder_layer(
-                    hidden_states,
-                    *blocks,
-                    attention_mask=causal_mask_mapping[decoder_layer.attention_type],
-                    relative_distance=relative_distance_mapping[decoder_layer.attention_type],
-                    conv_mask=conv_mask,
-                    cache=None,
-                    position_ids=position_ids,
-                    _detach_frozen_input=True,
-                    _loop_spec=spec,
-                    **kwargs,
-                )
-            else:
-                new_hidden_states = decoder_layer(
-                    hidden_states,
-                    *blocks,
-                    attention_mask=causal_mask_mapping[decoder_layer.attention_type],
-                    relative_distance=relative_distance_mapping[decoder_layer.attention_type],
-                    conv_mask=conv_mask,
-                    cache=None,
-                    position_ids=position_ids,
-                    _loop_spec=spec,
-                    **kwargs,
-                )
-            if decoder_layer.is_block_boundary:
-                if layer_idx == 0 and frozen_embed_leaf and not blocks and new_hidden_states.requires_grad:
-                    blocks.append(hidden_states.detach())
-                else:
-                    blocks.append(hidden_states)
-            hidden_states = new_hidden_states
-
-        pre_loop_hidden_states = hidden_states
-        pre_loop_blocks = tuple(blocks)
-        num_pre_loop_blocks = len(pre_loop_blocks)
-
-        # Pass 0 over loop layers (messages=None)
-        for decoder_layer in self.layers[loop_start:loop_end]:
-            if blocks and blocks[-1].device != hidden_states.device:
-                blocks = [b.to(hidden_states.device) for b in blocks]
-            spec = _LoopCallSpec(
-                len(blocks),
-                rem_calls=total_calls - 1 - call_idx,
-                prev_mlp_ref=mlp_refs[call_idx - 1] if call_idx > 0 else None,
-                next_mlp_ref=mlp_refs[call_idx + 1] if call_idx + 1 < total_calls else None,
-            )
-            call_idx += 1
-            new_hidden_states = decoder_layer(
-                hidden_states,
-                *blocks,
-                attention_mask=causal_mask_mapping[decoder_layer.attention_type],
-                relative_distance=relative_distance_mapping[decoder_layer.attention_type],
-                conv_mask=conv_mask,
-                cache=None,
-                position_ids=position_ids,
-                _loop_spec=spec,
-                **kwargs,
-            )
-            if decoder_layer.is_block_boundary:
-                blocks.append(hidden_states)
-            hidden_states = new_hidden_states
-
-        # Passes 1..loop_num_passes-1: restart from pre-loop states with messages from previous pass.
-        can_defer_msg_model = (
-            self.gradient_checkpointing
-            and self.training
-            and grad_enabled
-            and (not hidden_states.is_cuda or hidden_states.shape[0] * hidden_states.shape[1] >= 2048)
-            and getattr(self, "_get_fsdp_state", None) is None
-            and "forward" not in self.message_input.__dict__
-            and not hasattr(self.message_input.query, "_local_tensor")
-            and not _has_module_hooks(self.message_input)
-            and not _has_module_hooks(self.message_input.norm)
-            and not torch.nn.modules.module._global_forward_hooks
-            and not torch.nn.modules.module._global_forward_pre_hooks
-        )
-        msg_input_ref = weakref.ref(self.message_input) if can_defer_msg_model else None
-        for loop_idx in range(1, loop_num_passes):
-            previous_blocks = tuple(blocks[num_pre_loop_blocks + 1 :])
-            previous_hidden_states = hidden_states
-            hidden_states = pre_loop_hidden_states
-            blocks = list(pre_loop_blocks)
-            cache_offset = self.config.num_hidden_layers + (loop_idx - 1) * num_loop_layers - loop_start
-            for loop_layer_idx, decoder_layer in enumerate(self.layers[loop_start:loop_end]):
-                if blocks and blocks[-1].device != hidden_states.device:
-                    blocks = [b.to(hidden_states.device) for b in blocks]
-                msg_grad_safe = (
-                    not self.message_input.query.requires_grad
-                    or hidden_states.requires_grad
-                    or previous_hidden_states.requires_grad
-                    or any(b.requires_grad for b in blocks)
-                    or any(b.requires_grad for b in previous_blocks)
-                )
-                defer_msg = (
-                    can_defer_msg_model
-                    and msg_grad_safe
-                    and getattr(decoder_layer, "gradient_checkpointing", False)
-                    and getattr(decoder_layer, "_get_fsdp_state", None) is None
-                )
-                if defer_msg:
-                    prev_h = (
-                        previous_hidden_states
-                        if previous_hidden_states.device == hidden_states.device
-                        else previous_hidden_states.to(hidden_states.device)
-                    )
-                    prev_bs = (
-                        previous_blocks
-                        if (not previous_blocks or previous_blocks[-1].device == hidden_states.device)
-                        else tuple(b.to(hidden_states.device) for b in previous_blocks)
-                    )
-                    spec = _LoopCallSpec(
-                        len(blocks),
-                        has_messages=False,
-                        num_prev_blocks=len(prev_bs),
-                        message_input_ref=msg_input_ref,
-                        loop_layer_idx=loop_layer_idx,
-                        rem_calls=total_calls - 1 - call_idx,
-                        prev_mlp_ref=mlp_refs[call_idx - 1] if call_idx > 0 else None,
-                        next_mlp_ref=mlp_refs[call_idx + 1] if call_idx + 1 < total_calls else None,
-                    )
-                    call_idx += 1
-                    new_hidden_states = decoder_layer(
-                        hidden_states,
-                        *blocks,
-                        prev_h,
-                        *prev_bs,
-                        attention_mask=causal_mask_mapping[decoder_layer.attention_type],
-                        relative_distance=relative_distance_mapping[decoder_layer.attention_type],
-                        conv_mask=conv_mask,
-                        cache=None,
-                        cache_offset=cache_offset,
-                        position_ids=position_ids,
-                        _loop_spec=spec,
-                        **kwargs,
-                    )
-                else:
-                    messages = self.message_input(previous_blocks, previous_hidden_states, loop_layer_idx)
-                    spec = _LoopCallSpec(
-                        len(blocks),
-                        has_messages=True,
-                        rem_calls=total_calls - 1 - call_idx,
-                        prev_mlp_ref=mlp_refs[call_idx - 1] if call_idx > 0 else None,
-                        next_mlp_ref=mlp_refs[call_idx + 1] if call_idx + 1 < total_calls else None,
-                    )
-                    call_idx += 1
-                    new_hidden_states = decoder_layer(
-                        hidden_states,
-                        *blocks,
-                        messages,
-                        attention_mask=causal_mask_mapping[decoder_layer.attention_type],
-                        relative_distance=relative_distance_mapping[decoder_layer.attention_type],
-                        conv_mask=conv_mask,
-                        cache=None,
-                        cache_offset=cache_offset,
-                        position_ids=position_ids,
-                        _loop_spec=spec,
-                        **kwargs,
-                    )
-                if decoder_layer.is_block_boundary:
-                    blocks.append(hidden_states)
-                hidden_states = new_hidden_states
-
-        # Post-loop layers
-        for decoder_layer in self.layers[loop_end:]:
-            if blocks and blocks[-1].device != hidden_states.device:
-                blocks = [b.to(hidden_states.device) for b in blocks]
-            spec = _LoopCallSpec(
-                len(blocks),
-                rem_calls=total_calls - 1 - call_idx,
-                prev_mlp_ref=mlp_refs[call_idx - 1] if call_idx > 0 else None,
-                next_mlp_ref=mlp_refs[call_idx + 1] if call_idx + 1 < total_calls else None,
-            )
-            call_idx += 1
-            new_hidden_states = decoder_layer(
-                hidden_states,
-                *blocks,
-                attention_mask=causal_mask_mapping[decoder_layer.attention_type],
-                relative_distance=relative_distance_mapping[decoder_layer.attention_type],
-                conv_mask=conv_mask,
-                cache=None,
-                position_ids=position_ids,
-                _loop_spec=spec,
-                **kwargs,
-            )
-            if decoder_layer.is_block_boundary:
-                blocks.append(hidden_states)
-            hidden_states = new_hidden_states
-
-        if blocks and blocks[-1].device != hidden_states.device:
-            blocks = [b.to(hidden_states.device) for b in blocks]
-        (hidden_states,), _ = _apply_residual_rms_norm_cast(
-            self.final_input, (self.norm,), tuple(blocks), hidden_states, inputs_embeds.dtype
+            if graphed_out is not None:
+                return inkling2_loop_modeling.MoeModelOutputWithPast(last_hidden_state=graphed_out, cache=None)
+        hidden_states = _run_loop_trunk(
+            self,
+            inputs_embeds,
+            position_ids,
+            causal_mask_mapping,
+            relative_distance_mapping,
+            conv_mask,
+            frozen_embed_leaf,
+            kwargs,
         )
         return inkling2_loop_modeling.MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=None)
 
