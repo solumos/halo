@@ -26,6 +26,7 @@ from halo.kernels.moe_route_sort import (
     sort_routing_by_expert_with_replay,
     warm_route_sort_kernels,
 )
+from halo.models.adaptive_checkpointing import is_adaptive_probe_active
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
@@ -37,7 +38,9 @@ logger = logging.getLogger(__name__)
 _WARMUP_TOKENS = 16
 # Minimum intermediate activation bytes (N * M * elem_size) before fusing GLU/ReLU^2 + down_proj to drop act [N, M];
 # below this threshold act is small and unfused down_proj overlaps its async dW with GLU backward without recompute.
+# Checkpointed layers only keep act live for a single layer during Pass-2 backward, so they use a higher floor.
 _FUSED_GLU_DOWN_MIN_ACT_BYTES = 80 << 20
+_FUSED_GLU_DOWN_CKPT_MIN_ACT_BYTES = 256 << 20
 
 
 def _wire_padded_hidden(layer: object, hidden: int) -> int | None:
@@ -396,7 +399,12 @@ class EPExpertComputeMixin:
         if raw_down is None or not raw_down.is_cuda or hasattr(raw_down, "_local_tensor"):
             return None
         act_bytes = probe.shape[0] * raw_down.shape[1] * output_dtype.itemsize
-        if act_bytes < _FUSED_GLU_DOWN_MIN_ACT_BYTES and not is_grouped_mm_replay_active():
+        min_act_bytes = (
+            _FUSED_GLU_DOWN_CKPT_MIN_ACT_BYTES
+            if (active_recompute_scope() is not None and not is_adaptive_probe_active())
+            else _FUSED_GLU_DOWN_MIN_ACT_BYTES
+        )
+        if act_bytes < min_act_bytes and not is_grouped_mm_replay_active():
             return None
         has_lora = bool(self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs)
         if has_lora:

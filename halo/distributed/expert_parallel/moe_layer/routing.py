@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
 from torch.distributed.fsdp import FSDPModule
 
+from halo.models.adaptive_checkpointing import is_adaptive_probe_active
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.config_fields import ROUTER_TOPK_FIELDS
 from halo.runtime.ranks import is_global_main_process
@@ -20,8 +21,9 @@ logger = logging.getLogger(__name__)
 # Transient FP32 chunk budget (64 MiB): caps transient cast memory while keeping chunk counts low on 32k-49k batches.
 _FP32_ROUTER_CHUNK_BYTES = 64 << 20
 # Minimum saved FP32 router input bytes (T * H * 4) on CUDA before bypassing F.linear with chunked
-# _Fp32LinearOverLowpInput; below 32 MiB (e.g. 1024x1) the FP32 cast is tiny and custom autograd adds launch overhead.
+# _Fp32LinearOverLowpInput; checkpointed layers only keep x_f32 live for 1 layer during Pass-2 backward.
 _FP32_ROUTER_MIN_CUDA_BYTES = 32 << 20
+_FP32_ROUTER_CKPT_MIN_CUDA_BYTES = 128 << 20
 _FP32_ROUTER_MIN_CHUNK_ROWS = 256
 _LOWP_DTYPES = (torch.bfloat16, torch.float16)
 _NN_MODULE = nn.modules.module
@@ -174,9 +176,14 @@ def fp32_router_linear(
         with torch.amp.autocast(x.device.type, enabled=False):
             b = None if bias is None else (bias if bias.dtype == x.dtype else bias.to(x.dtype))
             return F.linear(x, weight, b)
+    min_cuda_bytes = (
+        _FP32_ROUTER_CKPT_MIN_CUDA_BYTES
+        if (active_recompute_scope() is not None and not is_adaptive_probe_active())
+        else _FP32_ROUTER_MIN_CUDA_BYTES
+    )
     if (
         x.dtype not in _LOWP_DTYPES
-        or (x.is_cuda and x.numel() * 4 < _FP32_ROUTER_MIN_CUDA_BYTES)
+        or (x.is_cuda and x.numel() * 4 < min_cuda_bytes)
         or not _is_plain_tensor(x)
         or not _is_plain_tensor(weight)
         or (bias is not None and not _is_plain_tensor(bias))

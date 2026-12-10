@@ -2234,14 +2234,9 @@ def _gemma4_attention_forward(
             )
             attn_scope = active_recompute_scope()
             can_alias_qkv = qkv_order == (0, 1, 2)
-            can_unckpt_permuted = (
-                attn_scope is None
-                and (qkv_order is not None or kv_order is not None)
-                and (
-                    (hidden_states.numel() // hidden_states.shape[-1]) >= _GEMMA4_RECOMPUTE_DROP_MIN_TOKENS
-                    or is_adaptive_probe_active()
-                )
-            ) or (precomp is not None and precomp[1] in ("qkv_packed", "q_and_kv_packed", "qk_and_v_packed"))
+            can_unckpt_permuted = (attn_scope is None and (qkv_order is not None or kv_order is not None)) or (
+                precomp is not None and precomp[1] in ("qkv_packed", "q_and_kv_packed", "qk_and_v_packed")
+            )
             qkv_norm_spec = (
                 _can_use_fused_qkv_norm_rotary(self, hidden_states, cos, sin)
                 if (
