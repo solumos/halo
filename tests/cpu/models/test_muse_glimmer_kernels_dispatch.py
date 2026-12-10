@@ -1633,11 +1633,15 @@ def test_cudagraph_guards_zero_cache_and_o_proj_token_floor(monkeypatch):
 
     # Reject env off, multi-GPU, TP, unpad, varlen, packed position_ids, token limit, FSDP, ckpt, hooks, dropout.
     monkeypatch.setenv("HALO_MUSE_GLIMMER_CUDAGRAPH", "0")
-    assert not family._can_cudagraph_glimmer_trunk(backbone, layers, hs, (cos, sin), None, True, masks, None, False, {})
+    assert not family._can_cudagraph_glimmer_trunk(
+        backbone, layers, hs, (cos, sin), None, True, masks, None, False, {}
+    )
     monkeypatch.setenv("HALO_MUSE_GLIMMER_CUDAGRAPH", "1")
 
     monkeypatch.setattr(family, "get_global_world_size", lambda: 2)
-    assert not family._can_cudagraph_glimmer_trunk(backbone, layers, hs, (cos, sin), None, True, masks, None, False, {})
+    assert not family._can_cudagraph_glimmer_trunk(
+        backbone, layers, hs, (cos, sin), None, True, masks, None, False, {}
+    )
     monkeypatch.setattr(family, "get_global_world_size", lambda: 1)
 
     assert not family._can_cudagraph_glimmer_trunk(backbone, layers, hs, (cos, sin), None, True, masks, None, True, {})
@@ -1662,11 +1666,15 @@ def test_cudagraph_guards_zero_cache_and_o_proj_token_floor(monkeypatch):
     )
 
     layers[0].gradient_checkpointing = True
-    assert not family._can_cudagraph_glimmer_trunk(backbone, layers, hs, (cos, sin), None, True, masks, None, False, {})
+    assert not family._can_cudagraph_glimmer_trunk(
+        backbone, layers, hs, (cos, sin), None, True, masks, None, False, {}
+    )
     layers[0].gradient_checkpointing = False
 
     monkeypatch.setattr(layers[0], "_get_fsdp_state", lambda: object(), raising=False)
-    assert not family._can_cudagraph_glimmer_trunk(backbone, layers, hs, (cos, sin), None, True, masks, None, False, {})
+    assert not family._can_cudagraph_glimmer_trunk(
+        backbone, layers, hs, (cos, sin), None, True, masks, None, False, {}
+    )
     monkeypatch.delattr(layers[0], "_get_fsdp_state")
 
     h = layers[0].self_attn.register_forward_hook(lambda _m, _i, o: o)
@@ -1678,7 +1686,9 @@ def test_cudagraph_guards_zero_cache_and_o_proj_token_floor(monkeypatch):
         h.remove()
 
     layers[0].self_attn.attention_dropout = 0.1
-    assert not family._can_cudagraph_glimmer_trunk(backbone, layers, hs, (cos, sin), None, True, masks, None, False, {})
+    assert not family._can_cudagraph_glimmer_trunk(
+        backbone, layers, hs, (cos, sin), None, True, masks, None, False, {}
+    )
     layers[0].self_attn.attention_dropout = 0.0
     assert not family._can_cudagraph_glimmer_trunk(
         backbone, layers, hs, (cos, sin), None, True, masks, None, False, {"dropout": 0.1}
@@ -1704,7 +1714,10 @@ def test_cudagraph_guards_zero_cache_and_o_proj_token_floor(monkeypatch):
     monkeypatch.setattr(
         layers[0].self_attn,
         "forward",
-        lambda *a, **kw: (seen_capture_o.append(bool(getattr(family._o_proj_src_tls, "capture_active", False))), orig_attn_fwd(*a, **kw))[1],
+        lambda *a, **kw: (
+            seen_capture_o.append(bool(getattr(family._o_proj_src_tls, "capture_active", False))),
+            orig_attn_fwd(*a, **kw),
+        )[1],
     )
     small_x = torch.randn(1, 8, backbone.config.hidden_size, requires_grad=True)
     pos_emb = backbone.rotary_emb(small_x, torch.arange(8).unsqueeze(0))

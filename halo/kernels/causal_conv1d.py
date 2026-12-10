@@ -870,13 +870,19 @@ def _causal_conv1d_reduce_dw_db_kernel(
             else:
                 a0 += tl.load(part_ptr + col_off, mask=mask_d, other=0.0, eviction_policy="evict_first")
                 a1 += tl.load(part_ptr + row_stride + col_off, mask=mask_d, other=0.0, eviction_policy="evict_first")
-                a2 += tl.load(part_ptr + 2 * row_stride + col_off, mask=mask_d, other=0.0, eviction_policy="evict_first")
-                a3 += tl.load(part_ptr + 3 * row_stride + col_off, mask=mask_d, other=0.0, eviction_policy="evict_first")
+                a2 += tl.load(
+                    part_ptr + 2 * row_stride + col_off, mask=mask_d, other=0.0, eviction_policy="evict_first"
+                )
+                a3 += tl.load(
+                    part_ptr + 3 * row_stride + col_off, mask=mask_d, other=0.0, eviction_policy="evict_first"
+                )
         if NEEDS_DB:
             if EVEN_D:
                 ab += tl.load(part_ptr + 4 * row_stride + col_off, eviction_policy="evict_first")
             else:
-                ab += tl.load(part_ptr + 4 * row_stride + col_off, mask=mask_d, other=0.0, eviction_policy="evict_first")
+                ab += tl.load(
+                    part_ptr + 4 * row_stride + col_off, mask=mask_d, other=0.0, eviction_policy="evict_first"
+                )
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
     if NEEDS_DW:

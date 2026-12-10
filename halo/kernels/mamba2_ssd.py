@@ -1915,7 +1915,9 @@ def _reduce_ssd_grad_parts_kernel(
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
     for r in range(0, n_rows):
-        acc += tl.load(grad_parts_ptr + base + r * nheads + offs_h, mask=mask_h, other=0.0, eviction_policy="evict_first")
+        acc += tl.load(
+            grad_parts_ptr + base + r * nheads + offs_h, mask=mask_h, other=0.0, eviction_policy="evict_first"
+        )
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
     if part == 0:
@@ -3217,7 +3219,13 @@ def mamba2_ssd_backward(
                 dev_idx,
                 agp,
                 rgp,
-                {"N_PARTS": n_grad_parts, "BLOCK_H": block_gp, "USE_PDL": use_pdl, "num_warps": 2, "launch_pdl": use_pdl},
+                {
+                    "N_PARTS": n_grad_parts,
+                    "BLOCK_H": block_gp,
+                    "USE_PDL": use_pdl,
+                    "num_warps": 2,
+                    "launch_pdl": use_pdl,
+                },
             )
     else:
         reduced = grad_parts.sum(dim=(1, 2))

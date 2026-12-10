@@ -4596,7 +4596,9 @@ def _build_model_forward(original):
                         if lease is None:
                             break
                         tp_leases.append(lease)
-                limits = torch.tensor([max_ckpt_chains, len(tp_leases)], device=hidden_states.device, dtype=torch.int64)
+                limits = torch.tensor(
+                    [max_ckpt_chains, len(tp_leases)], device=hidden_states.device, dtype=torch.int64
+                )
                 dist_mod.all_reduce(limits, op=dist_mod.ReduceOp.MIN, group=tp_group)
                 max_ckpt_chains, agreed_tp_slots = (int(v) for v in limits.tolist())
                 while len(tp_leases) > agreed_tp_slots:
