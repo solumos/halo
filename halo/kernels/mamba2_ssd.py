@@ -1585,7 +1585,7 @@ def _chunk_scan_bwd_dx_kernel(
                 offs_k = start_k + tl.arange(0, BLOCK_K)
                 tok_k = pid_b * seqlen + chunk_start + offs_k
                 mask_k = offs_k < chunk_len
-                valid_km = mask_k[:, None] & mask_m[None, :]
+                valid_km = mask_k[:, None] & mask_m[None, :] & (offs_k[:, None] >= offs_m[None, :])
                 if HAS_SEQ_IDX:
                     seq_k = tl.load(seq_idx_ptr + tok_k, mask=mask_k, other=-1)
                     valid_km = valid_km & (seq_k[:, None] == seq_m[None, :])
@@ -1621,7 +1621,7 @@ def _chunk_scan_bwd_dx_kernel(
                 offs_k = start_k + tl.arange(0, BLOCK_K)
                 tok_k = pid_b * seqlen + chunk_start + offs_k
                 mask_k = offs_k < chunk_len
-                valid_km = mask_k[:, None] & mask_m[None, :]
+                valid_km = mask_k[:, None] & mask_m[None, :] & (offs_k[:, None] >= offs_m[None, :])
                 if HAS_SEQ_IDX:
                     seq_k = tl.load(seq_idx_ptr + tok_k, mask=mask_k, other=-1)
                     valid_km = valid_km & (seq_k[:, None] == seq_m[None, :])
