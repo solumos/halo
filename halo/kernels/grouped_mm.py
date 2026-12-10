@@ -49,8 +49,6 @@ _overlap_stream_lock = threading.Lock()
 _overlap_streams: dict[int, torch.cuda.Stream] = {}
 _dw_ring_events: dict[int, list[torch.cuda.Event]] = {}
 _dw_ring_cursors: dict[int, int] = {}
-_dw_ready_ring_events: dict[int, list[torch.cuda.Event]] = {}
-_dw_ready_ring_cursors: dict[int, int] = {}
 _dw_sync_queued_tasks: set[tuple[int, int]] = set()
 _async_dw_pending_params: dict[int, set[int]] = {}
 _deferred_dw: dict[int, tuple] = {}
@@ -69,24 +67,7 @@ def get_ep_overlap_stream(device: torch.device) -> torch.cuda.Stream:
             _overlap_streams[dev_idx] = stream
             _dw_ring_events[dev_idx] = [torch.cuda.Event() for _ in range(_ASYNC_DW_RING_SIZE)]
             _dw_ring_cursors[dev_idx] = 0
-            _dw_ready_ring_events[dev_idx] = [torch.cuda.Event() for _ in range(32)]
-            _dw_ready_ring_cursors[dev_idx] = 0
         return stream
-
-
-def _next_dw_ready_event_locked(dev_idx: int) -> torch.cuda.Event:
-    ring = _dw_ready_ring_events[dev_idx]
-    cursor = _dw_ready_ring_cursors[dev_idx]
-    ev = ring[cursor]
-    _dw_ready_ring_cursors[dev_idx] = (cursor + 1) % len(ring)
-    return ev
-
-
-def _next_dw_ready_event(dev: torch.device) -> torch.cuda.Event:
-    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
-    get_ep_overlap_stream(dev)
-    with _overlap_stream_lock:
-        return _next_dw_ready_event_locked(dev_idx)
 
 
 def sync_ep_overlap_stream_on_backward_exit(device: torch.device) -> None:
@@ -228,9 +209,7 @@ def _launch_async_dw_item(
     if ready_ev is not None:
         overlap_stream.wait_event(ready_ev)
     else:
-        ev_in = _next_dw_ready_event(dev)
-        ev_in.record(default_stream)
-        overlap_stream.wait_event(ev_in)
+        overlap_stream.wait_stream(default_stream)
     mat_a.record_stream(overlap_stream)
     grad_output.record_stream(overlap_stream)
     offs.record_stream(overlap_stream)
@@ -353,14 +332,13 @@ def _enqueue_async_grouped_mm_dw(
     sync_ep_overlap_stream_on_backward_exit(dev)
 
     task_id = torch._C._current_graph_task_id()
-    get_ep_overlap_stream(dev)
     with _overlap_stream_lock:
         _async_dw_pending_params.setdefault(dev_idx, set()).add(id(target_param))
         prev_deferred = _deferred_dw.pop(dev_idx, None)
         if prev_deferred is not None and prev_deferred[0] != task_id:
             prev_deferred = None
         if prev_deferred is None and defer_first:
-            ready_ev = _next_dw_ready_event_locked(dev_idx)
+            ready_ev = torch.cuda.Event()
             ready_ev.record(default_stream)
             _deferred_dw[dev_idx] = (task_id, target_param, mat_a, grad_output, offs, counts, ready_ev)
             return

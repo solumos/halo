@@ -138,25 +138,6 @@ def _has_module_hooks(module: nn.Module) -> bool:
     )
 
 
-_SHARED_EVENT_RING_SIZE = 32
-_shared_overlap_events: dict[int, list[torch.cuda.Event]] = {}
-_shared_overlap_cursors: dict[int, int] = {}
-
-
-def _next_shared_event(device: torch.device) -> torch.cuda.Event:
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    with _shared_overlap_stream_lock:
-        ring = _shared_overlap_events.get(dev_idx)
-        if ring is None:
-            ring = [torch.cuda.Event() for _ in range(_SHARED_EVENT_RING_SIZE)]
-            _shared_overlap_events[dev_idx] = ring
-            _shared_overlap_cursors[dev_idx] = 0
-        cursor = _shared_overlap_cursors[dev_idx]
-        ev = ring[cursor]
-        _shared_overlap_cursors[dev_idx] = (cursor + 1) % _SHARED_EVENT_RING_SIZE
-        return ev
-
-
 def get_shared_overlap_stream(device: torch.device) -> torch.cuda.Stream:
     """Return the dedicated per-device CUDA stream for EP ``shared_experts`` overlap."""
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
@@ -267,14 +248,12 @@ def run_with_shared_overlap(module: nn.Module, x: torch.Tensor, body_fn: Callabl
             _shared_overlap_tls.state = None
             _, _, side = ov
             cur = torch.cuda.current_stream(x.device)
-            ev_in = _next_shared_event(x.device)
-            ev_in.record(cur)
-            side.wait_event(ev_in)
+            side.wait_stream(cur)
             x.record_stream(side)
             for p in module.parameters():
                 if p.grad is not None:
                     p.grad.record_stream(side)
-            ev_fwd = _next_shared_event(x.device)
+            ev_fwd = torch.cuda.Event()
             try:
                 with torch.cuda.stream(side):
                     out = body_fn(module, x, *args)
@@ -307,14 +286,12 @@ def scoped_shared_overlap(
     try:
         if is_prelaunch_fwd:
             cur = torch.cuda.current_stream(hidden_states.device)
-            ev_in = _next_shared_event(hidden_states.device)
-            ev_in.record(cur)
-            ov_side.wait_event(ev_in)
+            ov_side.wait_stream(cur)
             hidden_states.record_stream(ov_side)
             for p in shared_mod.parameters():
                 if p.grad is not None:
                     p.grad.record_stream(ov_side)
-            ov_ev = _next_shared_event(hidden_states.device)
+            ov_ev = torch.cuda.Event()
             try:
                 with torch.cuda.stream(ov_side):
                     pre_shared_out = shared_mod(hidden_states)
@@ -340,9 +317,7 @@ def scoped_shared_overlap(
 
             def _sync_shared_bwd(grad, _s=_ov_side, _d=_ov_dev, _ps=_ov_params):
                 cur = torch.cuda.current_stream(_d)
-                ev_bwd = _next_shared_event(_d)
-                ev_bwd.record(_s)
-                cur.wait_event(ev_bwd)
+                cur.wait_stream(_s)
                 for p in _ps:
                     if p.grad is not None:
                         p.grad.record_stream(cur)
