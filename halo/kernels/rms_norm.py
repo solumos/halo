@@ -13,7 +13,7 @@ from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
 from halo.hardware import device_sm_count
-from halo.kernels.triton_launch import launch_triton_kernel, supports_pdl, try_direct_launch
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _MAX_FUSED_HIDDEN = 8192
 _ATEN_FWD_MAX_HIDDEN = 4096
@@ -1182,7 +1182,6 @@ def _reduce_dw_part_kernel(
     BLOCK_R: tl.constexpr,
     BLOCK_W: tl.constexpr,
     EVEN_W: tl.constexpr,
-    USE_PDL: tl.constexpr = False,
 ):
     """Reduce ``[n_rows, width]`` fp32 partial weight grads in fp32 and cast directly to ``out_dw_ptr`` dtype."""
     pid = tl.program_id(0).to(tl.int64)
@@ -1190,22 +1189,13 @@ def _reduce_dw_part_kernel(
     if not EVEN_W:
         col_mask = cols < width
     acc = tl.zeros([BLOCK_W], dtype=tl.float32)
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
     for row_base in range(0, n_rows, BLOCK_R):
         rows = row_base + tl.arange(0, BLOCK_R)
         row_mask = rows < n_rows
         mask = row_mask[:, None] if EVEN_W else (row_mask[:, None] & col_mask[None, :])
-        vals = tl.load(
-            dw_part_ptr + rows[:, None] * width + cols[None, :],
-            mask=mask,
-            other=0.0,
-            eviction_policy="evict_first",
-        )
+        vals = tl.load(dw_part_ptr + rows[:, None] * width + cols[None, :], mask=mask, other=0.0)
         acc += tl.sum(vals, axis=0)
     out = acc.to(out_dw_ptr.dtype.element_ty)
-    if USE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
     if EVEN_W:
         tl.store(out_dw_ptr + cols, out)
     else:
@@ -1226,9 +1216,8 @@ def reduce_dw_part(dw_part: torch.Tensor, out_dtype: torch.dtype) -> torch.Tenso
     )
     gx = (width + block_w - 1) // block_w
     dev_idx = (dw_part.device.index or 0) if dw_part.device.type == "cuda" else -1
-    use_pdl = supports_pdl(dev_idx)
     align_or = ((dw_part.data_ptr() | out.data_ptr()) & 15) | ((n_ctas | width) >> 31)
-    cache_key = (_reduce_dw_part_kernel, dev_idx, dw_part.dtype, out_dtype, width, block_w, use_pdl)
+    cache_key = (_reduce_dw_part_kernel, dev_idx, dw_part.dtype, out_dtype, width, block_w)
     runtime_args = (dw_part, out, n_ctas, width)
     if not try_direct_launch(_reduce_dw_part_kernel, gx, 1, 1, cache_key, dev_idx, align_or, runtime_args):
         launch_triton_kernel(
@@ -1238,14 +1227,7 @@ def reduce_dw_part(dw_part: torch.Tensor, out_dtype: torch.dtype) -> torch.Tenso
             dev_idx,
             align_or,
             runtime_args,
-            {
-                "BLOCK_R": 64,
-                "BLOCK_W": block_w,
-                "EVEN_W": (width % block_w) == 0,
-                "USE_PDL": use_pdl,
-                "num_warps": num_warps,
-                "launch_pdl": use_pdl,
-            },
+            {"BLOCK_R": 64, "BLOCK_W": block_w, "EVEN_W": (width % block_w) == 0, "num_warps": num_warps},
         )
     return out
 
@@ -1261,7 +1243,6 @@ def _reduce_dw_pair_part_kernel(
     BLOCK_R: tl.constexpr,
     BLOCK_W: tl.constexpr,
     EVEN_W: tl.constexpr,
-    USE_PDL: tl.constexpr = False,
 ):
     """Reduce two ``[n_rows, width]`` fp32 partial grad buffers into distinct output dtypes in one launch."""
     pid = tl.program_id(0).to(tl.int64)
@@ -1270,19 +1251,15 @@ def _reduce_dw_pair_part_kernel(
         col_mask = cols < width
     acc_w = tl.zeros([BLOCK_W], dtype=tl.float32)
     acc_b = tl.zeros([BLOCK_W], dtype=tl.float32)
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
     for row_base in range(0, n_rows, BLOCK_R):
         rows = row_base + tl.arange(0, BLOCK_R)
         row_mask = rows < n_rows
         mask = row_mask[:, None] if EVEN_W else (row_mask[:, None] & col_mask[None, :])
         offs = rows[:, None] * width + cols[None, :]
-        acc_w += tl.sum(tl.load(dw_part_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first"), axis=0)
-        acc_b += tl.sum(tl.load(db_part_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first"), axis=0)
+        acc_w += tl.sum(tl.load(dw_part_ptr + offs, mask=mask, other=0.0), axis=0)
+        acc_b += tl.sum(tl.load(db_part_ptr + offs, mask=mask, other=0.0), axis=0)
     out_w = acc_w.to(out_dw_ptr.dtype.element_ty)
     out_b = acc_b.to(out_db_ptr.dtype.element_ty)
-    if USE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
     if EVEN_W:
         tl.store(out_dw_ptr + cols, out_w)
         tl.store(out_db_ptr + cols, out_b)
@@ -1308,7 +1285,6 @@ def reduce_dw_pair_part(
     )
     gx = (width + block_w - 1) // block_w
     dev_idx = (dw_part.device.index or 0) if dw_part.device.type == "cuda" else -1
-    use_pdl = supports_pdl(dev_idx)
     align_or = ((dw_part.data_ptr() | db_part.data_ptr() | out_w.data_ptr() | out_b.data_ptr()) & 15) | (
         (n_ctas | width) >> 31
     )
@@ -1321,7 +1297,6 @@ def reduce_dw_pair_part(
         db_dtype,
         width,
         block_w,
-        use_pdl,
     )
     runtime_args = (dw_part, db_part, out_w, out_b, n_ctas, width)
     if not try_direct_launch(_reduce_dw_pair_part_kernel, gx, 1, 1, cache_key, dev_idx, align_or, runtime_args):
@@ -1332,14 +1307,7 @@ def reduce_dw_pair_part(
             dev_idx,
             align_or,
             runtime_args,
-            {
-                "BLOCK_R": 64,
-                "BLOCK_W": block_w,
-                "EVEN_W": (width % block_w) == 0,
-                "USE_PDL": use_pdl,
-                "num_warps": num_warps,
-                "launch_pdl": use_pdl,
-            },
+            {"BLOCK_R": 64, "BLOCK_W": block_w, "EVEN_W": (width % block_w) == 0, "num_warps": num_warps},
         )
     return out_w, out_b
 

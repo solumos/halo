@@ -4245,13 +4245,13 @@ def _try_run_graphed_glimmer_trunk(
     sample_cos = cos.detach().clone()
     sample_sin = sin.detach().clone()
     try:
-        with torch.autograd.graph.set_warn_on_accumulate_grad_stream_mismatch(False):
-            graphed = torch.cuda.make_graphed_callables(
-                wrapper,
-                (sample_hidden, sample_cos, sample_sin),
-                num_warmup_iters=2,
-                allow_unused_input=True,
-            )
+        torch.autograd.graph.set_warn_on_accumulate_grad_stream_mismatch(False)
+        graphed = torch.cuda.make_graphed_callables(
+            wrapper,
+            (sample_hidden, sample_cos, sample_sin),
+            num_warmup_iters=2,
+            allow_unused_input=True,
+        )
     except Exception as exc:
         state["failed"] = True
         for p in trainable:
