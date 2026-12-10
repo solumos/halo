@@ -3999,186 +3999,137 @@ def warm_inkling2_attention_kernels(
         input_precision = "ieee" if dtype == torch.float32 else "tf32"
         even_d = head_dim == padded
 
-        for seq_len in (2 * block_n, 2 * block_n + 3):
-            first = torch.zeros((1, seq_len), device=device, dtype=torch.int32)
-            kv_q_end = resolve_kv_q_end(first, block_n)
-            first_sliding = torch.clamp(
-                torch.arange(seq_len, device=device, dtype=torch.int32) - (warm_extent - 1), min=0
-            ).unsqueeze(0)
-            kv_q_end_sliding = resolve_kv_q_end(first_sliding, block_n)
-            valid_mask = torch.ones((1, seq_len), device=device, dtype=torch.int8)
+        # Warm the standard aligned unpadded training path (EVEN_L=True, HAS_PAD_MASK=False) behind the startup
+        # barrier so cold multi-rank launches stay under ~25s; odd-length or padded variants JIT on demand.
+        seq_len = 2 * block_n
+        first = torch.zeros((1, seq_len), device=device, dtype=torch.int32)
+        kv_q_end = resolve_kv_q_end(first, block_n)
+        first_sliding = torch.clamp(
+            torch.arange(seq_len, device=device, dtype=torch.int32) - (warm_extent - 1), min=0
+        ).unsqueeze(0)
+        kv_q_end_sliding = resolve_kv_q_end(first_sliding, block_n)
+        valid = None
 
-            for valid in (None, valid_mask):
-                for bias_grad, sink_grad, gated, gate_grad in (
-                    (True, False, False, False),
-                    (True, True, False, False),
-                    (False, False, False, False),
-                    (True, False, True, True),
-                    (True, False, True, False),
-                    (True, True, True, True),
-                ):
-                    q = torch.zeros((1, seq_len, heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
-                    k = torch.zeros((1, seq_len, kv_heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
-                    v = torch.zeros((1, seq_len, kv_heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
-                    bias = torch.zeros((1, heads, seq_len, warm_extent), device=device, dtype=dtype)
-                    sinks = torch.zeros((1, heads, seq_len, 1), device=device, dtype=dtype)
-                    gate = torch.zeros((1, seq_len, heads, head_dim), device=device, dtype=dtype) if gated else None
-                    q.requires_grad_(True)
-                    k.requires_grad_(True)
-                    v.requires_grad_(True)
-                    bias.requires_grad_(bias_grad)
-                    sinks.requires_grad_(sink_grad)
-                    if gate is not None:
-                        gate.requires_grad_(gate_grad)
-                    out = fused_inkling2_attention(
-                        q,
-                        k,
-                        v,
-                        bias,
-                        sinks,
-                        first_sliding,
-                        valid,
-                        kv_q_end_sliding,
-                        scaling,
-                        output_gate=gate,
-                        has_far=False,
-                    )
-                    out.sum().backward()
+        for bias_grad, sink_grad, gated, gate_grad in (
+            (True, False, True, False),
+            (True, False, False, False),
+        ):
+            q = torch.zeros((1, seq_len, heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
+            k = torch.zeros((1, seq_len, kv_heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
+            v = torch.zeros((1, seq_len, kv_heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
+            bias = torch.zeros((1, heads, seq_len, warm_extent), device=device, dtype=dtype)
+            sinks = torch.zeros((1, heads, seq_len, 1), device=device, dtype=dtype)
+            gate = torch.zeros((1, seq_len, heads, head_dim), device=device, dtype=dtype) if gated else None
+            q.requires_grad_(True)
+            k.requires_grad_(True)
+            v.requires_grad_(True)
+            bias.requires_grad_(bias_grad)
+            sinks.requires_grad_(sink_grad)
+            if gate is not None:
+                gate.requires_grad_(gate_grad)
+            out = fused_inkling2_attention(
+                q,
+                k,
+                v,
+                bias,
+                sinks,
+                first_sliding,
+                valid,
+                kv_q_end_sliding,
+                scaling,
+                output_gate=gate,
+                has_far=False,
+            )
+            out.sum().backward()
 
-                # Also precompile HAS_FAR=True (both narrow and wide-far) fwd/dq and (split/unsplit) dKV variants
-                # with head-first contiguous Q/K/V and da0 so SM90+/SM100+ TMA/warp-specialized variants are warmed too.
-                q0 = torch.zeros((1, heads, seq_len, head_dim), device=device, dtype=dtype)
-                k0 = torch.zeros((1, kv_heads, seq_len, head_dim), device=device, dtype=dtype)
-                v0 = torch.zeros((1, kv_heads, seq_len, head_dim), device=device, dtype=dtype)
-                b0 = torch.zeros((1, heads, seq_len, warm_extent), device=device, dtype=dtype)
-                s0 = torch.zeros((1, heads, seq_len), device=device, dtype=dtype)
-                go0 = torch.zeros((1, seq_len, heads, head_dim), device=device, dtype=dtype)
-                da0 = torch.empty((1, heads, seq_len, head_dim), device=device, dtype=dtype).transpose(1, 2)
-                out0 = torch.zeros((1, seq_len, heads, head_dim), device=device, dtype=dtype)
-                lse0 = torch.zeros((1, heads, seq_len), device=device, dtype=torch.float32)
-                delta0 = torch.zeros((1, heads, seq_len), device=device, dtype=torch.float32)
-                dq0 = _alloc_grad_matching_layout(q0)
-                db0 = torch.zeros_like(b0)
-                b0_ip = torch.zeros_like(b0)
-                for wide_far in (False, True):
-                    for gated_far in (False, True):
-                        for lse_opt in (lse0, None):
-                            _launch_fwd_chunk(
-                                q0,
-                                k0,
-                                v0,
-                                b0,
-                                s0,
-                                first,
-                                valid,
-                                out0,
-                                lse_opt,
-                                float(scaling),
-                                padded,
-                                even_d,
-                                input_precision,
-                                gate=go0 if gated_far else None,
-                                has_far=True,
-                                use_wide_far=wide_far,
-                            )
-                    for db_far in (db0, b0_ip, None):
-                        _launch_bwd_dq_chunk(
-                            q0,
-                            k0,
-                            v0,
-                            b0_ip if db_far is b0_ip else b0,
-                            da0,
-                            lse0,
-                            delta0,
-                            first,
-                            valid,
-                            dq0,
-                            db_far,
-                            float(scaling),
-                            padded,
-                            even_d,
-                            input_precision,
-                            has_far=True,
-                            use_wide_far=wide_far,
-                        )
-                g_ip = torch.zeros_like(go0)
-                for ds_opt in (None, torch.zeros_like(s0)):
-                    _launch_bwd_preprocess_chunk(
-                        out0,
-                        go0,
-                        lse0,
-                        s0,
-                        delta0,
-                        ds_opt,
-                        padded,
-                        even_d,
-                        gate=g_ip,
-                        grad_attn_out=da0,
-                        grad_gate=g_ip,
-                    )
-                for gated_nf in (False, True):
-                    for lse_nf in (None, lse0):
-                        _launch_fwd_chunk(
-                            q0,
-                            k0,
-                            v0,
-                            b0,
-                            s0,
-                            first_sliding,
-                            valid,
-                            out0,
-                            lse_nf,
-                            float(scaling),
-                            padded,
-                            even_d,
-                            input_precision,
-                            gate=go0 if gated_nf else None,
-                            has_far=False,
-                            use_wide_far=False,
-                        )
-                _launch_bwd_dq_chunk(
-                    q0,
-                    k0,
-                    v0,
-                    b0_ip,
-                    da0,
-                    lse0,
-                    delta0,
-                    first_sliding,
-                    valid,
-                    dq0,
-                    b0_ip,
-                    float(scaling),
-                    padded,
-                    even_d,
-                    input_precision,
-                    has_far=False,
-                    use_wide_far=False,
-                )
-                dk0 = _alloc_grad_matching_layout(k0)
-                dv0 = _alloc_grad_matching_layout(v0)
-                for has_far_dkv in (False, True):
-                    first_dkv = first if has_far_dkv else first_sliding
-                    kv_q_end_dkv = kv_q_end if has_far_dkv else kv_q_end_sliding
-                    for sg_ov in (1, None):
-                        for do_arg in (da0, go0):
-                            _launch_bwd_dkv_chunk(
-                                q0,
-                                k0,
-                                v0,
-                                b0,
-                                do_arg,
-                                lse0,
-                                delta0,
-                                first_dkv,
-                                valid,
-                                kv_q_end_dkv,
-                                dk0,
-                                dv0,
-                                float(scaling),
-                                padded,
-                                even_d,
-                                input_precision,
-                                has_far=has_far_dkv,
-                                split_g_override=sg_ov,
-                            )
+        # Also precompile HAS_FAR=True (narrow and wide-far) fwd/dq and dKV variants with head-first contiguous Q/K/V
+        # so SM90+/SM100+ TMA/warp-specialized kernels are warm before step 1.
+        q0 = torch.zeros((1, heads, seq_len, head_dim), device=device, dtype=dtype)
+        k0 = torch.zeros((1, kv_heads, seq_len, head_dim), device=device, dtype=dtype)
+        v0 = torch.zeros((1, kv_heads, seq_len, head_dim), device=device, dtype=dtype)
+        b0 = torch.zeros((1, heads, seq_len, warm_extent), device=device, dtype=dtype)
+        s0 = torch.zeros((1, heads, seq_len), device=device, dtype=dtype)
+        go0 = torch.zeros((1, seq_len, heads, head_dim), device=device, dtype=dtype)
+        da0 = torch.empty((1, heads, seq_len, head_dim), device=device, dtype=dtype).transpose(1, 2)
+        out0 = torch.zeros((1, seq_len, heads, head_dim), device=device, dtype=dtype)
+        lse0 = torch.zeros((1, heads, seq_len), device=device, dtype=torch.float32)
+        delta0 = torch.zeros((1, heads, seq_len), device=device, dtype=torch.float32)
+        dq0 = _alloc_grad_matching_layout(q0)
+        b0_ip = torch.zeros_like(b0)
+        for wide_far in (False, True):
+            _launch_fwd_chunk(
+                q0,
+                k0,
+                v0,
+                b0,
+                s0,
+                first,
+                valid,
+                out0,
+                lse0,
+                float(scaling),
+                padded,
+                even_d,
+                input_precision,
+                gate=go0,
+                has_far=True,
+                use_wide_far=wide_far,
+            )
+            _launch_bwd_dq_chunk(
+                q0,
+                k0,
+                v0,
+                b0_ip,
+                da0,
+                lse0,
+                delta0,
+                first,
+                valid,
+                dq0,
+                b0_ip,
+                float(scaling),
+                padded,
+                even_d,
+                input_precision,
+                has_far=True,
+                use_wide_far=wide_far,
+            )
+        g_ip = torch.zeros_like(go0)
+        _launch_bwd_preprocess_chunk(
+            out0,
+            go0,
+            lse0,
+            s0,
+            delta0,
+            None,
+            padded,
+            even_d,
+            gate=g_ip,
+            grad_attn_out=da0,
+            grad_gate=g_ip,
+        )
+        dk0 = _alloc_grad_matching_layout(k0)
+        dv0 = _alloc_grad_matching_layout(v0)
+        for has_far_dkv in (False, True):
+            first_dkv = first if has_far_dkv else first_sliding
+            kv_q_end_dkv = kv_q_end if has_far_dkv else kv_q_end_sliding
+            _launch_bwd_dkv_chunk(
+                q0,
+                k0,
+                v0,
+                b0,
+                da0,
+                lse0,
+                delta0,
+                first_dkv,
+                valid,
+                kv_q_end_dkv,
+                dk0,
+                dv0,
+                float(scaling),
+                padded,
+                even_d,
+                input_precision,
+                has_far=has_far_dkv,
+                split_g_override=None,
+            )
