@@ -11,7 +11,7 @@ from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
 from halo.kernels.rms_norm import reduce_dw_part
-from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
+from halo.kernels.triton_launch import launch_triton_kernel, supports_pdl, try_direct_launch
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_BLOCK = 1024
@@ -87,6 +87,7 @@ def _grouped_gated_rmsnorm_fwd_kernel(
     ALIGNED: tl.constexpr,
     SAVE_RSTD: tl.constexpr,
     BLOCK: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     pid = tl.program_id(0).to(tl.int64)
     row_blk = pid // n_groups
@@ -101,6 +102,8 @@ def _grouped_gated_rmsnorm_fwd_kernel(
         cols = tl.arange(0, BLOCK)
         if EVEN_G:
             w = tl.load(weight_ptr + w_base + cols).to(tl.float32)
+            if USE_PDL:
+                tl.extra.cuda.gdc_wait()
             for row in range(row_start, row_end):
                 base = row * row_stride_x + w_base
                 g_base = row * gate_stride_row + w_base
@@ -120,6 +123,8 @@ def _grouped_gated_rmsnorm_fwd_kernel(
         else:
             mask = cols < group_size
             w = tl.load(weight_ptr + w_base + cols, mask=mask, other=0.0).to(tl.float32)
+            if USE_PDL:
+                tl.extra.cuda.gdc_wait()
             for row in range(row_start, row_end):
                 base = row * row_stride_x + w_base
                 g_base = row * gate_stride_row + w_base
@@ -136,6 +141,8 @@ def _grouped_gated_rmsnorm_fwd_kernel(
                     tl.store(rstd_ptr + row * n_groups + group, rstd)
                 tl.store(out_ptr + base + cols, (u * rstd * w).to(out_ptr.dtype.element_ty), mask=mask)
     else:
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         for row in range(row_start, row_end):
             base = row * row_stride_x + w_base
             g_base = row * gate_stride_row + w_base
@@ -164,6 +171,8 @@ def _grouped_gated_rmsnorm_fwd_kernel(
                     u = x
                 w = tl.load(weight_ptr + w_base + cols, mask=mask, other=0.0).to(tl.float32)
                 tl.store(out_ptr + base + cols, (u * rstd * w).to(out_ptr.dtype.element_ty), mask=mask)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit(
@@ -199,6 +208,7 @@ def _grouped_gated_rmsnorm_bwd_single_kernel(
     EMIT_NORM_OUT: tl.constexpr,
     EMIT_NORM_INPLACE: tl.constexpr,
     BLOCK: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Single-tile path for ``group_size <= BLOCK``: computes ``dx``, ``dgate`` and partial ``dw`` in one pass."""
     group = tl.program_id(0).to(tl.int64)
@@ -217,6 +227,8 @@ def _grouped_gated_rmsnorm_bwd_single_kernel(
     inv_group_size = (1.0 / BLOCK) if EVEN_G else (1.0 / group_size)
 
     hidden = (n_groups * BLOCK) if EVEN_G else (n_groups * group_size)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     for row in range(row_start, row_end):
         r64 = tl.cast(row, tl.int64)
         base = r64 * hidden + w_base
@@ -283,6 +295,8 @@ def _grouped_gated_rmsnorm_bwd_single_kernel(
         else:
             tl.store(dx_ptr + base + cols, du.to(dx_ptr.dtype.element_ty), mask=mask)
 
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
     if NEEDS_DW:
         rb = rb_i32.to(tl.int64)
         if EVEN_G:
@@ -307,6 +321,7 @@ def _grouped_gated_rmsnorm_bwd_wide_kernel(
     dgate_stride_row,
     HAS_GATE: tl.constexpr,
     BLOCK: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Multi-tile fallback for ``group_size > BLOCK``."""
     pid = tl.program_id(0).to(tl.int64)
@@ -316,17 +331,19 @@ def _grouped_gated_rmsnorm_bwd_wide_kernel(
     w_base = group * group_size
     g_base = row * gate_stride_row + w_base
     dg_base = row * dgate_stride_row + w_base
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     rstd = tl.load(rstd_ptr + pid)
 
     dot = tl.zeros((BLOCK,), dtype=tl.float32)
     for start in range(0, group_size, BLOCK):
         cols = start + tl.arange(0, BLOCK)
         mask = cols < group_size
-        dy = tl.load(dy_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
-        x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(dy_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        x = tl.load(x_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         w = tl.load(weight_ptr + w_base + cols, mask=mask, other=0.0).to(tl.float32)
         if HAS_GATE:
-            g = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0).to(tl.float32)
+            g = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             u = x * (g * tl.sigmoid(g))
         else:
             u = x
@@ -336,11 +353,11 @@ def _grouped_gated_rmsnorm_bwd_wide_kernel(
     for start in range(0, group_size, BLOCK):
         cols = start + tl.arange(0, BLOCK)
         mask = cols < group_size
-        dy = tl.load(dy_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
-        x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(dy_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        x = tl.load(x_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         w = tl.load(weight_ptr + w_base + cols, mask=mask, other=0.0).to(tl.float32)
         if HAS_GATE:
-            g = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0).to(tl.float32)
+            g = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             sig = tl.sigmoid(g)
             silu_g = g * sig
             u = x * silu_g
@@ -355,6 +372,8 @@ def _grouped_gated_rmsnorm_bwd_wide_kernel(
             tl.store(dgate_ptr + dg_base + cols, dg.to(dgate_ptr.dtype.element_ty), mask=mask)
         else:
             tl.store(dx_ptr + base + cols, du.to(dx_ptr.dtype.element_ty), mask=mask)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def grouped_gated_rmsnorm_fwd(
@@ -394,6 +413,7 @@ def grouped_gated_rmsnorm_fwd(
         gate_arg = gate_strided if has_gate else x_2d
         rstd_arg = rstd if rstd is not None else out
         dev_idx = x_2d.device.index if x_2d.is_cuda else -1
+        use_pdl = supports_pdl(dev_idx)
         align_or = (
             (x_2d.data_ptr() | gate_arg.data_ptr() | weight_c.data_ptr() | out.data_ptr() | rstd_arg.data_ptr()) & 15
         ) | ((n_rows | n_groups | group_size | gate_stride_row | rows_per_cta) >> 31)
@@ -412,6 +432,7 @@ def grouped_gated_rmsnorm_fwd(
             save_rstd,
             block,
             fwd_warps,
+            use_pdl,
         )
         args = (
             x_2d,
@@ -441,7 +462,9 @@ def grouped_gated_rmsnorm_fwd(
                     "ALIGNED": aligned_g,
                     "SAVE_RSTD": save_rstd,
                     "BLOCK": block,
+                    "USE_PDL": use_pdl,
                     "num_warps": fwd_warps,
+                    "launch_pdl": use_pdl,
                 },
             )
 
@@ -527,6 +550,7 @@ def grouped_gated_rmsnorm_bwd(
     gate_arg = gate_strided if has_gate else x_2d
     dgate_arg = dgate if dgate is not None else dx
     dev_idx = x_2d.device.index if x_2d.is_cuda else -1
+    use_pdl = supports_pdl(dev_idx)
     if group_size <= _MAX_BLOCK:
         max_blocks = _LARGE_BWD_ROW_BLOCKS if n_rows >= _LARGE_BWD_MIN_ROWS else _MAX_BWD_ROW_BLOCKS
         n_row_blocks = min(n_rows, max_blocks)
@@ -568,6 +592,7 @@ def grouped_gated_rmsnorm_bwd(
             emit_norm_inplace,
             block,
             bwd_warps,
+            use_pdl,
         )
         args = (
             dy_2d,
@@ -604,7 +629,9 @@ def grouped_gated_rmsnorm_bwd(
                     "EMIT_NORM_OUT": emit_norm_out,
                     "EMIT_NORM_INPLACE": emit_norm_inplace,
                     "BLOCK": block,
+                    "USE_PDL": use_pdl,
                     "num_warps": bwd_warps,
+                    "launch_pdl": use_pdl,
                 },
             )
         if needs_dw:
@@ -633,6 +660,7 @@ def grouped_gated_rmsnorm_bwd(
             dgate_arg.dtype,
             has_gate,
             block,
+            use_pdl,
         )
         args = (
             dy_2d,
@@ -656,7 +684,7 @@ def grouped_gated_rmsnorm_bwd(
                 dev_idx,
                 align_or,
                 args,
-                {"HAS_GATE": has_gate, "BLOCK": block, "num_warps": 4},
+                {"HAS_GATE": has_gate, "BLOCK": block, "USE_PDL": use_pdl, "num_warps": 4, "launch_pdl": use_pdl},
             )
         if needs_dw or emit_norm_req:
             gate_flat = gate_strided.reshape(n_rows, hidden) if has_gate else None

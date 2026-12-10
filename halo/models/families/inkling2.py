@@ -4060,6 +4060,32 @@ def _can_cudagraph_loop_trunk(
     return True
 
 
+def _run_graphed_loop_guarded(
+    state: dict,
+    graphed: Callable,
+    inputs_embeds: torch.Tensor,
+    position_ids: torch.Tensor,
+) -> torch.Tensor | None:
+    live_fn_ref = state.get("in_flight_ref")
+    if state.get("in_flight") and live_fn_ref is not None and live_fn_ref() is not None:
+        return None
+    out = graphed(inputs_embeds, position_ids)
+    grad_fn = out.grad_fn
+    if grad_fn is not None:
+        state["in_flight"] = True
+        state["in_flight_ref"] = weakref.ref(grad_fn)
+
+        def _clear_in_flight(_grad_inputs, _grad_outputs) -> None:
+            state["in_flight"] = False
+            state["in_flight_ref"] = None
+
+        grad_fn.register_hook(_clear_in_flight)
+    else:
+        state["in_flight"] = False
+        state["in_flight_ref"] = None
+    return out
+
+
 def _try_run_graphed_loop_trunk(
     model: nn.Module,
     inputs_embeds: torch.Tensor,
@@ -4071,7 +4097,7 @@ def _try_run_graphed_loop_trunk(
 ) -> torch.Tensor | None:
     state = _loop_cudagraph_state.get(model)
     if state is None:
-        state = {"failed": False, "key": None, "graphed": None, "seen": {}}
+        state = {"failed": False, "key": None, "graphed": None, "seen": {}, "in_flight": False, "in_flight_ref": None}
         _loop_cudagraph_state[model] = state
     if state["failed"]:
         return None
@@ -4100,7 +4126,7 @@ def _try_run_graphed_loop_trunk(
         tuple((id(p), p.data_ptr()) for p in trainable),
     )
     if state["key"] == key and state["graphed"] is not None:
-        return state["graphed"](inputs_embeds, position_ids)
+        return _run_graphed_loop_guarded(state, state["graphed"], inputs_embeds, position_ids)
 
     # Require one eager uncheckpointed pass on this shape to compile/warm all Triton & cuBLAS kernels before capture.
     seen = state["seen"].get(key, 0)
@@ -4108,6 +4134,9 @@ def _try_run_graphed_loop_trunk(
         state["seen"][key] = seen + 1
         return None
     if any(p.grad is not None for p in trainable):
+        return None
+    live_fn_ref = state.get("in_flight_ref")
+    if state.get("in_flight") and live_fn_ref is not None and live_fn_ref() is not None:
         return None
     dev = inputs_embeds.device
     free_bytes, _ = torch.cuda.mem_get_info(dev)
@@ -4157,7 +4186,7 @@ def _try_run_graphed_loop_trunk(
             f"Inkling2 loop trunk CUDA graph captured for shape {tuple(inputs_embeds.shape)} "
             f"({len(trainable)} trainable params)."
         )
-    return graphed(inputs_embeds, position_ids)
+    return _run_graphed_loop_guarded(state, graphed, inputs_embeds, position_ids)
 
 
 def _loop_text_model_forward(upstream):

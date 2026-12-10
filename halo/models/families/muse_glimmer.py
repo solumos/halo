@@ -95,6 +95,7 @@ from halo.models.recompute_terminal import (
     set_recompute_skip_target_id,
 )
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
+from halo.runtime.ranks import get_global_world_size, is_global_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +122,16 @@ _glimmer_replay_tls = threading.local()
 _norm_src_tls = threading.local()
 # Per-thread o_proj source handoff so uncheckpointed post_attention_sandwich drops saving o_proj_out [T, 6656].
 _o_proj_src_tls = threading.local()
+# Per-thread marker keeping CUDA-graph warmup and capture on identical non-recompute norm/linear paths.
+_glimmer_graph_tls = threading.local()
+
+
+def _is_glimmer_graph_active() -> bool:
+    return bool(getattr(_glimmer_graph_tls, "active", False))
+
+
+def _has_subtree_hooks(module: nn.Module) -> bool:
+    return any(_has_any_hooks(sub) for sub in module.modules())
 
 
 def _pop_norm_src(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool] | None:
@@ -151,8 +162,12 @@ _CHAIN_PEAK_BYTES_ATTR = "_halo_muse_glimmer_chain_peak_bytes"
 _ROTARY_CACHE_ATTR = "_halo_muse_glimmer_rotary_cache"
 _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES = 8 * 1024**3
 _INTER_LAYER_CHAIN_MIN_FREE_BYTES = 16 * 1024**3
+_O_PROJ_RECOMP_MIN_TOKENS = 8192
+_GLIMMER_CUDAGRAPH_MAX_TOKENS = 4096
+_GLIMMER_CUDAGRAPH_MIN_FREE_BYTES = 20 * (1 << 30)
 
 _zero_1_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+_glimmer_cudagraph_state: weakref.WeakKeyDictionary[nn.Module, dict] = weakref.WeakKeyDictionary()
 # Per-thread (down_proj_id, is_reentrant, skip_fwd) for chained terminal MLP down_proj Pass-2 skip.
 _terminal_mlp_tls = threading.local()
 # Per-thread Pass-1 stash / Pass-2 replay spec for same-arity checkpoint replay across fused linear autograd functions.
@@ -165,6 +180,8 @@ def uses_muse_glimmer_kernels() -> bool:
 
 
 def _cached_zero_1(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    if device.type == "cuda" and is_cuda_stream_capturing():
+        return torch.zeros((1, 1), device=device, dtype=dtype)
     key = (device, dtype)
     z = _zero_1_cache.get(key)
     if z is None:
@@ -3713,6 +3730,7 @@ def _decoder_layer_forward_impl(
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
         and not torch.is_anomaly_enabled()
+        and not _is_glimmer_graph_active()
         and not (residual.is_cuda and is_cuda_stream_capturing())
     ):
         in_nctx = {
@@ -3732,12 +3750,14 @@ def _decoder_layer_forward_impl(
         and torch.is_grad_enabled()
         and (layer_scope is None or (is_adaptive_probe_active() and layer_scope.is_reentrant))
         and cache is None
+        and hidden_states.shape[0] * hidden_states.shape[1] >= _O_PROJ_RECOMP_MIN_TOKENS
         and isinstance(post_attn, modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm)
         and isinstance(pre_ffn, modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm)
         and not _has_any_hooks(self.self_attn)
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
         and not torch.is_anomaly_enabled()
+        and not _is_glimmer_graph_active()
         and not (residual.is_cuda and is_cuda_stream_capturing())
     )
     prev_nctx = getattr(_norm_src_tls, "ctx", None)
@@ -3811,6 +3831,7 @@ def _decoder_layer_forward_impl(
         and not torch.compiler.is_compiling()
         and not torch.is_inference_mode_enabled()
         and not torch.is_anomaly_enabled()
+        and not _is_glimmer_graph_active()
         and not (residual.is_cuda and is_cuda_stream_capturing())
     ):
         mlp_nctx = {
@@ -3960,6 +3981,296 @@ def _clamp_vlm_token_ids(input_ids: torch.Tensor, clamp_ids: tuple[int | None, i
     else:
         mask = input_ids == video_id
     return torch.where(mask, 0, input_ids)
+
+
+def _run_glimmer_uncheckpointed_trunk(
+    model: nn.Module,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    return_pair_flags: tuple[bool, ...],
+    layer_kwargs: dict,
+) -> torch.Tensor:
+    layers = model.layers[: model.config.num_hidden_layers]
+    prev_mlp_out: torch.Tensor | None = None
+    prev_post_ffn_norm: nn.Module | None = None
+    prev_active = getattr(_glimmer_graph_tls, "active", False)
+    _glimmer_graph_tls.active = True
+    try:
+        for i, decoder_layer in enumerate(layers):
+            layer_pos_emb = position_embeddings if model.config.layer_rope_theta[i] else None
+            return_pair = return_pair_flags[i]
+            if prev_mlp_out is not None:
+                out = decoder_layer(
+                    hidden_states,
+                    layer_pos_emb,
+                    None,
+                    None,
+                    None,
+                    prev_mlp_out,
+                    _return_residual_pair=return_pair,
+                    _prev_post_ffn_norm=prev_post_ffn_norm,
+                    **layer_kwargs,
+                )
+            elif return_pair:
+                out = decoder_layer(
+                    hidden_states,
+                    attention_mask=None,
+                    position_embeddings=layer_pos_emb,
+                    position_ids=None,
+                    cache=None,
+                    _return_residual_pair=True,
+                    **layer_kwargs,
+                )
+            else:
+                out = decoder_layer(
+                    hidden_states,
+                    attention_mask=None,
+                    position_embeddings=layer_pos_emb,
+                    position_ids=None,
+                    cache=None,
+                    **layer_kwargs,
+                )
+            if return_pair:
+                hidden_states, prev_mlp_out = out
+                prev_post_ffn_norm = decoder_layer.post_feedforward_layernorm
+            else:
+                hidden_states = out
+                prev_mlp_out = None
+                prev_post_ffn_norm = None
+        return model.norm(hidden_states)
+    finally:
+        _glimmer_graph_tls.active = prev_active
+
+
+class _GlimmerTrunkGraphModule(nn.Module):
+    """Thin nn.Module view exposing the active decoder layers and final norm for ``make_graphed_callables``."""
+
+    def __init__(
+        self,
+        model: nn.Module,
+        layers,
+        return_pair_flags: tuple[bool, ...],
+        layer_kwargs: dict,
+    ) -> None:
+        super().__init__()
+        self.layers = nn.ModuleList(layers)
+        self.norm = model.norm
+        self._model_ref = weakref.ref(model)
+        self._return_pair_flags = return_pair_flags
+        self._layer_kwargs = layer_kwargs
+
+    def forward(self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        model = self._model_ref()
+        assert model is not None
+        return _run_glimmer_uncheckpointed_trunk(
+            model,
+            hidden_states,
+            (cos, sin),
+            self._return_pair_flags,
+            self._layer_kwargs,
+        )
+
+
+def _can_cudagraph_glimmer_trunk(
+    model: nn.Module,
+    layers,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+    position_ids: torch.Tensor | None,
+    position_ids_was_none: bool,
+    causal_mask_mapping: dict,
+    unpad_indices: torch.Tensor | None,
+    has_tp: bool,
+    layer_kwargs: dict,
+) -> bool:
+    if (
+        not env_flag("HALO_MUSE_GLIMMER_CUDAGRAPH", default=True)
+        or not hidden_states.is_cuda
+        or hidden_states.ndim != 3
+        or not model.training
+        or not torch.is_grad_enabled()
+        or is_adaptive_probe_active()
+        or is_cuda_stream_capturing()
+        or torch.compiler.is_compiling()
+        or torch.is_anomaly_enabled()
+        or has_tp
+        or unpad_indices is not None
+        or len(layers) == 0
+        or model.config._attn_implementation not in _DIRECT_FLASH_IMPLS
+        or not isinstance(position_embeddings, tuple)
+        or len(position_embeddings) != 2
+        or not all(isinstance(t, torch.Tensor) and t.is_cuda for t in position_embeddings)
+        or any(v is not None for v in causal_mask_mapping.values())
+        or "cu_seq_lens_q" in layer_kwargs
+        or "cu_seq_lens_k" in layer_kwargs
+        or "max_length_q" in layer_kwargs
+        or "max_length_k" in layer_kwargs
+        or float(layer_kwargs.get("dropout", 0.0) or 0.0) != 0.0
+        or any(isinstance(v, torch.Tensor) for v in layer_kwargs.values())
+        or hidden_states.shape[0] * hidden_states.shape[1] > _GLIMMER_CUDAGRAPH_MAX_TOKENS
+        or getattr(model, "_get_fsdp_state", None) is not None
+        or torch.nn.modules.module._global_forward_hooks
+        or torch.nn.modules.module._global_forward_pre_hooks
+        or torch.nn.modules.module._global_backward_hooks
+        or torch.nn.modules.module._global_backward_pre_hooks
+        or get_global_world_size() > 1
+    ):
+        return False
+    if _has_subtree_hooks(model.norm) or getattr(model.norm, "_get_fsdp_state", None) is not None:
+        return False
+    for layer in layers:
+        if (
+            getattr(layer, "gradient_checkpointing", False)
+            or is_subblock_checkpointed(layer, "attn")
+            or is_subblock_checkpointed(layer, "mlp")
+            or getattr(layer, "_get_fsdp_state", None) is not None
+            or type(layer.self_attn) is not modeling_muse_glimmer.MuseGlimmerTextAttention
+            or float(getattr(layer.self_attn, "attention_dropout", 0.0) or 0.0) != 0.0
+            or _has_subtree_hooks(layer)
+        ):
+            return False
+        for mod in layer.modules():
+            if isinstance(mod, nn.modules.dropout._DropoutNd) and mod.p > 0.0:
+                return False
+    if not position_ids_was_none and (
+        not isinstance(position_ids, torch.Tensor)
+        or position_ids.ndim != 2
+        or flash_utils._is_packed_sequence(position_ids, hidden_states.shape[0])
+    ):
+        return False
+    return True
+
+
+def _run_graphed_callable_guarded(
+    state: dict,
+    graphed: Callable,
+    hidden_states: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> torch.Tensor | None:
+    """Replay ``graphed`` unless a prior replay's backward has not run yet (prevents overwriting static buffers)."""
+    live_fn_ref = state.get("in_flight_ref")
+    if state.get("in_flight") and live_fn_ref is not None and live_fn_ref() is not None:
+        return None
+    out = graphed(hidden_states, cos, sin)
+    grad_fn = out.grad_fn
+    if grad_fn is not None:
+        state["in_flight"] = True
+        state["in_flight_ref"] = weakref.ref(grad_fn)
+
+        def _clear_in_flight(_grad_inputs, _grad_outputs) -> None:
+            state["in_flight"] = False
+            state["in_flight_ref"] = None
+
+        grad_fn.register_hook(_clear_in_flight)
+    else:
+        state["in_flight"] = False
+        state["in_flight_ref"] = None
+    return out
+
+
+def _try_run_graphed_glimmer_trunk(
+    model: nn.Module,
+    layers,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    return_pair_flags: list[bool],
+    layer_kwargs: dict,
+) -> torch.Tensor | None:
+    state = _glimmer_cudagraph_state.get(model)
+    if state is None:
+        state = {"failed": False, "key": None, "graphed": None, "seen": {}, "in_flight": False, "in_flight_ref": None}
+        _glimmer_cudagraph_state[model] = state
+    if state["failed"]:
+        return None
+    try:
+        kwargs_key = tuple(sorted(layer_kwargs.items()))
+        hash(kwargs_key)
+    except TypeError:
+        return None
+    trunk_roots = (*layers, model.norm)
+    trainable = [p for root in trunk_roots for p in root.parameters() if p.requires_grad]
+    if not trainable:
+        return None
+    cos, sin = position_embeddings
+    rp_tuple = tuple(return_pair_flags)
+    autocast_on = torch.is_autocast_enabled("cuda")
+    autocast_dt = torch.get_autocast_dtype("cuda") if autocast_on else None
+    key = (
+        tuple(hidden_states.shape),
+        hidden_states.dtype,
+        hidden_states.device,
+        hidden_states.requires_grad,
+        tuple(cos.shape),
+        cos.dtype,
+        tuple(sin.shape),
+        sin.dtype,
+        rp_tuple,
+        kwargs_key,
+        autocast_on,
+        autocast_dt,
+        tuple((id(p), p.data_ptr()) for p in trainable),
+    )
+    if state["key"] == key and state["graphed"] is not None:
+        return _run_graphed_callable_guarded(state, state["graphed"], hidden_states, cos, sin)
+
+    # Require one eager uncheckpointed pass on this shape so Triton/cuBLAS/Flash kernels warm up before capture.
+    seen = state["seen"].get(key, 0)
+    if seen < 1:
+        state["seen"][key] = seen + 1
+        return None
+    if any(p.grad is not None for p in trainable):
+        return None
+    live_fn_ref = state.get("in_flight_ref")
+    if state.get("in_flight") and live_fn_ref is not None and live_fn_ref() is not None:
+        return None
+    dev = hidden_states.device
+    free_bytes, _ = torch.cuda.mem_get_info(dev)
+    n_tokens = hidden_states.shape[0] * hidden_states.shape[1]
+    hidden_size = int(getattr(model.config, "hidden_size", hidden_states.shape[-1]) or hidden_states.shape[-1])
+    inter_size = int(getattr(model.config, "intermediate_size", 0) or 0)
+    est_act_bytes = len(layers) * n_tokens * (20 * hidden_size + 4 * inter_size) * hidden_states.element_size()
+    if free_bytes < max(_GLIMMER_CUDAGRAPH_MIN_FREE_BYTES, est_act_bytes + 8 * (1 << 30)):
+        return None
+
+    # Release any prior graph before capturing a new shape so at most one private graph pool exists.
+    state["key"] = None
+    state["graphed"] = None
+    wrapper = _GlimmerTrunkGraphModule(model, layers, rp_tuple, dict(layer_kwargs))
+    rng_state = torch.cuda.get_rng_state(dev)
+    sample_hidden = hidden_states.detach().clone().requires_grad_(hidden_states.requires_grad)
+    sample_cos = cos.detach().clone()
+    sample_sin = sin.detach().clone()
+    try:
+        with torch.autograd.graph.set_warn_on_accumulate_grad_stream_mismatch(False):
+            graphed = torch.cuda.make_graphed_callables(
+                wrapper,
+                (sample_hidden, sample_cos, sample_sin),
+                num_warmup_iters=2,
+                allow_unused_input=True,
+            )
+    except Exception as exc:
+        state["failed"] = True
+        for p in trainable:
+            p.grad = None
+        torch.cuda.set_rng_state(rng_state, dev)
+        if is_global_main_process():
+            logger.info(
+                f"Muse Glimmer trunk CUDA graph capture skipped for shape {tuple(hidden_states.shape)}: "
+                f"{type(exc).__name__}: {exc}"
+            )
+        return None
+    for p in trainable:
+        p.grad = None
+    torch.cuda.set_rng_state(rng_state, dev)
+    state["key"] = key
+    state["graphed"] = graphed
+    if is_global_main_process():
+        logger.info(
+            f"Muse Glimmer trunk CUDA graph captured for shape {tuple(hidden_states.shape)} "
+            f"({len(trainable)} trainable params)."
+        )
+    return _run_graphed_callable_guarded(state, graphed, hidden_states, cos, sin)
 
 
 def _build_model_forward(original):
@@ -4280,18 +4591,18 @@ def _build_model_forward(original):
             n_ckpt_layers = sum(
                 1 for layer in layers if getattr(layer, "gradient_checkpointing", False) and layer.training
             )
-            if n_ckpt_layers > 0 and n_tokens >= _MIN_TP_ROWWISE_REPLAY_TOKENS and uses_direct_flash_replay():
-                for _ in range(2 * n_ckpt_layers):
-                    lease = reserve_recompute_replay_bytes(hidden_states.device, out_bytes)
-                    if lease is None:
-                        break
-                    tp_leases.append(lease)
-            limits = torch.tensor([max_ckpt_chains, len(tp_leases)], device=hidden_states.device, dtype=torch.int64)
-            dist_mod.all_reduce(limits, op=dist_mod.ReduceOp.MIN, group=tp_group)
-            max_ckpt_chains = int(limits[0].item())
-            agreed_tp_slots = int(limits[1].item())
-            while len(tp_leases) > agreed_tp_slots:
-                tp_leases.pop().release()
+            if n_ckpt_layers > 0:
+                if n_tokens >= _MIN_TP_ROWWISE_REPLAY_TOKENS and uses_direct_flash_replay():
+                    for _ in range(2 * n_ckpt_layers):
+                        lease = reserve_recompute_replay_bytes(hidden_states.device, out_bytes)
+                        if lease is None:
+                            break
+                        tp_leases.append(lease)
+                limits = torch.tensor([max_ckpt_chains, len(tp_leases)], device=hidden_states.device, dtype=torch.int64)
+                dist_mod.all_reduce(limits, op=dist_mod.ReduceOp.MIN, group=tp_group)
+                max_ckpt_chains, agreed_tp_slots = (int(v) for v in limits.tolist())
+                while len(tp_leases) > agreed_tp_slots:
+                    tp_leases.pop().release()
 
         # Precompute deterministic per-layer chaining flags so remaining unchained down_proj counts are exact.
         return_pair_flags = [False] * n_layers
@@ -4342,6 +4653,32 @@ def _build_model_forward(original):
         inter_size = int(getattr(self.config, "intermediate_size", 0) or 0)
         local_inter = max(1, inter_size // max(1, tp_world)) if inter_size > 0 else 0
         gate_up_per_layer = n_tokens * local_inter * itemsize
+
+        if (
+            _can_cudagraph_glimmer_trunk(
+                self,
+                layers,
+                hidden_states,
+                position_embeddings,
+                position_ids,
+                position_ids_was_none,
+                causal_mask_mapping,
+                unpad_indices,
+                has_tp,
+                layer_kwargs,
+            )
+            and position_embeddings is not None
+        ):
+            graphed_out = _try_run_graphed_glimmer_trunk(
+                self,
+                layers,
+                hidden_states,
+                position_embeddings,
+                return_pair_flags,
+                layer_kwargs,
+            )
+            if graphed_out is not None:
+                return BaseModelOutputWithPast(last_hidden_state=graphed_out)
 
         step_state = {
             "has_tp": has_tp,

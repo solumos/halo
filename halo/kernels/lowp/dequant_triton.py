@@ -75,12 +75,15 @@ def _nvfp4_bank_kernel(
     EVICT_OUT: tl.constexpr = False,
     GLOBAL_MODE: tl.constexpr = 3,
     INT32_EXPERT_OFFS: tl.constexpr = False,
+    USE_PDL: tl.constexpr = False,
 ):
     """Contiguous ``BLOCK_ELEMS`` slice of flattened expert ``expert``: low nibble first, a fp8 scale per 16 elements
     times the fp32 global scale of the row's group (``rows_per_scale`` rows each, contiguous ``[E, G]``), bit-identical
     to eager. Skips empty experts when ``has_offs != 0``."""
     expert = tl.program_id(1).to(tl.int64)
     if has_offs != 0:
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         end = tl.load(offs_ptr + expert)
         start = tl.load(offs_ptr + expert - 1, mask=expert > 0, other=0)
         if end == start:
@@ -155,6 +158,10 @@ def _nvfp4_bank_kernel(
             scales = mul_rn(scales, tl.load(global_ptr + expert * scale_groups + g_idx))
     out = tl.reshape(mul_rn(elements, scales[:, None]), [BLOCK_ELEMS])
     out_offs = elem0 + tl.arange(0, BLOCK_ELEMS)
+    if USE_PDL:
+        if has_offs == 0:
+            tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     if EVEN_ELEMS:
         if EVICT_OUT:
             tl.store(out_base + out_offs, out.to(tl.bfloat16), eviction_policy="evict_first")
@@ -193,11 +200,14 @@ def _mxfp8_bank_kernel(
     EVEN_ELEMS: tl.constexpr = False,
     EVICT_OUT: tl.constexpr = False,
     INT32_EXPERT_OFFS: tl.constexpr = False,
+    USE_PDL: tl.constexpr = False,
 ):
     """Contiguous ``BLOCK_ELEMS`` slice of flattened expert ``expert``: e4m3 elements times an e8m0 power-of-two scale
     per 32, NaN for code 255. Skips empty experts when ``has_offs != 0``."""
     expert = tl.program_id(1).to(tl.int64)
     if has_offs != 0:
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         end = tl.load(offs_ptr + expert)
         start = tl.load(offs_ptr + expert - 1, mask=expert > 0, other=0)
         if end == start:
@@ -238,6 +248,10 @@ def _mxfp8_bank_kernel(
         ).to(tl.int32)
     scales = tl.where(codes == _E8M0_NAN, float("nan"), pow2(codes - _E8M0_BIAS))
     out = tl.reshape(mul_rn(tl.reshape(elements, [BLOCK_ELEMS // 32, 32]), scales[:, None]), [BLOCK_ELEMS])
+    if USE_PDL:
+        if has_offs == 0:
+            tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     if EVEN_ELEMS:
         if EVICT_OUT:
             tl.store(out_base + out_offs, out.to(tl.bfloat16), eviction_policy="evict_first")
@@ -389,6 +403,7 @@ def dequantize_bank_triton(
                     "EVICT_OUT": evict_out,
                     "GLOBAL_MODE": global_mode,
                     "INT32_EXPERT_OFFS": int32_expert_offs,
+                    "USE_PDL": use_pdl,
                     "num_warps": num_warps,
                     "launch_pdl": use_pdl,
                 },
@@ -426,6 +441,7 @@ def dequantize_bank_triton(
                     "EVEN_ELEMS": even_elems,
                     "EVICT_OUT": evict_out,
                     "INT32_EXPERT_OFFS": int32_expert_offs,
+                    "USE_PDL": use_pdl,
                     "num_warps": num_warps,
                     "launch_pdl": use_pdl,
                 },

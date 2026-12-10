@@ -10,7 +10,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
-from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
+from halo.kernels.triton_launch import launch_triton_kernel, supports_pdl, try_direct_launch
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _CONV_WIDTH = 4
@@ -152,6 +152,7 @@ def _causal_conv1d_fwd_kernel(
     HAS_BIAS: tl.constexpr,
     HAS_SILU: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     pid_d = tl.program_id(0)
     pid_l = tl.program_id(1)
@@ -188,6 +189,8 @@ def _causal_conv1d_fwd_kernel(
     m3 = (t_start >= 3) if EVEN_D else ((t_start >= 3) & mask_d)
     m2 = (t_start >= 2) if EVEN_D else ((t_start >= 2) & mask_d)
     m1 = (t_start >= 1) if EVEN_D else ((t_start >= 1) & mask_d)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     x_m3 = tl.load(x_row_ptr + t_m3 * stride_x_l, mask=m3, other=0.0, eviction_policy="evict_first").to(tl.float32)
     x_m2 = tl.load(x_row_ptr + t_m2 * stride_x_l, mask=m2, other=0.0, eviction_policy="evict_first").to(tl.float32)
     x_m1 = tl.load(x_row_ptr + t_m1 * stride_x_l, mask=m1, other=0.0, eviction_policy="evict_first").to(tl.float32)
@@ -274,6 +277,8 @@ def _causal_conv1d_fwd_kernel(
                 x_m3 = x_m2
                 x_m2 = x_m1
                 x_m1 = x_0
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
@@ -452,6 +457,7 @@ def _causal_conv1d_bwd_kernel(
     HAS_SEQ_IDX: tl.constexpr,
     NEEDS_DW: tl.constexpr,
     NEEDS_DB: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     pid_d = tl.program_id(0)
     pid_l = tl.program_id(1)
@@ -490,6 +496,8 @@ def _causal_conv1d_bwd_kernel(
     m3 = (t_start >= 3) if EVEN_D else ((t_start >= 3) & mask_d)
     m2 = (t_start >= 2) if EVEN_D else ((t_start >= 2) & mask_d)
     m1 = (t_start >= 1) if EVEN_D else ((t_start >= 1) & mask_d)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     x_m3 = tl.load(x_row_ptr + t_m3 * stride_x_l, mask=m3, other=0.0, eviction_policy="evict_first").to(tl.float32)
     x_m2 = tl.load(x_row_ptr + t_m2 * stride_x_l, mask=m2, other=0.0, eviction_policy="evict_first").to(tl.float32)
     x_m1 = tl.load(x_row_ptr + t_m1 * stride_x_l, mask=m1, other=0.0, eviction_policy="evict_first").to(tl.float32)
@@ -766,6 +774,8 @@ def _causal_conv1d_bwd_kernel(
     part_id = pid_b * n_l_blocks + pid_l
     part_stride = (tl.zeros((), dtype=tl.int64) + n_parts) * dim
     part_row = part_id * dim + offs_d
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
     if NEEDS_DW:
         if EVEN_D:
             tl.store(part_ptr + 0 * part_stride + part_row, dw0)
@@ -834,6 +844,7 @@ def _causal_conv1d_reduce_dw_db_kernel(
     EVEN_D: tl.constexpr,
     NEEDS_DW: tl.constexpr,
     NEEDS_DB: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Fused partial-buffer reduction + transpose + cast producing contiguous ``dw [D, 4]`` and ``db [D]`` in one pass."""
     pid_d = tl.program_id(0).to(tl.int64)
@@ -846,24 +857,28 @@ def _causal_conv1d_reduce_dw_db_kernel(
         a3 = tl.zeros([BLOCK_D], dtype=tl.float32)
     if NEEDS_DB:
         ab = tl.zeros([BLOCK_D], dtype=tl.float32)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     for p in range(0, n_parts):
         col_off = p * dim + offs_d
         if NEEDS_DW:
             if EVEN_D:
-                a0 += tl.load(part_ptr + col_off)
-                a1 += tl.load(part_ptr + row_stride + col_off)
-                a2 += tl.load(part_ptr + 2 * row_stride + col_off)
-                a3 += tl.load(part_ptr + 3 * row_stride + col_off)
+                a0 += tl.load(part_ptr + col_off, eviction_policy="evict_first")
+                a1 += tl.load(part_ptr + row_stride + col_off, eviction_policy="evict_first")
+                a2 += tl.load(part_ptr + 2 * row_stride + col_off, eviction_policy="evict_first")
+                a3 += tl.load(part_ptr + 3 * row_stride + col_off, eviction_policy="evict_first")
             else:
-                a0 += tl.load(part_ptr + col_off, mask=mask_d, other=0.0)
-                a1 += tl.load(part_ptr + row_stride + col_off, mask=mask_d, other=0.0)
-                a2 += tl.load(part_ptr + 2 * row_stride + col_off, mask=mask_d, other=0.0)
-                a3 += tl.load(part_ptr + 3 * row_stride + col_off, mask=mask_d, other=0.0)
+                a0 += tl.load(part_ptr + col_off, mask=mask_d, other=0.0, eviction_policy="evict_first")
+                a1 += tl.load(part_ptr + row_stride + col_off, mask=mask_d, other=0.0, eviction_policy="evict_first")
+                a2 += tl.load(part_ptr + 2 * row_stride + col_off, mask=mask_d, other=0.0, eviction_policy="evict_first")
+                a3 += tl.load(part_ptr + 3 * row_stride + col_off, mask=mask_d, other=0.0, eviction_policy="evict_first")
         if NEEDS_DB:
             if EVEN_D:
-                ab += tl.load(part_ptr + 4 * row_stride + col_off)
+                ab += tl.load(part_ptr + 4 * row_stride + col_off, eviction_policy="evict_first")
             else:
-                ab += tl.load(part_ptr + 4 * row_stride + col_off, mask=mask_d, other=0.0)
+                ab += tl.load(part_ptr + 4 * row_stride + col_off, mask=mask_d, other=0.0, eviction_policy="evict_first")
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
     if NEEDS_DW:
         dw_dtype = dw_ptr.dtype.element_ty
         dw_01 = tl.join(a0.to(dw_dtype), a1.to(dw_dtype))
@@ -903,6 +918,7 @@ def causal_conv1d_fwd(
 
     seq_arg, has_seq = _prepare_seq_idx(seq_idx, x_s)
     dev_idx = x_s.device.index if x_s.is_cuda else -1
+    use_pdl = supports_pdl(dev_idx)
     align_or = ((x_s.data_ptr() | w_c.data_ptr() | b_c.data_ptr() | seq_arg.data_ptr() | out.data_ptr()) & 15) | (
         (seqlen | dim | stride_x_l) >> 31
     )
@@ -926,6 +942,7 @@ def causal_conv1d_fwd(
         has_silu,
         has_seq,
         num_warps,
+        use_pdl,
     )
     args = (x_s, w_c, b_c, seq_arg, out, seqlen, dim, stride_x_l, dim)
     if not try_direct_launch(_causal_conv1d_fwd_kernel, gx, gy, batch, key, dev_idx, align_or, args):
@@ -944,7 +961,9 @@ def causal_conv1d_fwd(
                 "HAS_BIAS": has_bias,
                 "HAS_SILU": has_silu,
                 "HAS_SEQ_IDX": has_seq,
+                "USE_PDL": use_pdl,
                 "num_warps": num_warps,
+                "launch_pdl": use_pdl,
             },
         )
     return out
@@ -1000,6 +1019,7 @@ def causal_conv1d_bwd(
 
     seq_arg, has_seq = _prepare_seq_idx(seq_idx, x_s)
     dev_idx = x_s.device.index if x_s.is_cuda else -1
+    use_pdl = supports_pdl(dev_idx)
     align_or = (
         (
             dy_s.data_ptr()
@@ -1032,6 +1052,7 @@ def causal_conv1d_bwd(
         needs_dw,
         compute_db,
         num_warps,
+        use_pdl,
     )
     args = (
         dy_s,
@@ -1067,7 +1088,9 @@ def causal_conv1d_bwd(
                 "HAS_SEQ_IDX": has_seq,
                 "NEEDS_DW": needs_dw,
                 "NEEDS_DB": compute_db,
+                "USE_PDL": use_pdl,
                 "num_warps": num_warps,
+                "launch_pdl": use_pdl,
             },
         )
 
@@ -1090,6 +1113,7 @@ def causal_conv1d_bwd(
             even_rd,
             needs_dw,
             compute_db,
+            use_pdl,
         )
         rd_args = (part_buf, dw_arg, db_arg, n_parts, dim, row_stride)
         if not try_direct_launch(_causal_conv1d_reduce_dw_db_kernel, gx_rd, 1, 1, rd_key, dev_idx, rd_align, rd_args):
@@ -1105,7 +1129,9 @@ def causal_conv1d_bwd(
                     "EVEN_D": even_rd,
                     "NEEDS_DW": needs_dw,
                     "NEEDS_DB": compute_db,
+                    "USE_PDL": use_pdl,
                     "num_warps": 4,
+                    "launch_pdl": use_pdl,
                 },
             )
     return dx, dw, db

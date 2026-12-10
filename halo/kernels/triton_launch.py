@@ -10,6 +10,8 @@ import triton.language as tl
 from triton.compiler import CompiledKernel
 from triton.runtime.jit import JITFunction
 
+from halo.env import env_flag
+
 _compiled_launches: dict[tuple, tuple] = {}
 _c_launches: dict[tuple, tuple] = {}
 _device_cc: dict[int, tuple[int, int]] = {}
@@ -73,7 +75,7 @@ def device_compute_capability(dev_idx: int) -> tuple[int, int]:
 
 def supports_pdl(dev_idx: int) -> bool:
     """True when ``dev_idx`` supports Programmatic Dependent Launch (SM90+) outside Triton interpret mode."""
-    return not _RT_KNOBS.interpret and device_compute_capability(dev_idx)[0] >= 9
+    return env_flag("HALO_TRITON_PDL", True) and not _RT_KNOBS.interpret and device_compute_capability(dev_idx)[0] >= 9
 
 
 def _hook_is_active(hook) -> bool:
