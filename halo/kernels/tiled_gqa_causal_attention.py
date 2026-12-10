@@ -52,6 +52,14 @@ def _device_total_memory(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).total_memory
 
 
+@functools.cache
+def _device_cc(device_index: int) -> int:
+    if device_index < 0 or not torch.cuda.is_available():
+        return 0
+    major, minor = torch.cuda.get_device_capability(device_index)
+    return major * 10 + minor
+
+
 def _has_cuda_headroom(device: torch.device, needed_bytes: int) -> bool:
     if (
         device.type != "cuda"
@@ -2124,12 +2132,26 @@ class _FlashGQA512CausalAttention(torch.autograd.Function):
         lse = torch.empty((batch, heads, seq), dtype=torch.float32, device=q_gh.device)
         has_docs = docs_c is not None
         docs_arg = docs_c if has_docs else lse
-        gx = triton.cdiv(seq, _FLASH512_FWD_BLOCK_Q)
-        gy = batch * kv_heads
         dev_idx = q_gh.device.index if q_gh.device.index is not None else -1
+        # SM100+ TCGen05 TMEM has 512 columns; BLOCK_Q=8 (BLOCK_M=64) needs 528 cols, so drop to BLOCK_Q=4 (4 warps).
+        if _device_cc(dev_idx) >= 100:
+            fwd_block_q, fwd_num_warps = _FLASH512_BWD_BLOCK_Q, 4
+        else:
+            fwd_block_q, fwd_num_warps = _FLASH512_FWD_BLOCK_Q, 8
+        fwd_block_m = fwd_block_q * _FLASH512_GROUP
+        gx = triton.cdiv(seq, fwd_block_q)
+        gy = batch * kv_heads
         scale_f = float(scale)
         sm_scale_f = scale_f * _FLASH512_LOG2E
-        cache_key = ("g4_flash512_fwd", dev_idx, q_gh.dtype, has_docs, docs_c.dtype if has_docs else None)
+        cache_key = (
+            "g4_flash512_fwd",
+            dev_idx,
+            q_gh.dtype,
+            has_docs,
+            docs_c.dtype if has_docs else None,
+            fwd_block_q,
+            fwd_num_warps,
+        )
         ptr_align = (
             q_gh.data_ptr()
             | k_c.data_ptr()
@@ -2149,12 +2171,12 @@ class _FlashGQA512CausalAttention(torch.autograd.Function):
                 runtime_args,
                 {
                     "HAS_DOC_IDS": has_docs,
-                    "BLOCK_Q": _FLASH512_FWD_BLOCK_Q,
+                    "BLOCK_Q": fwd_block_q,
                     "GROUP": _FLASH512_GROUP,
-                    "BLOCK_M": _FLASH512_FWD_BLOCK_M,
+                    "BLOCK_M": fwd_block_m,
                     "BLOCK_N": _FLASH512_FWD_BLOCK_N,
                     "D_HALF": _FLASH512_D_HALF,
-                    "num_warps": 8,
+                    "num_warps": fwd_num_warps,
                     "num_stages": 2,
                 },
             )

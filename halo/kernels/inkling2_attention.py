@@ -358,13 +358,15 @@ def _resolve_bwd_dq_config(
     return 64, 32, 32, 4, 3
 
 
-def _resolve_bwd_dkv_config(dtype: torch.dtype, head_dim_padded: int) -> tuple[int, int, int, int]:
-    """dKV tiles ``(BLOCK_M, BLOCK_N, warps, stages)``: (128, 64, 8w, 2s) keeps full Hopper 128x64 WGMMA and halves
-    loop iterations vs 64x64 (shrinking near BLOCK_M to 64 regressed sliding bwd by ~12% on H200)."""
+def _resolve_bwd_dkv_config(dtype: torch.dtype, head_dim_padded: int, dev_idx: int = -1) -> tuple[int, int, int, int]:
+    """dKV tiles ``(BLOCK_M, BLOCK_N, warps, stages)``: (128, 64, 8w, 2s) keeps full Hopper 128x64 WGMMA; SM100+ with
+    TMA + transposed dKV exceeds 227 KiB SMEM at BLOCK_M=128 (279 KiB), so Blackwell uses (64, 64, 8w, 2s)."""
     if dtype == torch.float32 and head_dim_padded > 128:
         return 32, 32, 4, 1
     if dtype == torch.float32 or head_dim_padded > 128:
         return 32, 32, 4, 2
+    if dev_idx >= 0 and _device_cc(dev_idx) >= 100:
+        return 64, 64, 8, 2
     return 128, 64, 8, 2
 
 
@@ -2650,9 +2652,9 @@ def _launch_bwd_dkv_chunk(
     group_size = heads // kv_heads
     extent = position_bias.shape[-1]
     num_kv_blocks = kv_q_end.shape[1]
-    dkv_bm, dkv_bn, dkv_warps, dkv_stages = _resolve_bwd_dkv_config(query.dtype, head_dim_padded)
-    even_l = (seq_len % dkv_bm == 0) and (seq_len % dkv_bn == 0)
     dev_idx = query.device.index if query.device.type == "cuda" else -1
+    dkv_bm, dkv_bn, dkv_warps, dkv_stages = _resolve_bwd_dkv_config(query.dtype, head_dim_padded, dev_idx)
+    even_l = (seq_len % dkv_bm == 0) and (seq_len % dkv_bn == 0)
     split_g = (
         split_g_override
         if split_g_override is not None

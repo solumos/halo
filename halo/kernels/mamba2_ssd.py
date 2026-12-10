@@ -1394,7 +1394,8 @@ def _chunk_state_bwd_db_kernel(
                 )
 
         dB_acc += xdc * (decay_m * dt_m)[:, None]
-        w_m = tl.sum(xdc * B_tile.to(tl.float32), axis=1) * decay_m
+        prod_2d = xdc * B_tile.to(tl.float32)
+        w_m = tl.sum(prod_2d, axis=1) * decay_m
         # m == last_q has dA_cs[last_q] - dA_cs[m] == 0 identically; excluding it avoids (+ddA) + (-ddA) cancellation.
         ddA_m = tl.where(not_last_m, w_m * dt_m, 0.0)
 
@@ -1407,7 +1408,9 @@ def _chunk_state_bwd_db_kernel(
             (-ddA_m).to(ddA_cs_parts_ptr.dtype.element_ty),
             mask=offs_m < CHUNK_SIZE,
         )
-        ddA_last_val = tl.sum(ddA_m.to(tl.float64), axis=0) if IS_FP32 else tl.sum(ddA_m, axis=0)
+        # Reduce directly from 2D so Triton 3.6 SM100 OptimizeTMemLayoutsPass never slices a 1D TMEM-derived layout.
+        ddA_2d = tl.where(not_last_m[:, None], prod_2d * (decay_m * dt_m)[:, None], 0.0)
+        ddA_last_val = tl.sum(ddA_2d.to(tl.float64)) if IS_FP32 else tl.sum(ddA_2d)
         tl.store(
             ddA_last_parts_ptr + last_base + K_OFF_LAST_ST + pid_mn,
             ddA_last_val.to(ddA_last_parts_ptr.dtype.element_ty),
