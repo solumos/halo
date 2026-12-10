@@ -90,7 +90,7 @@ from halo.kernels.rms_norm import (
     rms_norm_scale_with_rstd,
     supports_fused_rms_norm,
 )
-from halo.models.adaptive_checkpointing import is_adaptive_probe_active
+from halo.models.adaptive_checkpointing import is_adaptive_probe_active, is_subblock_checkpointed
 from halo.models.attention.backend_setup import (
     is_memoized_all_ones_mask,
     mark_unpacked_position_ids,
@@ -3611,7 +3611,7 @@ def _gemma4_decoder_layer_forward_impl(
             in_lease = reserve_recompute_replay_bytes(hidden_states.device, in_rstd.nbytes, reserve_margin_bytes=0)
             if in_lease is not None:
                 in_slot["in_rstd"] = (in_rstd.detach(), in_lease)
-        elif can_basic_in_norm and unckpt_for_bwd and in_slot is None:
+        elif can_basic_in_norm and unckpt_for_bwd and in_slot is None and not is_subblock_checkpointed(self, "attn"):
             fused_qkv_res = _try_fuse_gemma4_input_norm_qkv(
                 self, hidden_states, in_w, in_eps, position_embeddings, cache, bool(kwargs.get("use_cache"))
             )

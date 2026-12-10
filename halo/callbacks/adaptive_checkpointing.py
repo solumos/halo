@@ -1,6 +1,6 @@
-"""Automatic per-layer adaptive gradient-checkpointing relaxation: measures step 2 fully checkpointed with Pass-1
-replay and frozen-bank caches paused, agrees an exact subset of layers to uncheckpoint across all ranks, applies it
-from step 3 onward, and restores original flags on exit."""
+"""Automatic per-layer and per-subblock adaptive gradient-checkpointing relaxation: measures step 2 fully checkpointed
+with Pass-1 replay and frozen-bank caches paused, agrees an exact relaxation plan across all ranks, applies it from
+step 3 onward, and restores original state on exit."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from dataclasses import replace
 
 import pyarrow.compute as pc
 import torch
+import torch.utils._pytree as pytree
 import torch.utils.checkpoint
 from transformers import TrainerCallback
 
@@ -36,14 +37,20 @@ from halo.kernels.lowp.frozen_bank import (
     reset_persistent_bank_budget_for_replan,
 )
 from halo.models.adaptive_checkpointing import (
+    SUBBLOCK_CKPT_OVERHEAD_US,
     AdaptiveLayerMemory,
+    LayerRelaxMode,
     adaptive_probe_active,
-    apply_relaxed_layers,
+    apply_adaptive_plan,
     can_adapt_checkpointing,
+    ensure_subblock_call_patched,
+    find_layer_subblocks,
     layer_fsdp_frozen_unsharded_bytes,
+    layer_subblock_fsdp_frozen_unsharded_bytes,
     resolve_adaptive_budget_bytes,
-    resolve_relaxed_layers,
-    restore_checkpointing_flags,
+    resolve_adaptive_plan,
+    restore_adaptive_plan,
+    scale_adaptive_memory,
 )
 from halo.models.attention.backend_setup import reset_recompute_replay_watermark
 from halo.models.gradient_checkpointing import in_backward_pass
@@ -56,6 +63,10 @@ logger = logging.getLogger(__name__)
 # Only true packed collators produce fixed-length rows matching max_length; DataCollatorWithFlattening is unpacked.
 _PACKED_COLLATORS = (DataCollatorWithPacking,)
 _VLM_COLLATORS = (VLMDataCollator, PreprocessedVLMDataCollator, DataCollatorForVLMPreference, DataCollatorForVLMSMPO)
+# On EP models whose dequantized frozen expert banks exceed device HBM, only take relaxations beating persistent bank
+# pinning's ~2.5-3.5 ms/GiB ROI (e.g. attention sub-blocks at 13-19 ms/GiB) and reserve 35% of spare budget for banks.
+_FROZEN_BANK_MIN_ROI_US_PER_GIB = 4_000.0
+_FROZEN_BANK_MAX_RELAX_FRACTION = 0.65
 
 
 def _tensor_tokens(arg: object) -> int:
@@ -64,11 +75,32 @@ def _tensor_tokens(arg: object) -> int:
     return 0
 
 
-class AdaptiveStepProbe:
-    """Measure one fully checkpointed step's per-layer activation footprint and recompute time with Pass-1 replay and
-    frozen-bank caches paused so readings reflect the true uncheckpointed activation cost of each decoder layer."""
+def _unique_tensor_storage_bytes(args: tuple, kwargs: dict) -> int:
+    seen: set[int] = set()
+    total = 0
+    for leaf in pytree.tree_leaves((args, kwargs)):
+        if isinstance(leaf, torch.Tensor) and leaf.numel() > 0:
+            storage = leaf.untyped_storage()
+            ptr = storage.data_ptr()
+            if ptr not in seen:
+                seen.add(ptr)
+                total += storage.nbytes()
+    return total
 
-    def __init__(self, model, reader: MemoryReader, *, max_tokens: int, packed_rows: bool) -> None:
+
+class AdaptiveStepProbe:
+    """Measure one fully checkpointed step's per-layer and per-subblock activation footprint and recompute time with
+    Pass-1 replay and frozen-bank caches paused so readings reflect true uncheckpointed costs."""
+
+    def __init__(
+        self,
+        model,
+        reader: MemoryReader,
+        *,
+        max_tokens: int,
+        packed_rows: bool,
+        measure_subblocks: bool = True,
+    ) -> None:
         self._reader = reader
         self._max_tokens = max_tokens
         self._packed_rows = packed_rows
@@ -76,6 +108,14 @@ class AdaptiveStepProbe:
         self._layers = plan_layers(model)
         num_layers = len(self._layers)
         self._frozen_extra_bytes = layer_fsdp_frozen_unsharded_bytes(model)
+        self._attn_frozen_bytes, self._mlp_frozen_bytes = (
+            layer_subblock_fsdp_frozen_unsharded_bytes(model)
+            if measure_subblocks
+            else ((0,) * num_layers, (0,) * num_layers)
+        )
+        self._subblocks = (
+            [find_layer_subblocks(layer) for layer in self._layers] if measure_subblocks else [None] * num_layers
+        )
         self._head_phase_peak = 0
         self._backward_peak: int | None = None
         self._in_backward_recompute = False
@@ -85,12 +125,20 @@ class AdaptiveStepProbe:
         self._layer_input_bytes = [0] * num_layers
         self._layer_recompute_bytes = [0] * num_layers
         self._layer_recompute_us = [0] * num_layers
+        self._sub_input_bytes = [[0, 0] for _ in range(num_layers)]
+        self._sub_recompute_bytes = [[0, 0] for _ in range(num_layers)]
+        self._sub_recompute_us = [[0, 0] for _ in range(num_layers)]
         self._micro_recompute_bytes: dict[int, int] = {}
         self._micro_recompute_us: dict[int, int] = {}
+        self._micro_sub_bytes: dict[tuple[int, int], int] = {}
+        self._micro_sub_us: dict[tuple[int, int], int] = {}
         self._micro_events: list[tuple[int, torch.cuda.Event, torch.cuda.Event]] = []
         self._all_micro_events: list[list[tuple[int, torch.cuda.Event, torch.cuda.Event]]] = []
+        self._micro_sub_events: list[tuple[int, int, torch.cuda.Event, torch.cuda.Event]] = []
+        self._all_micro_sub_events: list[list[tuple[int, int, torch.cuda.Event, torch.cuda.Event]]] = []
 
         self._checkpoint_funcs: dict[int, Callable] = {}
+        self._probed_subblocks: list[torch.nn.Module] = []
         self._replay_pause = None
         self._bank_pause = None
         self._probe_scope = None
@@ -100,6 +148,12 @@ class AdaptiveStepProbe:
                 ckpt = layer._gradient_checkpointing_func
                 self._checkpoint_funcs[idx] = ckpt
                 layer._gradient_checkpointing_func = self._measuring(idx, ckpt)
+                pair = self._subblocks[idx]
+                if pair is not None:
+                    for role_idx, sub in enumerate(pair):
+                        ensure_subblock_call_patched(sub)
+                        sub._halo_subblock_probe = self._build_subblock_probe(idx, role_idx)
+                        self._probed_subblocks.append(sub)
 
             self._replay_pause = pause_recompute_replay()
             self._replay_pause.__enter__()
@@ -125,41 +179,59 @@ class AdaptiveStepProbe:
         for idx, us in self._micro_recompute_us.items():
             if us > self._layer_recompute_us[idx]:
                 self._layer_recompute_us[idx] = us
+        for (idx, role_idx), nbytes in self._micro_sub_bytes.items():
+            if nbytes > self._sub_recompute_bytes[idx][role_idx]:
+                self._sub_recompute_bytes[idx][role_idx] = nbytes
+        for (idx, role_idx), us in self._micro_sub_us.items():
+            if us > self._sub_recompute_us[idx][role_idx]:
+                self._sub_recompute_us[idx][role_idx] = us
         if self._micro_events:
             self._all_micro_events.append(self._micro_events)
             self._micro_events = []
+        if self._micro_sub_events:
+            self._all_micro_sub_events.append(self._micro_sub_events)
+            self._micro_sub_events = []
         self._micro_recompute_bytes.clear()
         self._micro_recompute_us.clear()
+        self._micro_sub_bytes.clear()
+        self._micro_sub_us.clear()
 
     def close(self, *, collect: bool = True) -> AdaptiveLayerMemory | None:
-        """Restore checkpoint functions and caches, returning measured readings when ``collect=True`` (or ``None``)."""
+        """Restore checkpoint functions, sub-block probes, and caches, returning measured readings when ``collect=True``."""
         try:
-            for idx, ckpt in self._checkpoint_funcs.items():
-                self._layers[idx]._gradient_checkpointing_func = ckpt
-            self._checkpoint_funcs.clear()
+            for sub in self._probed_subblocks:
+                if hasattr(sub, "_halo_subblock_probe"):
+                    delattr(sub, "_halo_subblock_probe")
+            self._probed_subblocks.clear()
         finally:
             try:
-                if self._early_stop is not None:
-                    self._early_stop.__exit__(None, None, None)
-                    self._early_stop = None
+                for idx, ckpt in self._checkpoint_funcs.items():
+                    self._layers[idx]._gradient_checkpointing_func = ckpt
+                self._checkpoint_funcs.clear()
             finally:
                 try:
-                    if self._probe_scope is not None:
-                        self._probe_scope.__exit__(None, None, None)
-                        self._probe_scope = None
+                    if self._early_stop is not None:
+                        self._early_stop.__exit__(None, None, None)
+                        self._early_stop = None
                 finally:
                     try:
-                        if self._bank_pause is not None:
-                            self._bank_pause.__exit__(None, None, None)
-                            self._bank_pause = None
+                        if self._probe_scope is not None:
+                            self._probe_scope.__exit__(None, None, None)
+                            self._probe_scope = None
                     finally:
-                        if self._replay_pause is not None:
-                            self._replay_pause.__exit__(None, None, None)
-                            self._replay_pause = None
+                        try:
+                            if self._bank_pause is not None:
+                                self._bank_pause.__exit__(None, None, None)
+                                self._bank_pause = None
+                        finally:
+                            if self._replay_pause is not None:
+                                self._replay_pause.__exit__(None, None, None)
+                                self._replay_pause = None
 
         self._flush_microstep()
         if not collect or not self._any_recompute:
             self._all_micro_events.clear()
+            self._all_micro_sub_events.clear()
             return None
 
         if self._use_cuda_events and self._all_micro_events:
@@ -172,7 +244,17 @@ class AdaptiveStepProbe:
                 for idx, us in micro_us.items():
                     if us > self._layer_recompute_us[idx]:
                         self._layer_recompute_us[idx] = us
+            for micro_sub_list in self._all_micro_sub_events:
+                micro_sub_us: dict[tuple[int, int], int] = {}
+                for idx, role_idx, ev_start, ev_end in micro_sub_list:
+                    elapsed_us = max(1, int(ev_start.elapsed_time(ev_end) * 1000.0))
+                    key = (idx, role_idx)
+                    micro_sub_us[key] = micro_sub_us.get(key, 0) + elapsed_us
+                for (idx, role_idx), us in micro_sub_us.items():
+                    if us > self._sub_recompute_us[idx][role_idx]:
+                        self._sub_recompute_us[idx][role_idx] = us
         self._all_micro_events.clear()
+        self._all_micro_sub_events.clear()
 
         peak = self._reader.peak()
         nonzero_inputs = [b for b in self._layer_input_bytes if b > 0]
@@ -185,6 +267,43 @@ class AdaptiveStepProbe:
                 self._layer_recompute_bytes, self._layer_input_bytes, self._frozen_extra_bytes, strict=True
             )
         )
+        unckpt_attn_extra: list[int] = []
+        unckpt_attn_us: list[int] = []
+        unckpt_mlp_extra: list[int] = []
+        unckpt_mlp_us: list[int] = []
+        for idx in range(len(self._layers)):
+            layer_rec = self._layer_recompute_bytes[idx]
+            layer_inp = self._layer_input_bytes[idx]
+            layer_us = self._layer_recompute_us[idx]
+            layer_frz = self._frozen_extra_bytes[idx]
+            attn_rec, mlp_rec = self._sub_recompute_bytes[idx]
+            attn_us, mlp_us = self._sub_recompute_us[idx]
+            attn_inp, mlp_inp = self._sub_input_bytes[idx]
+            attn_frz = self._attn_frozen_bytes[idx]
+            mlp_frz = self._mlp_frozen_bytes[idx]
+            if self._subblocks[idx] is None or layer_rec <= 0 or attn_us <= 0 or mlp_us <= 0:
+                unckpt_attn_extra.append(0)
+                unckpt_attn_us.append(0)
+                unckpt_mlp_extra.append(0)
+                unckpt_mlp_us.append(0)
+                continue
+            # Include layer-level norms/residuals and the checkpointed sibling's saved input boundary so sub-block
+            # memory cost never underestimates true forward-to-backward retention.
+            ua_extra = max(
+                attn_rec + attn_frz,
+                max(0, layer_rec - mlp_rec - layer_inp) + mlp_inp + max(0, layer_frz - mlp_frz),
+            )
+            um_extra = max(
+                mlp_rec + mlp_frz,
+                max(0, layer_rec - attn_rec - layer_inp) + attn_inp + max(0, layer_frz - attn_frz),
+            )
+            ua_us = max(0, min(layer_us, max(attn_us, layer_us - mlp_us)) - SUBBLOCK_CKPT_OVERHEAD_US)
+            um_us = max(0, min(layer_us, max(mlp_us, layer_us - attn_us)) - SUBBLOCK_CKPT_OVERHEAD_US)
+            unckpt_attn_extra.append(ua_extra)
+            unckpt_attn_us.append(ua_us)
+            unckpt_mlp_extra.append(um_extra)
+            unckpt_mlp_us.append(um_us)
+
         step = StepMemory(
             peak=peak,
             head_phase_peak=self._head_phase_peak,
@@ -202,7 +321,39 @@ class AdaptiveStepProbe:
             measured_tokens=self._measured_tokens,
             max_tokens=self._max_tokens,
             packed_rows=self._packed_rows,
+            unckpt_attn_extra_bytes=tuple(unckpt_attn_extra),
+            unckpt_attn_saved_us=tuple(unckpt_attn_us),
+            unckpt_mlp_extra_bytes=tuple(unckpt_mlp_extra),
+            unckpt_mlp_saved_us=tuple(unckpt_mlp_us),
         )
+
+    def _build_subblock_probe(self, layer_idx: int, role_idx: int) -> Callable:
+        def _probe(orig_call: Callable, mod: torch.nn.Module, args: tuple, kwargs: dict):
+            if not in_backward_pass():
+                nbytes = _unique_tensor_storage_bytes(args, kwargs)
+                if nbytes > self._sub_input_bytes[layer_idx][role_idx]:
+                    self._sub_input_bytes[layer_idx][role_idx] = nbytes
+                return orig_call(mod, *args, **kwargs)
+            start_alloc = self._reader.allocated()
+            if self._use_cuda_events:
+                ev_start = torch.cuda.Event(enable_timing=True)
+                ev_end = torch.cuda.Event(enable_timing=True)
+                ev_start.record()
+                output = orig_call(mod, *args, **kwargs)
+                ev_end.record()
+                self._micro_sub_events.append((layer_idx, role_idx, ev_start, ev_end))
+            else:
+                t0 = time.perf_counter_ns()
+                output = orig_call(mod, *args, **kwargs)
+                dt_us = max(1, (time.perf_counter_ns() - t0) // 1000)
+                key = (layer_idx, role_idx)
+                self._micro_sub_us[key] = self._micro_sub_us.get(key, 0) + dt_us
+            delta = max(0, self._reader.allocated() - start_alloc)
+            key = (layer_idx, role_idx)
+            self._micro_sub_bytes[key] = self._micro_sub_bytes.get(key, 0) + delta
+            return output
+
+        return _probe
 
     def _measuring(self, layer_idx: int, checkpoint: Callable) -> Callable:
         @functools.wraps(checkpoint)
@@ -256,10 +407,16 @@ class AdaptiveStepProbe:
 
 
 def adaptive_memory_across_ranks(local: AdaptiveLayerMemory) -> AdaptiveLayerMemory:
-    """COLLECTIVE, one all-reduce: reduces step memory and per-layer activation/timing arrays identically across all
-    ranks so every rank resolves the exact same relaxed layer set."""
+    """COLLECTIVE, one all-reduce: reduces step memory, per-layer, and per-subblock activation/timing arrays
+    identically across all ranks so every rank resolves the exact same relaxation plan."""
     step = local.step
     num_layers = len(local.layer_extra_bytes)
+    has_sub = (
+        len(local.unckpt_attn_extra_bytes) == num_layers
+        and len(local.unckpt_attn_saved_us) == num_layers
+        and len(local.unckpt_mlp_extra_bytes) == num_layers
+        and len(local.unckpt_mlp_saved_us) == num_layers
+    )
     ratio = -(-step.reserved_peak * RESERVED_RATIO_SCALE // max(step.peak, 1))
     payload = [
         step.peak,
@@ -274,6 +431,11 @@ def adaptive_memory_across_ranks(local: AdaptiveLayerMemory) -> AdaptiveLayerMem
         *local.layer_recompute_bytes,
         *local.layer_recompute_us,
     ]
+    if has_sub:
+        payload.extend(local.unckpt_attn_extra_bytes)
+        payload.extend(local.unckpt_attn_saved_us)
+        payload.extend(local.unckpt_mlp_extra_bytes)
+        payload.extend(local.unckpt_mlp_saved_us)
     reduced = rank_max(payload)
     peak, head, backward, recompute, neg_input, world_ratio, non_torch, neg_tokens = reduced[:8]
     reserved = -(-peak * world_ratio // RESERVED_RATIO_SCALE)
@@ -283,6 +445,20 @@ def adaptive_memory_across_ranks(local: AdaptiveLayerMemory) -> AdaptiveLayerMem
     rec = tuple(reduced[off : off + num_layers])
     off += num_layers
     us = tuple(reduced[off : off + num_layers])
+    off += num_layers
+    if has_sub:
+        ua_extra = tuple(reduced[off : off + num_layers])
+        off += num_layers
+        ua_us = tuple(reduced[off : off + num_layers])
+        off += num_layers
+        um_extra = tuple(reduced[off : off + num_layers])
+        off += num_layers
+        um_us = tuple(reduced[off : off + num_layers])
+    else:
+        ua_extra = ()
+        ua_us = ()
+        um_extra = ()
+        um_us = ()
     return AdaptiveLayerMemory(
         step=StepMemory(peak, head, backward, recompute, -neg_input, reserved, non_torch),
         layer_extra_bytes=extra,
@@ -291,12 +467,16 @@ def adaptive_memory_across_ranks(local: AdaptiveLayerMemory) -> AdaptiveLayerMem
         measured_tokens=-neg_tokens,
         max_tokens=local.max_tokens,
         packed_rows=local.packed_rows,
+        unckpt_attn_extra_bytes=ua_extra,
+        unckpt_attn_saved_us=ua_us,
+        unckpt_mlp_extra_bytes=um_extra,
+        unckpt_mlp_saved_us=um_us,
     )
 
 
 class AdaptiveCheckpointingCallback(TrainerCallback):
-    """Measure step :data:`MEASURE_STEP` fully checkpointed and disable checkpointing on the highest-ROI subset of
-    layers that fits safely within spare device memory from the next step on."""
+    """Measure step :data:`MEASURE_STEP` fully checkpointed and relax the highest-ROI subset of layers and
+    attention/MLP sub-blocks that fits safely within spare device memory from the next step on."""
 
     def __init__(
         self,
@@ -305,12 +485,15 @@ class AdaptiveCheckpointingCallback(TrainerCallback):
         total_device_bytes: int,
         max_tokens: int,
         reader: MemoryReader = CUDA_MEMORY,
+        frozen_bank_constrained: bool = False,
     ) -> None:
         self.context = context
         self.total_device_bytes = total_device_bytes
         self.max_tokens = max_tokens
         self.reader = reader
+        self.frozen_bank_constrained = frozen_bank_constrained
         self.relaxed_layers: frozenset[int] | None = None
+        self.relaxed_plan: dict[int, LayerRelaxMode] | None = None
         self._steps_begun = 0
         self._probe: AdaptiveStepProbe | None = None
         self._rebaseline_replay_pause = None
@@ -320,13 +503,14 @@ class AdaptiveCheckpointingCallback(TrainerCallback):
     def on_step_begin(self, args, state, control, model=None, **kwargs):
         del args, state, control, kwargs
         self._steps_begun += 1
-        if self.relaxed_layers is None and self._steps_begun == MEASURE_STEP and model is not None:
+        if self.relaxed_plan is None and self._steps_begun == MEASURE_STEP and model is not None:
             self._model = model
             self._probe = AdaptiveStepProbe(
                 model,
                 self.reader,
                 max_tokens=self.max_tokens,
                 packed_rows=self.context.packed_rows,
+                measure_subblocks=not self.context.looped_layers,
             )
 
     def on_pre_optimizer_step(self, args, state, control, **kwargs):
@@ -345,6 +529,7 @@ class AdaptiveCheckpointingCallback(TrainerCallback):
         all_measured = rank_min([1 if reading is not None else 0])[0]
         if not all_measured or reading is None:
             self.relaxed_layers = frozenset()
+            self.relaxed_plan = {}
             if is_global_main_process():
                 logger.info(
                     f"Adaptive checkpointing at step {state.global_step}: skipped (no checkpointed layer recomputed "
@@ -353,20 +538,40 @@ class AdaptiveCheckpointingCallback(TrainerCallback):
             return
         world = adaptive_memory_across_ranks(reading)
         budget = resolve_adaptive_budget_bytes(world.step, self.total_device_bytes, self.context.ep_group_size)
-        relaxed, predicted = resolve_relaxed_layers(world, budget)
+        min_roi = _FROZEN_BANK_MIN_ROI_US_PER_GIB if self.frozen_bank_constrained else 0.0
+        max_relax_bytes: int | None = None
+        if self.frozen_bank_constrained:
+            scaled = scale_adaptive_memory(world)
+            base_peak = max(scaled[1], scaled[2], world.step.peak) if scaled is not None else world.step.peak
+            max_relax_bytes = int(max(0, budget - base_peak) * _FROZEN_BANK_MAX_RELAX_FRACTION)
+        plan, predicted = resolve_adaptive_plan(
+            world,
+            budget,
+            min_roi_us_per_gib=min_roi,
+            max_relax_bytes=max_relax_bytes,
+        )
+        # On frozen-bank-constrained EP runs, partial relaxation of only a few layers evicts persistent banks and drops
+        # frozen-bank output replay on those layers; only commit when at least half of all decoder layers relax.
+        if self.frozen_bank_constrained and len(plan) * 2 < self.context.num_layers:
+            plan = {}
+            predicted = world.step.peak
         reject_divergent_settings(
-            {"relaxed": sorted(relaxed)},
+            {"plan": sorted(plan.items())},
             "The adaptive gradient-checkpointing plan",
             "Set HALO_ADAPTIVE_CHECKPOINT=0 to bypass adaptive checkpointing.",
         )
-        self.relaxed_layers = relaxed
+        self.relaxed_plan = plan
+        self.relaxed_layers = frozenset(idx for idx, mode in plan.items() if mode == "full_unckpt")
         target_model = model if model is not None else self._model
-        if relaxed and target_model is not None:
+        if plan and target_model is not None:
             self._model = target_model
-            self._saved_flags = apply_relaxed_layers(target_model, relaxed)
+            self._saved_flags = apply_adaptive_plan(target_model, plan)
             reset_recompute_replay_watermark()
-            all_relaxed = len(relaxed) == self.context.num_layers
-            reset_persistent_bank_budget_for_replan(skip_replay_reserve=all_relaxed)
+            all_relaxed = len(self.relaxed_layers) == self.context.num_layers
+            all_mlp_relaxed = len(plan) == self.context.num_layers and all(
+                mode in ("full_unckpt", "unckpt_mlp") for mode in plan.values()
+            )
+            reset_persistent_bank_budget_for_replan(skip_replay_reserve=all_relaxed or all_mlp_relaxed)
             # On partial relaxation, keep Pass-1 replay paused across step 3 so the first relaxed step establishes
             # the true post-relaxation reserved/peak watermark before remaining checkpointed layers stash replay.
             if not all_relaxed:
@@ -374,10 +579,17 @@ class AdaptiveCheckpointingCallback(TrainerCallback):
                 self._rebaseline_replay_pause.__enter__()
         if is_global_main_process():
             gib = 2**30
+            n_full = len(self.relaxed_layers)
+            n_attn = sum(1 for mode in plan.values() if mode == "unckpt_attn")
+            n_mlp = sum(1 for mode in plan.values() if mode == "unckpt_mlp")
+            if n_attn or n_mlp:
+                summary = f"{n_full} full + {n_attn} attn + {n_mlp} mlp / {self.context.num_layers} layers"
+            else:
+                summary = f"{n_full}/{self.context.num_layers} layers"
             logger.info(
-                f"Adaptive checkpointing at step {state.global_step}: relaxed {len(relaxed)}/"
-                f"{self.context.num_layers} layers (predicted peak {predicted / gib:.2f} GiB vs "
-                f"{budget / gib:.2f} GiB budget; fully-checkpointed peak {world.step.peak / gib:.2f} GiB, "
+                f"Adaptive checkpointing at step {state.global_step}: relaxed {summary} "
+                f"(predicted peak {predicted / gib:.2f} GiB vs {budget / gib:.2f} GiB budget; "
+                f"fully-checkpointed peak {world.step.peak / gib:.2f} GiB, "
                 f"reserved {world.step.reserved_peak / gib:.2f} GiB, tokens {world.measured_tokens}/{world.max_tokens})."
             )
 
@@ -386,7 +598,7 @@ class AdaptiveCheckpointingCallback(TrainerCallback):
         self.restore()
 
     def restore(self) -> None:
-        """Close any active probe/pause without device sync and restore original layer checkpointing flags."""
+        """Close any active probe/pause without device sync and restore original layer checkpointing state."""
         try:
             if self._probe is not None:
                 self._probe.close(collect=False)
@@ -399,7 +611,7 @@ class AdaptiveCheckpointingCallback(TrainerCallback):
             finally:
                 clear_persistent_skip_replay_reserve()
                 if self._model is not None and self._saved_flags:
-                    restore_checkpointing_flags(self._model, self._saved_flags)
+                    restore_adaptive_plan(self._model, self._saved_flags)
                     self._saved_flags = {}
 
 
@@ -493,7 +705,7 @@ def _model_frozen_bank_bf16_bytes(model) -> int:
             buf = mod._buffers.get(f"{name}_frozen_data")
             if buf is None:
                 continue
-            total += buf.numel() * (4 if fmt == "nvfp4" else 2)
+            total += buf.numel() * (4 if fmt in ("nvfp4", "mxfp4") else 2)
     return total
 
 
@@ -557,14 +769,13 @@ def build_adaptive_checkpointing_callback(
         return None
 
     total_device_bytes = rank_min([torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory])[0]
-    # On EP models whose frozen NVFP4/MXFP8 expert banks exceed device HBM when dequantized, persistent bank pinning
-    # delivers higher ms/GiB ROI than partial layer relaxation and would be cannibalized by uncheckpointing a few layers.
+    frozen_bank_constrained = False
     if plan_ctx.ep_group_size > 1:
         frozen_bf16_bytes = rank_max([_model_frozen_bank_bf16_bytes(model)])[0]
-        if frozen_bf16_bytes > total_device_bytes:
-            return None
+        frozen_bank_constrained = frozen_bf16_bytes > total_device_bytes
     return AdaptiveCheckpointingCallback(
         plan_ctx,
         total_device_bytes=total_device_bytes,
         max_tokens=max_tokens,
+        frozen_bank_constrained=frozen_bank_constrained,
     )

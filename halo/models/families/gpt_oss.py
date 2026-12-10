@@ -59,6 +59,7 @@ from halo.kernels.rotary import (
     supports_fused_rotary_pair,
     supports_packed_qkv_half_rope,
 )
+from halo.models.adaptive_checkpointing import is_subblock_checkpointed
 from halo.models.attention.backend_setup import (
     is_memoized_all_ones_mask,
     mark_unpacked_position_ids,
@@ -3043,8 +3044,9 @@ def patch_gpt_oss_decoder_layer() -> None:
                 ):
                     saved_post_res = cand_res
                     saved_post_rstd = cand_rstd
+        attn_sub_ckpt = is_subblock_checkpointed(self, "attn")
         pctx = None
-        if can_post_norm_fuse:
+        if can_post_norm_fuse and not attn_sub_ckpt:
             pctx = {
                 "attn": self.self_attn,
                 "defer_bias": torch.is_grad_enabled(),
@@ -3059,7 +3061,8 @@ def patch_gpt_oss_decoder_layer() -> None:
         in_w_live = getattr(in_norm, "weight", None)
         ictx = None
         if (
-            torch.is_grad_enabled()
+            not attn_sub_ckpt
+            and torch.is_grad_enabled()
             and in_rstd_live is not None
             and in_res_ok
             and in_w_live is not None
@@ -3190,7 +3193,8 @@ def patch_gpt_oss_decoder_layer() -> None:
         post_w_live = getattr(post_norm, "weight", None)
         rctx = None
         if (
-            torch.is_grad_enabled()
+            not is_subblock_checkpointed(self, "mlp")
+            and torch.is_grad_enabled()
             and post_rstd_live is not None
             and residual.is_contiguous()
             and post_w_live is not None

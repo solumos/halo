@@ -54,7 +54,7 @@ from halo.kernels.rms_norm import (
     warm_llama_rms_norm_kernels,
 )
 from halo.log import warn_once
-from halo.models.adaptive_checkpointing import is_adaptive_probe_active
+from halo.models.adaptive_checkpointing import is_adaptive_probe_active, is_subblock_checkpointed
 from halo.models.attention.backend_setup import (
     is_memoized_all_ones_mask,
     mark_unpacked_position_ids,
@@ -2016,6 +2016,7 @@ def _build_decoder_forward(original):
             and attn_mod.q_a_proj.weight.device == hidden_states.device
             and attn_mod.kv_a_proj_with_mqa.weight.device == hidden_states.device
             and not (torch.is_autocast_enabled("cuda") and hidden_states.dtype != torch.get_autocast_dtype("cuda"))
+            and not is_subblock_checkpointed(self, "attn")
             and (
                 hidden_states.requires_grad
                 or (prev_mlp_out is not None and prev_mlp_out.requires_grad)

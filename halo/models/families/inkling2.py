@@ -81,7 +81,7 @@ from halo.kernels.lowp.frozen_bank import (
     uses_frozen_bank_output_replay,
 )
 from halo.kernels.rms_norm import fused_rms_norm, supports_fused_rms_norm
-from halo.models.adaptive_checkpointing import is_adaptive_probe_active
+from halo.models.adaptive_checkpointing import is_adaptive_probe_active, is_subblock_checkpointed
 from halo.models.attention.backend_setup import reserve_recompute_replay_bytes
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
@@ -3029,8 +3029,10 @@ def _decoder_layer_blocks_forward(
                 if not prev_banks:
                     return
                 prev_layer_mod = _prev_layer_ref() if _prev_layer_ref is not None else None
-                prev_uncheckpointed = prev_layer_mod is not None and not getattr(
-                    prev_layer_mod, "gradient_checkpointing", False
+                prev_uncheckpointed = (
+                    prev_layer_mod is not None
+                    and not getattr(prev_layer_mod, "gradient_checkpointing", False)
+                    and not is_subblock_checkpointed(prev_layer_mod, "mlp")
                 )
                 flags = _active_mlp_gu_replayed.get(prev_mlp_mod)
                 prev_gu_replayed = bool(flags and flags[-1])
@@ -5454,30 +5456,39 @@ def _sliding_attention_forward(upstream):
         cache_offset: int = 0,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if _supports_fused_attention_gate(self, hidden_states, cache):
-            return _run_fused_gated_attention(
+        # Under sub-block attention checkpointing, Pass-2 runs on the autograd thread without the outer layer TLS.
+        prev_pos = getattr(_doc_positions_tls, "positions", None)
+        bound_pos = prev_pos is None and cache is None and kwargs.get("position_ids") is not None
+        if bound_pos:
+            _doc_positions_tls.positions = kwargs.get("position_ids")
+        try:
+            if _supports_fused_attention_gate(self, hidden_states, cache):
+                return _run_fused_gated_attention(
+                    self,
+                    hidden_states,
+                    hidden_states if key_hidden_states is None else key_hidden_states,
+                    hidden_states if value_hidden_states is None else value_hidden_states,
+                    attention_mask,
+                    relative_distance,
+                    conv_mask,
+                    cache_offset,
+                    kwargs,
+                )
+            return upstream(
                 self,
                 hidden_states,
-                hidden_states if key_hidden_states is None else key_hidden_states,
-                hidden_states if value_hidden_states is None else value_hidden_states,
                 attention_mask,
                 relative_distance,
-                conv_mask,
-                cache_offset,
-                kwargs,
+                conv_mask=conv_mask,
+                cache=cache,
+                key_hidden_states=key_hidden_states,
+                value_hidden_states=value_hidden_states,
+                cache_offset=cache_offset,
+                **kwargs,
             )
-        return upstream(
-            self,
-            hidden_states,
-            attention_mask,
-            relative_distance,
-            conv_mask=conv_mask,
-            cache=cache,
-            key_hidden_states=key_hidden_states,
-            value_hidden_states=value_hidden_states,
-            cache_offset=cache_offset,
-            **kwargs,
-        )
+        finally:
+            if bound_pos:
+                _doc_positions_tls.positions = prev_pos
 
     return forward
 
@@ -5498,30 +5509,38 @@ def _full_attention_forward(upstream):
         cache_offset: int = 0,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if _supports_fused_attention_gate(self, hidden_states, cache):
-            return _run_fused_gated_attention(
+        prev_pos = getattr(_doc_positions_tls, "positions", None)
+        bound_pos = prev_pos is None and cache is None and kwargs.get("position_ids") is not None
+        if bound_pos:
+            _doc_positions_tls.positions = kwargs.get("position_ids")
+        try:
+            if _supports_fused_attention_gate(self, hidden_states, cache):
+                return _run_fused_gated_attention(
+                    self,
+                    hidden_states,
+                    key_hidden_states,
+                    value_hidden_states,
+                    attention_mask,
+                    relative_distance,
+                    conv_mask,
+                    cache_offset,
+                    kwargs,
+                )
+            return upstream(
                 self,
                 hidden_states,
                 key_hidden_states,
                 value_hidden_states,
                 attention_mask,
                 relative_distance,
-                conv_mask,
-                cache_offset,
-                kwargs,
+                conv_mask=conv_mask,
+                cache=cache,
+                cache_offset=cache_offset,
+                **kwargs,
             )
-        return upstream(
-            self,
-            hidden_states,
-            key_hidden_states,
-            value_hidden_states,
-            attention_mask,
-            relative_distance,
-            conv_mask=conv_mask,
-            cache=cache,
-            cache_offset=cache_offset,
-            **kwargs,
-        )
+        finally:
+            if bound_pos:
+                _doc_positions_tls.positions = prev_pos
 
     return forward
 

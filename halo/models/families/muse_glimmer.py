@@ -57,7 +57,7 @@ from halo.kernels.muse_spark import (
     replay_centered_rms_norm,
 )
 from halo.kernels.selective_log_softmax import build_true_indices_sync_free
-from halo.models.adaptive_checkpointing import is_adaptive_probe_active
+from halo.models.adaptive_checkpointing import is_adaptive_probe_active, is_subblock_checkpointed
 from halo.models.attention.backend_setup import (
     USES_UNPAD_STATS_ATTR,
     WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO,
@@ -3699,9 +3699,11 @@ def _decoder_layer_forward_impl(
             self, layer_scope, input_norm, hidden_states, cache
         )
         in_add_in_w_dtype = True
+    attn_sub_ckpt = is_subblock_checkpointed(self, "attn")
     in_nctx = None
     if (
-        torch.is_grad_enabled()
+        not attn_sub_ckpt
+        and torch.is_grad_enabled()
         and in_rstd_live is not None
         and residual.is_contiguous()
         and _is_centered_norm_fusable(input_norm, residual)
@@ -3726,7 +3728,8 @@ def _decoder_layer_forward_impl(
     post_attn = self.post_attention_layernorm
     pre_ffn = self.pre_feedforward_layernorm
     capture_o_proj = (
-        torch.is_grad_enabled()
+        not attn_sub_ckpt
+        and torch.is_grad_enabled()
         and (layer_scope is None or (is_adaptive_probe_active() and layer_scope.is_reentrant))
         and cache is None
         and isinstance(post_attn, modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm)
@@ -3798,7 +3801,8 @@ def _decoder_layer_forward_impl(
 
     mlp_nctx = None
     if (
-        torch.is_grad_enabled()
+        not is_subblock_checkpointed(self, "mlp")
+        and torch.is_grad_enabled()
         and pre_ffn_rstd_live is not None
         and residual.is_contiguous()
         and _is_centered_norm_fusable(pre_ffn, residual)

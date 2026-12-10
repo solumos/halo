@@ -110,6 +110,8 @@ def pause_frozen_bank_caches():
     with _persistent_cache_lock:
         _frozen_bank_cache_pause_count += 1
     clear_prefetched_frozen_bank()
+    with _recompute_cache_lock:
+        _recompute_cache.clear()
     try:
         yield
     finally:
@@ -1575,7 +1577,7 @@ def _run_frozen_bank_grouped_mm_fwd(
                 if not _has_cuda_headroom(bank.data.device, need_full):
                     clear_prefetched_frozen_bank(bank.data.device)
                 if not _has_cuda_headroom(bank.data.device, need_full):
-                    if in_backward and need_input_grad:
+                    if in_backward and need_input_grad and _frozen_bank_cache_pause_count == 0:
                         _note_recompute_fwd_proj(bank.data.device)
                     _pop_chained_prefetch_bank(bank, out_dtype, key=key)
                     return _run_chunked_rescue_grouped_mm(
@@ -1598,7 +1600,7 @@ def _run_frozen_bank_grouped_mm_fwd(
             if not can_chunk:
                 raise
             _release_caches_for_oom(bank.data.device)
-            if in_backward and need_input_grad:
+            if in_backward and need_input_grad and _frozen_bank_cache_pause_count == 0:
                 _note_recompute_fwd_proj(bank.data.device)
             _pop_chained_prefetch_bank(bank, out_dtype, key=key)
             return _run_chunked_rescue_grouped_mm(
@@ -1613,7 +1615,7 @@ def _run_frozen_bank_grouped_mm_fwd(
         _maybe_store_persistent_weight(bank, weight, out_dtype, key=key, allow_pin=dequant_offs is None)
     # During checkpoint recompute inside backward, this layer's backward runs next: hold the weight in a bounded
     # slot (covering both reentrant and non-reentrant checkpoints) so backward skips a 3rd dequantization.
-    if in_backward and need_input_grad:
+    if in_backward and need_input_grad and _frozen_bank_cache_pause_count == 0:
         if not from_persistent:
             sib_cached = False
             if key is not None:

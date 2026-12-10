@@ -69,7 +69,7 @@ from halo.kernels.muse_spark import (
 )
 from halo.kernels.selective_log_softmax import build_true_indices_sync_free
 from halo.log import warn_once
-from halo.models.adaptive_checkpointing import is_adaptive_probe_active
+from halo.models.adaptive_checkpointing import is_adaptive_probe_active, is_subblock_checkpointed
 from halo.models.attention.backend_setup import (
     USES_UNPAD_STATS_ATTR,
     WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO,
@@ -2173,7 +2173,8 @@ def _decoder_layer_forward_impl(
             hidden_states = in_norm(hidden_states)
         in_nctx = None
         if (
-            torch.is_grad_enabled()
+            not is_subblock_checkpointed(self, "attn")
+            and torch.is_grad_enabled()
             and in_rstd_live is not None
             and in_res_2d is not None
             and in_w_live is not None
@@ -2379,8 +2380,10 @@ def _decoder_layer_forward_impl(
                     if not prev_banks:
                         return
                     prev_layer_mod = _prev_layer_ref() if _prev_layer_ref is not None else None
-                    prev_unckpt = prev_layer_mod is not None and not getattr(
-                        prev_layer_mod, "gradient_checkpointing", False
+                    prev_unckpt = (
+                        prev_layer_mod is not None
+                        and not getattr(prev_layer_mod, "gradient_checkpointing", False)
+                        and not is_subblock_checkpointed(prev_layer_mod, "mlp")
                     )
                     target_banks = tuple(reversed(prev_banks)) if prev_unckpt else prev_banks
                     try_prefetch_frozen_banks(

@@ -21,13 +21,19 @@ from halo.callbacks.gradient_checkpointing_plan import MEASURE_STEP, MemoryReade
 from halo.models.adaptive_checkpointing import (
     AdaptiveLayerMemory,
     adaptive_probe_active,
+    apply_adaptive_plan,
     apply_relaxed_layers,
     can_adapt_checkpointing,
+    find_layer_subblocks,
     is_adaptive_probe_active,
+    is_subblock_checkpointed,
     layer_fsdp_frozen_unsharded_bytes,
+    layer_subblock_fsdp_frozen_unsharded_bytes,
     predict_adaptive_peak,
     resolve_adaptive_budget_bytes,
+    resolve_adaptive_plan,
     resolve_relaxed_layers,
+    restore_adaptive_plan,
     restore_checkpointing_flags,
 )
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
@@ -473,6 +479,249 @@ def test_resolve_max_tokens_offline_grpo_and_arrow_dataset_bound():
     assert adaptive_cb._resolve_max_tokens(grpo_cfg, pcfg, train_dataset=iter([1, 2, 3]), scan_dataset=True) == 8 * (
         512 + 4096
     )
+
+
+class _SubblockAttn(nn.Module):
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.q = nn.Linear(dim, dim, bias=False)
+        self.k = nn.Linear(dim, dim, bias=False)
+
+    def forward(self, *, hidden_states: torch.Tensor, key_hidden_states: torch.Tensor | None = None):
+        k_in = hidden_states if key_hidden_states is None else key_hidden_states
+        return torch.tanh(self.q(hidden_states) + self.k(k_in)), None
+
+
+class _SubblockMLP(nn.Module):
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(dim, dim * 2, bias=False)
+        self.fc2 = nn.Linear(dim * 2, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(torch.nn.functional.silu(self.fc1(x)))
+
+
+class _TwoSubblockLayer(GradientCheckpointingLayer):
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.self_attn = _SubblockAttn(dim)
+        self.mlp = _SubblockMLP(dim)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        attn_out, _ = self.self_attn(hidden_states=hidden_states, key_hidden_states=hidden_states)
+        h = hidden_states + attn_out
+        return h + self.mlp(h)
+
+
+class _TwoSubblockModel(nn.Module):
+    def __init__(self, num_layers: int = 3, dim: int = 8) -> None:
+        super().__init__()
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList([_TwoSubblockLayer(dim) for _ in range(num_layers)])
+        self.config = SimpleNamespace(get_text_config=lambda: SimpleNamespace())
+
+    def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None, **_extra) -> None:
+        kwargs = {
+            k: v
+            for k, v in (gradient_checkpointing_kwargs or {"use_reentrant": False}).items()
+            if k == "use_reentrant"
+        }
+        for layer in self.model.layers:
+            layer.gradient_checkpointing = True
+            layer._gradient_checkpointing_func = lambda fn, *a, _kw=kwargs, **k: torch.utils.checkpoint.checkpoint(
+                fn, *a, **_kw, **k
+            )
+
+
+def test_subblock_discovery_and_mckp_solver():
+    # Discovery accepts standard (self_attn, mlp) and rejects parallel-MoE (Gemma4) and single-mixer (Nemotron) layers.
+    model = _TwoSubblockModel(num_layers=2, dim=8)
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    pair = find_layer_subblocks(model.model.layers[0])
+    assert pair == (model.model.layers[0].self_attn, model.model.layers[0].mlp)
+
+    model.model.layers[0].experts = nn.Linear(8, 8)
+    assert find_layer_subblocks(model.model.layers[0]) is None
+
+    single_mixer = _TwoSubblockLayer(8)
+    single_mixer._gradient_checkpointing_func = model.model.layers[1]._gradient_checkpointing_func
+    del single_mixer.mlp
+    assert find_layer_subblocks(single_mixer) is None
+
+    # Inkling-2-Small EP4 profile: 48 layers; Attn = 80 MiB / 1200 us (15.4 ms/GiB), MoE = 460 MiB / 1000 us (2.2 ms/GiB).
+    # With frozen-bank ROI floor 4000 us/GiB and 6.5 GiB max_relax_bytes -> all 48 layers choose unckpt_attn, 0 full.
+    n = 48
+    attn_b = 80 << 20
+    full_b = 540 << 20
+    mlp_b = 460 << 20
+    step = StepMemory(
+        peak=112 * GIB,
+        head_phase_peak=111 * GIB,
+        backward_peak=112 * GIB,
+        layer_recompute_bytes=560 << 20,
+        layer_input_bytes=16 << 20,
+        reserved_peak=116 * GIB,
+        non_torch_bytes=2 * GIB,
+    )
+    mem_inkling = AdaptiveLayerMemory(
+        step=step,
+        layer_extra_bytes=(full_b,) * n,
+        layer_recompute_bytes=(full_b + (16 << 20),) * n,
+        layer_recompute_us=(2200,) * n,
+        measured_tokens=1024,
+        max_tokens=1024,
+        packed_rows=True,
+        unckpt_attn_extra_bytes=(attn_b,) * n,
+        unckpt_attn_saved_us=(1200,) * n,
+        unckpt_mlp_extra_bytes=(mlp_b,) * n,
+        unckpt_mlp_saved_us=(1000,) * n,
+    )
+    plan, pred = resolve_adaptive_plan(
+        mem_inkling,
+        budget_bytes=122 * GIB,
+        min_roi_us_per_gib=4_000.0,
+        max_relax_bytes=int(6.5 * GIB),
+    )
+    assert len(plan) == n
+    assert all(m == "unckpt_attn" for m in plan.values())
+    assert pred <= 122 * GIB
+
+    # Concave upgrade + leftover packing: 2 layers with full=2 GiB/3000 us, attn=0.5 GiB/1500 us -> budget +2.5 GiB
+    # selects both attn first (3000 us/GiB), then upgrades suffix layer 1 to full_unckpt (+1.5 GiB -> +1500 us).
+    mem_upgrade = AdaptiveLayerMemory(
+        step=StepMemory(10 * GIB, 10 * GIB, 10 * GIB, 2 * GIB, 0, 10 * GIB, 0),
+        layer_extra_bytes=(2 * GIB, 2 * GIB),
+        layer_recompute_bytes=(2 * GIB, 2 * GIB),
+        layer_recompute_us=(3000, 3000),
+        measured_tokens=1024,
+        max_tokens=1024,
+        packed_rows=True,
+        unckpt_attn_extra_bytes=(GIB // 2, GIB // 2),
+        unckpt_attn_saved_us=(1500, 1500),
+        unckpt_mlp_extra_bytes=(int(1.5 * GIB), int(1.5 * GIB)),
+        unckpt_mlp_saved_us=(1500, 1500),
+    )
+    plan_up, pred_up = resolve_adaptive_plan(mem_upgrade, budget_bytes=int(12.5 * GIB))
+    assert plan_up == {0: "unckpt_attn", 1: "full_unckpt"}
+    assert pred_up == int(12.5 * GIB)
+
+    # Zero-cost layer that still executed recompute (rec = inp > 0, extra = 0) must be relaxed cleanly.
+    mem_zero = _mem((0, 2 * GIB), us=(500, 500), peak=10 * GIB, head=10 * GIB, bwd=10 * GIB, inp=64 << 20)
+    plan_zero, _ = resolve_adaptive_plan(mem_zero, budget_bytes=11 * GIB)
+    assert plan_zero == {0: "full_unckpt"}
+
+
+@pytest.mark.parametrize("use_reentrant", [True, False])
+def test_subblock_checkpointing_hook_free_and_gradient_parity(use_reentrant: bool):
+    torch.manual_seed(7)
+    ref = _TwoSubblockModel(num_layers=3, dim=8)
+    sub = _TwoSubblockModel(num_layers=3, dim=8)
+    sub.load_state_dict(ref.state_dict())
+
+    # Freeze Layer 0's input AND Layer 0's self_attn to verify reentrant sub-block checkpointing still delivers
+    # exact gradients to Layer 0's trainable mlp even when all tensor inputs to mlp have requires_grad=False!
+    for m in (ref, sub):
+        for p in m.model.layers[0].self_attn.parameters():
+            p.requires_grad_(False)
+
+    enable_scoped_gradient_checkpointing(sub, gradient_checkpointing_kwargs={"use_reentrant": use_reentrant})
+    for layer in sub.model.layers:
+        layer.gradient_checkpointing = True
+
+    # Measure via AdaptiveStepProbe first and confirm subblock probe cleanup leaves zero attributes or hooks.
+    alloc_state = [1024]
+
+    def _bump_alloc() -> int:
+        alloc_state[0] += 4096
+        return alloc_state[0]
+
+    reader = MemoryReader(
+        allocated=_bump_alloc,
+        peak=lambda: alloc_state[0],
+        reserved_peak=lambda: alloc_state[0],
+        non_torch=lambda: 0,
+        reset_peak=lambda: None,
+    )
+    probe = AdaptiveStepProbe(sub, reader, max_tokens=16, packed_rows=True)
+    x_probe = torch.randn(2, 8, 8)
+    h = x_probe
+    for layer in sub.model.layers:
+        h = layer(h)
+    h.pow(2).mean().backward()
+    reading = probe.close(collect=True)
+    assert reading is not None
+    assert len(reading.unckpt_attn_extra_bytes) == 3
+    assert all(b > 0 for b in reading.unckpt_attn_extra_bytes)
+    assert all(b > 0 for b in reading.unckpt_mlp_extra_bytes)
+    for layer in sub.model.layers:
+        assert not hasattr(layer.self_attn, "_halo_subblock_probe")
+        assert not hasattr(layer.mlp, "_halo_subblock_probe")
+    sub.zero_grad()
+
+    # Apply mixed plan: Layer 0 unckpt_attn (mlp checkpointed with frozen input!), Layer 1 unckpt_mlp, Layer 2 full.
+    plan = {0: "unckpt_attn", 1: "unckpt_mlp", 2: "full_unckpt"}
+    saved = apply_adaptive_plan(sub, plan)
+
+    assert is_subblock_checkpointed(sub.model.layers[0], "mlp")
+    assert not is_subblock_checkpointed(sub.model.layers[0], "attn")
+    assert is_subblock_checkpointed(sub.model.layers[1], "attn")
+    assert not is_subblock_checkpointed(sub.model.layers[1], "mlp")
+    assert not is_subblock_checkpointed(sub.model.layers[2], "attn")
+    assert not is_subblock_checkpointed(sub.model.layers[2], "mlp")
+
+    # Verify zero hooks, zero instance-level forward patches, and exact original classes preserved.
+    for layer in sub.model.layers:
+        for child in (layer.self_attn, layer.mlp):
+            assert not child._forward_hooks
+            assert not child._forward_pre_hooks
+            assert not child._backward_hooks
+            assert not child._backward_pre_hooks
+            assert "forward" not in vars(child)
+        assert type(layer.self_attn) is _SubblockAttn
+        assert type(layer.mlp) is _SubblockMLP
+
+    # Frozen input tensor (requires_grad=False) -> Layer 0 mlp must STILL receive bit-exact non-zero gradients!
+    x = torch.randn(2, 8, 8, requires_grad=False)
+    h_ref = x
+    for layer in ref.model.layers:
+        h_ref = layer(h_ref)
+    loss_ref = h_ref.pow(2).mean()
+    loss_ref.backward()
+
+    h_sub = x
+    for layer in sub.model.layers:
+        h_sub = layer(h_sub)
+    loss_sub = h_sub.pow(2).mean()
+    loss_sub.backward()
+
+    assert torch.allclose(loss_sub, loss_ref, atol=1e-6, rtol=1e-6)
+    for (n_r, p_r), (n_s, p_s) in zip(ref.named_parameters(), sub.named_parameters(), strict=True):
+        assert n_r == n_s
+        if p_r.requires_grad:
+            assert p_s.grad is not None, f"missing grad on {n_s}"
+            assert p_s.grad.abs().max() > 0, f"zero grad on {n_s}"
+            assert torch.allclose(p_s.grad, p_r.grad, atol=1e-6, rtol=1e-6), f"grad mismatch on {n_s}"
+        else:
+            assert p_s.grad is None
+
+    # Lockstep FSDP subblock frozen byte accounting matches attn/mlp split on FSDP-wrapped leaf linears.
+    sub._lockstep_frozen_tracker = object()
+    sub.model.layers[0].self_attn.q._get_fsdp_state = lambda: object()
+    sub.model.layers[0].self_attn.k._get_fsdp_state = lambda: object()
+    attn_frz, mlp_frz = layer_subblock_fsdp_frozen_unsharded_bytes(sub)
+    expected_attn = sum(p.numel() * p.element_size() for p in sub.model.layers[0].self_attn.parameters())
+    assert attn_frz[0] == expected_attn and mlp_frz[0] == 0
+
+    # Restore cleans all flags and sub-block state.
+    restore_adaptive_plan(sub, saved)
+    for layer in sub.model.layers:
+        assert layer.gradient_checkpointing is True
+        assert not hasattr(layer, "_halo_subblock_mode")
+        assert not hasattr(layer.self_attn, "_halo_subblock_ckpt")
+        assert not hasattr(layer.mlp, "_halo_subblock_ckpt")
+        assert not is_subblock_checkpointed(layer, "attn")
+        assert not is_subblock_checkpointed(layer, "mlp")
 
 
 if __name__ == "__main__":
