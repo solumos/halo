@@ -1058,7 +1058,7 @@ def _get_prefetch_stream(device: torch.device) -> torch.cuda.Stream:
     with _prefetch_lock:
         stream = _prefetch_streams.get(dev)
         if stream is None:
-            stream = torch.cuda.Stream(device=device)
+            stream = torch.cuda.Stream(device=device, priority=-1)
             _prefetch_streams[dev] = stream
         return stream
 

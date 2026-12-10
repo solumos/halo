@@ -144,9 +144,26 @@ _GEMMA4_RECOMPUTE_DROP_MIN_TOKENS = 8192
 _GEMMA4_QKV_NR_REPLAY_MIN_TOKENS = 8192
 
 
+_MLP_EVENT_RING_SIZE = 32
 _mlp_overlap_stream_lock = threading.Lock()
 _mlp_overlap_streams: dict[int, torch.cuda.Stream] = {}
+_mlp_overlap_events: dict[int, list[torch.cuda.Event]] = {}
+_mlp_overlap_cursors: dict[int, int] = {}
 _mlp_sync_queued_params: dict[tuple[int, int], list[nn.Parameter]] = {}
+
+
+def _next_mlp_event(device: torch.device) -> torch.cuda.Event:
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    with _mlp_overlap_stream_lock:
+        ring = _mlp_overlap_events.get(dev_idx)
+        if ring is None:
+            ring = [torch.cuda.Event() for _ in range(_MLP_EVENT_RING_SIZE)]
+            _mlp_overlap_events[dev_idx] = ring
+            _mlp_overlap_cursors[dev_idx] = 0
+        cursor = _mlp_overlap_cursors[dev_idx]
+        ev = ring[cursor]
+        _mlp_overlap_cursors[dev_idx] = (cursor + 1) % _MLP_EVENT_RING_SIZE
+        return ev
 
 
 def _get_mlp_overlap_stream(device: torch.device) -> torch.cuda.Stream:
@@ -4118,7 +4135,9 @@ def _gemma4_decoder_layer_forward_impl(
         if can_overlap_mlp:
             side = _get_mlp_overlap_stream(mlp_in.device)
             current = torch.cuda.current_stream(mlp_in.device)
-            side.wait_stream(current)
+            ev_in = _next_mlp_event(mlp_in.device)
+            ev_in.record(current)
+            side.wait_event(ev_in)
             mlp_in.record_stream(side)
             if mlp_norm_src is not None:
                 mlp_norm_src[0].record_stream(side)
@@ -4160,7 +4179,9 @@ def _gemma4_decoder_layer_forward_impl(
                     can_replay_runtime=can_replay_runtime,
                 ).reshape(residual.shape)
             finally:
-                current.wait_stream(side)
+                ev_out = _next_mlp_event(mlp_in.device)
+                ev_out.record(side)
+                current.wait_event(ev_out)
             mlp_out.record_stream(current)
             if torch.is_grad_enabled() and sync_hook_tensor.requires_grad:
                 dev = sync_hook_tensor.device
@@ -4168,7 +4189,9 @@ def _gemma4_decoder_layer_forward_impl(
 
                 def _sync_mlp_bwd(_grad: torch.Tensor) -> None:
                     cur = torch.cuda.current_stream(dev)
-                    cur.wait_stream(side)
+                    ev_bwd = _next_mlp_event(dev)
+                    ev_bwd.record(side)
+                    cur.wait_event(ev_bwd)
                     for p in mlp_params:
                         if p.grad is not None:
                             p.grad.record_stream(cur)

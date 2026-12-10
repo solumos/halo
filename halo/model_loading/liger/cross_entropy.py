@@ -219,7 +219,7 @@ def _launch_async_mask_probe(
     with _compact_lock:
         side = _compact_streams.get(dev)
         if side is None:
-            side = torch.cuda.Stream(device=device)
+            side = torch.cuda.Stream(device=device, priority=-1)
             _compact_streams[dev] = side
         ring = _mask_probe_rings.get(dev)
         if ring is None:
@@ -271,7 +271,7 @@ def _launch_async_label_compaction(shift_labels: torch.Tensor, ignore_index: int
     with _compact_lock:
         side = _compact_streams.get(dev)
         if side is None:
-            side = torch.cuda.Stream(device=device)
+            side = torch.cuda.Stream(device=device, priority=-1)
             _compact_streams[dev] = side
         if use_i32:
             ring = _compact_host_rings.get(dev)
@@ -3079,7 +3079,7 @@ def _wrap_upstream_lce_forward(orig_forward: Callable) -> Callable:
                 with _compact_lock:
                     side = _compact_streams.get(dev)
                     if side is None:
-                        side = torch.cuda.Stream(device=flat_targets.device)
+                        side = torch.cuda.Stream(device=flat_targets.device, priority=-1)
                         _compact_streams[dev] = side
                 side.wait_stream(torch.cuda.current_stream(flat_targets.device))
                 start_async_flash_mask_check(attention_mask, side)
@@ -4597,7 +4597,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                         with _compact_lock:
                             side = _compact_streams.get(dev)
                             if side is None:
-                                side = torch.cuda.Stream(device=src_labels.device)
+                                side = torch.cuda.Stream(device=src_labels.device, priority=-1)
                                 _compact_streams[dev] = side
                         start_async_flash_mask_check(attention_mask, side)
                     if shift_labels is None:
@@ -4643,7 +4643,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                         with _compact_lock:
                             side = _compact_streams.get(dev)
                             if side is None:
-                                side = torch.cuda.Stream(device=src_labels.device)
+                                side = torch.cuda.Stream(device=src_labels.device, priority=-1)
                                 _compact_streams[dev] = side
                         start_async_flash_mask_check(attention_mask, side)
                     if _uses_async_mask_probe(self):
@@ -4681,7 +4681,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             with _compact_lock:
                 side = _compact_streams.get(dev)
                 if side is None:
-                    side = torch.cuda.Stream(device=attention_mask.device)
+                    side = torch.cuda.Stream(device=attention_mask.device, priority=-1)
                     _compact_streams[dev] = side
             if (
                 self.training

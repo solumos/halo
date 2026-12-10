@@ -12,6 +12,7 @@ from triton.runtime.jit import JITFunction
 
 _compiled_launches: dict[tuple, tuple] = {}
 _c_launches: dict[tuple, tuple] = {}
+_device_cc: dict[int, tuple[int, int]] = {}
 _NONEMPTY_SENTINEL = (True,)
 _RT_KNOBS = triton.knobs.runtime
 _COMP_KNOBS = triton.knobs.compilation
@@ -56,6 +57,23 @@ def _current_cuda_device() -> int:
     if _C_GET_DEVICE is not None and torch.cuda.current_device is _ORIG_CURRENT_DEVICE:
         return _C_GET_DEVICE()
     return torch.cuda.current_device()
+
+
+def device_compute_capability(dev_idx: int) -> tuple[int, int]:
+    """Cached ``(major, minor)`` CUDA compute capability for ``dev_idx``, or ``(0, 0)`` off-CUDA."""
+    cc = _device_cc.get(dev_idx)
+    if cc is not None:
+        return cc
+    if dev_idx < 0 or not torch.cuda.is_available():
+        return (0, 0)
+    cc = torch.cuda.get_device_capability(dev_idx)
+    _device_cc[dev_idx] = cc
+    return cc
+
+
+def supports_pdl(dev_idx: int) -> bool:
+    """True when ``dev_idx`` supports Programmatic Dependent Launch (SM90+) outside Triton interpret mode."""
+    return not _RT_KNOBS.interpret and device_compute_capability(dev_idx)[0] >= 9
 
 
 def _hook_is_active(hook) -> bool:
