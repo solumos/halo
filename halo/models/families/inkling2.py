@@ -4061,22 +4061,27 @@ def _can_cudagraph_loop_trunk(
     return True
 
 
+class _LoopGraphInFlightToken:
+    """Weakref-able token owned by a graphed output's backward hook so abandoned forwards self-clear on GC."""
+
+
 def _run_graphed_loop_guarded(
     state: dict,
     graphed: Callable,
     inputs_embeds: torch.Tensor,
     position_ids: torch.Tensor,
 ) -> torch.Tensor | None:
-    live_fn_ref = state.get("in_flight_ref")
-    if state.get("in_flight") and live_fn_ref is not None and live_fn_ref() is not None:
+    live_token_ref = state.get("in_flight_ref")
+    if state.get("in_flight") and live_token_ref is not None and live_token_ref() is not None:
         return None
     out = graphed(inputs_embeds, position_ids)
     grad_fn = out.grad_fn
     if grad_fn is not None:
+        token = _LoopGraphInFlightToken()
         state["in_flight"] = True
-        state["in_flight_ref"] = weakref.ref(grad_fn)
+        state["in_flight_ref"] = weakref.ref(token)
 
-        def _clear_in_flight(_grad_inputs, _grad_outputs) -> None:
+        def _clear_in_flight(_grad_inputs, _grad_outputs, _keep=token) -> None:
             state["in_flight"] = False
             state["in_flight_ref"] = None
 
