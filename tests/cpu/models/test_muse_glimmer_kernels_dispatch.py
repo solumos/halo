@@ -1629,6 +1629,7 @@ def test_cudagraph_guards_zero_cache_and_o_proj_token_floor(monkeypatch):
 
     monkeypatch.setenv("HALO_MUSE_GLIMMER_CUDAGRAPH", "1")
     monkeypatch.setattr(family, "get_global_world_size", lambda: 1)
+    monkeypatch.setattr(family, "is_cuda_stream_capturing", lambda: False)
     assert family._can_cudagraph_glimmer_trunk(backbone, layers, hs, (cos, sin), None, True, masks, None, False, {})
 
     # Reject env off, multi-GPU, TP, unpad, varlen, packed position_ids, token limit, FSDP, ckpt, hooks, dropout.
