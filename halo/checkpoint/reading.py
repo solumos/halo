@@ -76,7 +76,7 @@ _PINNED_SLOTS = 4
 _PINNED_SLOT_ALIGN = 64
 _DEFAULT_STAGE_THREADS = 4
 _PARALLEL_STAGE_MIN_BYTES = 8 * 2**20
-_COALESCE_ITEM_MAX_BYTES = 16 * 2**20
+_COALESCE_ITEM_MAX_BYTES = 32 * 2**20
 _COALESCE_MAX_SPAN_BYTES = _PINNED_CHUNK_BYTES
 _COALESCE_MAX_GAP_BYTES = 64 * 1024
 _MAX_SAFETENSORS_HEADER_BYTES = 100 * 2**20
@@ -1184,20 +1184,48 @@ class SafetensorsHeader:
     entries: dict[str, tuple[str, tuple[int, ...], int, int]]
 
 
-def parse_safetensors_header(shard_path: str) -> SafetensorsHeader | None:
+def _pread_exact_bytes(fd: int, size: int, offset: int) -> bytes | None:
+    if size <= 0:
+        return b""
+    buf = bytearray(size)
+    mv = memoryview(buf)
+    pos = 0
+    while pos < size:
+        chunk = os.pread(fd, size - pos, offset + pos)
+        if not chunk:
+            return None
+        n = len(chunk)
+        mv[pos : pos + n] = chunk
+        pos += n
+    return bytes(buf)
+
+
+def parse_safetensors_header(shard_path: str, *, fd: int | None = None) -> SafetensorsHeader | None:
     """Parse a safetensors shard header once; returns ``None`` on a malformed header so callers fall back."""
     try:
-        with open(shard_path, "rb") as fh:
-            raw_len = fh.read(8)
-            if len(raw_len) != 8:
+        if fd is not None and hasattr(os, "pread"):
+            raw_len = _pread_exact_bytes(fd, 8, 0)
+            if raw_len is None or len(raw_len) != 8:
                 return None
             header_len = struct.unpack("<Q", raw_len)[0]
             if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
                 return None
-            header_bytes = fh.read(header_len)
-            if len(header_bytes) != header_len:
+            header_bytes = _pread_exact_bytes(fd, header_len, 8)
+            if header_bytes is None or len(header_bytes) != header_len:
                 return None
             header = json.loads(header_bytes)
+        else:
+            with open(shard_path, "rb") as fh:
+                raw_len = fh.read(8)
+                if len(raw_len) != 8:
+                    return None
+                header_len = struct.unpack("<Q", raw_len)[0]
+                if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
+                    return None
+                header_bytes = fh.read(header_len)
+                if len(header_bytes) != header_len:
+                    return None
+                header = json.loads(header_bytes)
     except (OSError, ValueError, struct.error):
         return None
     if not isinstance(header, dict):

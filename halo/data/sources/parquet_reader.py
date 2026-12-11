@@ -25,22 +25,27 @@ logger = logging.getLogger(__name__)
 
 _C_DIR = Path(__file__).parent
 _C_UNITS: tuple[tuple[str, str], ...] = (
-    ("parquet_pages.c", "-O2"),
-    ("parquet_decode.c", "-O2"),
-    ("parquet_rle.c", "-O1"),
+    ("parquet_snappy.c", "-O2"),
+    ("parquet_pages.c", "-Og"),
+    ("parquet_decode.c", "-Og"),
     ("parquet_reader.c", "-O0"),
 )
-_H_FILES: tuple[str, ...] = ("parquet_thrift.h", "parquet_pages.h")
+_H_FILES: tuple[str, ...] = ("parquet_thrift.h", "parquet_pages.h", "parquet_thrift.c")
+_IS_LINUX_X86 = platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
 _ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()
 _LINUX_LINK_FLAGS: tuple[str, ...] = ("-Wl,-Bsymbolic",) if platform.system() == "Linux" else ()
-_LINUX_X86_LD_FLAGS: tuple[str, ...] = ("-shared", "-Bsymbolic", "--hash-style=gnu", "--no-eh-frame-hdr")
+_LINUX_X86_LD_FLAGS: tuple[str, ...] = ("-shared", "-s", "-Bsymbolic", "--hash-style=gnu", "--no-eh-frame-hdr")
 _OPT_EXTRA_FLAGS: tuple[str, ...] = (
     (*_ARCH_FLAGS, "-fno-semantic-interposition") if platform.system() == "Linux" else _ARCH_FLAGS
 )
 _LINUX_LEAN_FLAGS: tuple[str, ...] = (
     ("-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=0", "-fno-stack-protector") if platform.system() == "Linux" else ()
 )
-_GCC_LINUX_LEAN_FLAGS: tuple[str, ...] = ("-fno-stack-clash-protection",) if platform.system() == "Linux" else ()
+_GCC_LINUX_LEAN_FLAGS: tuple[str, ...] = (
+    ("-fno-stack-clash-protection", "-fcf-protection=none")
+    if _IS_LINUX_X86
+    else (("-fno-stack-clash-protection",) if platform.system() == "Linux" else ())
+)
 _BASE_COMPILE_FLAGS: tuple[str, ...] = (
     "-std=c99",
     "-fno-asynchronous-unwind-tables",
@@ -66,7 +71,7 @@ _native_lib: ctypes.CDLL | None | bool = None
 _native_lib_lock = threading.Lock()
 
 
-class _ParquetChunkDesc(ctypes.Structure):
+class ParquetChunkDesc(ctypes.Structure):
     _fields_ = [
         ("col_idx", ctypes.c_int32),
         ("max_def_level", ctypes.c_int32),
@@ -119,7 +124,7 @@ class _NativeResultOwner:
 def _configure_signatures(lib: ctypes.CDLL) -> None:
     lib.pq_read_string_columns.argtypes = [
         ctypes.c_char_p,
-        ctypes.POINTER(_ParquetChunkDesc),
+        ctypes.POINTER(ParquetChunkDesc),
         ctypes.c_int32,
         ctypes.c_int32,
         ctypes.c_int64,
@@ -208,13 +213,18 @@ def _load_native_library() -> ctypes.CDLL | None:
                     _native_lib = False
                     return None
                 linker = (
-                    shutil.which("ld.gold") or shutil.which("ld")
+                    shutil.which("ld.lld") or shutil.which("ld.gold") or shutil.which("ld")
                     if platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
                     else None
                 )
                 if linker is not None:
+                    ld_flags = (
+                        (*_LINUX_X86_LD_FLAGS, "--threads=1")
+                        if os.path.basename(linker) == "ld.lld"
+                        else _LINUX_X86_LD_FLAGS
+                    )
                     ld_res = subprocess.run(
-                        [linker, *_LINUX_X86_LD_FLAGS, *obj_paths, "-o", tmp_path],
+                        [linker, *ld_flags, *obj_paths, "-o", tmp_path],
                         capture_output=True,
                         text=True,
                         check=False,
@@ -298,7 +308,7 @@ def _build_chunk_descriptors(
     col_max_defs: list[int],
 ) -> tuple[ctypes.Array, int]:
     """Build C chunk descriptors in ascending row-group order per column."""
-    descs: list[_ParquetChunkDesc] = []
+    descs: list[ParquetChunkDesc] = []
     row_start = 0
     for rg_idx in range(meta.num_row_groups):
         rg = meta.row_group(rg_idx)
@@ -313,7 +323,7 @@ def _build_chunk_descriptors(
             chunk_start = min(dict_off, data_off) if has_dict and dict_off >= 0 else data_off
             chunk_end = min(chunk_start + int(cc.total_compressed_size), file_size)
             descs.append(
-                _ParquetChunkDesc(
+                ParquetChunkDesc(
                     col_idx=local_idx,
                     max_def_level=col_max_defs[local_idx],
                     codec=_CODEC_CODES[cc.compression],
@@ -327,7 +337,7 @@ def _build_chunk_descriptors(
             )
         row_start += rg_rows
 
-    arr_type = _ParquetChunkDesc * len(descs)
+    arr_type = ParquetChunkDesc * len(descs)
     return arr_type(*descs), len(descs)
 
 

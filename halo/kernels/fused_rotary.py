@@ -1,7 +1,7 @@
 """Bit-exact single-pass Triton rotary embedding with fused ``[B, S, H, D] -> [B, H, S, D]`` layout.
 
 Matches eager ``(x * cos.unsqueeze(2)) + (rotate_half(x) * sin.unsqueeze(2))`` bit-for-bit in forward and backward.
-One CTA per ``(b, s)`` loads ``cos/sin`` once and loops over Q/K heads to eliminate L2 thrashing and halve launches."""
+A 2-D ``(token, head_tile)`` grid loads ``cos/sin`` once per tile and processes small head tiles in parallel."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from torch.autograd.function import once_differentiable
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _MAX_HEAD_DIM = 512
+_HEADS_PER_CTA = 4
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 
 
@@ -37,10 +38,10 @@ def supports_fused_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor)
 
 
 def _tile_shape(head_dim: int) -> tuple[int, int, int]:
-    """``(half_dim, block_half, num_warps)`` for 1-token-per-CTA head-looping rotary."""
+    """``(half_dim, block_half, num_warps)`` for 2-D head-tiled rotary."""
     half_dim = head_dim // 2
     block_half = triton.next_power_of_2(half_dim)
-    num_warps = 2 if block_half >= 64 else 1
+    num_warps = 4 if block_half >= 128 else (2 if block_half >= 64 else 1)
     return half_dim, block_half, num_warps
 
 
@@ -114,14 +115,15 @@ def _rotary_apply_row(
 
 
 @triton.jit
-def _rotary_head_loop(
+def _rotary_head_range(
     x_ptr,
     out_ptr,
     x_tok_off,
     o_tok_off,
     x_sh,
     o_sh,
-    num_heads,
+    h_start,
+    h_end,
     c1,
     c2,
     s1,
@@ -133,12 +135,13 @@ def _rotary_head_loop(
     ALIGNED: tl.constexpr,
     BACKWARD: tl.constexpr,
 ):
-    for h in range(num_heads):
+    for h in range(h_start, h_end):
+        h_i64 = h.to(tl.int64)
         _rotary_apply_row(
             x_ptr,
             out_ptr,
-            x_tok_off + h * x_sh,
-            o_tok_off + h * o_sh,
+            x_tok_off + h_i64 * x_sh,
+            o_tok_off + h_i64 * o_sh,
             c1,
             c2,
             s1,
@@ -153,7 +156,7 @@ def _rotary_head_loop(
 
 
 @triton.jit
-def _rotary_gh_head_loop(
+def _rotary_gh_head_range(
     x_ptr,
     out_ptr,
     x_tok_off,
@@ -162,7 +165,8 @@ def _rotary_gh_head_loop(
     x_sg,
     o_skv,
     o_sg,
-    kv_heads,
+    h_start,
+    h_end,
     group,
     c1,
     c2,
@@ -175,26 +179,25 @@ def _rotary_gh_head_loop(
     ALIGNED: tl.constexpr,
     BACKWARD: tl.constexpr,
 ):
-    for kv_h in range(kv_heads):
-        x_kv = x_tok_off + kv_h * x_skv
-        o_kv = o_tok_off + kv_h * o_skv
-        for g in range(group):
-            _rotary_apply_row(
-                x_ptr,
-                out_ptr,
-                x_kv + g * x_sg,
-                o_kv + g * o_sg,
-                c1,
-                c2,
-                s1,
-                s2,
-                cols,
-                col_mask,
-                HALF_DIM=HALF_DIM,
-                EVEN_HALF=EVEN_HALF,
-                ALIGNED=ALIGNED,
-                BACKWARD=BACKWARD,
-            )
+    for h in range(h_start, h_end):
+        kv_h = (h // group).to(tl.int64)
+        g = (h - (h // group) * group).to(tl.int64)
+        _rotary_apply_row(
+            x_ptr,
+            out_ptr,
+            x_tok_off + kv_h * x_skv + g * x_sg,
+            o_tok_off + kv_h * o_skv + g * o_sg,
+            c1,
+            c2,
+            s1,
+            s2,
+            cols,
+            col_mask,
+            HALF_DIM=HALF_DIM,
+            EVEN_HALF=EVEN_HALF,
+            ALIGNED=ALIGNED,
+            BACKWARD=BACKWARD,
+        )
 
 
 @triton.jit(
@@ -228,12 +231,14 @@ def _rotary_exact_kernel(
     cs_ss,
     HALF_DIM: tl.constexpr,
     BLOCK_HALF: tl.constexpr,
+    HEADS_PER_CTA: tl.constexpr,
     EVEN_HALF: tl.constexpr,
     ALIGNED: tl.constexpr,
     COS_B_IS_ONE: tl.constexpr,
     BACKWARD: tl.constexpr,
 ):
     tok = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1)
     s = tok % seq_len
     b = tok // seq_len
     cols = tl.arange(0, BLOCK_HALF)
@@ -253,14 +258,17 @@ def _rotary_exact_kernel(
         s1 = tl.load(sin_ptr + cs_off + cols, mask=col_mask, other=0.0).to(tl.float32)
         s2 = tl.load(sin_ptr + cs_off + HALF_DIM + cols, mask=col_mask, other=0.0).to(tl.float32)
 
-    _rotary_head_loop(
+    h_start = tile * HEADS_PER_CTA
+    h_end = tl.minimum(h_start + HEADS_PER_CTA, num_heads)
+    _rotary_head_range(
         x_ptr,
         out_ptr,
         b * x_sb + s * x_ss,
         b * o_sb + s * o_ss,
         x_sh,
         o_sh,
-        num_heads,
+        h_start,
+        h_end,
         c1,
         c2,
         s1,
@@ -279,6 +287,7 @@ def _rotary_exact_kernel(
         "seq_len",
         "q_heads",
         "k_heads",
+        "q_tiles",
         "q_sb",
         "q_ss",
         "q_sh",
@@ -305,6 +314,7 @@ def _rotary_qk_exact_kernel(
     seq_len,
     q_heads,
     k_heads,
+    q_tiles,
     q_sb,
     q_ss,
     q_sh,
@@ -321,12 +331,14 @@ def _rotary_qk_exact_kernel(
     cs_ss,
     HALF_DIM: tl.constexpr,
     BLOCK_HALF: tl.constexpr,
+    HEADS_PER_CTA: tl.constexpr,
     EVEN_HALF: tl.constexpr,
     ALIGNED: tl.constexpr,
     COS_B_IS_ONE: tl.constexpr,
     BACKWARD: tl.constexpr,
 ):
     tok = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1)
     s = tok % seq_len
     b = tok // seq_len
     cols = tl.arange(0, BLOCK_HALF)
@@ -346,44 +358,52 @@ def _rotary_qk_exact_kernel(
         s1 = tl.load(sin_ptr + cs_off + cols, mask=col_mask, other=0.0).to(tl.float32)
         s2 = tl.load(sin_ptr + cs_off + HALF_DIM + cols, mask=col_mask, other=0.0).to(tl.float32)
 
-    _rotary_head_loop(
-        q_ptr,
-        oq_ptr,
-        b * q_sb + s * q_ss,
-        b * oq_sb + s * oq_ss,
-        q_sh,
-        oq_sh,
-        q_heads,
-        c1,
-        c2,
-        s1,
-        s2,
-        cols,
-        col_mask,
-        HALF_DIM=HALF_DIM,
-        EVEN_HALF=EVEN_HALF,
-        ALIGNED=ALIGNED,
-        BACKWARD=BACKWARD,
-    )
-    _rotary_head_loop(
-        k_ptr,
-        ok_ptr,
-        b * k_sb + s * k_ss,
-        b * ok_sb + s * ok_ss,
-        k_sh,
-        ok_sh,
-        k_heads,
-        c1,
-        c2,
-        s1,
-        s2,
-        cols,
-        col_mask,
-        HALF_DIM=HALF_DIM,
-        EVEN_HALF=EVEN_HALF,
-        ALIGNED=ALIGNED,
-        BACKWARD=BACKWARD,
-    )
+    if tile < q_tiles:
+        h_start = tile * HEADS_PER_CTA
+        h_end = tl.minimum(h_start + HEADS_PER_CTA, q_heads)
+        _rotary_head_range(
+            q_ptr,
+            oq_ptr,
+            b * q_sb + s * q_ss,
+            b * oq_sb + s * oq_ss,
+            q_sh,
+            oq_sh,
+            h_start,
+            h_end,
+            c1,
+            c2,
+            s1,
+            s2,
+            cols,
+            col_mask,
+            HALF_DIM=HALF_DIM,
+            EVEN_HALF=EVEN_HALF,
+            ALIGNED=ALIGNED,
+            BACKWARD=BACKWARD,
+        )
+    else:
+        h_start = (tile - q_tiles) * HEADS_PER_CTA
+        h_end = tl.minimum(h_start + HEADS_PER_CTA, k_heads)
+        _rotary_head_range(
+            k_ptr,
+            ok_ptr,
+            b * k_sb + s * k_ss,
+            b * ok_sb + s * ok_ss,
+            k_sh,
+            ok_sh,
+            h_start,
+            h_end,
+            c1,
+            c2,
+            s1,
+            s2,
+            cols,
+            col_mask,
+            HALF_DIM=HALF_DIM,
+            EVEN_HALF=EVEN_HALF,
+            ALIGNED=ALIGNED,
+            BACKWARD=BACKWARD,
+        )
 
 
 @triton.jit(
@@ -391,6 +411,7 @@ def _rotary_qk_exact_kernel(
         "seq_len",
         "kv_heads",
         "group",
+        "q_tiles",
         "q_sb",
         "q_ss",
         "q_skv",
@@ -419,6 +440,7 @@ def _rotary_qk_gh_exact_kernel(
     seq_len,
     kv_heads,
     group,
+    q_tiles,
     q_sb,
     q_ss,
     q_skv,
@@ -437,6 +459,7 @@ def _rotary_qk_gh_exact_kernel(
     cs_ss,
     HALF_DIM: tl.constexpr,
     BLOCK_HALF: tl.constexpr,
+    HEADS_PER_CTA: tl.constexpr,
     EVEN_HALF: tl.constexpr,
     ALIGNED: tl.constexpr,
     COS_B_IS_ONE: tl.constexpr,
@@ -445,6 +468,7 @@ def _rotary_qk_gh_exact_kernel(
     RUN_K: tl.constexpr,
 ):
     tok = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1)
     s = tok % seq_len
     b = tok // seq_len
     cols = tl.arange(0, BLOCK_HALF)
@@ -464,8 +488,10 @@ def _rotary_qk_gh_exact_kernel(
         s1 = tl.load(sin_ptr + cs_off + cols, mask=col_mask, other=0.0).to(tl.float32)
         s2 = tl.load(sin_ptr + cs_off + HALF_DIM + cols, mask=col_mask, other=0.0).to(tl.float32)
 
-    if RUN_Q:
-        _rotary_gh_head_loop(
+    if RUN_Q and tile < q_tiles:
+        h_start = tile * HEADS_PER_CTA
+        h_end = tl.minimum(h_start + HEADS_PER_CTA, kv_heads * group)
+        _rotary_gh_head_range(
             q_ptr,
             oq_ptr,
             b * q_sb + s * q_ss,
@@ -474,7 +500,8 @@ def _rotary_qk_gh_exact_kernel(
             q_sg,
             oq_skv,
             oq_sg,
-            kv_heads,
+            h_start,
+            h_end,
             group,
             c1,
             c2,
@@ -487,15 +514,18 @@ def _rotary_qk_gh_exact_kernel(
             ALIGNED=ALIGNED,
             BACKWARD=BACKWARD,
         )
-    if RUN_K:
-        _rotary_head_loop(
+    elif RUN_K:
+        h_start = (tile - q_tiles) * HEADS_PER_CTA
+        h_end = tl.minimum(h_start + HEADS_PER_CTA, kv_heads)
+        _rotary_head_range(
             k_ptr,
             ok_ptr,
             b * k_sb + s * k_ss,
             b * ok_sb + s * ok_ss,
             k_sh,
             ok_sh,
-            kv_heads,
+            h_start,
+            h_end,
             c1,
             c2,
             s1,
@@ -542,6 +572,7 @@ def _launch_rotary(
     dev_idx = x.device.index if x.is_cuda and x.device.index is not None else -1
     cos_b_is_one = cos.shape[0] == 1
     even_half = half_dim == block_half
+    n_tiles = (num_heads + _HEADS_PER_CTA - 1) // _HEADS_PER_CTA
     cache_key = (
         "g4_rotary",
         dev_idx,
@@ -551,6 +582,7 @@ def _launch_rotary(
         out.dtype,
         half_dim,
         block_half,
+        _HEADS_PER_CTA,
         even_half,
         aligned,
         cos_b_is_one,
@@ -576,10 +608,10 @@ def _launch_rotary(
         cs_sb,
         cs_ss,
     )
-    if not try_direct_launch(_rotary_exact_kernel, n_tokens, 1, 1, cache_key, dev_idx, ptr_align, runtime_args):
+    if not try_direct_launch(_rotary_exact_kernel, n_tokens, n_tiles, 1, cache_key, dev_idx, ptr_align, runtime_args):
         launch_triton_kernel(
             _rotary_exact_kernel,
-            (n_tokens,),
+            (n_tokens, n_tiles),
             cache_key,
             dev_idx,
             ptr_align,
@@ -587,6 +619,7 @@ def _launch_rotary(
             {
                 "HALF_DIM": half_dim,
                 "BLOCK_HALF": block_half,
+                "HEADS_PER_CTA": _HEADS_PER_CTA,
                 "EVEN_HALF": even_half,
                 "ALIGNED": aligned,
                 "COS_B_IS_ONE": cos_b_is_one,
@@ -640,6 +673,11 @@ def _launch_rotary_qk(
     dev_idx = q.device.index if q.is_cuda and q.device.index is not None else -1
     cos_b_is_one = cos.shape[0] == 1
     even_half = half_dim == block_half
+    q_tiles = (q_heads + _HEADS_PER_CTA - 1) // _HEADS_PER_CTA
+    k_tiles = (k_heads + _HEADS_PER_CTA - 1) // _HEADS_PER_CTA
+    total_tiles = q_tiles + k_tiles
+    if total_tiles == 0:
+        return
     cache_key = (
         "g4_rotary_qk",
         dev_idx,
@@ -651,6 +689,7 @@ def _launch_rotary_qk(
         ok.dtype,
         half_dim,
         block_half,
+        _HEADS_PER_CTA,
         even_half,
         aligned,
         cos_b_is_one,
@@ -670,6 +709,7 @@ def _launch_rotary_qk(
         seq_len,
         q_heads,
         k_heads,
+        q_tiles,
         q_strides_bsh[0],
         q_strides_bsh[1],
         q_strides_bsh[2],
@@ -685,10 +725,12 @@ def _launch_rotary_qk(
         cs_sb,
         cs_ss,
     )
-    if not try_direct_launch(_rotary_qk_exact_kernel, n_tokens, 1, 1, cache_key, dev_idx, ptr_align, runtime_args):
+    if not try_direct_launch(
+        _rotary_qk_exact_kernel, n_tokens, total_tiles, 1, cache_key, dev_idx, ptr_align, runtime_args
+    ):
         launch_triton_kernel(
             _rotary_qk_exact_kernel,
-            (n_tokens,),
+            (n_tokens, total_tiles),
             cache_key,
             dev_idx,
             ptr_align,
@@ -696,6 +738,7 @@ def _launch_rotary_qk(
             {
                 "HALF_DIM": half_dim,
                 "BLOCK_HALF": block_half,
+                "HEADS_PER_CTA": _HEADS_PER_CTA,
                 "EVEN_HALF": even_half,
                 "ALIGNED": aligned,
                 "COS_B_IS_ONE": cos_b_is_one,
@@ -741,6 +784,11 @@ def _launch_rotary_qk_gh(
     dev_idx = q.device.index if q.is_cuda and q.device.index is not None else -1
     cos_b_is_one = cos.shape[0] == 1
     even_half = half_dim == block_half
+    q_tiles = (kv_heads * group + _HEADS_PER_CTA - 1) // _HEADS_PER_CTA if run_q else 0
+    k_tiles = (kv_heads + _HEADS_PER_CTA - 1) // _HEADS_PER_CTA if run_k else 0
+    total_tiles = q_tiles + k_tiles
+    if total_tiles == 0:
+        return
     cache_key = (
         "g4_rotary_qk_gh",
         dev_idx,
@@ -752,6 +800,7 @@ def _launch_rotary_qk_gh(
         ok.dtype,
         half_dim,
         block_half,
+        _HEADS_PER_CTA,
         even_half,
         aligned,
         cos_b_is_one,
@@ -773,6 +822,7 @@ def _launch_rotary_qk_gh(
         seq_len,
         kv_heads,
         group,
+        q_tiles,
         q_strides_bskg[0],
         q_strides_bskg[1],
         q_strides_bskg[2],
@@ -790,10 +840,12 @@ def _launch_rotary_qk_gh(
         cs_sb,
         cs_ss,
     )
-    if not try_direct_launch(_rotary_qk_gh_exact_kernel, n_tokens, 1, 1, cache_key, dev_idx, ptr_align, runtime_args):
+    if not try_direct_launch(
+        _rotary_qk_gh_exact_kernel, n_tokens, total_tiles, 1, cache_key, dev_idx, ptr_align, runtime_args
+    ):
         launch_triton_kernel(
             _rotary_qk_gh_exact_kernel,
-            (n_tokens,),
+            (n_tokens, total_tiles),
             cache_key,
             dev_idx,
             ptr_align,
@@ -801,6 +853,7 @@ def _launch_rotary_qk_gh(
             {
                 "HALF_DIM": half_dim,
                 "BLOCK_HALF": block_half,
+                "HEADS_PER_CTA": _HEADS_PER_CTA,
                 "EVEN_HALF": even_half,
                 "ALIGNED": aligned,
                 "COS_B_IS_ONE": cos_b_is_one,

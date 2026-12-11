@@ -88,10 +88,13 @@ from halo.models.attention.tree import (
     resolve_tree_plan_options,
 )
 from halo.models.families.mistral4 import uses_mistral4_mla_kernels
-from halo.models.kernel_warmups import KernelWarmupScope, kernel_warmup_scope
+from halo.models.families.muse_glimmer import uses_muse_glimmer_kernels
+from halo.models.families.muse_spark import uses_muse_spark_kernels
+from halo.models.kernel_warmups import KernelWarmupScope, kernel_warmup_scope, warmup_hints_scope
 from halo.runtime.collectives import barrier, collective_device
 from halo.runtime.consensus import agree_probe_across_ranks
 from halo.runtime.ranks import is_global_main_process
+from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.sft import DistributedSFTTrainer
 from halo.trainers.sft_rules import (
     reject_unsupported_mtp_options,
@@ -345,7 +348,6 @@ def _resolve_sft_warmup_scope(
     model_config: ModelArguments,
     checkpoint_config,
     parallelism_config,
-    context,
     *,
     is_vlm: bool,
     is_preprocessed: bool,
@@ -355,7 +357,7 @@ def _resolve_sft_warmup_scope(
     warm_non_causal = is_vlm
     uses_fsdp2_bf16 = (
         resolve_training_dtype(sft_config) == torch.bfloat16
-        and context.world_size > 1
+        and parallelism_config.world_size > 1
         and not parallelism_config.is_pp_mode
         and not (parallelism_config.is_tp_mode and parallelism_config.data_parallel_size <= 1)
         and not is_accelerate_launch()
@@ -386,7 +388,7 @@ def _resolve_sft_warmup_scope(
         bounds = _arrow_input_id_length_bounds(train_split) if train_split is not None else None
         local_min, local_max = bounds if bounds is not None else (0, 0)
         local_rows = len(train_split) if train_split is not None else 0
-        if dist.is_initialized() and context.world_size > 1:
+        if dist.is_initialized() and parallelism_config.world_size > 1:
             t = torch.tensor([-local_min, local_max, -local_rows], dtype=torch.int64, device=collective_device())
             dist.all_reduce(t, op=dist.ReduceOp.MAX)
             global_min, global_max, global_min_rows = int(-t[0].item()), int(t[1].item()), int(-t[2].item())
@@ -422,13 +424,16 @@ def _resolve_sft_warmup_scope(
                 max_tokens = min_tokens
                 text_cfg = getattr(checkpoint_config, "text_config", checkpoint_config)
                 text_model_type = getattr(text_cfg, "model_type", None)
-                mistral4_direct_b1 = (
-                    text_model_type == "mistral4"
-                    and uses_mistral4_mla_kernels()
-                    and not parallelism_config.is_cp_mode
+                direct_b1_dense = (
+                    not parallelism_config.is_cp_mode
                     and float(getattr(text_cfg, "attention_dropout", 0.0) or 0.0) == 0.0
+                    and (
+                        (text_model_type == "mistral4" and uses_mistral4_mla_kernels())
+                        or (text_model_type == "muse_glimmer_text" and uses_muse_glimmer_kernels())
+                        or (text_model_type == "muse_spark_text" and uses_muse_spark_kernels())
+                    )
                 )
-                if bsz > 1 or mistral4_direct_b1:
+                if bsz > 1 or direct_b1_dense:
                     warm_varlen = False
 
     return KernelWarmupScope(
@@ -440,6 +445,7 @@ def _resolve_sft_warmup_scope(
         min_tokens=min_tokens,
         max_tokens=max_tokens,
         seq_len_is_pow2=seq_len_is_pow2,
+        cp_size=max(1, int(getattr(parallelism_config, "cp_size", 1))),
     )
 
 
@@ -600,6 +606,31 @@ def main():
             model_config, sft_config, packing=_packs_rows(sft_config, metadata), **rows_plan
         ).attn_default
 
+    sft_eval_enabled = uses_evaluation(sft_config)
+    sft_needs_varlen = bool(
+        _packs_rows(sft_config, metadata)
+        or sft_config.padding_free
+        or token_run
+        or parallelism_config.is_pp_mode
+        or sft_config.per_device_train_batch_size > 1
+        or (getattr(sft_config, "pad_to_multiple_of", None) or 0) > 1
+        or (
+            sft_eval_enabled
+            and (
+                getattr(sft_config, "per_device_eval_batch_size", 1) > 1
+                or bool(getattr(sft_config, "eval_packing", False))
+            )
+        )
+    )
+    has_modules_to_save = bool(getattr(model_config, "lora_modules_to_save", None))
+    sft_max_bsz = max(
+        sft_config.per_device_train_batch_size,
+        getattr(sft_config, "per_device_eval_batch_size", 1) if sft_eval_enabled else 1,
+    )
+    sft_use_reentrant = bool((sft_config.gradient_checkpointing_kwargs or {}).get("use_reentrant", True)) or (
+        not parallelism_config.is_pp_mode and (parallelism_config.has_ep_group or parallelism_config.is_cp_mode)
+    )
+    sft_needs_no_grad = bool(sft_eval_enabled or (sft_config.gradient_checkpointing and sft_use_reentrant))
     warmup_scope = _resolve_sft_warmup_scope(
         ds,
         metadata,
@@ -608,12 +639,49 @@ def main():
         model_config,
         checkpoint_config,
         parallelism_config,
-        context,
         is_vlm=is_vlm,
         is_preprocessed=is_preprocessed,
         dataset_presharded=dataset_presharded,
     )
-    with kernel_warmup_scope(warmup_scope):
+    with (
+        kernel_warmup_scope(warmup_scope),
+        warmup_hints_scope(
+            use_peft=None if (model_config.use_peft and has_modules_to_save) else bool(model_config.use_peft),
+            lora_rank=int(model_config.lora_r) if model_config.use_peft else None,
+            has_images=bool(is_vlm),
+            needs_varlen=bool(sft_needs_varlen and warmup_scope.warm_varlen),
+            uses_head_ce=True,
+            needs_full_logits=(
+                None if (sft_eval_enabled and not getattr(sft_config, "use_liger_kernel", False)) else False
+            ),
+            max_seq_len=sft_config.max_length,
+            max_batch_size=sft_max_bsz,
+            min_batch_size=warmup_scope.batch_size,
+            needs_no_grad=sft_needs_no_grad,
+            return_token_accuracy=bool(getattr(sft_config, "use_liger_kernel", False)),
+            is_cp_mode=bool(parallelism_config.is_cp_mode),
+            input_requires_grad=True if sft_config.gradient_checkpointing else None,
+            reentrant_lora_no_eval=(
+                True
+                if (
+                    sft_config.gradient_checkpointing
+                    and sft_use_reentrant
+                    and model_config.use_peft
+                    and not has_modules_to_save
+                    and not sft_eval_enabled
+                )
+                else None
+            ),
+            per_row_position_ids=(
+                True
+                if (
+                    (_packs_rows(sft_config, metadata) or sft_config.padding_free)
+                    and (not sft_eval_enabled or bool(getattr(sft_config, "eval_packing", False)))
+                )
+                else None
+            ),
+        ),
+    ):
         policy = load_policy_model(
             context,
             sft_config,

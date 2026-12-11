@@ -201,5 +201,21 @@ def test_direct_launch_fallback_paths_and_safety_guards(monkeypatch):
     triton_launch.clear_triton_launch_cache()
 
 
+def test_supports_pdl_gates_on_env_interpret_and_sm90(monkeypatch):
+    monkeypatch.setattr(triton_launch, "device_compute_capability", lambda dev: (9, 0) if dev == 0 else (8, 0))
+    monkeypatch.setattr(triton.knobs.runtime, "interpret", False)
+    monkeypatch.setenv("HALO_TRITON_PDL", "1")
+    assert triton_launch.supports_pdl(0) is True
+    assert triton_launch.supports_pdl(1) is False
+
+    monkeypatch.setenv("HALO_TRITON_PDL", "0")
+    assert triton_launch.supports_pdl(0) is False
+
+    monkeypatch.setenv("HALO_TRITON_PDL", "1")
+    monkeypatch.setattr(triton.knobs.runtime, "interpret", True)
+    assert triton_launch.supports_pdl(0) is False
+    monkeypatch.setattr(triton.knobs.runtime, "interpret", False)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

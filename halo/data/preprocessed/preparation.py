@@ -1,7 +1,11 @@
 """Offline dataset preparation: tokenize, optionally pack, then save or shard the artifact beside its stamp."""
 
+import contextlib
+import json
 import logging
 import os
+import threading
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from typing import Any
@@ -12,13 +16,18 @@ from halo.data.arrow_ipc import (
     FAST_IPC_MAX_SHARDS,
     extract_fast_ipc_table,
     save_dataset_dict_fast,
+    save_dataset_fast,
     write_arrow_ipc_split,
 )
 from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
-from halo.data.preprocessed.text_tokenization import can_fuse_text_pack, tokenize_and_pack_text_dataset
+from halo.data.preprocessed.text_tokenization import (
+    can_fuse_text_pack,
+    tokenize_and_pack_text_dataset,
+    tokenize_and_pack_text_to_ipc,
+)
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
 from halo.data.vlm_detection import carried_image_columns
@@ -26,6 +35,19 @@ from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 
 logger = logging.getLogger(__name__)
+
+_direct_ipc_bake = threading.local()
+
+
+@contextlib.contextmanager
+def direct_ipc_bake_context() -> Iterator[None]:
+    """Skip reopening Arrow IPC splits as ``Dataset`` objects when the caller only needs ``metadata``."""
+    prev = getattr(_direct_ipc_bake, "active", False)
+    _direct_ipc_bake.active = True
+    try:
+        yield
+    finally:
+        _direct_ipc_bake.active = prev
 
 
 def shard_dataset(
@@ -241,6 +263,57 @@ def preprocess_dataset(
         resolve_label_eos_token_ids(config, tokenizer) if is_chat_bake(config.mode, config.is_vlm) else None
     )
     splits = {"train": train_data, "test": test_data}
+    if (
+        output_dir is not None
+        and config.num_shards == 1
+        and can_fuse_text_pack(config, tokenizer_or_processor)
+        and config.packing_strategy in ("bfd", "bfd_split")
+    ):
+        os.makedirs(output_dir, exist_ok=True)
+        direct_counts: dict[str, int] = {}
+        fallback_splits: dict[str, Dataset] = {}
+        written_splits: list[str] = []
+        workers = min(FAST_IPC_MAX_SHARDS, max(1, config.num_proc or available_cpu_count()))
+        for split, split_data in splits.items():
+            if split_data is None:
+                continue
+            split_dir = os.path.join(output_dir, split)
+            ipc_out = tokenize_and_pack_text_to_ipc(split_data, tokenizer_or_processor, config, split, split_dir)
+            if ipc_out is not None:
+                direct_counts[split] = ipc_out[0]
+            else:
+                ds_split = tokenize_and_pack_text_dataset(split_data, tokenizer_or_processor, config, split)
+                save_dataset_fast(ds_split, split_dir, num_workers=workers)
+                fallback_splits[split] = ds_split
+            written_splits.append(split)
+        with open(os.path.join(output_dir, "dataset_dict.json"), "w", encoding="utf-8") as handle:
+            json.dump({"splits": written_splits}, handle)
+        metadata = PreprocessedDatasetMetadata(
+            model_name=config.model_name_or_path,
+            tokenizer_vocab_size=len(tokenizer),
+            rendered_chat_template=None,
+            eos_token_ids=None,
+            final_turn_closer_ids=None,
+            max_length=config.max_length,
+            packed=config.pack_sequences,
+            packing_strategy=config.packing_strategy,
+            train_on_completions_only=config.train_on_completions_only,
+            is_vlm=False,
+            has_pixel_values=False,
+            num_shards=1,
+            total_train_examples=direct_counts.get("train", len(fallback_splits.get("train", []))),
+            total_test_examples=direct_counts.get("test", len(fallback_splits.get("test", []))),
+            config=asdict(config),
+        )
+        write_stamped_sidecar(os.path.join(output_dir, METADATA_FILE), metadata)
+        logger.info(f"Saved metadata to {os.path.join(output_dir, METADATA_FILE)}")
+        if getattr(_direct_ipc_bake, "active", False):
+            return {"metadata": metadata}
+        loaded_splits: dict[str, Any] = dict(fallback_splits)
+        for split in direct_counts:
+            loaded_splits[split] = Dataset.load_from_disk(os.path.join(output_dir, split))
+        return {**loaded_splits, "metadata": metadata}
+
     tokenized = _tokenize_splits(splits, tokenizer_or_processor, config, eos_token_ids)
     metadata = PreprocessedDatasetMetadata(
         model_name=config.model_name_or_path,

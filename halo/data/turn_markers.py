@@ -153,12 +153,43 @@ def resolve_eos_token_ids(
     return frozenset(ids | served)
 
 
+_WHITESPACE_CACHE_MAX_ENTRIES = 16384
+_NON_WS_CACHE_ATTR = "_halo_non_ws_token_cache"
+
+
+def _is_non_whitespace_token(tokenizer, token_id) -> bool:
+    tid = int(token_id)
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is not None and "decode" not in getattr(tokenizer, "__dict__", ()):
+        get_vocab_size = getattr(backend, "get_vocab_size", None)
+        if callable(get_vocab_size):
+            sig = (id(backend), int(get_vocab_size(with_added_tokens=True)))
+            entry = getattr(tokenizer, _NON_WS_CACHE_ATTR, None)
+            if entry is not None and entry[0] == sig:
+                tok_cache = entry[1]
+            else:
+                tok_cache = {}
+                try:
+                    setattr(tokenizer, _NON_WS_CACHE_ATTR, (sig, tok_cache))
+                except (AttributeError, TypeError):
+                    return bool(tokenizer.decode([tid]).strip())
+            cached = tok_cache.get(tid)
+            if cached is not None:
+                return cached
+            non_ws = bool(tokenizer.decode([tid]).strip())
+            if len(tok_cache) < _WHITESPACE_CACHE_MAX_ENTRIES:
+                tok_cache[tid] = non_ws
+            return non_ws
+    return bool(tokenizer.decode([tid]).strip())
+
+
 def ends_with_terminator(input_ids, tokenizer, eos_token_ids) -> bool:
     """Ignores trailing whitespace templates close a turn with (``<terminator>\\n``), so no second one is added."""
     for token_id in reversed(input_ids):
-        if token_id in eos_token_ids:
+        tid = int(token_id)
+        if tid in eos_token_ids:
             return True
-        if tokenizer.decode([token_id]).strip():
+        if _is_non_whitespace_token(tokenizer, tid):
             return False
     return False
 

@@ -49,5 +49,34 @@ def test_no_cuda_has_no_total(fake_cuda, monkeypatch):
     assert not fake_cuda
 
 
+def test_apply_numa_affinity_binds_intersected_node_cpus_and_respects_guards(monkeypatch):
+    props = SimpleNamespace(pci_domain_id=0, pci_bus_id=0x1B, pci_device_id=0)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx: props)
+    sysfs = {
+        "/sys/bus/pci/devices/0000:1b:00.0/numa_node": "1",
+        "/sys/devices/system/node/node1/cpulist": "4-7,12-15",
+    }
+    monkeypatch.setattr(hardware, "_read_cgroup_file", lambda path: sysfs.get(path))
+    monkeypatch.setattr(hardware.os, "sched_getaffinity", lambda pid: set(range(16)), raising=False)
+    bound: list[set[int]] = []
+    monkeypatch.setattr(hardware.os, "sched_setaffinity", lambda pid, cpus: bound.append(set(cpus)), raising=False)
+
+    monkeypatch.delenv("HALO_NUMA_AFFINITY", raising=False)
+    assert hardware.apply_numa_affinity(0) is True
+    assert bound == [{4, 5, 6, 7, 12, 13, 14, 15}]
+
+    # Already bound to the target node -> no-op.
+    monkeypatch.setattr(hardware.os, "sched_getaffinity", lambda pid: {4, 5, 6, 7}, raising=False)
+    assert hardware.apply_numa_affinity(0) is False
+    assert len(bound) == 1
+
+    # Explicit opt-out via HALO_NUMA_AFFINITY=0 -> no-op.
+    monkeypatch.setattr(hardware.os, "sched_getaffinity", lambda pid: set(range(16)), raising=False)
+    monkeypatch.setenv("HALO_NUMA_AFFINITY", "0")
+    assert hardware.apply_numa_affinity(0) is False
+    assert len(bound) == 1
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -201,8 +201,19 @@ def flash_attention_2_in_place_of_fa4(reason: str) -> str:
     return "flash_attention_2"
 
 
+_ORIG_ENVIRON = os.environ
+_ENVIRON_DATA: dict | None = getattr(os.environ, "_data", None)
+_DET_ENV_KEY_RAW = (
+    os.fsencode(FLASH_ATTENTION_DETERMINISTIC_ENV)
+    if isinstance(next(iter(_ENVIRON_DATA or ()), b""), bytes)
+    else FLASH_ATTENTION_DETERMINISTIC_ENV
+)
+
+
 def flash_attention_deterministic() -> bool:
     """By transformers' own read of the variable: only ``"1"`` turns it on."""
+    if _ENVIRON_DATA is not None and os.environ is _ORIG_ENVIRON:
+        return _ENVIRON_DATA.get(_DET_ENV_KEY_RAW) in (b"1", "1")
     return os.environ.get(FLASH_ATTENTION_DETERMINISTIC_ENV, "0") == "1"
 
 

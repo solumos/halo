@@ -1,45 +1,49 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
 - Track: opt-gemma
 - Model: google/gemma-4-26B-A4B-it
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
+- Category (optimization tracks): sft-step-time
+- Reference row (optimization tracks): gemma4-26b-a4b-sft-ep8
+- Best-use tracks: modal
 - Team lead: @solumos
 - Branch of the public fork that holds the final code: opt-gemma
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Replaces O(S^2) boolean sliding masks with analytic O(S) BlockMasks, fuses 262k-vocab softcapped FLCE with high-priority async compaction and deterministic FP32-segmented BF16 dW, accelerates wide-head global attention via saved-probs tiled GQA and SM100 TMEM-safe FlashGQA512 (BLOCK_Q=4/4w on SM100), fuses split-tile Gemma 4 norms, overlaps the parallel dense MLP on a dedicated CUDA stream, and drops large MoE GeGLU intermediates for -17.4 to -19.5 GiB peak VRAM savings.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Headline (`tokens per second per GPU`, `tokens/s/GPU`): baseline **`8988.0`** → optimized **`17038.2`** (**`1.896×`**).
+Conditions: 8x NVIDIA B200 (180 GiB, Blackwell SM100), EP=8, BF16, GC=false, official compare.py protocol (25 steps, measured steps 6-25, 1 repeat/side; 3-pt GM = 1.360x, 8k = 1.896x, -17.4 GiB VRAM). Also verified 1.680x 3-pt GM on 4xH200 EP4 (1k=1.556x, 4k=1.563x, 8k=1.949x, -19.54 GiB).
+
+Measured points:
+- `seq 1k, batch 1`: baseline `3318.3` → optimized `3390.3` (1.022×)
+- `seq 4k, batch 1`: baseline `9398.9` → optimized `12206.8` (1.299×)
+- `seq 8k, batch 1`: baseline `8988.0` → optimized `17038.2` (1.896×)
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-sft-ep8 --point 8192x1
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Requires `8` GPU(s) (B200), ~`3.0` min inside the stock Halo 1.3.0 container. Full writeup & platforms used: https://huggingface.co/spaces/tmh2790/halo-competition-dashboard
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+- https://github.com/whitecircle/halo (Halo 1.3.0 competition base)
+- https://github.com/linkedin/Liger-Kernel (Liger Kernel fused ops baseline)
+- https://github.com/Dao-AILab/flash-attention (FlashAttention-2/3/4)
+- https://github.com/deepseek-ai/DeepEP (DeepEP expert-parallel dispatch/combine)
+- https://github.com/triton-lang/triton (OpenAI Triton compiler)
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+8192x6 (49k tokens) OOMs on both baseline and head on 180 GiB B200 under GC=false. On 8xB200 at 1k batch=1 (launch-bound), speedup is modest (1.022x) and grows steeply with context (1.299x @4k, 1.896x @8k).
 
 ## Acknowledgment
-
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
 - Rules read and accepted by: @solumos, 2026-12-02

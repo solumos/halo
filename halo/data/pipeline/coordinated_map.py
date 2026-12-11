@@ -29,7 +29,7 @@ from datasets.table import InMemoryTable
 from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
 
-from halo.data.arrow_ipc import save_dataset_fast
+from halo.data.arrow_ipc import save_dataset_fast, write_arrow_ipc_file
 from halo.data.pipeline.map_cache_key import (
     carry_cache_key,
     map_cache_file_name,
@@ -912,9 +912,10 @@ def _pack_in_process(
     if caching:
         tmp_path = f"{cache_file_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         try:
-            with ArrowWriter(path=tmp_path, features=features) as writer:
-                writer.write_table(packed_table)
-                writer.finalize()
+            if not write_arrow_ipc_file(packed_table, features, tmp_path):
+                with ArrowWriter(path=tmp_path, features=features) as writer:
+                    writer.write_table(packed_table)
+                    writer.finalize()
             os.replace(tmp_path, cache_file_path)
         except BaseException:
             with contextlib.suppress(OSError):

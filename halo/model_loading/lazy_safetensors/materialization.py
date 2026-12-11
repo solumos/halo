@@ -33,6 +33,7 @@ from halo.models.introspection.param_roles import fp32_pinned_names
 
 logger = logging.getLogger(__name__)
 _MAX_LOAD_WORKERS = 8
+_MAX_OPEN_WORKERS = 16
 
 _STAGE_THREADS = 12
 _PARALLEL_STAGE_MIN_BYTES = 8 * 2**20
@@ -285,7 +286,7 @@ def assign_tensor_to_model(model: nn.Module, key: str, tensor: torch.Tensor, *, 
             old.data = tensor
         else:
             setattr(owner, attr, nn.Parameter(tensor, requires_grad=old.requires_grad))
-    elif attr in dict(owner.named_buffers(recurse=False)):
+    elif attr in owner._buffers:
         owner.register_buffer(attr, tensor)
     else:
         setattr(owner, attr, tensor)
@@ -330,20 +331,46 @@ class SafetensorsWeightLoader:
             if isinstance(op, FanIn)
             for sibling in op.siblings
         }
-        is_param_by_key = {
-            plan.model_key: isinstance(_target_tensor(model, plan.model_key), nn.Parameter) for plan in live
-        }
+        slot_by_key: dict[str, tuple[nn.Module, str, object] | None] = {}
+        is_param_by_key: dict[str, bool] = {}
+        for plan in live:
+            if plan.model_key in slot_by_key:
+                continue
+            try:
+                owner, attr = _resolve_owner(model, plan.model_key)
+                old = getattr(owner, attr, None)
+                slot_by_key[plan.model_key] = (owner, attr, old)
+                is_param_by_key[plan.model_key] = isinstance(old, nn.Parameter)
+            except AttributeError:
+                slot_by_key[plan.model_key] = None
+                is_param_by_key[plan.model_key] = False
 
         def _install(plan: WeightPlan, tensor: torch.Tensor, *, already_cast: bool = False) -> bool:
             sharded = plan.action == WeightAction.EXPERT_SHARD
-            verify_loaded_shape(
-                model,
-                plan.model_key,
-                f"checkpoint key(s) {plan.disk_keys}",
-                tensor,
-                shard_dim=plan.shard_dim if sharded else None,
-                shard_len=plan.shard_end - plan.shard_start if sharded else None,
-            )
+            slot = slot_by_key.get(plan.model_key)
+            if slot is not None and isinstance(slot[2], torch.Tensor):
+                owner, attr, old = slot
+                expected = list(old.shape)
+                if sharded and 0 <= plan.shard_dim < len(expected):
+                    expected[plan.shard_dim] = plan.shard_end - plan.shard_start
+                if (sharded and not (0 <= plan.shard_dim < len(expected))) or list(tensor.shape) != expected:
+                    verify_loaded_shape(
+                        model,
+                        plan.model_key,
+                        f"checkpoint key(s) {plan.disk_keys}",
+                        tensor,
+                        shard_dim=plan.shard_dim if sharded else None,
+                        shard_len=plan.shard_end - plan.shard_start if sharded else None,
+                    )
+            else:
+                verify_loaded_shape(
+                    model,
+                    plan.model_key,
+                    f"checkpoint key(s) {plan.disk_keys}",
+                    tensor,
+                    shard_dim=plan.shard_dim if sharded else None,
+                    shard_len=plan.shard_end - plan.shard_start if sharded else None,
+                )
             if not already_cast:
                 if tensor.is_floating_point() and is_param_by_key[plan.model_key]:
                     reject_fp8_tensor(plan.model_key, tensor, dtype)
@@ -353,13 +380,23 @@ class SafetensorsWeightLoader:
                             tensor = tensor.to(target_dtype)
                 elif tensor.is_floating_point() and plan.model_key in pinned and tensor.dtype != torch.float32:
                     tensor = tensor.to(torch.float32)
-            assign_tensor_to_model(model, plan.model_key, tensor)
+            if slot is not None:
+                owner, attr, old = slot
+                if isinstance(old, nn.Parameter):
+                    setattr(owner, attr, nn.Parameter(tensor, requires_grad=old.requires_grad))
+                elif attr in owner._buffers:
+                    owner.register_buffer(attr, tensor)
+                else:
+                    setattr(owner, attr, tensor)
+            else:
+                assign_tensor_to_model(model, plan.model_key, tensor)
             return sharded
 
         read_is_default = type(self)._read is SafetensorsWeightLoader._read and "_read" not in self.__dict__
         use_direct_pread = self._use_pinned_h2d and hasattr(os, "preadv") and hasattr(os, "pread") and read_is_default
         shard_fds: dict[str, int] = {}
         advise_pool: ThreadPoolExecutor | None = None
+        stop_advise = threading.Event()
         load_succeeded = False
         try:
             # Open every plan-named shard before any read so a missing shard fails immediately; parallelize across
@@ -383,7 +420,7 @@ class SafetensorsWeightLoader:
                     return raw_fd, hdr
 
                 if len(sorted_shards) > 1:
-                    with ThreadPoolExecutor(max_workers=min(_MAX_LOAD_WORKERS, len(sorted_shards))) as open_pool:
+                    with ThreadPoolExecutor(max_workers=min(_MAX_OPEN_WORKERS, len(sorted_shards))) as open_pool:
                         open_futs = [(sf, open_pool.submit(_open_and_parse, sf)) for sf in sorted_shards]
                         first_err: BaseException | None = None
                         for sf, fut in open_futs:
@@ -399,7 +436,7 @@ class SafetensorsWeightLoader:
                         shard_fds[shard_file], shard_headers[shard_file] = _open_and_parse(shard_file)
             else:
                 if len(sorted_shards) > 1:
-                    with ThreadPoolExecutor(max_workers=min(_MAX_LOAD_WORKERS, len(sorted_shards))) as open_pool:
+                    with ThreadPoolExecutor(max_workers=min(_MAX_OPEN_WORKERS, len(sorted_shards))) as open_pool:
                         open_futs = [open_pool.submit(self._handle, sf) for sf in sorted_shards]
                         for fut in open_futs:
                             fut.result()
@@ -408,7 +445,11 @@ class SafetensorsWeightLoader:
                         self._handle(shard_file)
             if self._use_pinned_h2d and live:
                 self._h2d = PinnedH2DTransfer(self._device, stage_threads=_stage_worker_count())
-            advise_pool = ThreadPoolExecutor(max_workers=1) if (hasattr(os, "posix_fadvise") and shard_order) else None
+            advise_pool = (
+                ThreadPoolExecutor(max_workers=2 if advise_willneed is _DEFAULT_ADVISE_WILLNEED else 1)
+                if (hasattr(os, "posix_fadvise") and shard_order)
+                else None
+            )
 
             def _get_or_parse_header(
                 name: str, *, fd: int | None = None
@@ -423,9 +464,13 @@ class SafetensorsWeightLoader:
                 return parsed
 
             def _run_advise_async(name: str) -> None:
+                if stop_advise.is_set():
+                    return
                 path = os.path.join(self._model_path, name)
                 open_fd = shard_fds.get(name)
                 data_start, meta_map = _get_or_parse_header(name, fd=open_fd)
+                if stop_advise.is_set():
+                    return
                 spans = {k: (v[2], v[3]) for k, v in meta_map.items()}
                 ranges = _shard_readahead_ranges(data_start, spans, by_shard[name])
                 if open_fd is not None and advise_willneed is _DEFAULT_ADVISE_WILLNEED:
@@ -585,7 +630,12 @@ class SafetensorsWeightLoader:
         finally:
             try:
                 if advise_pool is not None:
-                    advise_pool.shutdown(wait=True, cancel_futures=not load_succeeded)
+                    # Cancel stale queued posix_fadvise calls once load has finished (never waste post-load tail
+                    # advising already-read shards), while draining test spies deterministically on success.
+                    cancel_pending = (advise_willneed is _DEFAULT_ADVISE_WILLNEED) or (not load_succeeded)
+                    if cancel_pending:
+                        stop_advise.set()
+                    advise_pool.shutdown(wait=True, cancel_futures=cancel_pending)
             finally:
                 try:
                     if self._h2d is not None:

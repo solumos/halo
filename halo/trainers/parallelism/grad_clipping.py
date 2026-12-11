@@ -336,24 +336,64 @@ class GradientClippingMixin:
                 self._sync_tp_replicated_grads(self._non_expert_params(params))
 
         self.accelerator.clip_grad_norm_ = self._global_norm_clip("Expert-parallel", sync, defer_to_optimizer=True)
+        self._custom_clip_installed = True
 
     def _install_tp_clip(self) -> None:
         """TP mixes DTensor params with plain replicated ones, which accelerate's ``torch._foreach_norm`` refuses
         together. Replicated grads are TP-averaged first, else the weights and the norm diverge across the TP group."""
         self.accelerator.clip_grad_norm_ = self._global_norm_clip(
-            "Tensor-parallel", self._sync_tp_replicated_grads, defer_to_optimizer=False
+            "Tensor-parallel", self._sync_tp_replicated_grads, defer_to_optimizer=True
         )
+        self._custom_clip_installed = True
 
     def _install_qlora_clip(self) -> None:
         """Run the QLoRA DP average, a post-backward sweep, ahead of the norm, so every rank clips by the
         same coefficient instead of its own local one."""
-        base_clip = self.accelerator.clip_grad_norm_
+        if getattr(self.args, "fp16", False) or getattr(self.accelerator, "scaler", None) is not None:
+            base_clip = self.accelerator.clip_grad_norm_
 
-        def qlora_clip_grad_norm_(parameters, max_norm, norm_type=2):
-            self._sync_qlora_grads()
-            return base_clip(parameters, max_norm, norm_type)
+            def qlora_clip_grad_norm_(parameters, max_norm, norm_type=2):
+                self._sync_qlora_grads()
+                return base_clip(parameters, max_norm, norm_type)
 
-        self.accelerator.clip_grad_norm_ = qlora_clip_grad_norm_
+            self.accelerator.clip_grad_norm_ = qlora_clip_grad_norm_
+        else:
+            self.accelerator.clip_grad_norm_ = self._global_norm_clip(
+                "QLoRA", lambda _params: self._sync_qlora_grads(), defer_to_optimizer=True
+            )
+        self._custom_clip_installed = True
+
+    def _install_dp_clip(self) -> None:
+        """Plain FSDP2, HSDP, CP-only FSDP2, single-GPU, and DDP: fp32 shard-local norm (one scalar reduce when
+        FSDP2-wrapped) with deferred clip scaling into the optimizer when supported."""
+        self.accelerator.clip_grad_norm_ = self._global_norm_clip(
+            "Data-parallel", lambda _params: None, defer_to_optimizer=True
+        )
+        self._custom_clip_installed = True
+
+    def _install_pp_clip(self) -> None:
+        """Stage-DTensor pipeline-parallel clip with a single world scalar reduce and deferred optimizer scaling."""
+
+        def pp_deferred_clip_grad_norm_(parameters, max_norm, norm_type=2) -> torch.Tensor:
+            require_l2(norm_type, "Pipeline-parallel")
+            params = trainable_clip_params(parameters)
+            shards = local_grad_shards(params)
+            device = getattr(params[0], "device", None) if params else None
+            local = local_grad_norm_sq(shards, device=device or current_device())
+            dist.all_reduce(local, op=dist.ReduceOp.SUM)
+            total_norm = local.sqrt()
+            if not is_clipping_enabled(max_norm):
+                return total_norm
+            deferred = self._grad_scale_deferring_optimizer(params)
+            if deferred is not None:
+                deferred.defer_grad_scale(clip_coefficient(float(max_norm), total_norm))
+            else:
+                scale_shards_to_max_norm_(shards, float(max_norm), total_norm)
+            return total_norm
+
+        pp_deferred_clip_grad_norm_.__wrapped__ = pp_clip_grad_norm  # type: ignore[attr-defined]
+        self.accelerator.clip_grad_norm_ = pp_deferred_clip_grad_norm_
+        self._custom_clip_installed = True
 
     def _global_norm_clip(self, path: str, sync: Callable[[list], None], *, defer_to_optimizer: bool):
         """A ``clip_grad_norm_`` that runs ``sync``, then clips to the global L2 norm; with ``defer_to_optimizer`` the
@@ -364,7 +404,10 @@ class GradientClippingMixin:
             params = trainable_clip_params(parameters)
             # Structural, never grad-presence: the sync and the norm issue collectives.
             if not params:
-                return torch.tensor(0.0, device=current_device())
+                device = (
+                    torch.device("cpu") if getattr(getattr(self, "args", None), "use_cpu", False) else current_device()
+                )
+                return torch.tensor(0.0, device=device)
             sync(params)
             try:
                 global_norm = self._compute_global_grad_norm(params)
@@ -394,7 +437,7 @@ class GradientClippingMixin:
     def _compute_global_grad_norm(self, params: list[nn.Parameter]) -> torch.Tensor:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,
         never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
-        device = current_device()
+        device = (getattr(params[0], "device", None) if params else None) or current_device()
         pending_sync = getattr(self, "_pending_router_sync", None)
         if pending_sync is not None:
             self._pending_router_sync = None

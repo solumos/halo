@@ -7,9 +7,7 @@
 
 #include "parquet_thrift.h"
 
-#include <errno.h>
 #include <limits.h>
-#include <unistd.h>
 
 /* Parquet Thrift enums. */
 #define PQ_CODEC_UNCOMPRESSED 0
@@ -93,34 +91,18 @@ typedef struct {
 } ChunkJob;
 
 typedef struct {
-    int               fd;
+    const uint8_t    *file_base;
     const PageDesc   *pages;
     const int32_t    *sorted_page_ids;
     const DictTable  *dicts;
     const ChunkJob   *jobs;
     const int32_t    *job_order;
     int32_t           num_jobs;
-    size_t            max_comp_size;
     size_t            max_uncomp_size;
     ParquetOutChunk  *out_chunks;
     int32_t           next_job;
     int32_t           error_code;
 } WorkerCtx;
-
-static inline int pq_pread_full(int fd, uint8_t *dst, size_t len, size_t off) {
-    size_t done = 0;
-    while (done < len) {
-        ssize_t n = pread(fd, dst + done, len - done, (off_t)(off + done));
-        if (n > 0) {
-            done += (size_t)n;
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else {
-            return -1;
-        }
-    }
-    return 0;
-}
 
 static inline uint32_t pq_read_le32(const uint8_t *p) {
     uint32_t v;
