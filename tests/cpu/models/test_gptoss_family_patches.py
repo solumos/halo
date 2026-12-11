@@ -11,6 +11,7 @@ import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
 from transformers import GptOssConfig, GptOssForCausalLM
 from transformers.integrations.flash_attention import flash_attention_forward
 
+from halo.models import recompute_terminal
 from halo.models.attention.backend_setup import ensure_flash_mask_memo, is_memoized_all_ones_mask
 from halo.models.attention.gpt_oss_sinks import SKIP_FLASH_SINKS_ATTR, SinksPolicy, apply_sinks_policy
 from halo.models.families import gpt_oss as gpt_oss_family
@@ -20,6 +21,7 @@ from halo.models.families.gpt_oss import (
     _batched_load_balancing_loss_func,
     apply_gpt_oss_patches,
 )
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 
 
 def _tiny_gpt_oss(attn_implementation: str = "eager"):
@@ -192,12 +194,17 @@ def test_direct_flash_resolution_and_sliding_window_guards(monkeypatch):
     attn.sliding_window = 128
 
     fake_flash = object()
+    fake_varlen = object()
     monkeypatch.setattr(
         gpt_oss_modeling.ALL_ATTENTION_FUNCTIONS,
         "get_interface",
         lambda impl, default=None: flash_attention_forward if impl == "flash_attention_3" else default,
     )
-    monkeypatch.setattr(gpt_oss_family, "_direct_flash_backend", lambda impl: (fake_flash, True, True, True))
+    monkeypatch.setattr(
+        gpt_oss_family,
+        "_direct_flash_backend",
+        lambda impl: (fake_flash, fake_varlen, True, True, True, True, True, True),
+    )
     monkeypatch.setattr(gpt_oss_family, "flash_attention_deterministic", lambda: False)
 
     q_cuda = torch.zeros((1, 4, 256, 8), dtype=torch.bfloat16).as_subclass(_FakeCudaBF16)
@@ -209,17 +216,18 @@ def test_direct_flash_resolution_and_sliding_window_guards(monkeypatch):
     }
     res_long = gpt_oss_family._resolve_direct_flash(attn, "flash_attention_3", None, 1, 256, q_cuda, trainer_kw)
     assert res_long is not None
-    fn, kw = res_long
+    fn, kw, is_varlen = res_long
     assert fn is fake_flash
+    assert is_varlen is False
     assert kw["causal"] is True
     assert kw["window_size"] == (127, 127)
     assert kw["dropout_p"] == 0.0
 
     # seq_length <= sliding_window omits window_size (dispatches windowless kernel).
     res_short = gpt_oss_family._resolve_direct_flash(attn, "flash_attention_3", None, 1, 64, q_cuda, {})
-    assert res_short is not None and "window_size" not in res_short[1]
+    assert res_short is not None and res_short[2] is False and "window_size" not in res_short[1]
 
-    # Non-None attention_mask, output_attentions=True, or multi-doc varlen falls back cleanly.
+    # Non-None attention_mask, output_attentions=True, or CPU varlen falls back cleanly; CUDA varlen dispatches varlen_fn.
     assert (
         gpt_oss_family._resolve_direct_flash(attn, "flash_attention_3", torch.ones(1, 64), 1, 64, q_cuda, {}) is None
     )
@@ -229,13 +237,29 @@ def test_direct_flash_resolution_and_sliding_window_guards(monkeypatch):
         )
         is None
     )
-    multi_doc = {
+    multi_doc_cpu = {
         "cu_seq_lens_q": torch.tensor([0, 32, 64], dtype=torch.int32),
         "cu_seq_lens_k": torch.tensor([0, 32, 64], dtype=torch.int32),
         "max_length_q": 32,
         "max_length_k": 32,
     }
-    assert gpt_oss_family._resolve_direct_flash(attn, "flash_attention_3", None, 1, 64, q_cuda, multi_doc) is None
+    assert gpt_oss_family._resolve_direct_flash(attn, "flash_attention_3", None, 1, 64, q_cuda, multi_doc_cpu) is None
+
+    class _FakeCudaI32(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    cu_cuda = torch.tensor([0, 140, 256], dtype=torch.int32).as_subclass(_FakeCudaI32)
+    multi_doc_cuda = {"cu_seq_lens_q": cu_cuda, "cu_seq_lens_k": cu_cuda, "max_length_q": 140, "max_length_k": 140}
+    res_varlen = gpt_oss_family._resolve_direct_flash(attn, "flash_attention_3", None, 1, 256, q_cuda, multi_doc_cuda)
+    assert res_varlen is not None
+    vfn, vkw, v_flag = res_varlen
+    assert vfn is fake_varlen
+    assert v_flag is True
+    assert vkw["cu_seqlens_q"] is cu_cuda
+    assert vkw["max_seqlen_q"] == 140
+    assert vkw["window_size"] == (127, 127)
 
 
 def test_decoder_layer_router_and_memoized_mask_patches(monkeypatch):
@@ -259,7 +283,8 @@ def test_decoder_layer_router_and_memoized_mask_patches(monkeypatch):
     layer = model.model.layers[0]
     called = []
 
-    def fake_res_norm(res, delta, weight, eps, *, casting_mode="gemma", offset=0.0):
+    def fake_res_norm(res, delta, weight, eps, *, casting_mode="gemma", offset=0.0, rstd_slot=None):
+        del rstd_slot
         called.append((casting_mode, offset))
         out_res = res + delta
         return out_res, torch.nn.functional.rms_norm(out_res, (out_res.shape[-1],), weight, eps)
@@ -321,7 +346,8 @@ def test_gpt_oss_model_inter_layer_chaining_and_guards(monkeypatch):
     monkeypatch.setenv("HALO_GPTOSS_RESIDUAL_NORM", "1")
     fused_calls = []
 
-    def fake_res_norm(res, delta, weight, eps, *, casting_mode="gemma", offset=0.0):
+    def fake_res_norm(res, delta, weight, eps, *, casting_mode="gemma", offset=0.0, rstd_slot=None):
+        del rstd_slot
         fused_calls.append(casting_mode)
         out_res = res + delta
         x_f = out_res.float()
@@ -364,12 +390,17 @@ def test_gpt_oss_model_inter_layer_chaining_and_guards(monkeypatch):
     assert len(fused_calls) == 2, fused_calls
     assert len(hs_out.hidden_states) == 3
 
-    # gradient_checkpointing=True on any layer disables inter-layer tuple handoff.
+    # Under GC with 0 interior chain budget (CPU), interior layers stay unchained while final layer -> norm still fuses
+    # (zero extra VRAM: 2 post-attn + 1 final norm = 3 calls) and RNG-free ckpt installs on dropout-free layers.
     fused_calls.clear()
     model.gradient_checkpointing_enable()
     try:
         model.model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
-        assert len(fused_calls) == 2, fused_calls
+        assert len(fused_calls) == 3, fused_calls
+        assert all(
+            getattr(layer._gradient_checkpointing_func, recompute_terminal.NO_RNG_CKPT_ATTR, False)
+            for layer in model.model.layers
+        )
     finally:
         model.gradient_checkpointing_disable()
 
@@ -406,6 +437,134 @@ def test_gpt_oss_model_inter_layer_chaining_and_guards(monkeypatch):
     assert mask_builders_called == []
     fa_model.model(input_ids=input_ids, attention_mask=None, use_cache=False)
     assert mask_builders_called == []
+
+
+@pytest.mark.parametrize("with_bias", [True, False])
+def test_fused_stacked_qkv_linear_forward_backward_parity_and_compact_v(with_bias):
+    """``_FusedStackedQKVLinear`` matches separate Q/K/V linears in forward and backward (with or without bias) and
+    returns a compact V copy that does not alias the larger combined QKV storage."""
+    torch.manual_seed(7)
+    bsz, seq_len, hidden = 2, 5, 16
+    dq, dk, dv = 32, 8, 8
+    x_ref = torch.randn(bsz, seq_len, hidden, requires_grad=True)
+    x_got = x_ref.detach().clone().requires_grad_()
+    wq_ref = torch.randn(dq, hidden, requires_grad=True)
+    wk_ref = torch.randn(dk, hidden, requires_grad=True)
+    wv_ref = torch.randn(dv, hidden, requires_grad=True)
+    wq_got = wq_ref.detach().clone().requires_grad_()
+    wk_got = wk_ref.detach().clone().requires_grad_()
+    wv_got = wv_ref.detach().clone().requires_grad_()
+    if with_bias:
+        bq_ref = torch.randn(dq, requires_grad=True)
+        bk_ref = torch.randn(dk, requires_grad=True)
+        bv_ref = torch.randn(dv, requires_grad=True)
+        bq_got = bq_ref.detach().clone().requires_grad_()
+        bk_got = bk_ref.detach().clone().requires_grad_()
+        bv_got = bv_ref.detach().clone().requires_grad_()
+    else:
+        bq_ref = bk_ref = bv_ref = bq_got = bk_got = bv_got = None
+
+    q_ref = torch.nn.functional.linear(x_ref, wq_ref, bq_ref)
+    k_ref = torch.nn.functional.linear(x_ref, wk_ref, bk_ref)
+    v_ref = torch.nn.functional.linear(x_ref, wv_ref, bv_ref)
+
+    q_got, k_got, v_got = gpt_oss_family._FusedStackedQKVLinear.apply(
+        x_got, wq_got, wk_got, wv_got, bq_got, bk_got, bv_got
+    )
+    assert v_got.is_contiguous()
+    assert v_got.untyped_storage().data_ptr() != q_got.untyped_storage().data_ptr()
+    assert v_got.untyped_storage().nbytes() == v_got.numel() * v_got.element_size()
+
+    torch.testing.assert_close(q_got, q_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(k_got, k_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(v_got, v_ref, rtol=1e-5, atol=1e-5)
+
+    gq, gk, gv = torch.randn_like(q_ref), torch.randn_like(k_ref), torch.randn_like(v_ref)
+    ((q_ref * gq).sum() + (k_ref * gk).sum() + (v_ref * gv).sum()).backward()
+    ((q_got * gq).sum() + (k_got * gk).sum() + (v_got * gv).sum()).backward()
+
+    torch.testing.assert_close(x_got.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wq_got.grad, wq_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wk_got.grad, wk_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wv_got.grad, wv_ref.grad, rtol=1e-5, atol=1e-5)
+    if with_bias:
+        torch.testing.assert_close(bq_got.grad, bq_ref.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(bk_got.grad, bk_ref.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(bv_got.grad, bv_ref.grad, rtol=1e-5, atol=1e-5)
+
+
+def test_gpt_oss_gc_chaining_and_recompute_skip_add_parity(monkeypatch):
+    """Verify GptOss Pass-2 reentrant recompute skips terminal ``residual + hidden_states`` add, refuses non-reentrant
+    GC and ``output_hidden_states=True``, and matches uncheckpointed outputs and gradients under positional GC
+    inter-layer chaining."""
+    apply_gpt_oss_patches()
+    torch.manual_seed(11)
+    ref, _ = _tiny_gpt_oss("eager")
+    ref.train()
+    gc_model, _ = _tiny_gpt_oss("eager")
+    gc_model.load_state_dict(ref.state_dict())
+    gc_model.train()
+    enable_scoped_gradient_checkpointing(gc_model, gradient_checkpointing_kwargs={"use_reentrant": True})
+
+    skipped_adds = 0
+    orig_skip_add = recompute_terminal.SkipFwdAdd.apply
+
+    def _spy_add(a, b):
+        nonlocal skipped_adds
+        skipped_adds += 1
+        return orig_skip_add(a, b)
+
+    monkeypatch.setattr(recompute_terminal.SkipFwdAdd, "apply", staticmethod(_spy_add))
+
+    ids = torch.randint(0, 64, (2, 8))
+    out_ref = ref.model(input_ids=ids, use_cache=False).last_hidden_state
+    out_ref.sum().backward()
+
+    # Unchained interior (0 budget): both layers emit SkipFwdAdd on Pass-2 recompute.
+    out_gc = gc_model.model(input_ids=ids, use_cache=False).last_hidden_state
+    assert skipped_adds == 0
+    out_gc.sum().backward()
+    assert skipped_adds == len(gc_model.model.layers)
+    torch.testing.assert_close(out_gc, out_ref, rtol=1e-5, atol=1e-5)
+    for (name, p_ref), (_, p_gc) in zip(ref.named_parameters(), gc_model.named_parameters(), strict=True):
+        if p_ref.grad is None:
+            assert p_gc.grad is None, name
+        else:
+            torch.testing.assert_close(p_gc.grad, p_ref.grad, rtol=1e-4, atol=1e-5)
+
+    # Positional prev_mlp_out GC inter-layer chaining matches exact outputs and gradients.
+    gc_chained, _ = _tiny_gpt_oss("eager")
+    gc_chained.load_state_dict(ref.state_dict())
+    gc_chained.train()
+    enable_scoped_gradient_checkpointing(gc_chained, gradient_checkpointing_kwargs={"use_reentrant": True})
+    monkeypatch.setattr(gpt_oss_family, "supports_residual_add_rms_norm", lambda *a, **kw: True)
+    monkeypatch.setattr(gpt_oss_family, "_can_fuse_gpt_oss_norm", lambda *a, **kw: False)
+    monkeypatch.setattr(gpt_oss_family, "_resolve_inter_layer_chain_count", lambda *a, **kw: 1)
+    out_ch = gc_chained.model(input_ids=ids, use_cache=False).last_hidden_state
+    out_ch.sum().backward()
+    torch.testing.assert_close(out_ch, out_ref, rtol=1e-5, atol=1e-5)
+    for (name, p_ref), (_, p_ch) in zip(ref.named_parameters(), gc_chained.named_parameters(), strict=True):
+        if p_ref.grad is None:
+            assert p_ch.grad is None, name
+        else:
+            torch.testing.assert_close(p_ch.grad, p_ref.grad, rtol=1e-4, atol=1e-5)
+
+    # Non-reentrant GC and output_hidden_states=True must refuse SkipFwdAdd.
+    skipped_adds = 0
+    nr_model, _ = _tiny_gpt_oss("eager")
+    nr_model.load_state_dict(ref.state_dict())
+    nr_model.train()
+    enable_scoped_gradient_checkpointing(nr_model, gradient_checkpointing_kwargs={"use_reentrant": False})
+    nr_model.model(input_ids=ids, use_cache=False).last_hidden_state.sum().backward()
+    assert skipped_adds == 0
+
+    skipped_adds = 0
+    gc_hs, _ = _tiny_gpt_oss("eager")
+    gc_hs.load_state_dict(ref.state_dict())
+    gc_hs.train()
+    enable_scoped_gradient_checkpointing(gc_hs, gradient_checkpointing_kwargs={"use_reentrant": True})
+    gc_hs.model(input_ids=ids, use_cache=False, output_hidden_states=True).last_hidden_state.sum().backward()
+    assert skipped_adds == 0
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ from torch import Tensor
 from torch.distributed.tensor import DTensor
 
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
+from halo.models.attention.backend_setup import record_replay_optimizer_step
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -184,14 +185,14 @@ def _adam_bf16_sr_kernel(
         offsets = block * BLOCK_SIZE + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
         mask = offsets < n_elements
 
-        p = tl.load(p_base + p_off + offsets, mask=mask).to(tl.float32)
-        grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask)
+        p = tl.load(p_base + p_off + offsets, mask=mask, eviction_policy="evict_first").to(tl.float32)
+        grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask, eviction_policy="evict_first")
         grad = grad_raw.to(tl.float32)
         if HAS_GRAD_SCALE:
             scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
             grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
-        ea = tl.load(ea_base + ea_off + offsets, mask=mask).to(tl.float32)
-        easq = tl.load(easq_base + easq_off + offsets, mask=mask).to(tl.float32)
+        ea = tl.load(ea_base + ea_off + offsets, mask=mask, eviction_policy="evict_first").to(tl.float32)
+        easq = tl.load(easq_base + easq_off + offsets, mask=mask, eviction_policy="evict_first").to(tl.float32)
 
         # Read here: hoisted, they change sm_100/sm_103's f32x2 pairing against the per-parameter kernel.
         one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
@@ -200,7 +201,7 @@ def _adam_bf16_sr_kernel(
         easq = tl.fma(one_minus_beta2 * grad, grad, beta2 * easq)
 
         # exp_avg is a signed ~zero-mean EMA, so nearest rounding is already unbiased.
-        tl.store(ea_base + ea_off + offsets, ea.to(tl.bfloat16), mask=mask)
+        tl.store(ea_base + ea_off + offsets, ea.to(tl.bfloat16), mask=mask, eviction_policy="evict_first")
 
         r0, r1, r2, r3 = tl.randint4x(seed, block * QUARTER + lane)
         bits = tl.reshape(tl.join(tl.join(r0, r1), tl.join(r2, r3)), (QUARTER, 4)).to(tl.uint32, bitcast=True)
@@ -208,14 +209,19 @@ def _adam_bf16_sr_kernel(
         rand_noise = (bits & 0xFFFF).to(tl.int32)
 
         # Near the bf16 underflow floor nearest rounding biases this accumulator, and the step, by tens of percent.
-        tl.store(easq_base + easq_off + offsets, sr_round_to_bf16(easq, easq_noise), mask=mask)
+        tl.store(
+            easq_base + easq_off + offsets,
+            sr_round_to_bf16(easq, easq_noise),
+            mask=mask,
+            eviction_policy="evict_first",
+        )
 
         # The weight update reads the un-rounded second moment.
         if HAS_WEIGHT_DECAY:
             p = p * wd_factor
         denom = tl.math.sqrt(easq) / bc2_sqrt + eps
         p = p - step_size * ea / denom
-        tl.store(p_base + p_off + offsets, sr_round_to_bf16(p, rand_noise), mask=mask)
+        tl.store(p_base + p_off + offsets, sr_round_to_bf16(p, rand_noise), mask=mask, eviction_policy="evict_first")
 
 
 @triton.jit
@@ -1063,6 +1069,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
     def add_param_group(self, param_group: dict[str, Any]) -> None:
         self._step_plan = None
+        self._replay_cuda_devs = None
         self._param_cache.clear()
         super().add_param_group(param_group)
 
@@ -1165,6 +1172,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         param_grad_scales = self._param_grad_scales
         self._param_grad_scales = []
         if self._step_plan is not None and self._run_steady_step(grad_scale, param_grad_scales):
+            self._record_replay_opt_step()
             return loss
 
         skip = self._take_step_skip(self.param_groups)
@@ -1415,7 +1423,23 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             )
         else:
             self._step_plan = None
+        self._record_replay_opt_step()
         return loss
+
+    def _record_replay_opt_step(self) -> None:
+        devs = getattr(self, "_replay_cuda_devs", None)
+        if devs is None:
+            seen: list[int] = []
+            for group in self.param_groups:
+                for p in group["params"]:
+                    if p.is_cuda and p.device.index is not None:
+                        dev_idx = p.device.index
+                        if dev_idx not in seen:
+                            seen.append(dev_idx)
+            devs = tuple(seen)
+            self._replay_cuda_devs = devs
+        for dev_idx in devs:
+            record_replay_optimizer_step(dev_idx)
 
     def _get_table_ring(
         self, device: torch.device, table_rings: dict[torch.device, _PinnedTableRing]

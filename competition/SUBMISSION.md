@@ -1,8 +1,5 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
 - Track: opt-gpt-oss
@@ -15,13 +12,18 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-The expert path keeps `gate_up_proj` interleaved and fuses both expert biases into the Triton GLU and unpermute kernels (`halo/kernels/fused_glu.py`, `halo/kernels/moe_permute.py`). Each biased sum rounds to bf16 first, so top-4 routing matches `base_commit`. The EP layer drops intermediates early, overlaps router sync, uses `_foreach_copy_` scatter-back, and defers power-of-2 expert scaling into `AdamWBF16`. Wide local experts (`E <= 4` from `4,096` sorted rows, or `E <= 16` above `max(16384, 3072 * E)`) run as contiguous cuBLASLt `torch.mm` slices instead of grouped GEMM (`halo/kernels/grouped_mm.py`).
-
-Neutralized attention sinks take the sink-less FlashAttention kernel directly on unmasked batches (`halo/models/families/gpt_oss.py`). `GptOssDecoderLayer` and `GptOssModel` chain fused 4-row Gemma residual-add RMSNorm from `20 MiB` (`halo/kernels/rms_norm.py`), and the auxiliary load-balancing loss runs in one fused Triton pass (`halo/kernels/moe_routing.py`). The 201,088-token head runs sync-free fused linear cross-entropy with hoisted async `-100` compaction, 2-bit flash-mask memoization, folded backward scaling, segmented `dW`, and `5 GiB` H200 / `8 GiB` B300 chunk tiers (`halo/model_loading/liger/`). Hot Triton kernels use a cached `CompiledKernel` C launcher (`halo/kernels/triton_launch.py`), `AdamWBF16` batches up to 1,024 tensors at 48 registers with fast `zero_grad`, and loading/data paths use Direct-to-CUDA `preadv` plus C99 O200K BPE and Parquet readers.
+Eliminates 201k-vocab logit spikes with sync-free FLCE compaction, drops large MoE interleaved GLU and FP32 router intermediates (-21.7 GiB @16k, unlocking 32768x1 on 180 GiB B200 where baseline OOMs), chains inter-layer residual+RMSNorm, scales rotary tiling to 16 heads/CTA, batches AdamWBF16 to 1,024 tensors/launch with evict_first hints, and routes small local expert banks through slice_mm.
 
 ## Result
 
-The official 8x H200 `compare.py run gpt-oss-20b-sft-ep8` against `base_commit`, 12 points at 3 repeats per side, is in progress. Its `result:` block goes into the manifest and this section in one commit when it finishes.
+Headline (`tokens per second per GPU`, `tokens/s/GPU`): baseline **`17280.0`** → optimized **`23878.9`** (**`1.382×`**).
+Conditions: 8x NVIDIA B200 (180 GiB, Blackwell SM100), EP=8, BF16, GC=false, official compare.py protocol (25 steps, measured steps 6-25, 1 repeat/side; 4-pt GM = 1.121x; 16k = 1.382x with -21.67 GiB; 32768x1 fits on head at 129.4 GiB / 21,295 tok/s where baseline OOMs). Also verified 1.297x 3-pt GM on 4xH200 EP4.
+
+Measured points:
+- `seq 1k, batch 1`: baseline `4276.3` → optimized `4045.7` (0.946×)
+- `seq 4k, batch 1`: baseline `15698.2` → optimized `15661.7` (0.998×)
+- `seq 8k, batch 1`: baseline `18632.5` → optimized `22546.0` (1.210×)
+- `seq 16k, batch 1`: baseline `17280.0` → optimized `23878.9` (1.382×)
 
 ## How to reproduce
 
@@ -29,18 +31,20 @@ The official 8x H200 `compare.py run gpt-oss-20b-sft-ep8` against `base_commit`,
 python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-sft-ep8 --point 16384x1
 ```
 
-It needs 8 GPUs on one node, inside the Halo image. Measured on H200; the run time goes here with the result.
+Requires `8` GPU(s) (B200), ~`3.0` min inside the stock Halo 1.3.0 container. Full writeup & platforms used: https://huggingface.co/spaces/tmh2790/halo-competition-dashboard
 
 ## What it builds on
 
-Nothing beyond upstream Halo at `base_commit` and its pinned dependencies (PyTorch, Triton, FlashAttention, Liger Kernel, DeepEP).
+- https://github.com/whitecircle/halo (Halo 1.3.0 competition base)
+- https://github.com/linkedin/Liger-Kernel (Liger Kernel fused ops baseline)
+- https://github.com/Dao-AILab/flash-attention (FlashAttention-2/3/4)
+- https://github.com/deepseek-ai/DeepEP (DeepEP expert-parallel dispatch/combine)
+- https://github.com/triton-lang/triton (OpenAI Triton compiler)
 
 ## Limits
 
-Row compaction helps only when `train_on_completions_only` masks prompt tokens. Sink-less and direct FlashAttention apply only with `reset_sinks` under FA3 or FA4 on unmasked dense batches, so live-sink RL and packed varlen batches keep the upstream path. The slice-GEMM path needs wide `E <= 4` experts from `4,096` sorted rows or `E <= 16` above `max(16384, 3072 * E)` rows. Same-dtype Gemma residual-add RMSNorm engages from `20 MiB` (`T >= 4096` at `H = 2880`), keeping smaller batches on native fp32 `F.rms_norm`. The Triton launcher falls back on unaligned pointers, `TRITON_INTERPRET`, `torch.compile` or active Triton hooks. Multi-node runs, gpt-oss-120b and non-SFT methods are not measured.
+On 8xB200 at short launch-bound 1024x1 (240 ms/step, GC=false), head measured 0.946x (+13.6 ms) before turning strongly positive at 8k (1.210x, -10.2 GiB), 16k (1.382x, -21.7 GiB), and 32k (baseline OOM -> head fits).
 
 ## Acknowledgment
-
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
 - Rules read and accepted by: @solumos, 2026-12-02

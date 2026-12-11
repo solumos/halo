@@ -14,7 +14,11 @@ from triton.compiler import ASTSource
 from halo.kernels.mla_rotary import (
     _mla_qkv_rope_scale_expand_bwd_kernel,
     _mla_qkv_rope_scale_expand_fwd_kernel,
+    _pack_dw_kv_b,
+    _pack_dw_kv_b_kernel,
+    _split_w_kv_b_kernel,
 )
+from halo.models.attention import backend_setup as backend_setup_mod
 from halo.models.families import mistral4 as mistral4_family
 from halo.models.families.mistral4 import patch_mistral4_attention
 from tests.common.repo import probe_findings
@@ -263,10 +267,11 @@ def test_patch_mistral4_attention_is_idempotent():
 
 def test_resolve_direct_flash_accepts_inert_and_single_doc_varlen_kwargs(monkeypatch):
     dummy_flash = object()
+    dummy_varlen = object()
     monkeypatch.setattr(
-        mistral4_family,
+        backend_setup_mod,
         "_direct_flash_backend",
-        lambda impl: (dummy_flash, True, True),
+        lambda impl: (dummy_flash, dummy_varlen, True, True, True, True),
     )
     monkeypatch.setattr(
         mistral4_family.mistral4_modeling.ALL_ATTENTION_FUNCTIONS,
@@ -275,7 +280,7 @@ def test_resolve_direct_flash_accepts_inert_and_single_doc_varlen_kwargs(monkeyp
     )
     packed_checks = []
     monkeypatch.setattr(
-        mistral4_family.flash_utils,
+        backend_setup_mod.flash_utils,
         "_is_packed_sequence",
         lambda pos, bs: packed_checks.append((pos, bs)) or False,
     )
@@ -293,6 +298,7 @@ def test_resolve_direct_flash_accepts_inert_and_single_doc_varlen_kwargs(monkeyp
             "config": type("Cfg", (), {"_attn_implementation": "flash_attention_4"})(),
         },
     )()
+    fake_q = type("FakeCudaQ", (), {"is_cuda": True, "dtype": torch.bfloat16})()
     pos = torch.arange(16).unsqueeze(0)
     cu = torch.tensor([0, 16], dtype=torch.int32)
 
@@ -303,7 +309,7 @@ def test_resolve_direct_flash_accepts_inert_and_single_doc_varlen_kwargs(monkeyp
         pos,
         1,
         16,
-        torch.bfloat16,
+        fake_q,
         {
             "use_cache": False,
             "cache_position": torch.arange(16),
@@ -314,29 +320,19 @@ def test_resolve_direct_flash_accepts_inert_and_single_doc_varlen_kwargs(monkeyp
             "max_length_k": 16,
         },
     )
-    assert res is not None and res[0] is dummy_flash and packed_checks == []
+    assert res is not None and res[0] is dummy_flash and res[2] is False and packed_checks == []
 
-    # Multi-doc packed cu_seq_lens or output_attentions=True or unknown kwargs fall back safely to None.
+    # CPU multi-doc packed cu_seq_lens falls back safely; CUDA bounds resolve directly to 3-D varlen FlashAttention.
     cu_packed = torch.tensor([0, 8, 16], dtype=torch.int32)
-    assert (
-        mistral4_family._resolve_direct_flash(
-            mod,
-            None,
-            pos,
-            1,
-            16,
-            torch.bfloat16,
-            {"cu_seq_lens_q": cu_packed, "cu_seq_lens_k": cu_packed, "max_length_q": 8, "max_length_k": 8},
-        )
-        is None
-    )
-    assert (
-        mistral4_family._resolve_direct_flash(mod, None, pos, 1, 16, torch.bfloat16, {"output_attentions": True})
-        is None
-    )
-    assert (
-        mistral4_family._resolve_direct_flash(mod, None, pos, 1, 16, torch.bfloat16, {"sliding_window": 128}) is None
-    )
+    packed_kw = {"cu_seq_lens_q": cu_packed, "cu_seq_lens_k": cu_packed, "max_length_q": 8, "max_length_k": 8}
+    assert mistral4_family._resolve_direct_flash(mod, None, pos, 1, 16, fake_q, packed_kw) is None
+    monkeypatch.setattr(backend_setup_mod, "_extract_varlen_bounds", lambda _kw: (cu_packed, cu_packed, 8, 8))
+    res_varlen = mistral4_family._resolve_direct_flash(mod, None, pos, 1, 16, fake_q, packed_kw)
+    assert res_varlen is not None and res_varlen[0] is dummy_varlen and res_varlen[2] is True
+
+    # output_attentions=True or unsupported kwargs fall back safely to None.
+    assert mistral4_family._resolve_direct_flash(mod, None, pos, 1, 16, fake_q, {"output_attentions": True}) is None
+    assert mistral4_family._resolve_direct_flash(mod, None, pos, 1, 16, fake_q, {"sliding_window": 128}) is None
 
 
 def test_mla_kv_proj_fused_backward_matches_eager_for_single_and_multi_batch():
@@ -465,8 +461,11 @@ print("MLA_UNIFIED_BWD_PASS")
 
 @pytest.mark.parametrize("capability", [90, 100, 103])
 @pytest.mark.parametrize("skip_dv_copy", [True, False], ids=["skip_dv", "copy_dv"])
-def test_mla_unified_bwd_sm90_sm100_sm103_zero_spills(capability, skip_dv_copy):
-    """Mistral 4 unified 1-CTA/token backward (``H=32, 8w``) compiles with 0 ``.local`` spills on SM90/100/103."""
+@pytest.mark.parametrize("in_place_dq", [False, True], ids=["oop_dq", "ip_dq"])
+@pytest.mark.parametrize("unit_scale", [False, True], ids=["dyn_scale", "unit_scale"])
+def test_mla_unified_bwd_sm90_sm100_sm103_zero_spills(capability, skip_dv_copy, in_place_dq, unit_scale):
+    """Mistral 4 unified 1-CTA/token backward compiles with 0 ``.local`` spills on SM90/100/103 across dynamic and
+    ``UNIT_SCALE=True`` (4-warp in-place) specializations."""
     src = ASTSource(
         fn=_mla_qkv_rope_scale_expand_bwd_kernel,
         signature={
@@ -508,17 +507,26 @@ def test_mla_unified_bwd_sm90_sm100_sm103_zero_spills(capability, skip_dv_copy):
             "BLOCK_V": 128,
             "UNIFIED": True,
             "POW2_SEQ": False,
+            "IN_PLACE_DQ": in_place_dq,
+            "UNIT_SCALE": unit_scale,
         },
     )
-    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 8})
-    assert ".local" not in compiled.asm["ptx"], f"SM{capability} unified MLA bwd spilled to .local"
+    num_warps = 4 if (unit_scale and in_place_dq) else 8
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": num_warps})
+    assert ".local" not in compiled.asm["ptx"], (
+        f"SM{capability} unified MLA bwd (in_place_dq={in_place_dq}, unit_scale={unit_scale}) spilled to .local"
+    )
 
 
 @pytest.mark.parametrize("capability", [90, 100, 103])
 @pytest.mark.parametrize("zero_copy_v", [True, False], ids=["zero_v", "copy_v"])
-def test_mla_unified_fwd_sm90_sm100_sm103_zero_spills(capability, zero_copy_v):
-    """Mistral 4 unified 1-CTA/token forward (``H=32, 8w``) with coalesced 128-bit rotary stores compiles with 0
-    ``.local`` spills on SM90/100/103."""
+@pytest.mark.parametrize("skip_q", [False, True], ids=["full_qkv", "skip_q"])
+@pytest.mark.parametrize("unit_scale", [False, True], ids=["dyn_scale", "unit_scale"])
+def test_mla_unified_fwd_sm90_sm100_sm103_zero_spills(capability, zero_copy_v, skip_q, unit_scale):
+    """Mistral 4 unified 1-CTA/token forward compiles with 0 ``.local`` spills on SM90/100/103 for both dynamic and
+    ``UNIT_SCALE=True`` (4-warp in-place) specializations."""
+    eff_unit_scale = unit_scale and not skip_q
+    in_place_q = not skip_q
     src = ASTSource(
         fn=_mla_qkv_rope_scale_expand_fwd_kernel,
         signature={
@@ -550,7 +558,7 @@ def test_mla_unified_fwd_sm90_sm100_sm103_zero_spills(capability, zero_copy_v):
             "D_ROPE": 64,
             "D_V": 128,
             "INTERLEAVE": True,
-            "IN_PLACE_Q": True,
+            "IN_PLACE_Q": in_place_q,
             "ZERO_COPY_V": zero_copy_v,
             "SINGLE_BATCH": True,
             "EVEN_DIMS": True,
@@ -560,10 +568,100 @@ def test_mla_unified_fwd_sm90_sm100_sm103_zero_spills(capability, zero_copy_v):
             "BLOCK_ROPE_HALF": 32,
             "BLOCK_V": 128,
             "POW2_SEQ": False,
+            "SKIP_Q": skip_q,
+            "UNIT_SCALE": eff_unit_scale,
         },
     )
-    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 8})
-    assert ".local" not in compiled.asm["ptx"], f"SM{capability} unified MLA fwd spilled to .local"
+    num_warps = 4 if (eff_unit_scale and in_place_q) else 8
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": num_warps})
+    assert ".local" not in compiled.asm["ptx"], (
+        f"SM{capability} unified MLA fwd (skip_q={skip_q}, unit_scale={eff_unit_scale}) spilled to .local"
+    )
+
+
+def test_pack_dw_kv_b_cpu_fallback_parity():
+    """CPU fallback of _pack_dw_kv_b matches torch.cat((dw_k, dw_v), dim=1).view_as(w_kv_b)."""
+    torch.manual_seed(11)
+    num_heads, d_nope, d_v, kv_rank = 4, 16, 32, 64
+    dw_k = torch.randn(num_heads, d_nope, kv_rank, dtype=torch.bfloat16)
+    dw_v = torch.randn(num_heads, d_v, kv_rank, dtype=torch.bfloat16)
+    out = _pack_dw_kv_b(dw_k, dw_v, num_heads, d_nope, d_v, (num_heads * (d_nope + d_v), kv_rank))
+    ref = torch.cat((dw_k, dw_v), dim=1).view(num_heads * (d_nope + d_v), kv_rank)
+    assert torch.equal(out, ref)
+
+
+@pytest.mark.parametrize("capability", [90, 100, 103])
+def test_wave_s8_57_mla_coalesced_bwd_and_split_pack_zero_ptx_spills(capability: int):
+    """Coalesced 256B dk_out bwd and BLOCK_R=16 split/pack kernels compile with zero .local spills on SM90/100/103."""
+    target = GPUTarget("cuda", capability, 32)
+    bwd_src = ASTSource(
+        fn=_mla_qkv_rope_scale_expand_bwd_kernel,
+        signature={
+            "dq_out_ptr": "*bf16",
+            "dk_out_ptr": "*bf16",
+            "dv_out_ptr": "*bf16",
+            "cos_ptr": "*bf16",
+            "sin_ptr": "*bf16",
+            "pos_ptr": "*i64",
+            "dq_ptr": "*bf16",
+            "dkv_b_ptr": "*bf16",
+            "dk_rot_ptr": "*bf16",
+            "seq_len": "i32",
+            "seq_shift": "i32",
+            "cos_b_stride": "i64",
+            "cos_s_stride": "i64",
+            "sin_b_stride": "i64",
+            "sin_s_stride": "i64",
+            "pos_b_stride": "i64",
+            "pos_s_stride": "i64",
+            "beta": "fp32",
+            "orig_max_pe": "fp32",
+        },
+        constexprs={
+            "NUM_HEADS": 32,
+            "D_NOPE": 64,
+            "D_ROPE": 64,
+            "D_V": 128,
+            "INTERLEAVE": True,
+            "SINGLE_BATCH": True,
+            "SKIP_DV_COPY": True,
+            "EVEN_DIMS": True,
+            "EVEN_REDUCE": True,
+            "HEAD_TILE": 32,
+            "N_HEAD_TILES": 1,
+            "REDUCE_TILE": 32,
+            "BLOCK_NOPE": 64,
+            "BLOCK_ROPE_HALF": 32,
+            "BLOCK_V": 128,
+            "UNIFIED": True,
+            "POW2_SEQ": False,
+            "IN_PLACE_DQ": True,
+            "UNIT_SCALE": True,
+        },
+    )
+    compiled_bwd = triton.compile(bwd_src, target=target, options={"num_warps": 4})
+    assert ".local" not in compiled_bwd.asm["ptx"], f"SM{capability} coalesced MLA bwd spilled to .local"
+
+    for fn, sig in (
+        (
+            _split_w_kv_b_kernel,
+            {"w_ptr": "*bf16", "wk_ptr": "*bf16", "wv_ptr": "*bf16", "d_nope": "i32", "d_v": "i32", "kv_rank": "i32"},
+        ),
+        (
+            _pack_dw_kv_b_kernel,
+            {
+                "dwk_ptr": "*bf16",
+                "dwv_ptr": "*bf16",
+                "dw_ptr": "*bf16",
+                "d_nope": "i32",
+                "d_v": "i32",
+                "kv_rank": "i32",
+            },
+        ),
+    ):
+        src = ASTSource(fn=fn, signature=sig, constexprs={"BLOCK_R": 16, "BLOCK_K": 512, "EVEN_K": True})
+        comp = triton.compile(src, target=target, options={"num_warps": 4})
+        assert ".local" not in comp.asm["ptx"], f"SM{capability} {fn.__name__} spilled to .local"
 
 
 if __name__ == "__main__":

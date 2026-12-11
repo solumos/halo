@@ -46,9 +46,19 @@ static inline unsigned bpe_v16_movemask(bpe_v16c v) {
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__AVX2__)
 #define HALO_BPE_AVX2 1
 typedef char bpe_v32c __attribute__((vector_size(32)));
+typedef signed char bpe_v32s __attribute__((vector_size(32)));
+typedef unsigned char bpe_v32u __attribute__((vector_size(32)));
+typedef long long bpe_v4ll __attribute__((vector_size(32)));
+typedef double bpe_v4d __attribute__((vector_size(32)));
 
 static inline bpe_v32c bpe_v32_loadu(const void *p) {
     bpe_v32c v;
+    memcpy(&v, p, 32);
+    return v;
+}
+
+static inline bpe_v32u bpe_v32u_loadu(const void *p) {
+    bpe_v32u v;
     memcpy(&v, p, 32);
     return v;
 }
@@ -60,8 +70,58 @@ static inline bpe_v32c bpe_v32_splat(char c) {
     };
 }
 
+static inline bpe_v32s bpe_v32s_splat(signed char c) {
+    return (bpe_v32s){
+        c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c,
+        c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c
+    };
+}
+
+static inline bpe_v32u bpe_v32u_splat(unsigned char c) {
+    return (bpe_v32u){
+        c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c,
+        c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c
+    };
+}
+
 static inline unsigned bpe_v32_movemask(bpe_v32c v) {
     return (unsigned)__builtin_ia32_pmovmskb256(v);
+}
+
+static inline uint64_t bpe_v32_movemask64(bpe_v32c lo, bpe_v32c hi) {
+    return ((uint64_t)(uint32_t)__builtin_ia32_pmovmskb256(lo)) |
+           (((uint64_t)(uint32_t)__builtin_ia32_pmovmskb256(hi)) << 32);
+}
+#endif
+
+#if defined(__GNUC__) && !defined(__clang__) && defined(__AVX512BW__)
+#define HALO_BPE_AVX512BW 1
+typedef char bpe_v64c __attribute__((vector_size(64)));
+typedef signed char bpe_v64s __attribute__((vector_size(64)));
+typedef unsigned char bpe_v64u __attribute__((vector_size(64)));
+
+static inline bpe_v64u bpe_v64u_loadu(const void *p) {
+    bpe_v64u v;
+    memcpy(&v, p, 64);
+    return v;
+}
+
+static inline bpe_v64c bpe_v64c_splat(char c) {
+    bpe_v64c v;
+    memset(&v, (unsigned char)c, 64);
+    return v;
+}
+
+static inline bpe_v64s bpe_v64s_splat(signed char c) {
+    bpe_v64s v;
+    memset(&v, (unsigned char)c, 64);
+    return v;
+}
+
+static inline bpe_v64u bpe_v64u_splat(unsigned char c) {
+    bpe_v64u v;
+    memset(&v, c, 64);
+    return v;
 }
 #endif
 
@@ -76,18 +136,18 @@ static inline unsigned bpe_v32_movemask(bpe_v32c v) {
 #define BPE_FLAG_SKIP_NFC        1
 #define BPE_FLAG_SKIP_ADDED      2
 #define BPE_FLAG_NO_INLINE_ADDED 4
+#define BPE_FLAG_CHAT_PREENCODE  8
 
 #define MERGE_EMPTY_KEY UINT64_MAX
 
-/* Per-worker 64B-aligned 4-way set-associative short-word cache (512 KiB) + 4-way word cache (512 KiB). */
+/* Per-worker L2-hot direct-mapped short-word cache (512 KiB) + 4-way set-associative word cache (256 KiB). */
 #define FAST_CACHE_BITS     15u
 #define FAST_CACHE_SLOTS    (1u << FAST_CACHE_BITS)
-#define FAST_CACHE_SET_MASK (FAST_CACHE_SLOTS - 4u)
-#define WORD_CACHE_SLOTS    16384u
+#define WORD_CACHE_SLOTS    8192u
 #define WORD_CACHE_MASK     (WORD_CACHE_SLOTS - 1u)
 #define WORD_CACHE_SET_MASK (WORD_CACHE_MASK & ~3u)
-#define WORD_CACHE_KEY_CAP  (1024u * 1024u)
-#define WORD_CACHE_VAL_CAP  (256u * 1024u)
+#define WORD_CACHE_KEY_CAP  (128u * 1024u)
+#define WORD_CACHE_VAL_CAP  (32u * 1024u)
 #define WORD_CACHE_MAX_WORD 64u
 
 #define STACK_BPE_LIMIT 64
@@ -142,6 +202,33 @@ typedef struct {
     int32_t  merged;
 } AsciiPairMerge;
 
+/* 16-byte direct-mapped slot (4 slots per 64B cache line) for 2..8-byte 1- or 2-token words.
+ * meta packs [31:28]=key_len (2..8; 0=empty), [27]=is_pair, [26:0]=val0 (< 2^27). */
+#define FAST_META_LEN_SHIFT  28u
+#define FAST_META_PAIR_SHIFT 27u
+#define FAST_META_PAIR_BIT   (1u << FAST_META_PAIR_SHIFT)
+#define FAST_META_VAL0_MASK  0x07FFFFFFu
+
+typedef struct {
+    uint64_t k0;
+    uint32_t meta;
+    int32_t  val1;
+} FastWordSlot;
+
+/* 32-byte slot (2 slots per 64B cache line). key_len == 0 marks an empty slot.
+ * For key_len <= 16, k0/k1 store the raw zero-padded key; for key_len > 16, k0 stores
+ * the 64-bit hash and k1 stores key_off in key_arena.
+ * For val_len <= 3, val0/val1/val2 store token ids directly; for val_len > 3, val0 stores offset in val_arena. */
+typedef struct {
+    uint64_t k0;
+    uint64_t k1;
+    int32_t  val0;
+    int32_t  val1;
+    int32_t  val2;
+    uint16_t key_len;
+    uint16_t val_len;
+} WordCacheSlot;
+
 typedef struct {
     int32_t    regex_mode;
     int32_t    ignore_merges;
@@ -153,6 +240,8 @@ typedef struct {
     int32_t    sp_ascii_to_id[128];
     int32_t    sp_byte_to_id[256];
     uint8_t    sp_u_left_ok[256];
+    uint8_t    sp_space_all_alpha;
+    uint8_t    sp_u_left_no_alpha;
     uint64_t   sp_cross[128][2]; /* bit (a, b) = 1 if any merge has p1 ending in a and p2 starting in b (' ' = U+2581) */
     SpCpSlot  *sp_cp_map;
     uint32_t   sp_cp_mask;
@@ -193,33 +282,6 @@ typedef struct {
     int32_t    num_added;
 } BpeModel;
 
-/* 16-byte direct-mapped slot (4 slots per 64B cache line) for 2..8-byte 1- or 2-token words.
- * meta packs [31:28]=key_len (2..8; 0=empty), [27]=is_pair, [26:0]=val0 (< 2^27). */
-#define FAST_META_LEN_SHIFT  28u
-#define FAST_META_PAIR_SHIFT 27u
-#define FAST_META_PAIR_BIT   (1u << FAST_META_PAIR_SHIFT)
-#define FAST_META_VAL0_MASK  0x07FFFFFFu
-
-typedef struct {
-    uint64_t k0;
-    uint32_t meta;
-    int32_t  val1;
-} FastWordSlot;
-
-/* 32-byte slot (2 slots per 64B cache line). key_len == 0 marks an empty slot.
- * For key_len <= 16, k0/k1 store the raw zero-padded key; for key_len > 16, k0 stores
- * the 64-bit hash and k1 stores key_off in key_arena.
- * For val_len <= 3, val0/val1/val2 store token ids directly; for val_len > 3, val0 stores offset in val_arena. */
-typedef struct {
-    uint64_t k0;
-    uint64_t k1;
-    int32_t  val0;
-    int32_t  val1;
-    int32_t  val2;
-    uint16_t key_len;
-    uint16_t val_len;
-} WordCacheSlot;
-
 typedef struct {
     FastWordSlot  *fast;
     WordCacheSlot *slots;
@@ -227,6 +289,7 @@ typedef struct {
     size_t         key_used;
     int32_t       *val_arena;
     size_t         val_used;
+    int            owns_slot_mem;
 } BpeWorkerCache;
 
 typedef struct BpeSlabNode {
@@ -240,6 +303,7 @@ typedef struct {
     int32_t     *buf;
     int64_t      cap;
     int64_t      used;
+    int64_t      chunk_ints;
 } BpeWorkerSlab;
 
 typedef struct {
@@ -336,7 +400,15 @@ typedef struct {
     int32_t        *fb_chunk_idx;
     int32_t         fb_global_start;
     int32_t         ids_from_slab;
+    int32_t         ipc_state;
 } BatchSlot;
+
+typedef struct {
+    const uint8_t *schema_bytes;
+    int64_t        schema_len;
+    const char   **file_paths;
+    int32_t        num_files;
+} BpeIpcStreamConfig;
 
 typedef struct {
     int32_t    num_batches;
@@ -354,7 +426,11 @@ typedef struct {
     int64_t     *fb_byte_start;
     int64_t     *fb_byte_end;
     BpeSlabNode *id_slabs;
+    void        *ipc_ctx;
 } BpeBatchesResult;
+
+#define BPE_SLAB_INTS ((int64_t)(4u << 20))
+#define BPE_IPC_SLAB_INTS ((int64_t)((1u << 20) + (256u << 10)))
 
 /* ---------------------- Inline hashing, UTF-8, cache & merge helpers ----- */
 
@@ -375,35 +451,6 @@ static inline uint64_t hash_u64(uint64_t k) {
     k *= 0xc4ceb9fe1a85ec53ULL;
     k ^= k >> 33;
     return k;
-}
-
-static inline uint64_t hash_bytes(const uint8_t *p, size_t len) {
-    uint64_t h = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)len * 0xbf58476d1ce4e5b9ULL);
-    size_t i = 0;
-    while (i + 8 <= len) {
-        uint64_t w;
-        memcpy(&w, p + i, 8);
-        h ^= w;
-        h *= 0x94d049bb133111ebULL;
-        h ^= h >> 31;
-        i += 8;
-    }
-    if (i + 4 <= len) {
-        uint32_t w32;
-        memcpy(&w32, p + i, 4);
-        h ^= (uint64_t)w32;
-        h *= 0x94d049bb133111ebULL;
-        h ^= h >> 31;
-        i += 4;
-    }
-    while (i < len) {
-        h ^= (uint64_t)p[i++];
-        h *= 0x100000001b3ULL;
-    }
-    h ^= h >> 33;
-    h *= 0xff51afd7ed558ccdULL;
-    h ^= h >> 33;
-    return h | 1ULL; /* reserve 0 for empty slot */
 }
 
 static inline uint64_t bpe_load_u64_zpad(const uint8_t *p, size_t len) {
@@ -438,6 +485,38 @@ static inline uint64_t bpe_load_u64_zpad(const uint8_t *p, size_t len) {
         return v;
     }
     return (len == 1u) ? (uint64_t)p[0] : 0ULL;
+}
+
+static inline uint64_t hash_bytes(const uint8_t *p, size_t len) {
+    if (__builtin_expect(len <= 8u, 1)) {
+        return hash_u64(bpe_load_u64_zpad(p, len) ^ ((uint64_t)len * 0xbf58476d1ce4e5b9ULL)) | 1ULL;
+    }
+    uint64_t h = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)len * 0xbf58476d1ce4e5b9ULL);
+    size_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        h ^= w;
+        h *= 0x94d049bb133111ebULL;
+        h ^= h >> 31;
+        i += 8;
+    }
+    if (i + 4 <= len) {
+        uint32_t w32;
+        memcpy(&w32, p + i, 4);
+        h ^= (uint64_t)w32;
+        h *= 0x94d049bb133111ebULL;
+        h ^= h >> 31;
+        i += 4;
+    }
+    while (i < len) {
+        h ^= (uint64_t)p[i++];
+        h *= 0x100000001b3ULL;
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return h | 1ULL; /* reserve 0 for empty slot */
 }
 
 static inline uint32_t vocab_long_tag(uint64_t h) {
@@ -515,8 +594,24 @@ static inline size_t decode_utf8_cp(const uint8_t *s, size_t p, size_t end, uint
     return 0;
 }
 
-/* Cross-unit prototypes. */
-int idvec_grow(IdVec *v, int64_t extra);
+/* Inline so both the full BPE library and the standalone chat-pack library share it. */
+static inline int idvec_grow(IdVec *v, int64_t extra) {
+    int64_t ncap = v->cap ? v->cap * 2 : 4096;
+    while (ncap < v->len + extra) ncap *= 2;
+    int32_t *nd;
+    if (v->is_slab) {
+        nd = (int32_t *)malloc((size_t)ncap * sizeof(int32_t));
+        if (!nd) return -1;
+        if (v->len > 0) memcpy(nd, v->data, (size_t)v->len * sizeof(int32_t));
+        v->is_slab = 0;
+    } else {
+        nd = (int32_t *)realloc(v->data, (size_t)ncap * sizeof(int32_t));
+        if (!nd) return -1;
+    }
+    v->data = nd;
+    v->cap = ncap;
+    return 0;
+}
 
 static inline int idvec_reserve(IdVec *v, int64_t extra) {
     if (__builtin_expect(v->len + extra <= v->cap, 1)) return 0;
@@ -535,11 +630,30 @@ static const uint64_t FAST_LEN_MASK[9] = {
     0xFFFFFFFFFFFFFFFFULL,
 };
 
-static inline uint32_t fast_cache_index(uint64_t w0, size_t wlen) {
-    uint64_t mixed = (w0 ^ ((uint64_t)wlen << 56)) * 0x9e3779b97f4a7c15ULL;
-    return (uint32_t)(mixed >> (64u - FAST_CACHE_BITS)) & FAST_CACHE_SET_MASK;
+static inline uint64_t bpe_mask_low_bytes(uint64_t v, size_t wlen) {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__BMI2__)
+    return __builtin_ia32_bzhi_di(v, (unsigned)(wlen << 3));
+#else
+    return v & FAST_LEN_MASK[wlen];
+#endif
 }
 
+static inline uint64_t bpe_mask_low_bits(uint64_t v, unsigned nbits) {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__BMI2__)
+    return __builtin_ia32_bzhi_di(v, nbits);
+#else
+    return (nbits >= 64u) ? v : (v & ((1ULL << nbits) - 1ULL));
+#endif
+}
+
+static inline uint32_t fast_cache_index(uint64_t w0, size_t wlen) {
+    uint64_t mixed = (w0 + (uint64_t)wlen) * 0x9e3779b97f4a7c15ULL;
+    return (uint32_t)(mixed >> (64u - FAST_CACHE_BITS));
+}
+
+#ifdef __GNUC__
+__attribute__((always_inline))
+#endif
 static inline int merge_lookup_h(
     const BpeModel *m, uint64_t k, uint64_t h, uint32_t *out_rank, int32_t *out_merged
 ) {
@@ -558,6 +672,9 @@ static inline int merge_lookup_h(
     }
 }
 
+#ifdef __GNUC__
+__attribute__((always_inline))
+#endif
 static inline int merge_lookup(
     const BpeModel *m, int32_t left, int32_t right, uint32_t *out_rank, int32_t *out_merged
 ) {
@@ -567,9 +684,31 @@ static inline int merge_lookup(
 
 void bpe_cache_reset(BpeWorkerCache *c);
 
+static inline size_t bpe_encode_utf8(uint32_t cp, uint8_t *dst) {
+    if (cp <= 0x7Fu) {
+        dst[0] = (uint8_t)cp;
+        return 1;
+    }
+    if (cp <= 0x7FFu) {
+        dst[0] = (uint8_t)(0xC0u | (cp >> 6));
+        dst[1] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        return 2;
+    }
+    if (cp <= 0xFFFFu) {
+        dst[0] = (uint8_t)(0xE0u | (cp >> 12));
+        dst[1] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+        dst[2] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        return 3;
+    }
+    dst[0] = (uint8_t)(0xF0u | (cp >> 18));
+    dst[1] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+    dst[2] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+    dst[3] = (uint8_t)(0x80u | (cp & 0x3Fu));
+    return 4;
+}
+
 /* bpe_json.c */
 int bpe_bytebuf_reserve(ByteBuf *b, size_t extra);
-size_t bpe_encode_utf8(uint32_t cp, uint8_t *dst);
 int bpe_parse_json_string(const uint8_t *s, size_t len, size_t *pos, ByteBuf *out);
 int bpe_parse_json_string_view(
     const uint8_t *s, size_t len, size_t *pos, const uint8_t **out_ptr, size_t *out_len, ByteBuf *scratch
@@ -649,6 +788,7 @@ int bpe_locate_model_fields(
 /* bpe_stack_merge.c */
 int bpe_merge_stack_ids(const BpeModel *m, int32_t *syms, int n);
 int bpe_merge_stack_ascii(const BpeModel *m, const uint8_t *word, int n, int32_t *syms);
+size_t bpe_sp_map_initial_symbols(const BpeModel *m, const uint8_t *word, size_t wlen, int32_t *syms);
 
 static inline int bpe_emit_cache_slot(
     const BpeWorkerCache *cache, const WordCacheSlot *sl, IdVec *out
@@ -686,8 +826,7 @@ static inline int bpe_emit_cache_slot(
     return 0;
 }
 
-/* bpe_word.c / bpe_direct.c */
-size_t bpe_sp_map_initial_symbols(const BpeModel *m, const uint8_t *word, size_t wlen, int32_t *syms);
+/* bpe_word.c */
 int bpe_direct_vocab_lookup(
     const DirectVocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
     const uint8_t *arena, const uint8_t *key, size_t len, int32_t *out_id
@@ -706,6 +845,10 @@ size_t bpe_next_pretoken_qwen3_llama3_slow(
 size_t bpe_next_pretoken_o200k_tekken_slow(
     const uint8_t *s, size_t p, size_t end, int allow_contraction, int max_digits, int has_nfc
 );
+size_t bpe_next_pretoken_o200k(const uint8_t *s, size_t p, size_t end, int has_nfc);
+size_t bpe_next_pretoken_qwen3_llama3(const uint8_t *s, size_t p, size_t end, int max_digits, int has_nfc);
+size_t bpe_next_pretoken_tekken(const uint8_t *s, size_t p, size_t end, int has_nfc);
+size_t bpe_next_pretoken_sp(const BpeModel *m, const uint8_t *s, size_t p, size_t end);
 
 /* bpe_batches.c */
 BpeWorkerCache *bpe_cache_create(void);
@@ -713,12 +856,21 @@ void bpe_cache_free(BpeWorkerCache *c);
 int32_t *bpe_slab_alloc_ids(BpeWorkerSlab *slab, int64_t count, int *out_from_slab);
 void fbvec_free(FbVec *f);
 int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32_t chunk_id);
-int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdVec *out);
 
 /* bpe_encode_sp.c */
 int bpe_encode_segment_sp(
     const BpeModel *m, BpeWorkerCache *cache,
     const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len
+);
+
+/* bpe_word.c */
+int bpe_emit_pretoken_miss(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
+    IdVec *out, int32_t **wp_ptr
+);
+int bpe_emit_pretoken_slow(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
+    IdVec *out, int32_t **wp_ptr
 );
 
 /* bpe_encode_qwen.c */
@@ -739,12 +891,6 @@ int bpe_encode_segment_tekken(
     IdVec *out, int64_t stop_at_len, int has_nfc
 );
 
-/* bpe_model.c */
-int bpe_nfc_normalize_utf8(
-    const uint8_t *src, size_t len, uint8_t *stack_buf, size_t stack_cap,
-    uint8_t **out_buf, size_t *out_len
-);
-
 /* bpe_scan.c */
 int bpe_scan_document(
     const BpeModel *m, const uint8_t *s, size_t len, int has_nfc, int skip_added,
@@ -758,8 +904,67 @@ int bpe_encode_one_doc_flags(
     int32_t doc_idx, int32_t chunk_id, int32_t eos_id, int32_t cap, int32_t flags,
     IdVec *ids, FbVec *fb, int32_t *doc_offs, int *has_empty_doc
 );
+int bpe_encode_span_for_chat(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t dlen,
+    int32_t cap, int32_t flags, IdVec *ids, int *out_fallback
+);
+
+typedef struct {
+    BpeWorkerCache *(*cache_create)(void);
+    void (*cache_free)(BpeWorkerCache *c);
+    int (*encode_span)(
+        const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t dlen,
+        int32_t cap, int32_t flags, IdVec *ids, int *out_fallback
+    );
+} BpeChatEncodeOps;
+
+const BpeChatEncodeOps *bpe_get_chat_encode_ops(void);
+
+/* bpe_batches.c (direct Arrow IPC streaming for packed batches) */
+BpeBatchesResult *bpe_encode_batches_to_ipc_mt(
+    const BpeModel *m,
+    const ArrowChunkDesc *chunks,
+    int32_t num_chunks,
+    int64_t total_rows,
+    int32_t batch_size,
+    int32_t eos_id,
+    int32_t cap,
+    int32_t pack_mode,
+    int32_t seq_length,
+    int32_t encode_flags,
+    int32_t num_threads,
+    const BpeIpcStreamConfig *ipc_cfg
+);
+int32_t bpe_finish_ipc_batches_mt(
+    BpeBatchesResult *res,
+    const int32_t *fb_ids,
+    const int32_t *fb_offsets,
+    int64_t *out_file_bytes,
+    int64_t *out_file_rows
+);
 
 /* bpe_pack.c */
+void bpe_chunk_result_free(BpeChunkResult *res);
+BpeChunkResult *bpe_encode_chunk_flags(
+    const BpeModel *m, BpeWorkerCache *cache,
+    const uint8_t *data, const void *offsets_ptr, int32_t is_large_offsets,
+    int64_t arr_offset, int32_t num_docs, int32_t eos_id, int32_t cap, int32_t flags
+);
+BpeChunkResult *bpe_encode_chunk(
+    const BpeModel *m, BpeWorkerCache *cache,
+    const uint8_t *data, const void *offsets_ptr, int32_t is_large_offsets,
+    int64_t arr_offset, int32_t num_docs, int32_t eos_id, int32_t cap
+);
+void bpe_copy_result(const BpeChunkResult *res, int32_t *out_ids, int32_t *out_offsets);
+int32_t bpe_splice_fallbacks(
+    const BpeChunkResult *res, const int32_t *fb_ids, const int32_t *fb_id_offsets,
+    int32_t eos_id, int32_t cap, int32_t *out_ids, int32_t *out_offsets, int64_t *out_num_ids
+);
+int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdVec *out);
+int bpe_nfc_normalize_utf8(
+    const uint8_t *src, size_t len, uint8_t *stack_buf, size_t stack_cap,
+    uint8_t **out_buf, size_t *out_len
+);
 void bfd_scratch_free(BfdScratch *sc);
 BpePackedResult *bpe_pack_bfd_with_slab(
     const int32_t *in_ids, const int32_t *in_offsets, int64_t arr_offset,
@@ -827,6 +1032,26 @@ typedef struct {
     ChatRenderOutChunk *chunks;
 } ChatRenderResult;
 
+typedef struct {
+    int32_t *ids;
+    int32_t *offsets;
+    uint8_t *flags;
+    int64_t num_rows;
+    int64_t total_ids;
+    int32_t *fb_local_row;
+    int64_t *fb_text_offs;
+    uint8_t *fb_text_data;
+    int32_t fb_count;
+    int64_t fb_text_bytes;
+} ChatEncodeOutChunk;
+
+typedef struct {
+    int32_t num_out_chunks;
+    int32_t total_fallbacks;
+    int32_t status;
+    ChatEncodeOutChunk *chunks;
+} ChatEncodeResult;
+
 ChatRenderResult *bpe_render_muse_chat_arrow(
     const ChatArrowChunkDesc *in_chunks,
     int32_t num_in_chunks,
@@ -834,6 +1059,18 @@ ChatRenderResult *bpe_render_muse_chat_arrow(
     int32_t num_threads
 );
 void bpe_chat_render_result_free(ChatRenderResult *res);
+
+ChatEncodeResult *bpe_render_and_encode_muse_chat_arrow(
+    const ChatArrowChunkDesc *in_chunks,
+    int32_t num_in_chunks,
+    const ChatRenderTemplateParams *params,
+    const BpeChatEncodeOps *ops,
+    const void *bpe_model,
+    int32_t max_length,
+    int32_t encode_flags,
+    int32_t num_threads
+);
+void bpe_chat_encode_result_free(ChatEncodeResult *res);
 
 int32_t bpe_finalize_chat_ids(
     const int32_t *in_ids, const int32_t *in_offs, int32_t num_rows,
@@ -851,6 +1088,26 @@ int32_t bpe_fill_chat_ids_chunks_mt(
     int32_t bos_id, const int32_t *row_closer_id, int32_t max_length,
     int32_t num_threads, int32_t *out_ids, int32_t *out_offs
 );
+typedef struct {
+    int32_t *ids;
+    int32_t *offsets;
+    int32_t *seq_lengths;
+    int32_t *seq_offsets;
+    int64_t  num_ids;
+    int32_t  num_frags;
+    int32_t  num_bins;
+    int32_t  kept_rows;
+} BpeChatPackedResult;
+
+BpeChatPackedResult *bpe_pack_bfd_chat_chunks_mt(
+    const int32_t * const *chunk_ids, const int32_t * const *chunk_offs,
+    const int32_t *chunk_rows, int32_t num_chunks,
+    int32_t bos_id, const int32_t *row_closer_id, int32_t max_length,
+    int32_t seq_length, int32_t split_overflow, int32_t pack_batch_rows,
+    int32_t num_threads
+);
+void bpe_chat_packed_result_free(BpeChatPackedResult *res);
+
 int bpe_build_chat_labels(
     const int32_t *ids, const int32_t *offs, int32_t num_rows,
     const int32_t *resp, int32_t resp_len, const int32_t *eos, int32_t n_eos,

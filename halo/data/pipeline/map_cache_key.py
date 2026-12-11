@@ -41,6 +41,9 @@ _SCALAR_TYPES = (str, int, float, bool, type(None))
 # rewrites it): hashed, it would key on the last call and split the writer rank from its peers.
 _MUTABLE_BACKEND_STATE_KEYS = ("padding", "truncation")
 _MAX_TOKENIZER_SIG_CACHE = 64
+_FAST_STRIP_MIN_BYTES = 65536
+_VOCAB_MD5_SENTINEL = "__halo_vocab_md5__"
+_MERGES_MD5_SENTINEL = "__halo_merges_md5__"
 
 _unfingerprintable_warned: set[tuple[str, str]] = set()
 
@@ -86,6 +89,47 @@ def _template_sig(chat_template: Any) -> str | None:
     return None
 
 
+def _strip_bpe_vocab_merges_spans(raw_bytes: bytes) -> bytes | None:
+    """Replace large deterministic BPE ``vocab`` and ``merges`` JSON spans with their MD5 digests so
+    ``json.loads`` + ``json.dumps(sort_keys=True)`` only parses the small non-vocab tokenizer metadata (~100x faster
+    on 18 MB O200K tokenizers while still canonicalizing every dict such as ``TemplateProcessing.special_tokens``)."""
+    if len(raw_bytes) < _FAST_STRIP_MIN_BYTES or not raw_bytes.endswith(b"}}"):
+        return None
+    model_pos = raw_bytes.find(b'"model":{')
+    if model_pos < 0:
+        return None
+    vocab_key = raw_bytes.find(b'"vocab":{', model_pos)
+    if vocab_key < 0:
+        return None
+    vocab_start = vocab_key + len(b'"vocab":')
+    merges_marker = raw_bytes.find(b'},"merges":[', vocab_start)
+    if merges_marker < 0:
+        return None
+    vocab_end = merges_marker + 1
+    merges_start = merges_marker + len(b'},"merges":')
+    merges_end = len(raw_bytes) - 2
+    if merges_end <= merges_start or raw_bytes[merges_end - 1] != ord("]"):
+        return None
+    if raw_bytes.find(b'},"', merges_start, merges_end) != -1:
+        return None
+    vocab_md5 = hashlib.md5(memoryview(raw_bytes)[vocab_start:vocab_end]).hexdigest().encode("ascii")
+    merges_md5 = hashlib.md5(memoryview(raw_bytes)[merges_start:merges_end]).hexdigest().encode("ascii")
+    return b"".join(
+        (
+            raw_bytes[:vocab_start],
+            b'{"',
+            _VOCAB_MD5_SENTINEL.encode("ascii"),
+            b'":"',
+            vocab_md5,
+            b'"},"merges":["',
+            _MERGES_MD5_SENTINEL.encode("ascii"),
+            b'","',
+            merges_md5,
+            b'"]}}',
+        )
+    )
+
+
 def _tokenizer_content_sig(val: Any) -> str | None:
     """Content hash of what a tokenizer does to text: its fast backend's state minus the per-call keys, else its
     vocab. ``None`` when neither is readable, warned once per type when reading raised: the ``name_or_path``
@@ -98,7 +142,25 @@ def _tokenizer_content_sig(val: Any) -> str | None:
             cached = _backend_sig_cache.get(raw_key)
             if cached is not None:
                 return cached
-            state = json.loads(raw_bytes)
+            state = None
+            stripped = _strip_bpe_vocab_merges_spans(raw_bytes)
+            if stripped is not None:
+                try:
+                    candidate = json.loads(stripped)
+                except ValueError:
+                    candidate = None
+                if (
+                    isinstance(candidate, dict)
+                    and isinstance(candidate.get("model"), dict)
+                    and candidate["model"].get("type") == "BPE"
+                    and isinstance(candidate["model"].get("vocab"), dict)
+                    and _VOCAB_MD5_SENTINEL in candidate["model"]["vocab"]
+                    and isinstance(candidate["model"].get("merges"), list)
+                    and candidate["model"]["merges"][:1] == [_MERGES_MD5_SENTINEL]
+                ):
+                    state = candidate
+            if state is None:
+                state = json.loads(raw_bytes)
             for key in _MUTABLE_BACKEND_STATE_KEYS:
                 state.pop(key, None)
             digest = hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]

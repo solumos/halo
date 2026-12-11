@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 from functools import partial
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -27,6 +28,7 @@ from transformers.models.muse_spark.modeling_muse_spark import (
 
 from halo.checkpoint.reading import parse_safetensors_header
 from halo.kernels import muse_spark as ms_kernels
+from halo.kernels.lowp import frozen_bank as fb
 from halo.model_loading.lazy_safetensors.materialization import (
     WeightAction,
     WeightPlan,
@@ -34,9 +36,17 @@ from halo.model_loading.lazy_safetensors.materialization import (
     _shard_readahead_ranges,
 )
 from halo.models import kernel_warmups
-from halo.models.attention.backend_setup import mark_all_ones_mask
+from halo.models.attention import backend_setup
+from halo.models.attention.backend_setup import (
+    _fa4_bwd_packable,
+    mark_all_ones_mask,
+    warm_fa4_kernels,
+)
+from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy
 from halo.models.families import muse_spark as family
 from halo.models.gradient_checkpointing import active_recompute_scope, scoped_checkpoint_func
+from halo.models.kernel_warmups import warmup_hints_scope
+from tests.common.attention_stubs import install_compile_counting_cute
 from tests.common.models import TINY_MUSE_SPARK_TEXT_CONFIG
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
@@ -347,12 +357,49 @@ def test_fused_attn_proj_lora_cat_cast_out(monkeypatch):
     assert len(outs) == 4 and outs[0].shape == (2, 4, 16)
 
 
-def test_warmup_rotation_by_local_rank(monkeypatch):
-    """Rotating warmup units by ``LOCAL_RANK`` preserves coverage while starting ranks on distinct variants."""
+def test_fa4_warmup_skips_unreachable_muse_spark_towers_and_rotates_by_local_rank(monkeypatch):
+    """Muse Spark refuses image rows, so FA4 warmup skips its non-causal towers; rotating by LOCAL_RANK covers the
+    exact same kernel set while starting different ranks on distinct variants."""
+    assert _fa4_bwd_packable(128, 8, 128, has_sink=False) is True
+    assert _fa4_bwd_packable(16, 16, 128, has_sink=False) is False
+    assert _fa4_bwd_packable(128, 8, 128, has_sink=True) is False
+    assert _fa4_bwd_packable(128, 8, 256, has_sink=False) is False
+
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
     monkeypatch.setenv("LOCAL_RANK", "2")
     assert kernel_warmups.rotate_units_for_local_rank([0, 1, 2, 3, 4, 5, 6, 7]) == [2, 6, 3, 7, 0, 4, 1, 5]
     assert ms_kernels._rotated_for_local_rank([0, 1, 2, 3]) == [2, 3, 0, 1]
+
+    model = tiny_family_model(TINY_MOE_FAMILIES["muse_spark"]).to(torch.bfloat16).train()
+    model.config._attn_implementation = "flash_attention_4"
+    for module in model.modules():
+        if hasattr(module, "config") and hasattr(module.config, "_attn_implementation"):
+            module.config._attn_implementation = "flash_attention_4"
+
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    cute_r0 = install_compile_counting_cute(monkeypatch)
+    warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert cute_r0.compiled and not any(not key.causal for key in cute_r0.compiled)
+
+    monkeypatch.setenv("LOCAL_RANK", "2")
+    cute_r2 = install_compile_counting_cute(monkeypatch)
+    warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert cute_r2.compiled == cute_r0.compiled
+    assert cute_r2.calls[0] != cute_r0.calls[0]
+
+    # Trainable sinks strip learnable_sink inside _with_sink_grad and still run pack_gqa=0/1.
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+    cute_sinks = install_compile_counting_cute(monkeypatch)
+    gpt_model = tiny_family_model(TINY_MOE_FAMILIES["gpt_oss"]).to(torch.bfloat16).train()
+    apply_sinks_policy(
+        gpt_model, gpt_model.config, policy=SinksPolicy.TRAINABLE, attn_implementation="flash_attention_4"
+    )
+    gpt_model.config._attn_implementation = "flash_attention_4"
+    warm_fa4_kernels(gpt_model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    dlse_packed = {key.packed_kv_heads for key in cute_sinks.compiled if key.backward and key.dlse}
+    assert 0 in dlse_packed and any(h > 0 for h in dlse_packed)
 
 
 def test_safetensors_header_byte_range_matches_direct_pread_layout(tmp_path):
@@ -389,8 +436,9 @@ def test_safetensors_header_byte_range_matches_direct_pread_layout(tmp_path):
     assert torch.equal(got, experts[2:5])
 
 
-def test_muse_spark_rms_norm_patch(monkeypatch):
-    """``MuseSparkRMSNorm`` patches idempotently with exact CPU fallback."""
+def test_muse_spark_rms_norm_patch_and_fa4_window_pruning(monkeypatch):
+    """``MuseSparkRMSNorm`` patches idempotently with exact CPU fallback, and ``warm_fa4_kernels`` prunes
+    unreachable ``window >= 128`` single-block compiles and windows ``>= max_seq_len``."""
     family.apply_muse_spark_patches()
     first_rms_fwd = MuseSparkRMSNorm.forward
     family.apply_muse_spark_patches()
@@ -410,6 +458,192 @@ def test_muse_spark_rms_norm_patch(monkeypatch):
         ref = family.UPSTREAM_RMS_NORM_FORWARD(norm, x)
         assert torch.equal(out_on, ref)
         assert torch.equal(out_off, ref)
+
+    # Muse Spark sliding_window=2048 >= 128: single-block (length=128) with window is unreachable and skipped;
+    # max_seq_len=2048 skips the sliding-window family completely.
+    model = tiny_family_model(TINY_MOE_FAMILIES["muse_spark"], overrides={"sliding_window": 256}).to(torch.bfloat16)
+    model.config._attn_implementation = "flash_attention_4"
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+
+    cute_all = install_compile_counting_cute(monkeypatch)
+    warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert any(key.window and not key.single_block for key in cute_all.compiled)
+    assert not any(key.window and key.single_block for key in cute_all.compiled)
+
+    cute_short = install_compile_counting_cute(monkeypatch)
+    with warmup_hints_scope(max_seq_len=256):
+        warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert cute_short.compiled
+    assert not any(key.window for key in cute_short.compiled)
+
+
+def test_muse_spark_replay_lora_and_step2_replay_budget_parity(monkeypatch):
+    """``_ReplayAttnProjLoRA`` and ``_ReplaySingleProjLoRA`` match forward/backward gradients of their fused
+    counterparts (including Layer-0 frozen ``x``), and ``reserve_recompute_replay_bytes`` holds Steps 1-2 at the
+    conservative 1/16 cap before expanding on Step 3+."""
+    torch.manual_seed(23)
+    b, s, h, dq, dk, dv, dg, r = 2, 5, 16, 16, 8, 8, 16, 4
+    wq = torch.randn(dq, h)
+    wk = torch.randn(dk, h)
+    wv = torch.randn(dv, h)
+    wg = torch.randn(dg, h)
+    qa0, ka0, va0, ga0 = (torch.randn(r, h) for _ in range(4))
+    qb0, kb0, vb0, gb0 = (torch.randn(d, r) for d in (dq, dk, dv, dg))
+    scales = (0.5, 0.5, 0.5, 0.5)
+    gq = torch.randn(b, s, 2, dq // 2)
+    gk = torch.randn(b, s, 1, dk)
+    gv = torch.randn(b, s, dv)
+    gg = torch.randn(b, s, dg)
+
+    for req_x in (True, False):
+        x0 = torch.randn(b, s, h)
+        xr = x0.clone().requires_grad_(req_x)
+        as_r = [t.clone().requires_grad_(True) for t in (qa0, ka0, va0, ga0)]
+        bs_r = [t.clone().requires_grad_(True) for t in (qb0, kb0, vb0, gb0)]
+        qr, kr, vr, gr = family._FusedAttnProjLoRA.apply(
+            xr, wq, wk, wv, wg, None, None, None, None, *as_r, *bs_r, scales
+        )
+        ((qr.view_as(gq) * gq).sum() + (kr.view_as(gk) * gk).sum() + (vr * gv).sum() + (gr * gg).sum()).backward()
+
+        with torch.no_grad():
+            (_, _, sv, sg), _, h_all, *_ = family._fused_attn_proj_lora_fwd_impl(
+                x0, wq, wk, wv, wg, None, None, None, None, qa0, ka0, va0, ga0, qb0, kb0, vb0, gb0, scales
+            )
+        xp = x0.clone().requires_grad_(req_x)
+        as_p = [t.clone().requires_grad_(True) for t in (qa0, ka0, va0, ga0)]
+        bs_p = [t.clone().requires_grad_(True) for t in (qb0, kb0, vb0, gb0)]
+        qp, kp, vp, gp = family._ReplayAttnProjLoRA.apply(
+            xp, wq, wk, wv, wg, None, None, None, None, *as_p, *bs_p, scales, h_all, sv, sg, gq.shape, gk.shape
+        )
+        assert qp.shape == gq.shape and kp.shape == gk.shape
+        torch.testing.assert_close(vp, vr, rtol=0, atol=0)
+        torch.testing.assert_close(gp, gr, rtol=0, atol=0)
+        (qp * gq).sum().add((kp * gk).sum()).add((vp * gv).sum()).add((gp * gg).sum()).backward()
+        if req_x:
+            torch.testing.assert_close(xp.grad, xr.grad, rtol=1e-5, atol=1e-5)
+        else:
+            assert xp.grad is None
+        for ap, ar in zip(as_p, as_r, strict=True):
+            torch.testing.assert_close(ap.grad, ar.grad, rtol=1e-5, atol=1e-5)
+        for bp, br in zip(bs_p, bs_r, strict=True):
+            torch.testing.assert_close(bp.grad, br.grad, rtol=1e-5, atol=1e-5)
+
+    # _ReplaySingleProjLoRA matches _FusedSingleProjLoRA exactly.
+    xo = torch.randn(b, s, h)
+    wo = torch.randn(h, h)
+    oa0, ob0 = torch.randn(r, h), torch.randn(h, r)
+    go = torch.randn(b, s, h)
+    xor = xo.clone().requires_grad_(True)
+    oar, obr = oa0.clone().requires_grad_(True), ob0.clone().requires_grad_(True)
+    outr = family._FusedSingleProjLoRA.apply(xor, wo, None, oar, obr, 0.25)
+    (outr * go).sum().backward()
+    with torch.no_grad():
+        sout, _, sh, sa_c, *_ = family._fused_single_proj_lora_fwd_impl(xo, wo, None, oa0, ob0, 0.25)
+    xop = xo.clone().requires_grad_(True)
+    oap, obp = oa0.clone().requires_grad_(True), ob0.clone().requires_grad_(True)
+    outp = family._ReplaySingleProjLoRA.apply(xop, wo, None, oap, obp, 0.25, sh, sa_c, sout)
+    torch.testing.assert_close(outp, outr, rtol=0, atol=0)
+    (outp * go).sum().backward()
+    torch.testing.assert_close(xop.grad, xor.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(oap.grad, oar.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(obp.grad, obr.grad, rtol=1e-5, atol=1e-5)
+
+    # reserve_recompute_replay_bytes holds Steps 1-2 at total_mem // 16 even if reserved >= 60%, then expands Step 3+.
+    total = 140 << 30
+    fake_dev = SimpleNamespace(type="cuda", index=99)
+    monkeypatch.setattr(backend_setup, "_device_total_memory", lambda _d: total)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 46 << 30)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 93 << 30)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _d: 93 << 30)
+    try:
+        # Step 1 (completed_steps == 0): single-layer > total//128 rejected; 6 GiB fits, +4 GiB (> 8.75 GiB) rejected.
+        assert backend_setup.reserve_recompute_replay_bytes(fake_dev, 2 << 30) is None
+        l1 = backend_setup.reserve_recompute_replay_bytes(fake_dev, 1 << 30)
+        assert l1 is not None
+        l1.release()
+        assert backend_setup._replay_completed_steps.get(99) == 1
+
+        # Step 2 (completed_steps == 1): STILL held at conservative 1/128 single-layer & 1/16 total cap despite 93 GiB!
+        assert backend_setup.reserve_recompute_replay_bytes(fake_dev, 2 << 30) is None
+        l2 = backend_setup.reserve_recompute_replay_bytes(fake_dev, 1 << 30)
+        assert l2 is not None
+        l2.release()
+        assert backend_setup._replay_completed_steps.get(99) == 2
+
+        # Step 3+ (completed_steps == 2): unlocked to unreserved_budget (1 + 47 - 20 = 28 GiB -> 2 GiB accepted!).
+        l3 = backend_setup.reserve_recompute_replay_bytes(fake_dev, 2 << 30)
+        assert l3 is not None
+        l3.release()
+    finally:
+        backend_setup._replay_live_bytes.pop(99, None)
+        backend_setup._replay_current_peak_bytes.pop(99, None)
+        backend_setup._replay_completed_peak_bytes.pop(99, None)
+        backend_setup._replay_completed_steps.pop(99, None)
+
+
+def test_reserve_spark_attn_replay_bytes_protects_nvfp4_persistent_banks(monkeypatch):
+    fake_dev = SimpleNamespace(type="cuda", index=98)
+    fallback_calls: list[tuple[object, int, int]] = []
+
+    def _fake_fallback(dev, nbytes, *, reserve_margin_bytes=0, min_free_bytes=None):
+        del min_free_bytes
+        fallback_calls.append((dev, nbytes, reserve_margin_bytes))
+        return "bf16_lease"
+
+    monkeypatch.setattr(family, "reserve_recompute_replay_bytes", _fake_fallback)
+    try:
+        # BF16 (no frozen banks calibrated): resolve_post_budget_replay_spare_bytes returns None -> normal budget.
+        monkeypatch.setattr(family, "resolve_post_budget_replay_spare_bytes", lambda _d: None)
+        assert family._reserve_spark_attn_replay_bytes(fake_dev, 1 << 20, reserve_margin_bytes=2 << 20) == "bf16_lease"
+        assert fallback_calls == [(fake_dev, 1 << 20, 2 << 20)]
+
+        # NVFP4 Steps 1-5 (uncalibrated): spare == 0 -> refuses replay to protect persistent-bank pinning.
+        monkeypatch.setattr(family, "resolve_post_budget_replay_spare_bytes", lambda _d: 0)
+        monkeypatch.setattr(fb, "resolve_post_budget_replay_spare_bytes", lambda _d: 0)
+        assert family._reserve_spark_attn_replay_bytes(fake_dev, 1 << 20) is None
+
+        # NVFP4 Step 6+ (calibrated): spare > 0 -> enforces shared live-byte cap and releases cleanly.
+        monkeypatch.setattr(family, "resolve_post_budget_replay_spare_bytes", lambda _d: 10 << 20)
+        monkeypatch.setattr(fb, "resolve_post_budget_replay_spare_bytes", lambda _d: 10 << 20)
+        monkeypatch.setattr(fb, "_has_output_replay_headroom", lambda *_a, **_kw: True)
+        l1 = family._reserve_spark_attn_replay_bytes(fake_dev, 6 << 20)
+        assert l1 is not None
+        assert family._reserve_spark_attn_replay_bytes(fake_dev, 5 << 20) is None
+        l2 = family._reserve_spark_attn_replay_bytes(fake_dev, 4 << 20)
+        assert l2 is not None
+        l1.release()
+        l1.release()  # idempotent
+        assert fb._auto_replay_live_bytes.get(98) == 4 << 20
+        l2.release()
+        assert fb._auto_replay_live_bytes.get(98, 0) == 0
+    finally:
+        fb._auto_replay_live_bytes.pop(98, None)
+
+
+def test_spark_attn_proj_kv_cat_bwd_parity():
+    """Muse Spark (g_k, g_v) cat backward matches reference F.linear & LoRA gradients across Full-SFT and LoRA."""
+    torch.manual_seed(31)
+    bsz, seq, hidden = 2, 48, 256
+    dq, dk, dv, dg = 256, 32, 32, 256
+    x0 = torch.randn(bsz, seq, hidden, dtype=torch.float32)
+    wq, wk, wv, wg = (torch.randn(d, hidden, dtype=torch.float32) for d in (dq, dk, dv, dg))
+    cs = tuple(torch.randn(bsz, seq, d, dtype=torch.float32) for d in (dq, dk, dv, dg))
+
+    # Full-SFT _FusedAttnProjPlain
+    x_ref = x0.clone().requires_grad_(True)
+    ws_ref = [w.clone().requires_grad_(True) for w in (wq, wk, wv, wg)]
+    o_ref = tuple(torch.nn.functional.linear(x_ref, w) for w in ws_ref)
+    sum((o * c).sum() for o, c in zip(o_ref, cs, strict=True)).backward()
+
+    x_fus = x0.clone().requires_grad_(True)
+    ws_fus = [w.clone().requires_grad_(True) for w in (wq, wk, wv, wg)]
+    o_fus = family._FusedAttnProjPlain.apply(x_fus, *ws_fus)
+    sum((o * c).sum() for o, c in zip(o_fus, cs, strict=True)).backward()
+
+    torch.testing.assert_close(x_fus.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+    for w_f, w_r in zip(ws_fus, ws_ref, strict=True):
+        torch.testing.assert_close(w_f.grad, w_r.grad, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":

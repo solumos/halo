@@ -191,6 +191,12 @@ def uses_ep_slice_mm() -> bool:
     return env_flag("HALO_EP_SLICE_MM", True)
 
 
+def uses_ep_async_dw() -> bool:
+    """Whether plain bf16 leaf expert weight gradients and parallel dense MLP branches overlap with DeepEP on a shared
+    side CUDA stream."""
+    return env_flag("HALO_EP_ASYNC_DW", True)
+
+
 def uses_fused_moe_routing() -> bool:
     """Whether single-group ``EPGroupLimitedMoELayerBase`` routing uses the fused Triton kernel on CUDA."""
     return env_flag("HALO_FUSED_MOE_ROUTING", True)
@@ -204,6 +210,11 @@ def uses_gemma4_fused_layer() -> bool:
 def uses_gemma4_fused_gate_up() -> bool:
     """Whether Gemma 4 dense MLPs concatenate ``gate_proj`` and ``up_proj`` weights into one GEMM + packed GLU."""
     return env_flag("HALO_GEMMA4_FUSED_GATE_UP", True)
+
+
+def uses_gemma4_fused_qkv_sep() -> bool:
+    """Whether Gemma 4 attention fuses QKV/QK RMSNorm + RoPE over separate FSDP2 projection outputs."""
+    return env_flag("HALO_GEMMA4_FUSED_QKV_SEP", True)
 
 
 def uses_gptoss_fused_aux_loss() -> bool:
@@ -230,6 +241,34 @@ def uses_fsdp_shard_frozen() -> bool:
     """Whether ZeRO-2 (``fsdp_reshard_after_forward=False``) shards large frozen non-EP modules (non-tied
     ``embed_tokens`` and per-layer LoRA ``base_layer`` groups) with lockstep resharding."""
     return env_flag("HALO_FSDP_SHARD_FROZEN", True)
+
+
+def uses_direct_flash_replay() -> bool:
+    """Whether reentrant gradient checkpointing caches Pass-1 direct FlashAttention / wide-head tiled attention
+    outputs and LSE to skip Pass-2 forward recompute on long sequences."""
+    return env_flag("HALO_DIRECT_FLASH_REPLAY", True)
+
+
+def uses_mamba2_replay() -> bool:
+    """Whether reentrant gradient checkpointing caches Pass-1 Mamba-2 core intermediates to skip Pass-2
+    conv1d + 5-stage SSD + grouped gated RMSNorm forward recompute."""
+    return env_flag("HALO_MAMBA2_REPLAY", True)
+
+
+def uses_numa_affinity() -> bool:
+    """Whether each rank binds its process CPU affinity to its bound CUDA device's local NUMA node at startup."""
+    return env_flag("HALO_NUMA_AFFINITY", True)
+
+
+def uses_synchronized_gc() -> bool:
+    """Whether multi-rank training freezes long-lived Python objects and runs cyclic GC in lockstep across ranks."""
+    return env_flag("HALO_SYNC_GC", True)
+
+
+def uses_adaptive_checkpointing() -> bool:
+    """Whether CUDA training runs with gradient checkpointing measure one step and relax checkpointing on layers that
+    fit safely within spare device memory."""
+    return env_flag("HALO_ADAPTIVE_CHECKPOINT", True)
 
 
 def watchdog_bounded_seconds() -> float:
