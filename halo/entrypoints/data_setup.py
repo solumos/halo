@@ -23,6 +23,7 @@ from halo.callbacks.generate_examples import GenerateExamplesCallback
 from halo.callbacks.token_mix_checkpoint import TokenMixCheckpointCallback, find_saved_token_mix
 from halo.checkpoint.format import TRAINER_STATE_FILE
 from halo.config_validation import differs_from_default, reject_non_default_args, reject_unsupported_args
+from halo.data.arrow_ipc import write_arrow_ipc_file
 from halo.data.collators.vlm import VLMDataCollator
 from halo.data.conversation import template_column_kwargs
 from halo.data.pipeline.coordinated_map import (
@@ -691,6 +692,8 @@ def _tokenize_chat_split_cached(
     if caching and load_from_cache_file and cache_file_path and os.path.isfile(cache_file_path):
         return Dataset.from_file(cache_file_path, split=split_ds.split)
     will_pack = pack_strategy is not None
+    direct_bfd = pack_strategy in ("bfd", "bfd_split")
+    kept_rows_out: list[int] | None = [] if direct_bfd else None
     table = tokenize_chat_split_to_table(
         split_ds,
         tokenizer,
@@ -699,21 +702,29 @@ def _tokenize_chat_split_cached(
         render_kwargs=render_kwargs,
         num_proc=num_proc,
         include_attention_mask=not will_pack,
+        pack_strategy=pack_strategy if direct_bfd else None,
+        kept_rows_out=kept_rows_out,
     )
+    already_packed = direct_bfd and "seq_lengths" in table.column_names
     if pre_pack_counts is not None:
-        pre_pack_counts[split_name] = table.num_rows
+        if already_packed and kept_rows_out:
+            pre_pack_counts[split_name] = sum(kept_rows_out)
+        else:
+            pre_pack_counts[split_name] = table.num_rows
     if will_pack:
         assert pack_strategy is not None
-        table = pack_arrow_table_batches(table, max_length, pack_strategy, num_workers=num_proc)
+        if not already_packed:
+            table = pack_arrow_table_batches(table, max_length, pack_strategy, num_workers=num_proc)
         features = _FAST_CHAT_PACKED_FEATURES
     else:
         features = _FAST_CHAT_FEATURES
     if caching and cache_file_path:
         tmp_path = f"{cache_file_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         try:
-            with ArrowWriter(path=tmp_path, features=features) as writer:
-                writer.write_table(table)
-                writer.finalize()
+            if not write_arrow_ipc_file(table, features, tmp_path):
+                with ArrowWriter(path=tmp_path, features=features) as writer:
+                    writer.write_table(table)
+                    writer.finalize()
             os.replace(tmp_path, cache_file_path)
         except BaseException:
             with contextlib.suppress(OSError):

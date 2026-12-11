@@ -74,8 +74,16 @@ class EPInklingMoELayer(EPMoELayerBase):
 
         # Routing runs in fp32, but the shared FFN is a bf16 bmm: an fp32 gamma promotes its
         # activations and mismatches ``down_proj``. Stock HF's gammas carry the input dtype.
-        shared_fn = partial(self.shared_experts, residuals, gammas=shared_gammas.to(input_dtype))
+        gammas_cast = shared_gammas.to(input_dtype)
+        shared_fn = partial(self.shared_experts, residuals, gammas=gammas_cast)
 
         return self._dispatch_compute_combine_shared(
-            flat, topk_indices.long(), topk_weights.float(), input_dtype, orig_shape, shared_fn
+            flat,
+            topk_indices.long(),
+            topk_weights.float(),
+            input_dtype,
+            orig_shape,
+            shared_fn,
+            shared_input=residuals,
+            extra_side_tensors=(gammas_cast,),
         )

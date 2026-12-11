@@ -1706,5 +1706,297 @@ def test_chunked_rescue_accounts_for_chunk_temp_and_retries_8_chunks(monkeypatch
     assert seen_chunks == [4, 8] and len(released) == 1 and res.shape == (2, 4)
 
 
+def test_frozen_bank_output_replay_skips_pass2_and_matches_exact_grads(monkeypatch):
+    """Reentrant Pass-1 stash + Pass-2 replay skips Pass-2 dequantization and matches exact outputs and input grads."""
+    monkeypatch.setenv("HALO_FROZEN_BANK_REPLAY", "1")
+    torch.manual_seed(17)
+    bank = _random_mxfp8_bank(experts=2, n=16, k=32, seed=17)
+    offs = torch.tensor([3, 6], dtype=torch.int32)
+    x_ref = torch.randn(6, 32, dtype=torch.bfloat16, requires_grad=True)
+    x_rep = x_ref.detach().clone().requires_grad_(True)
+    go = torch.randn(6, 16, dtype=torch.bfloat16)
+
+    out_ref = torch.utils.checkpoint.checkpoint(
+        lambda t: frozen_bank_grouped_mm(t, bank, offs=offs), x_ref, use_reentrant=True
+    )
+    out_ref.backward(go)
+
+    dequant_calls = 0
+    orig_dequant = FrozenExpertBank.dequantize_linear
+
+    def counted_dequant(self, *args, **kwargs):
+        nonlocal dequant_calls
+        dequant_calls += 1
+        return orig_dequant(self, *args, **kwargs)
+
+    monkeypatch.setattr(FrozenExpertBank, "dequantize_linear", counted_dequant)
+    slot: dict = {}
+    pass_count = 0
+
+    def run_replayed(t: torch.Tensor) -> torch.Tensor:
+        nonlocal pass_count
+        pass_count += 1
+        with frozen_bank.frozen_bank_output_replay(slot, is_recompute=pass_count > 1):
+            return frozen_bank_grouped_mm(t, bank, offs=offs)
+
+    out_rep = torch.utils.checkpoint.checkpoint(run_replayed, x_rep, use_reentrant=True)
+    out_rep.backward(go)
+
+    # Pass 1 dequantizes once, Pass 2 replays (0 dequants), backward dequantizes once -> 2 total instead of 3.
+    assert pass_count == 2
+    assert dequant_calls == 2
+    assert torch.equal(out_ref, out_rep)
+    assert torch.equal(x_ref.grad, x_rep.grad)
+
+
+def test_frozen_bank_auto_replay_guards_budget_and_releases_lease(monkeypatch):
+    """Auto post-budget replay refuses when budget==0, when any allowed bank is unpinned, or when spare budget above
+    the 2 GiB cushion is exhausted; when spare budget exists, leases track live bytes and release cleanly."""
+    monkeypatch.delenv("HALO_FROZEN_BANK_REPLAY", raising=False)
+    assert frozen_bank._frozen_bank_replay_mode() == "auto"
+    assert frozen_bank.uses_frozen_bank_output_replay() is True
+    monkeypatch.setenv("HALO_FROZEN_BANK_REPLAY", "0")
+    assert frozen_bank.uses_frozen_bank_output_replay() is False
+    monkeypatch.delenv("HALO_FROZEN_BANK_REPLAY", raising=False)
+
+    fake_dev = SimpleNamespace(type="cuda", index=0)
+    k1 = (0, 1, 2, 0, "nvfp4", (2, 4, 4), torch.bfloat16)
+    monkeypatch.setattr(frozen_bank, "_has_output_replay_headroom", lambda *_a, **_kw: True)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _d: 102 << 30)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 100 << 30)
+
+    clear_persistent_bank_cache()
+    frozen_bank._auto_replay_live_bytes.clear()
+    try:
+        # 1. Unbudgeted or budget==0 -> refused (zero OOM risk).
+        assert frozen_bank._reserve_post_budget_auto_replay(fake_dev, 1 << 20) is None
+        frozen_bank._persistent_device_budget[0] = 0
+        frozen_bank._persistent_allowed_keys[0] = set()
+        assert frozen_bank._reserve_post_budget_auto_replay(fake_dev, 1 << 20) is None
+
+        # 2. Allowed bank not yet pinned -> refused (zero persistent-bank shrinkage).
+        frozen_bank._persistent_device_budget[0] = 10 << 30
+        frozen_bank._persistent_allowed_keys[0] = {k1}
+        frozen_bank._persistent_cache_bytes[0] = 0
+        frozen_bank._persistent_device_usable_total[0] = 125 << 30
+        frozen_bank._persistent_device_peak_allocated[0] = 102 << 30
+        frozen_bank._persistent_device_headroom[0] = 6 << 30
+        assert frozen_bank._reserve_post_budget_auto_replay(fake_dev, 1 << 30) is None
+
+        # 3. Allowed bank pinned (10 GiB), so post-pin peak = 102 + 10 = 112 GiB -> spare = 125 - 112 - 6 - 2 = 5 GiB.
+        #    _reserve_post_budget_auto_replay reserves a 2 GiB cushion by default (leaving 3 GiB), admits pinned keys
+        #    too (replaying a pinned bank still skips Pass-2 F.grouped_mm), honors explicit reserve_margin_bytes, and
+        #    tracks live bytes with clean release.
+        k2 = (0, 3, 4, 0, "nvfp4", (2, 4, 4), torch.bfloat16)
+        frozen_bank._persistent_cache[k1] = SimpleNamespace(device_index=0, nbytes=10 << 30)  # type: ignore[assignment]
+        frozen_bank._persistent_cache_bytes[0] = 10 << 30
+        lease_pinned = frozen_bank._reserve_post_budget_auto_replay(fake_dev, 1 << 30, key=k1)
+        assert lease_pinned is not None
+        assert frozen_bank._auto_replay_live_bytes.get(0) == (1 << 30)
+        lease_pinned.release()
+        assert frozen_bank._auto_replay_live_bytes.get(0, 0) == 0
+        lease1 = frozen_bank._reserve_post_budget_auto_replay(fake_dev, 2 << 30, key=k2)
+        assert lease1 is not None
+        assert frozen_bank._auto_replay_live_bytes.get(0) == (2 << 30)
+        assert frozen_bank._reserve_post_budget_auto_replay(fake_dev, 2 << 30, key=k2) is None
+        lease_margin0 = frozen_bank._reserve_post_budget_auto_replay(fake_dev, 2 << 30, key=k2, reserve_margin_bytes=0)
+        assert lease_margin0 is not None
+        lease_margin0.release()
+        lease1.release()
+        assert frozen_bank._auto_replay_live_bytes.get(0, 0) == 0
+        lease2 = frozen_bank._reserve_post_budget_auto_replay(fake_dev, 2 << 30, key=k2)
+        assert lease2 is not None
+        lease2.release()
+
+        # 4. Eviction disables further post-budget replay to prevent eviction-vs-replay feedback loops.
+        frozen_bank._persistent_evicted_devices.add(0)
+        assert frozen_bank.resolve_post_budget_replay_spare_bytes(fake_dev) == 0
+        assert frozen_bank._reserve_post_budget_auto_replay(fake_dev, 1 << 20, key=k2) is None
+    finally:
+        frozen_bank._persistent_cache.pop(k1, None)
+        frozen_bank._auto_replay_live_bytes.clear()
+        clear_persistent_bank_cache()
+
+
+def test_post_budget_replay_spare_bytes_waits_for_pinning_and_bounds_headroom(monkeypatch):
+    """``resolve_post_budget_replay_spare_bytes`` returns ``None`` with no registered banks, ``0`` during calibration,
+    partial Step-5 pinning, eviction, or ``budget==0``, and ``usable - post_pin_peak - headroom - 2 GiB`` once
+    all allowed banks pin."""
+    gib = 1 << 30
+    fake_dev = SimpleNamespace(type="cuda", index=0)
+    k1 = (0, 1, 2, 0, "nvfp4", (2, 4, 4), torch.bfloat16)
+    cur_max_alloc = [124 * gib]
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _d: cur_max_alloc[0])
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 104 * gib)
+
+    clear_persistent_bank_cache()
+    try:
+        # No registered frozen banks -> None (caller uses standard VRAM floor).
+        assert frozen_bank.resolve_post_budget_replay_spare_bytes(fake_dev) is None
+        assert not frozen_bank.is_persistent_bank_budget_pending(fake_dev)
+
+        # Registered bank before calibration -> pending, spare=0.
+        frozen_bank._bank_registered_bytes[k1] = 2 * gib
+        assert frozen_bank.is_persistent_bank_budget_pending(fake_dev)
+        assert frozen_bank.resolve_post_budget_replay_spare_bytes(fake_dev) == 0
+
+        # Tight-VRAM budget==0 -> settled but spare=0 (refuses replay to prevent OOM).
+        frozen_bank._persistent_device_budget[0] = 0
+        frozen_bank._persistent_allowed_keys[0] = set()
+        assert frozen_bank.resolve_post_budget_replay_spare_bytes(fake_dev) == 0
+
+        # Step-5 partial pinning (budget>0 but k1 not yet pinned) -> pending, spare=0.
+        frozen_bank._persistent_device_budget[0] = 10 * gib
+        frozen_bank._persistent_allowed_keys[0] = {k1}
+        frozen_bank._persistent_device_usable_total[0] = 140 * gib
+        frozen_bank._persistent_device_headroom[0] = 8 * gib
+        frozen_bank._persistent_device_peak_allocated[0] = 120 * gib
+        assert frozen_bank.is_persistent_bank_budget_pending(fake_dev)
+        assert frozen_bank.resolve_post_budget_replay_spare_bytes(fake_dev) == 0
+
+        # Step-6+ after k1 (2 GiB) pinned -> post_pin_peak = max(120 + 2, 124, 104) = 124 GiB -> spare = 6 GiB.
+        frozen_bank._persistent_cache[k1] = SimpleNamespace(device_index=0, nbytes=2 * gib)  # type: ignore[assignment]
+        frozen_bank._persistent_cache_bytes[0] = 2 * gib
+        assert not frozen_bank.is_persistent_bank_budget_pending(fake_dev)
+        assert frozen_bank.resolve_post_budget_replay_spare_bytes(fake_dev) == 6 * gib
+
+        # When reset_peak_memory_stats() lowers max_memory_allocated, high_water resets to live so steady_peak + cached
+        # (122 GiB) bounds spare accurately rather than letting stale high_water blind peak tracking.
+        frozen_bank._auto_replay_high_water_bytes[0] = 4 * gib
+        cur_max_alloc[0] = 106 * gib
+        assert frozen_bank.resolve_post_budget_replay_spare_bytes(fake_dev) == 8 * gib
+        assert frozen_bank._auto_replay_high_water_bytes[0] == 0
+    finally:
+        frozen_bank._persistent_cache.pop(k1, None)
+        clear_persistent_bank_cache()
+
+
+def test_persistent_budget_carves_out_replay_reserve_and_preserves_matching_prefetch(monkeypatch):
+    """``_resolve_persistent_budget`` carves out Pass-1 replay headroom ahead of persistent bank pinning on multi-bank
+    MoE models (keeping ``resolve_post_budget_replay_spare_bytes > 0`` even when replay claims the full budget and
+    ``persistent_budget == 0``), and ``try_prefetch_frozen_banks(..., clear_existing=True)`` preserves matching keys."""
+    gib = 1 << 30
+    mib = 1 << 20
+    dev = torch.device("cuda:0")
+    clear_persistent_bank_cache()
+    try:
+        # Register 120 banks (60 MoE layers, 2 GiB each) with max_act = 80 MiB (like Inkling-2 1024x1): below
+        # _PERSISTENT_REPLAY_MIN_ACT_BYTES (160 MiB), replay carve-out stays 0 so small batches pin all banks.
+        for idx in range(120):
+            key = (0, idx + 1, idx + 1001, 0, "nvfp4", (96, 4608, 2304), torch.bfloat16)
+            frozen_bank._bank_registered_bytes[key] = 2 * gib
+        frozen_bank._persistent_device_peak_allocated[0] = 108 * gib
+        frozen_bank._persistent_device_max_act_bytes[0] = 80 * mib
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (33 * gib, 141 * gib))
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 108 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 108 * gib)
+        monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _d: 108 * gib)
+        budget_1k, headroom_1k = frozen_bank._resolve_persistent_budget(dev)
+        raw_1k = frozen_bank._persistent_device_raw_budget[0]
+        assert raw_1k > 25 * gib
+        assert budget_1k == raw_1k
+        assert headroom_1k < 4 * gib
+
+        # Medium-activation case (max_act = 170 MiB >= 160 MiB): partial replay carve-out leaves persistent banks AND
+        # post-pinning replay spare.
+        frozen_bank._persistent_device_budget.clear()
+        frozen_bank._persistent_device_raw_budget.clear()
+        frozen_bank._persistent_device_peak_allocated[0] = 95 * gib
+        frozen_bank._persistent_device_max_act_bytes[0] = 170 * mib
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (46 * gib, 141 * gib))
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 95 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 95 * gib)
+        monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _d: 95 * gib)
+        budget_2k, _ = frozen_bank._resolve_persistent_budget(dev)
+        raw_2k = frozen_bank._persistent_device_raw_budget[0]
+        assert raw_2k > 35 * gib
+        assert 4 * gib <= budget_2k < raw_2k - 20 * gib
+
+        # Explicit HALO_FROZEN_BANK_REPLAY=1 ("on") already includes replay peaks in warmup, so must NOT double-count.
+        monkeypatch.setenv("HALO_FROZEN_BANK_REPLAY", "1")
+        frozen_bank._persistent_device_budget.clear()
+        frozen_bank._persistent_device_raw_budget.clear()
+        budget_on, _ = frozen_bank._resolve_persistent_budget(dev)
+        assert budget_on == frozen_bank._persistent_device_raw_budget[0]
+        monkeypatch.delenv("HALO_FROZEN_BANK_REPLAY", raising=False)
+
+        # Large-activation partial-VRAM case (4096x1 H200): replay claims entire raw_budget -> persistent_budget == 0,
+        # allowed == empty, yet resolve_post_budget_replay_spare_bytes still returns the full spare VRAM!
+        frozen_bank._persistent_device_budget.clear()
+        frozen_bank._persistent_device_raw_budget.clear()
+        frozen_bank._persistent_device_peak_allocated[0] = 118 * gib
+        frozen_bank._persistent_device_max_act_bytes[0] = 300 * mib
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (23 * gib, 141 * gib))
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 118 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 118 * gib)
+        monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _d: 118 * gib)
+        budget_4k, headroom_4k = frozen_bank._resolve_persistent_budget(dev)
+        assert frozen_bank._persistent_device_raw_budget[0] > 10 * gib
+        assert budget_4k == 0
+        assert not frozen_bank._persistent_allowed_keys[0]
+        spare_4k = frozen_bank.resolve_post_budget_replay_spare_bytes(dev)
+        assert spare_4k == 141 * gib - 118 * gib - headroom_4k - frozen_bank._OUTPUT_REPLAY_POST_PERSIST_CUSHION_BYTES
+        assert spare_4k > 14 * gib
+
+        # Matching-key preservation in try_prefetch_frozen_banks(..., clear_existing=True).
+        class _FakeEv:
+            def __init__(self):
+                self.waited = 0
+
+        class _FakeStream:
+            def __init__(self):
+                self.waited = []
+
+            def wait_event(self, ev):
+                self.waited.append(ev)
+
+        def _fake_bank(ptr):
+            return SimpleNamespace(
+                data=SimpleNamespace(device=dev, data_ptr=lambda: ptr, shape=(96, 4608, 2304), _version=0),
+                scales=SimpleNamespace(data_ptr=lambda: ptr + 1, _version=0),
+                global_scale=None,
+                quant_format="nvfp4",
+                num_experts=96,
+                out_features=4608,
+                in_features=2304,
+            )
+
+        b_keep = _fake_bank(5001)
+        b_stale = _fake_bank(5002)
+        b_new = _fake_bank(5003)
+        k_keep = frozen_bank._persistent_cache_key(b_keep, torch.bfloat16)
+        k_stale = frozen_bank._persistent_cache_key(b_stale, torch.bfloat16)
+        st = _FakeStream()
+        ev_keep, ev_stale = _FakeEv(), _FakeEv()
+        launched_items = []
+        monkeypatch.setattr(frozen_bank, "_uses_frozen_bank_prefetch", lambda: True)
+        monkeypatch.setattr(frozen_bank, "_can_prefetch_bank", lambda *_a: True)
+        monkeypatch.setattr(frozen_bank, "_lookup_persistent_weight", lambda *_a, **_kw: None)
+        monkeypatch.setattr(frozen_bank, "_has_prefetch_headroom", lambda *_a, **_kw: True)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        monkeypatch.setattr(
+            frozen_bank,
+            "_launch_prefetch_banks",
+            lambda _d, items, _dt, **_kw: launched_items.append([b for _, b in items]),
+        )
+        with frozen_bank._prefetch_lock:
+            frozen_bank._prefetch_slots[0] = {
+                k_keep: (id(b_keep.data), 0, 0, 0, torch.empty(1), ev_keep, st),
+                k_stale: (id(b_stale.data), 0, 0, 0, torch.empty(1), ev_stale, st),
+            }
+        count, retry = frozen_bank.try_prefetch_frozen_banks(
+            (b_keep, b_new), torch.bfloat16, n_tokens=256, clear_existing=True
+        )
+        assert count == 2 and retry == ()
+        assert launched_items == [[b_new]]
+        assert st.waited == [ev_stale]
+        with frozen_bank._prefetch_lock:
+            assert k_keep in frozen_bank._prefetch_slots[0]
+            assert k_stale not in frozen_bank._prefetch_slots[0]
+            frozen_bank._prefetch_slots.clear()
+    finally:
+        clear_persistent_bank_cache()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

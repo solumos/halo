@@ -1,31 +1,19 @@
 /*
- * Out-of-line BPE / SentencePiece-BPE word encoder (cache-miss merge, initial symbol mapping,
- * and secondary 4-way word cache).
+ * Out-of-line BPE / SentencePiece-BPE word encoder (cache-miss merge, secondary 4-way word cache).
  */
 #include "bpe_types.h"
 
 /* ---------------------- Inline L2-resident word-cache helpers ------------ */
 
-static inline int fast_cache_put(
+static inline void fast_cache_put(
     BpeWorkerCache *cache, uint64_t w0, size_t wlen, int32_t val0, int32_t val1, int n
 ) {
-    if (wlen < 2u || wlen > 8u || (unsigned)(n - 1) > 1u) return 0;
-    if (val0 < 0 || (uint32_t)val0 > FAST_META_VAL0_MASK) return 0;
-    FastWordSlot *set = &cache->fast[fast_cache_index(w0, wlen)];
-    uint32_t want_len = (uint32_t)wlen;
-    uint32_t target = (uint32_t)(w0 ^ (w0 >> 17)) & 3u;
-    for (uint32_t w = 0u; w < 4u; w++) {
-        uint32_t l = set[w].meta >> FAST_META_LEN_SHIFT;
-        if (l == 0u || (l == want_len && set[w].k0 == w0)) {
-            target = w;
-            break;
-        }
-    }
-    FastWordSlot *fsl = &set[target];
+    if (wlen < 2u || wlen > 8u || (unsigned)(n - 1) > 1u) return;
+    if (val0 < 0 || (uint32_t)val0 > FAST_META_VAL0_MASK) return;
+    FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
     fsl->k0 = w0;
-    fsl->meta = (want_len << FAST_META_LEN_SHIFT) | (n == 2 ? FAST_META_PAIR_BIT : 0u) | (uint32_t)val0;
+    fsl->meta = ((uint32_t)wlen << FAST_META_LEN_SHIFT) | (n == 2 ? FAST_META_PAIR_BIT : 0u) | (uint32_t)val0;
     fsl->val1 = (n == 2) ? val1 : 0;
-    return 1;
 }
 
 static inline void load_short_key16(
@@ -50,10 +38,6 @@ static inline void load_short_key16(
     memcpy(o1, buf + 8, 8);
 }
 
-static inline int is_inline_hot_slot(const WordCacheSlot *sl) {
-    return sl->key_len > 8u && sl->key_len <= 16u && (unsigned)(sl->val_len - 1u) <= 2u;
-}
-
 static inline void word_cache_put_short(
     BpeWorkerCache *cache, uint64_t w0, uint64_t w1, uint32_t h32, uint32_t slot_idx,
     size_t wlen, const int32_t *syms, int n
@@ -61,29 +45,24 @@ static inline void word_cache_put_short(
     if (n > 3 && cache->val_used + (size_t)n > WORD_CACHE_VAL_CAP) {
         bpe_cache_reset(cache);
     }
-    /* Keep hot 9..16B (1..3-token) entries in ways 0..1 (same 64B cache line checked inline) and demote
-     * non-inline entries to ways 2..3. */
-    int is_hot = (wlen > 8u && (unsigned)(n - 1) <= 2u);
-    uint32_t target;
-    if (is_hot) {
-        if (cache->slots[slot_idx].key_len == 0u) {
-            target = slot_idx;
-        } else if (cache->slots[slot_idx + 1u].key_len == 0u) {
-            target = slot_idx + 1u;
-        } else {
-            uint32_t victim = slot_idx + ((h32 >> 1) & 1u);
-            if (!is_inline_hot_slot(&cache->slots[slot_idx])) victim = slot_idx;
-            else if (!is_inline_hot_slot(&cache->slots[slot_idx + 1u])) victim = slot_idx + 1u;
-            uint32_t demote = slot_idx + 2u + ((h32 >> 2) & 1u);
-            if (cache->slots[slot_idx + 2u].key_len == 0u) demote = slot_idx + 2u;
-            else if (cache->slots[slot_idx + 3u].key_len == 0u) demote = slot_idx + 3u;
-            cache->slots[demote] = cache->slots[victim];
-            target = victim;
+    uint32_t target = slot_idx + 1u + ((h32 >> 1) % 3u);
+    int is_way0_hot = (wlen > 8u && (unsigned)(n - 1) <= 2u);
+    WordCacheSlot *w0_sl = &cache->slots[slot_idx];
+    if (is_way0_hot && w0_sl->key_len != 0u &&
+        (w0_sl->key_len <= 8u || w0_sl->key_len > 16u || (unsigned)(w0_sl->val_len - 1u) > 2u)) {
+        /* Evict non-9..16B occupant out of way 0 into ways 1..3 so hot 9..16B words never starve. */
+        uint32_t demote = target;
+        for (uint32_t probe = 1u; probe < 4u; probe++) {
+            uint32_t cand = slot_idx + probe;
+            if (cache->slots[cand].key_len == 0u) { demote = cand; break; }
         }
+        cache->slots[demote] = *w0_sl;
+        target = slot_idx;
     } else {
-        target = slot_idx + 2u + ((h32 >> 1) & 1u);
-        if (cache->slots[slot_idx + 2u].key_len == 0u) target = slot_idx + 2u;
-        else if (cache->slots[slot_idx + 3u].key_len == 0u) target = slot_idx + 3u;
+        for (uint32_t probe = 0u; probe < 4u; probe++) {
+            uint32_t cand = slot_idx + probe;
+            if (cache->slots[cand].key_len == 0u) { target = cand; break; }
+        }
     }
     WordCacheSlot *sl = &cache->slots[target];
     sl->k0 = w0;
@@ -111,46 +90,178 @@ static inline void word_cache_put_short(
     }
 }
 
-/* ---------------------- SentencePiece-BPE initial symbol mapping --------- */
+/* ---------------------- Cold direct-vocab lookup & long-word encoder ----- */
 
-#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
-static inline int sp_cp_lookup(const BpeModel *m, uint32_t cp, int32_t *out_id) {
-    uint32_t pos = (uint32_t)hash_u64((uint64_t)cp) & m->sp_cp_mask;
+#ifdef __GNUC__
+__attribute__((noinline))
+#endif
+int bpe_direct_vocab_lookup(
+    const DirectVocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
+    const uint8_t *arena, const uint8_t *key, size_t len, int32_t *out_id
+) {
+    if (len == 0u || len > 255u) return 0;
+    uint64_t h = hash_bytes(key, len);
+    uint32_t base = ((uint32_t)(h >> 60) & seg_and) << seg_shift;
+    uint32_t pos = (uint32_t)h & seg_mask;
+    if (__builtin_expect(len <= 8u, 1)) {
+        uint32_t want_len = (uint32_t)len;
+        uint64_t k64 = bpe_load_u64_zpad(key, len);
+        for (;;) {
+            const DirectVocabSlot *sl = &slots[base + pos];
+            if (sl->off_len == 0u) return 0;
+            if (sl->off_len == want_len && sl->data == k64) {
+                *out_id = sl->id;
+                return 1;
+            }
+            pos = (pos + 1u) & seg_mask;
+        }
+    }
+    uint32_t want_len = (uint32_t)len;
     for (;;) {
-        const SpCpSlot *sl = &m->sp_cp_map[pos];
-        if (sl->cp == 0u) return 0;
-        if (sl->cp == cp) {
+        const DirectVocabSlot *sl = &slots[base + pos];
+        if (sl->off_len == 0u) return 0;
+        if (sl->data == h && (sl->off_len & 0xFFu) == want_len &&
+            memcmp(arena + (sl->off_len >> 8), key, len) == 0) {
             *out_id = sl->id;
             return 1;
         }
-        pos = (pos + 1u) & m->sp_cp_mask;
+        pos = (pos + 1u) & seg_mask;
     }
 }
 
-size_t bpe_sp_map_initial_symbols(const BpeModel *m, const uint8_t *word, size_t wlen, int32_t *syms) {
-    size_t n = 0, i = 0;
-    while (i < wlen) {
-        uint8_t c = word[i];
-        if (__builtin_expect(c < 0x80u, 1)) {
-            syms[n++] = m->sp_ascii_to_id[c];
-            i++;
+static void word_cache_put_long(
+    BpeWorkerCache *cache, uint64_t h, uint32_t h32, uint32_t slot_idx,
+    const uint8_t *word, size_t wlen, const int32_t *syms, int n
+) {
+    if (cache->key_used + wlen > WORD_CACHE_KEY_CAP ||
+        (n > 3 && cache->val_used + (size_t)n > WORD_CACHE_VAL_CAP)) {
+        bpe_cache_reset(cache);
+    }
+    /* Protect ways 0..1 (inline 9..16B cache line) and place 17..64B entries in ways 2..3. */
+    uint32_t target = slot_idx + 2u + ((h32 >> 1) & 1u);
+    if (cache->slots[slot_idx + 2u].key_len == 0u) target = slot_idx + 2u;
+    else if (cache->slots[slot_idx + 3u].key_len == 0u) target = slot_idx + 3u;
+    WordCacheSlot *sl = &cache->slots[target];
+    sl->k0 = h;
+    sl->k1 = (uint64_t)cache->key_used;
+    sl->key_len = (uint16_t)wlen;
+    sl->val_len = (uint16_t)n;
+    memcpy(cache->key_arena + cache->key_used, word, wlen);
+    cache->key_used += wlen;
+    if (n == 1) {
+        sl->val0 = syms[0];
+        sl->val1 = 0;
+        sl->val2 = 0;
+    } else if (n == 2) {
+        sl->val0 = syms[0];
+        sl->val1 = syms[1];
+        sl->val2 = 0;
+    } else if (n == 3) {
+        sl->val0 = syms[0];
+        sl->val1 = syms[1];
+        sl->val2 = syms[2];
+    } else {
+        sl->val0 = (int32_t)cache->val_used;
+        sl->val1 = 0;
+        sl->val2 = 0;
+        memcpy(cache->val_arena + cache->val_used, syms, (size_t)n * sizeof(int32_t));
+        cache->val_used += (size_t)n;
+    }
+}
+
+int bpe_encode_word_long(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, IdVec *out
+) {
+#if defined(BPE_ACTIVE_FAMILY) && BPE_ACTIVE_FAMILY != 5
+    const int is_sp = 0;
+#elif defined(BPE_ACTIVE_FAMILY) && BPE_ACTIVE_FAMILY == 5
+    const int is_sp = 1;
+#else
+    int is_sp = (m->regex_mode == BPE_REGEX_SP_REPLACE_SPACE);
+#endif
+    if (wlen > WORD_CACHE_MAX_WORD) {
+        if (!is_sp && m->ignore_merges && m->direct_vocab != NULL) {
+            int32_t direct_id = -1;
+            if (bpe_direct_vocab_lookup(
+                    m->direct_vocab, m->direct_seg_mask, m->direct_seg_shift, m->direct_seg_and,
+                    m->direct_arena, word, wlen, &direct_id
+                )) {
+                if (idvec_reserve(out, 1) != 0) return -1;
+                out->data[out->len++] = direct_id;
+                return 0;
+            }
+        }
+        if (wlen > (size_t)INT32_MAX) return -1;
+        int32_t *init_ids = (int32_t *)malloc(wlen * sizeof(int32_t));
+        if (!init_ids) return -1;
+        size_t init_n;
+        if (is_sp) {
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
+            init_n = bpe_sp_map_initial_symbols(m, word, wlen, init_ids);
+#else
+            free(init_ids);
+            return -1;
+#endif
         } else {
-            uint32_t cp = 0;
-            size_t clen = decode_utf8_cp(word, i, wlen, &cp);
-            if (clen == 0) {
-                syms[n++] = m->sp_byte_to_id[c];
-                i++;
-            } else {
-                int32_t cid = -1;
-                if (sp_cp_lookup(m, cp, &cid)) syms[n++] = cid;
-                else for (size_t k = 0; k < clen; k++) syms[n++] = m->sp_byte_to_id[word[i + k]];
-                i += clen;
+            for (size_t i = 0; i < wlen; i++) init_ids[i] = m->byte_to_id[word[i]];
+            init_n = wlen;
+        }
+        int rc = bpe_merge_long_ids(m, init_ids, init_n, out);
+        free(init_ids);
+        return rc;
+    }
+
+    uint64_t h = hash_bytes(word, wlen);
+    uint32_t h32 = (uint32_t)(h >> 32) | 1u;
+    uint32_t slot_idx = (uint32_t)h & WORD_CACHE_SET_MASK;
+    if (cache != NULL) {
+        /* Long words (>16B) are stored strictly in ways 2..3 so ways 0..1 stay dedicated to inline 9..16B words. */
+        for (uint32_t probe = 2u; probe < 4u; probe++) {
+            const WordCacheSlot *sl = &cache->slots[slot_idx + probe];
+            if (sl->key_len == 0u) continue;
+            if (sl->key_len == (uint16_t)wlen && sl->k0 == h &&
+                memcmp(cache->key_arena + sl->k1, word, wlen) == 0) {
+                return bpe_emit_cache_slot(cache, sl, out);
             }
         }
     }
-    return n;
-}
+
+    int32_t syms[STACK_BPE_LIMIT];
+    int n = 0;
+    uint8_t hi = 0;
+    for (size_t i = 0; i < wlen; i++) hi |= word[i];
+    int is_ascii = ((hi & 0x80u) == 0u);
+    if (m->direct_vocab != NULL && m->ignore_merges) {
+        int32_t direct_id = -1;
+        if (bpe_direct_vocab_lookup(
+                m->direct_vocab, m->direct_seg_mask, m->direct_seg_shift, m->direct_seg_and,
+                m->direct_arena, word, wlen, &direct_id
+            )) {
+            syms[0] = direct_id;
+            n = 1;
+        }
+    }
+    if (n == 0) {
+        if (is_ascii && m->ascii_pair != NULL) {
+            n = bpe_merge_stack_ascii(m, word, (int)wlen, syms);
+        } else if (is_sp) {
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
+            n = bpe_merge_stack_ids(m, syms, (int)bpe_sp_map_initial_symbols(m, word, wlen, syms));
+#else
+            return -1;
 #endif
+        } else {
+            for (size_t i = 0; i < wlen; i++) syms[i] = m->byte_to_id[word[i]];
+            n = bpe_merge_stack_ids(m, syms, (int)wlen);
+        }
+    }
+
+    if (idvec_reserve(out, (int64_t)n) != 0) return -1;
+    memcpy(out->data + out->len, syms, (size_t)n * sizeof(int32_t));
+    out->len += (int64_t)n;
+    if (cache != NULL) word_cache_put_long(cache, h, h32, slot_idx, word, wlen, syms, n);
+    return 0;
+}
 
 /* ---------------------- Out-of-line ByteLevel & SP-BPE word encoder ------ */
 
@@ -181,14 +292,13 @@ int bpe_encode_word_slow(
     uint32_t h32 = (uint32_t)(h >> 32) | 1u;
     uint32_t slot_idx = (uint32_t)h & WORD_CACHE_SET_MASK;
     if (__builtin_expect(cache != NULL, 1)) {
-        uint32_t start_probe = (wlen > 8u) ? 0u : 2u;
-        for (uint32_t probe = start_probe; probe < 4u; probe++) {
+        for (uint32_t probe = 0u; probe < 4u; probe++) {
             WordCacheSlot *sl = &cache->slots[slot_idx + probe];
-            if (sl->key_len == 0u) continue;
+            if (sl->key_len == 0u) break;
             if (sl->k0 == w0 && sl->k1 == w1 && sl->key_len == (uint16_t)wlen) {
                 if (wlen <= 8u && (unsigned)(sl->val_len - 1u) <= 1u) {
                     fast_cache_put(cache, w0, wlen, sl->val0, sl->val1, (int)sl->val_len);
-                } else if (wlen > 8u && probe >= 2u && (unsigned)(sl->val_len - 1u) <= 2u) {
+                } else if (wlen > 8u && probe > 0u && (unsigned)(sl->val_len - 1u) <= 2u) {
                     WordCacheSlot tmp = cache->slots[slot_idx];
                     cache->slots[slot_idx] = *sl;
                     *sl = tmp;
@@ -211,7 +321,7 @@ int bpe_encode_word_slow(
             syms[1] = is_sp ? m->sp_ascii_to_id[word[1]] : m->byte_to_id[word[1]];
             n = 2;
         }
-    } else if (m->direct_vocab != NULL && (m->ignore_merges || is_sp || (wlen >= 3u && is_ascii))) {
+    } else if (m->direct_vocab != NULL && (m->ignore_merges || (wlen >= 4u && is_ascii))) {
         int32_t direct_id = -1;
         if (bpe_direct_vocab_lookup(
                 m->direct_vocab, m->direct_seg_mask, m->direct_seg_shift, m->direct_seg_and,
@@ -239,14 +349,68 @@ int bpe_encode_word_slow(
     memcpy(out->data + out->len, syms, (size_t)n * sizeof(int32_t));
     out->len += (int64_t)n;
     if (cache != NULL) {
-        int stored_fast = 0;
         if (wlen <= 8u && (unsigned)(n - 1) <= 1u) {
-            stored_fast = fast_cache_put(cache, w0, wlen, syms[0], n == 2 ? syms[1] : 0, n);
+            fast_cache_put(cache, w0, wlen, syms[0], n == 2 ? syms[1] : 0, n);
         }
-        /* Keep ways 2..3 of cache->slots exclusive to 9..16B overflow, 3+-token short words, and 17..64B long words. */
-        if (!stored_fast) {
-            word_cache_put_short(cache, w0, w1, h32, slot_idx, wlen, syms, n);
-        }
+        word_cache_put_short(cache, w0, w1, h32, slot_idx, wlen, syms, n);
     }
     return 0;
+}
+
+int bpe_emit_pretoken_miss(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
+    IdVec *out, int32_t **wp_ptr
+) {
+    size_t wlen = q - p;
+    int32_t *wp = *wp_ptr;
+    if (wlen > 8u && wlen <= 16u && end - p >= 16u) {
+        uint64_t w0, w1;
+        memcpy(&w0, s + p, 8);
+        memcpy(&w1, s + p + 8, 8);
+        w1 = bpe_mask_low_bytes(w1, wlen - 8u);
+        uint64_t h = hash_u64(w0 ^ (w1 * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)wlen << 56));
+        const WordCacheSlot *sl = &cache->slots[(uint32_t)h & WORD_CACHE_SET_MASK];
+        if (sl[0].k0 == w0 && sl[0].k1 == w1 && sl[0].key_len == (uint16_t)wlen &&
+            (unsigned)(sl[0].val_len - 1u) <= 2u) {
+            wp[0] = sl[0].val0;
+            wp[1] = sl[0].val1;
+            wp[2] = sl[0].val2;
+            *wp_ptr = wp + sl[0].val_len;
+            return 0;
+        }
+        if (sl[1].k0 == w0 && sl[1].k1 == w1 && sl[1].key_len == (uint16_t)wlen &&
+            (unsigned)(sl[1].val_len - 1u) <= 2u) {
+            wp[0] = sl[1].val0;
+            wp[1] = sl[1].val1;
+            wp[2] = sl[1].val2;
+            *wp_ptr = wp + sl[1].val_len;
+            return 0;
+        }
+    }
+    out->len = (int64_t)(wp - out->data);
+    if (bpe_encode_word_slow(m, cache, s + p, wlen, end - p, out) != 0) return -1;
+    *wp_ptr = out->data + out->len;
+    return 0;
+}
+
+int bpe_emit_pretoken_slow(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
+    IdVec *out, int32_t **wp_ptr
+) {
+    size_t wlen = q - p;
+    int32_t *wp = *wp_ptr;
+    if (wlen <= 8u && end - p >= 8u) {
+        uint64_t a;
+        memcpy(&a, s + p, 8);
+        uint64_t w0 = bpe_mask_low_bytes(a, wlen);
+        const FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
+        uint32_t meta = fsl->meta;
+        if (fsl->k0 == w0 && (meta >> FAST_META_LEN_SHIFT) == (uint32_t)wlen) {
+            wp[0] = (int32_t)(meta & FAST_META_VAL0_MASK);
+            wp[1] = fsl->val1;
+            *wp_ptr = wp + 1u + ((meta >> FAST_META_PAIR_SHIFT) & 1u);
+            return 0;
+        }
+    }
+    return bpe_emit_pretoken_miss(m, cache, s, p, q, end, out, wp_ptr);
 }

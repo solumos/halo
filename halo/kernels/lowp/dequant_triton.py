@@ -8,14 +8,22 @@ import triton.language as tl
 
 from halo.kernels.lowp.fake_quant_triton import mul_rn, pow2
 from halo.kernels.lowp.quantization import E8M0_BIAS, E8M0_NAN
-from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
+from halo.kernels.triton_launch import (
+    device_compute_capability,
+    launch_triton_kernel,
+    supports_pdl,
+    try_direct_launch,
+)
 
 # Output elements per K-axis alignment requirement: divides 2304 and 4608 and aligns 16- and 32-element scale blocks.
 FUSED_DEQUANT_BLOCK = 256
 # Contiguous elements per CTA along each flattened expert bank: keeps NVFP4/MXFP8 scale loads 128B-coalesced with zero
-# 32B sector waste and cuts CTA count 2x-8x vs 2D tiles.
+# 32B sector waste and cuts CTA count 2x-8x vs 2D tiles. Blackwell (SM100+) doubles to 4096/8w (identical 16 elems/thr)
+# to halve CTA dispatch count and hide 8 TB/s HBM latency while keeping Hopper's proven 2048/4w (3.9 TB/s).
 _DEQUANT_BLOCK_ELEMS = 2048
 _DEQUANT_NUM_WARPS = 4
+_DEQUANT_BLOCK_ELEMS_SM100 = 4096
+_DEQUANT_NUM_WARPS_SM100 = 8
 # IEEE fp32 2^126: multiplying the raw shifted e2m1 nibble (subnormal 2^-127 for code 1) via subnormal-preserving
 # mul_rn decodes all 16 codes bit-identically, including -0.0 and +-0.5.
 _E2M1_EXP_SCALE = tl.constexpr(float(1 << 126))
@@ -67,12 +75,15 @@ def _nvfp4_bank_kernel(
     EVICT_OUT: tl.constexpr = False,
     GLOBAL_MODE: tl.constexpr = 3,
     INT32_EXPERT_OFFS: tl.constexpr = False,
+    USE_PDL: tl.constexpr = False,
 ):
     """Contiguous ``BLOCK_ELEMS`` slice of flattened expert ``expert``: low nibble first, a fp8 scale per 16 elements
     times the fp32 global scale of the row's group (``rows_per_scale`` rows each, contiguous ``[E, G]``), bit-identical
     to eager. Skips empty experts when ``has_offs != 0``."""
     expert = tl.program_id(1).to(tl.int64)
     if has_offs != 0:
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         end = tl.load(offs_ptr + expert)
         start = tl.load(offs_ptr + expert - 1, mask=expert > 0, other=0)
         if end == start:
@@ -147,6 +158,10 @@ def _nvfp4_bank_kernel(
             scales = mul_rn(scales, tl.load(global_ptr + expert * scale_groups + g_idx))
     out = tl.reshape(mul_rn(elements, scales[:, None]), [BLOCK_ELEMS])
     out_offs = elem0 + tl.arange(0, BLOCK_ELEMS)
+    if USE_PDL:
+        if has_offs == 0:
+            tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     if EVEN_ELEMS:
         if EVICT_OUT:
             tl.store(out_base + out_offs, out.to(tl.bfloat16), eviction_policy="evict_first")
@@ -185,11 +200,14 @@ def _mxfp8_bank_kernel(
     EVEN_ELEMS: tl.constexpr = False,
     EVICT_OUT: tl.constexpr = False,
     INT32_EXPERT_OFFS: tl.constexpr = False,
+    USE_PDL: tl.constexpr = False,
 ):
     """Contiguous ``BLOCK_ELEMS`` slice of flattened expert ``expert``: e4m3 elements times an e8m0 power-of-two scale
     per 32, NaN for code 255. Skips empty experts when ``has_offs != 0``."""
     expert = tl.program_id(1).to(tl.int64)
     if has_offs != 0:
+        if USE_PDL:
+            tl.extra.cuda.gdc_wait()
         end = tl.load(offs_ptr + expert)
         start = tl.load(offs_ptr + expert - 1, mask=expert > 0, other=0)
         if end == start:
@@ -230,6 +248,10 @@ def _mxfp8_bank_kernel(
         ).to(tl.int32)
     scales = tl.where(codes == _E8M0_NAN, float("nan"), pow2(codes - _E8M0_BIAS))
     out = tl.reshape(mul_rn(tl.reshape(elements, [BLOCK_ELEMS // 32, 32]), scales[:, None]), [BLOCK_ELEMS])
+    if USE_PDL:
+        if has_offs == 0:
+            tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     if EVEN_ELEMS:
         if EVICT_OUT:
             tl.store(out_base + out_offs, out.to(tl.bfloat16), eviction_policy="evict_first")
@@ -256,9 +278,15 @@ def supports_fused_dequant(data: torch.Tensor, in_features: int) -> bool:
     return data.is_cuda and in_features > 0 and in_features % FUSED_DEQUANT_BLOCK == 0
 
 
-def is_even_dequant_bank(rows_per_expert: int, in_features: int) -> bool:
+def _resolve_dequant_tile(dev_idx: int) -> tuple[int, int]:
+    if device_compute_capability(dev_idx)[0] >= 10:
+        return _DEQUANT_BLOCK_ELEMS_SM100, _DEQUANT_NUM_WARPS_SM100
+    return _DEQUANT_BLOCK_ELEMS, _DEQUANT_NUM_WARPS
+
+
+def is_even_dequant_bank(rows_per_expert: int, in_features: int, *, block_elems: int = _DEQUANT_BLOCK_ELEMS) -> bool:
     """Whether one expert's ``rows_per_expert * in_features`` elements divide the fused kernel's tile cleanly."""
-    return (rows_per_expert * in_features) % _DEQUANT_BLOCK_ELEMS == 0
+    return (rows_per_expert * in_features) % block_elems == 0
 
 
 def dequantize_bank_triton(
@@ -309,11 +337,13 @@ def dequantize_bank_triton(
     has_offs = 1 if use_offs else 0
     data_c = data if data.is_contiguous() else data.contiguous()
     scales_c = scales if scales.is_contiguous() else scales.contiguous()
-    even_elems = is_even_dequant_bank(rows_per_expert, in_features)
-    elems_per_expert = rows_per_expert * in_features
-    int32_expert_offs = (elems_per_expert + _DEQUANT_BLOCK_ELEMS) < (1 << 31)
-    gx = triton.cdiv(elems_per_expert, _DEQUANT_BLOCK_ELEMS)
     dev_idx = data_c.device.index if data_c.device.type == "cuda" else -1
+    block_elems, num_warps = _resolve_dequant_tile(dev_idx)
+    use_pdl = supports_pdl(dev_idx)
+    even_elems = is_even_dequant_bank(rows_per_expert, in_features, block_elems=block_elems)
+    elems_per_expert = rows_per_expert * in_features
+    int32_expert_offs = (elems_per_expert + block_elems) < (1 << 31)
+    gx = triton.cdiv(elems_per_expert, block_elems)
     if quant_format == "nvfp4":
         if global_scale.dim() not in (1, 2) or global_scale.shape[0] != num_experts:
             raise ValueError(
@@ -329,7 +359,7 @@ def dequantize_bank_triton(
         elems_per_group = rows_per_scale * in_features
         if scale_groups == 1:
             global_mode = 0
-        elif elems_per_group % _DEQUANT_BLOCK_ELEMS == 0:
+        elif elems_per_group % block_elems == 0:
             global_mode = 1 if scale_groups == 2 else 2
         else:
             global_mode = 3
@@ -349,12 +379,13 @@ def dequantize_bank_triton(
             offs_arg.dtype,
             out.dtype,
             in_features,
-            _DEQUANT_BLOCK_ELEMS,
+            block_elems,
             even_elems,
             evict_out,
             global_mode,
             int32_expert_offs,
-            _DEQUANT_NUM_WARPS,
+            num_warps,
+            use_pdl,
         )
         args = (data_c, scales_c, global_c, offs_arg, out, rows_per_expert, rows_per_scale, scale_groups, has_offs)
         if not try_direct_launch(_nvfp4_bank_kernel, gx, num_experts, 1, key, dev_idx, align_or, args):
@@ -367,12 +398,14 @@ def dequantize_bank_triton(
                 args,
                 {
                     "K": in_features,
-                    "BLOCK_ELEMS": _DEQUANT_BLOCK_ELEMS,
+                    "BLOCK_ELEMS": block_elems,
                     "EVEN_ELEMS": even_elems,
                     "EVICT_OUT": evict_out,
                     "GLOBAL_MODE": global_mode,
                     "INT32_EXPERT_OFFS": int32_expert_offs,
-                    "num_warps": _DEQUANT_NUM_WARPS,
+                    "USE_PDL": use_pdl,
+                    "num_warps": num_warps,
+                    "launch_pdl": use_pdl,
                 },
             )
     else:
@@ -386,11 +419,12 @@ def dequantize_bank_triton(
             offs_arg.dtype,
             out.dtype,
             in_features,
-            _DEQUANT_BLOCK_ELEMS,
+            block_elems,
             even_elems,
             evict_out,
             int32_expert_offs,
-            _DEQUANT_NUM_WARPS,
+            num_warps,
+            use_pdl,
         )
         args = (data_c, scales_c, offs_arg, out, rows_per_expert, has_offs)
         if not try_direct_launch(_mxfp8_bank_kernel, gx, num_experts, 1, key, dev_idx, align_or, args):
@@ -403,11 +437,13 @@ def dequantize_bank_triton(
                 args,
                 {
                     "K": in_features,
-                    "BLOCK_ELEMS": _DEQUANT_BLOCK_ELEMS,
+                    "BLOCK_ELEMS": block_elems,
                     "EVEN_ELEMS": even_elems,
                     "EVICT_OUT": evict_out,
                     "INT32_EXPERT_OFFS": int32_expert_offs,
-                    "num_warps": _DEQUANT_NUM_WARPS,
+                    "USE_PDL": use_pdl,
+                    "num_warps": num_warps,
+                    "launch_pdl": use_pdl,
                 },
             )
     return out

@@ -3,10 +3,6 @@
  */
 #include "bpe_utf8.h"
 
-#if defined(HALO_BPE_AVX2)
-typedef unsigned char bpe_v32u __attribute__((vector_size(32)));
-#endif
-
 static __attribute__((noinline)) int match_added_at(
     const BpeModel *m, const uint8_t *s, size_t i, size_t len, size_t *out_len, int32_t *out_id
 ) {
@@ -81,6 +77,58 @@ static __attribute__((noinline)) int match_added_at(
     return 0;
 }
 
+static inline uint64_t filter_added_candidates_u64(
+    const BpeModel *m, const uint8_t *s, size_t base, uint64_t m_add
+) {
+    /* Filter 1-byte start hits against trig1/trig2_bits inline (caller guarantees base + 65 <= len). */
+    uint64_t real = 0ULL;
+    while (m_add != 0ULL) {
+        unsigned bit = (unsigned)__builtin_ctzll(m_add);
+        size_t pos = base + (size_t)bit;
+        uint8_t b0 = s[pos];
+        uint8_t t = m->trig1[b0];
+        if ((t & 1u) != 0u) {
+            real |= (1ULL << bit);
+            break;
+        }
+        if ((t & 2u) != 0u) {
+            uint32_t pair = ((uint32_t)b0 << 8) | (uint32_t)s[pos + 1];
+            if ((m->trig2_bits[pair >> 3] & (uint8_t)(1u << (pair & 7u))) != 0u) {
+                real |= (1ULL << bit);
+                break;
+            }
+        }
+        m_add &= m_add - 1ULL;
+    }
+    return real;
+}
+
+static inline unsigned filter_added_candidates_u32(
+    const BpeModel *m, const uint8_t *s, size_t base, unsigned m_add
+) {
+    /* Filter 1-byte start hits against trig1/trig2_bits inline (caller guarantees base + 33 <= len). */
+    unsigned real = 0u;
+    while (m_add != 0u) {
+        unsigned bit = (unsigned)__builtin_ctz(m_add);
+        size_t pos = base + (size_t)bit;
+        uint8_t b0 = s[pos];
+        uint8_t t = m->trig1[b0];
+        if ((t & 1u) != 0u) {
+            real |= (1u << bit);
+            break;
+        }
+        if ((t & 2u) != 0u) {
+            uint32_t pair = ((uint32_t)b0 << 8) | (uint32_t)s[pos + 1];
+            if ((m->trig2_bits[pair >> 3] & (uint8_t)(1u << (pair & 7u))) != 0u) {
+                real |= (1u << bit);
+                break;
+            }
+        }
+        m_add &= m_add - 1u;
+    }
+    return real;
+}
+
 int bpe_scan_document(
     const BpeModel *m, const uint8_t *s, size_t len, int has_nfc, int skip_added,
     size_t *first_unhandled, size_t *added_pos, size_t *added_len, int32_t *added_id
@@ -98,12 +146,23 @@ int bpe_scan_document(
         return 0;
     }
     size_t i = 0;
-#if defined(HALO_BPE_AVX2)
+#if defined(HALO_BPE_AVX512BW)
     int n_starts = check_added ? m->num_added_starts : 0;
+    bpe_v64c vzero64 = bpe_v64c_splat(0);
+    (void)vzero64;
+    bpe_v64c va0_64 = bpe_v64c_splat(n_starts >= 1 ? (char)m->added_starts[0] : 0);
+    bpe_v64c va1_64 = bpe_v64c_splat(n_starts >= 2 ? (char)m->added_starts[1] : 0);
+    bpe_v64c vb1_64 = bpe_v64c_splat(m->has_single_2b_prefix ? (char)m->added_common_b1 : 0);
+    int use_2b_prefix = (n_starts == 1 && m->has_single_2b_prefix);
+#endif
+#if defined(HALO_BPE_AVX2)
+    #if !defined(HALO_BPE_AVX512BW)
+    int n_starts = check_added ? m->num_added_starts : 0;
+    int use_2b_prefix = (n_starts == 1 && m->has_single_2b_prefix);
     bpe_v32c va0 = bpe_v32_splat(n_starts >= 1 ? (char)m->added_starts[0] : 0);
     bpe_v32c va1 = bpe_v32_splat(n_starts >= 2 ? (char)m->added_starts[1] : 0);
     bpe_v32c vb1 = bpe_v32_splat(m->has_single_2b_prefix ? (char)m->added_common_b1 : 0);
-    int use_2b_prefix = (n_starts == 1 && m->has_single_2b_prefix);
+    #endif
     bpe_v32c lut_lo = bpe_v32_splat(0);
     bpe_v32c lut_hi = bpe_v32_splat(0);
     if (n_starts >= 3) {
@@ -126,7 +185,136 @@ int bpe_scan_document(
     }
 #endif
     while (i < len) {
-#if defined(HALO_BPE_AVX2)
+#if defined(HALO_BPE_AVX512BW)
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY != 5
+        if (!is_sp && n_starts == 1) {
+            if (use_2b_prefix) {
+                while (i + 65 <= len) {
+                    bpe_v64c v0 = (bpe_v64c)bpe_v64u_loadu(s + i);
+                    uint64_t m_hi = (uint64_t)__builtin_ia32_pcmpgtb512_mask(vzero64, v0, (uint64_t)-1);
+                    uint64_t m_a0 = (uint64_t)__builtin_ia32_pcmpeqb512_mask(v0, va0_64, (uint64_t)-1);
+                    uint64_t m_2b = 0ULL;
+                    if (__builtin_expect(m_a0 != 0ULL, 0)) {
+                        bpe_v64c v1 = (bpe_v64c)bpe_v64u_loadu(s + i + 1);
+                        m_2b = (uint64_t)__builtin_ia32_pcmpeqb512_mask(v1, vb1_64, m_a0);
+                    }
+                    uint64_t m_all = m_hi | m_2b;
+                    if (__builtin_expect(m_all != 0ULL, 0)) {
+                        i += (size_t)__builtin_ctzll(m_all);
+                        break;
+                    }
+                    i += 64;
+                }
+            } else {
+                while (i + 65 <= len) {
+                    bpe_v64c v0 = (bpe_v64c)bpe_v64u_loadu(s + i);
+                    uint64_t m_hi = (uint64_t)__builtin_ia32_pcmpgtb512_mask(vzero64, v0, (uint64_t)-1);
+                    uint64_t m_add = (uint64_t)__builtin_ia32_pcmpeqb512_mask(v0, va0_64, (uint64_t)-1);
+                    if (__builtin_expect((m_hi | m_add) != 0ULL, 0)) {
+                        uint64_t m_real = m_hi | (m_add ? filter_added_candidates_u64(m, s, i, m_add) : 0ULL);
+                        if (m_real != 0ULL) {
+                            i += (size_t)__builtin_ctzll(m_real);
+                            break;
+                        }
+                    }
+                    i += 64;
+                }
+            }
+        } else if (!is_sp && n_starts == 2) {
+            while (i + 65 <= len) {
+                bpe_v64c v0 = (bpe_v64c)bpe_v64u_loadu(s + i);
+                uint64_t m_hi = (uint64_t)__builtin_ia32_pcmpgtb512_mask(vzero64, v0, (uint64_t)-1);
+                uint64_t m_add = (uint64_t)__builtin_ia32_pcmpeqb512_mask(v0, va0_64, (uint64_t)-1) |
+                                 (uint64_t)__builtin_ia32_pcmpeqb512_mask(v0, va1_64, (uint64_t)-1);
+                if (__builtin_expect((m_hi | m_add) != 0ULL, 0)) {
+                    uint64_t m_real = m_hi | (m_add ? filter_added_candidates_u64(m, s, i, m_add) : 0ULL);
+                    if (m_real != 0ULL) {
+                        i += (size_t)__builtin_ctzll(m_real);
+                        break;
+                    }
+                }
+                i += 64;
+            }
+        } else if (!is_sp && n_starts == 0) {
+            while (i + 64 <= len) {
+                bpe_v64c v0 = (bpe_v64c)bpe_v64u_loadu(s + i);
+                uint64_t m_hi = (uint64_t)__builtin_ia32_pcmpgtb512_mask(vzero64, v0, (uint64_t)-1);
+                if (__builtin_expect(m_hi != 0ULL, 0)) {
+                    i += (size_t)__builtin_ctzll(m_hi);
+                    break;
+                }
+                i += 64;
+            }
+        } else
+#endif
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
+        if (is_sp && n_starts == 1) {
+            if (use_2b_prefix) {
+                while (i + 65 <= len) {
+                    bpe_v64c v0 = (bpe_v64c)bpe_v64u_loadu(s + i);
+                    uint64_t m_a0 = (uint64_t)__builtin_ia32_pcmpeqb512_mask(v0, va0_64, (uint64_t)-1);
+                    if (__builtin_expect(m_a0 != 0ULL, 0)) {
+                        bpe_v64c v1 = (bpe_v64c)bpe_v64u_loadu(s + i + 1);
+                        uint64_t m_2b = (uint64_t)__builtin_ia32_pcmpeqb512_mask(v1, vb1_64, m_a0);
+                        if (m_2b != 0ULL) {
+                            i += (size_t)__builtin_ctzll(m_2b);
+                            break;
+                        }
+                    }
+                    i += 64;
+                }
+            } else {
+                while (i + 65 <= len) {
+                    bpe_v64c v0 = (bpe_v64c)bpe_v64u_loadu(s + i);
+                    uint64_t m_add = (uint64_t)__builtin_ia32_pcmpeqb512_mask(v0, va0_64, (uint64_t)-1);
+                    if (__builtin_expect(m_add != 0ULL, 0)) {
+                        uint64_t m_real = filter_added_candidates_u64(m, s, i, m_add);
+                        if (m_real != 0ULL) {
+                            i += (size_t)__builtin_ctzll(m_real);
+                            break;
+                        }
+                    }
+                    i += 64;
+                }
+            }
+        } else if (is_sp && n_starts == 2) {
+            while (i + 65 <= len) {
+                bpe_v64c v0 = (bpe_v64c)bpe_v64u_loadu(s + i);
+                uint64_t m_add = (uint64_t)__builtin_ia32_pcmpeqb512_mask(v0, va0_64, (uint64_t)-1) |
+                                 (uint64_t)__builtin_ia32_pcmpeqb512_mask(v0, va1_64, (uint64_t)-1);
+                if (__builtin_expect(m_add != 0ULL, 0)) {
+                    uint64_t m_real = filter_added_candidates_u64(m, s, i, m_add);
+                    if (m_real != 0ULL) {
+                        i += (size_t)__builtin_ctzll(m_real);
+                        break;
+                    }
+                }
+                i += 64;
+            }
+        } else
+#endif
+        {
+            /* Exact zero-false-positive ASCII bitset via AVX2 vpshufb for n_starts >= 3. */
+            bpe_v32c mask0f = bpe_v32_splat(0x0F);
+            bpe_v32c zero = bpe_v32_splat(0);
+            int check_high = (!is_sp || m->added_has_non_ascii);
+            while (i + 33 <= len) {
+                bpe_v32c v = bpe_v32_loadu(s + i);
+                bpe_v32c lo_bits = __builtin_ia32_pshufb256(lut_lo, v & mask0f);
+                bpe_v32c hi_idx = (bpe_v32c)((bpe_v32u)v >> 4) & mask0f;
+                bpe_v32c hi_bit = __builtin_ia32_pshufb256(lut_hi, hi_idx);
+                bpe_v32c matched = ((lo_bits & hi_bit) != zero);
+                unsigned m_hi = check_high ? bpe_v32_movemask(v) : 0u;
+                unsigned m_add = bpe_v32_movemask(matched);
+                if (__builtin_expect((m_hi | m_add) != 0u, 0)) {
+                    unsigned m_real = m_hi | (m_add ? filter_added_candidates_u32(m, s, i, m_add) : 0u);
+                    if (m_real != 0u) { i += (size_t)__builtin_ctz(m_real); break; }
+                }
+                i += 32;
+            }
+        }
+        if (i >= len) break;
+#elif defined(HALO_BPE_AVX2)
         if (!is_sp && n_starts == 1) {
             if (use_2b_prefix) {
                 int hit_2b = 0;
@@ -156,18 +344,26 @@ int bpe_scan_document(
                     }
                 }
             } else {
-                while (i + 32 <= len) {
+                while (i + 33 <= len) {
                     bpe_v32c v = bpe_v32_loadu(s + i);
-                    unsigned mask = bpe_v32_movemask(v | (v == va0));
-                    if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
+                    unsigned m_hi = bpe_v32_movemask(v);
+                    unsigned m_add = bpe_v32_movemask(v == va0);
+                    if (__builtin_expect((m_hi | m_add) != 0u, 0)) {
+                        unsigned m_real = m_hi | (m_add ? filter_added_candidates_u32(m, s, i, m_add) : 0u);
+                        if (m_real != 0u) { i += (size_t)__builtin_ctz(m_real); break; }
+                    }
                     i += 32;
                 }
             }
         } else if (!is_sp && n_starts == 2) {
-            while (i + 32 <= len) {
+            while (i + 33 <= len) {
                 bpe_v32c v = bpe_v32_loadu(s + i);
-                unsigned mask = bpe_v32_movemask(v | (v == va0) | (v == va1));
-                if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
+                unsigned m_hi = bpe_v32_movemask(v);
+                unsigned m_add = bpe_v32_movemask((v == va0) | (v == va1));
+                if (__builtin_expect((m_hi | m_add) != 0u, 0)) {
+                    unsigned m_real = m_hi | (m_add ? filter_added_candidates_u32(m, s, i, m_add) : 0u);
+                    if (m_real != 0u) { i += (size_t)__builtin_ctz(m_real); break; }
+                }
                 i += 32;
             }
         } else if (!is_sp && n_starts == 0) {
@@ -186,18 +382,24 @@ int bpe_scan_document(
                     i += 32;
                 }
             } else {
-                while (i + 32 <= len) {
+                while (i + 33 <= len) {
                     bpe_v32c v = bpe_v32_loadu(s + i);
-                    unsigned mask = bpe_v32_movemask(v == va0);
-                    if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
+                    unsigned m_add = bpe_v32_movemask(v == va0);
+                    if (__builtin_expect(m_add != 0u, 0)) {
+                        unsigned m_real = filter_added_candidates_u32(m, s, i, m_add);
+                        if (m_real != 0u) { i += (size_t)__builtin_ctz(m_real); break; }
+                    }
                     i += 32;
                 }
             }
         } else if (is_sp && n_starts == 2) {
-            while (i + 32 <= len) {
+            while (i + 33 <= len) {
                 bpe_v32c v = bpe_v32_loadu(s + i);
-                unsigned mask = bpe_v32_movemask((v == va0) | (v == va1));
-                if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
+                unsigned m_add = bpe_v32_movemask((v == va0) | (v == va1));
+                if (__builtin_expect(m_add != 0u, 0)) {
+                    unsigned m_real = filter_added_candidates_u32(m, s, i, m_add);
+                    if (m_real != 0u) { i += (size_t)__builtin_ctz(m_real); break; }
+                }
                 i += 32;
             }
         } else {
@@ -205,14 +407,18 @@ int bpe_scan_document(
             bpe_v32c mask0f = bpe_v32_splat(0x0F);
             bpe_v32c zero = bpe_v32_splat(0);
             int check_high = (!is_sp || m->added_has_non_ascii);
-            while (i + 32 <= len) {
+            while (i + 33 <= len) {
                 bpe_v32c v = bpe_v32_loadu(s + i);
                 bpe_v32c lo_bits = __builtin_ia32_pshufb256(lut_lo, v & mask0f);
                 bpe_v32c hi_idx = (bpe_v32c)((bpe_v32u)v >> 4) & mask0f;
                 bpe_v32c hi_bit = __builtin_ia32_pshufb256(lut_hi, hi_idx);
                 bpe_v32c matched = ((lo_bits & hi_bit) != zero);
-                unsigned mask = bpe_v32_movemask(check_high ? (v | matched) : matched);
-                if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
+                unsigned m_hi = check_high ? bpe_v32_movemask(v) : 0u;
+                unsigned m_add = bpe_v32_movemask(matched);
+                if (__builtin_expect((m_hi | m_add) != 0u, 0)) {
+                    unsigned m_real = m_hi | (m_add ? filter_added_candidates_u32(m, s, i, m_add) : 0u);
+                    if (m_real != 0u) { i += (size_t)__builtin_ctz(m_real); break; }
+                }
                 i += 32;
             }
         }
@@ -279,7 +485,15 @@ int bpe_scan_document(
 size_t bpe_find_next_unhandled(const uint8_t *s, size_t start, size_t end, int has_nfc) {
     size_t i = start;
     while (i < end) {
-#if defined(HALO_BPE_AVX2)
+#if defined(HALO_BPE_AVX512BW)
+        bpe_v64c vzero64 = bpe_v64c_splat(0);
+        while (i + 64 <= end) {
+            bpe_v64c v = (bpe_v64c)bpe_v64u_loadu(s + i);
+            uint64_t mask = (uint64_t)__builtin_ia32_pcmpgtb512_mask(vzero64, v, (uint64_t)-1);
+            if (__builtin_expect(mask != 0ULL, 0)) { i += (size_t)__builtin_ctzll(mask); break; }
+            i += 64;
+        }
+#elif defined(HALO_BPE_AVX2)
         while (i + 32 <= end) {
             unsigned mask = bpe_v32_movemask(bpe_v32_loadu(s + i));
             if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
@@ -310,3 +524,37 @@ size_t bpe_find_next_unhandled(const uint8_t *s, size_t start, size_t end, int h
     }
     return end;
 }
+
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == BPE_REGEX_SP_REPLACE_SPACE
+size_t bpe_next_pretoken_sp(const BpeModel *m, const uint8_t *s, size_t p, size_t end) {
+    uint8_t c0 = s[p];
+    size_t q = p + 1;
+    if (c0 == ' ' && q < end) {
+        uint8_t c1 = s[q];
+        if (is_ascii_letter(c1) && (m->sp_cross[' '][c1 >> 6] & (1ULL << (c1 & 63u)))) {
+            size_t q_alpha = scan_ascii_alpha(s, p + 2, end);
+            q = (q_alpha - p > 16u) ? (p + 16u) : q_alpha;
+            if (__builtin_expect(q >= end || (s[q] == ' ' && !m->sp_u_left_ok[s[q - 1]]), 1)) return q;
+        }
+    } else if (is_ascii_letter(c0)) {
+        size_t q_alpha = scan_ascii_alpha(s, p + 1, end);
+        q = (q_alpha - p > 16u) ? (p + 16u) : q_alpha;
+        if (__builtin_expect(q >= end || (s[q] == ' ' && !m->sp_u_left_ok[s[q - 1]]), 1)) return q;
+    }
+    uint8_t prev = s[q - 1];
+    while (q < end) {
+        uint8_t cur = s[q];
+        if (cur == ' ') {
+            if (!m->sp_u_left_ok[prev]) break;
+        } else if (cur < 0x80u && prev < 0x80u) {
+            if ((!is_ascii_letter(prev) || !is_ascii_letter(cur) || q - p >= 16u) &&
+                !(m->sp_cross[prev][cur >> 6] & (1ULL << (cur & 63u)))) {
+                break;
+            }
+        }
+        prev = cur;
+        q++;
+    }
+    return q;
+}
+#endif

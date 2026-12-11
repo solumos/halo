@@ -34,6 +34,8 @@ from halo.kernels.inkling2_norm import (
     _resolve_l2_clip_multihead_block_h,
 )
 from halo.kernels.inkling2_residual import (
+    _dual_norm_launch,
+    _residual_fused_launch,
     _residual_tiled_bwd_kernel,
     _residual_tiled_fwd_kernel,
     _residual_tiled_launch,
@@ -234,7 +236,6 @@ def test_tiled_residual_ptx_barriers_and_no_spills():
                             "TILE_H": tile_b,
                             "MAX_BLOCKS": max_blocks,
                             "HOIST_ACC": num_q == 1 and (warps_bwd > 1 or max_blocks == 1),
-                            "LANE_REDUCE": (warps_bwd == 1 and not (num_q == 1 and max_blocks == 1) and tile_b >= 64),
                         },
                     )
                     compiled_bwd = triton.compile(bwd_src, target=target, options={"num_warps": warps_bwd})
@@ -329,7 +330,6 @@ def test_tiled_residual_ptx_barriers_and_no_spills():
                         "TILE_H": tile_b8,
                         "MAX_BLOCKS": 8,
                         "HOIST_ACC": num_q == 1 and warps_bwd8 > 1,
-                        "LANE_REDUCE": warps_bwd8 == 1 and tile_b8 >= 64,
                     },
                 )
                 c_be = triton.compile(bwd_extra, target=target, options={"num_warps": warps_bwd8})
@@ -609,15 +609,24 @@ def test_resolve_residual_max_blocks_bucketing():
     assert _residual_tiled_launch(4608, 1, backward=False) == (True, True, 512, 4096, 512, 4)
     assert _residual_tiled_launch(2304, 1, backward=False) == (True, True, 256, 2048, 256, 4)
     assert _residual_tiled_launch(4096, 1, backward=False) == (False, False, 1, 1, 1, 1)
-    assert _residual_tiled_launch(4608, 3, backward=False) == (True, True, 512, 4096, 512, 4)
+    assert _residual_tiled_launch(4608, 3, backward=False) == (True, True, 512, 4096, 512, 8)
     assert _residual_tiled_launch(2304, 3, backward=False) == (True, True, 256, 2048, 256, 4)
     assert _residual_tiled_launch(4608, 1, backward=True, max_blocks=1) == (True, False, 512, 1, 1, 4)
-    assert _residual_tiled_launch(4608, 1, backward=True, max_blocks=3) == (True, False, 128, 1, 1, 1)
-    assert _residual_tiled_launch(4608, 1, backward=True) == (True, False, 256, 1, 1, 1)
-    assert _residual_tiled_launch(2304, 1, backward=True) == (True, False, 256, 1, 1, 1)
-    assert _residual_tiled_launch(4608, 3, backward=True) == (True, False, 256, 1, 1, 1)
+    assert _residual_tiled_launch(2304, 1, backward=True, max_blocks=1) == (True, False, 256, 1, 1, 2)
+    assert _residual_tiled_launch(4608, 1, backward=True, max_blocks=3) == (True, False, 512, 1, 1, 4)
+    assert _residual_tiled_launch(4608, 1, backward=True) == (True, False, 256, 1, 1, 4)
+    assert _residual_tiled_launch(2304, 1, backward=True) == (True, False, 256, 1, 1, 4)
+    assert _residual_tiled_launch(4608, 3, backward=True) == (True, False, 128, 1, 1, 1)
     assert _residual_tiled_launch(64, 1, backward=False) == (False, False, 1, 1, 1, 1)
     assert _residual_tiled_launch(4608, 2, backward=False) == (False, False, 1, 1, 1, 1)
+    # Barrier-free 1-warp NUM_Q==4 residual for Mini (H<=2560); H=4608 stays on 512x4w.
+    assert _residual_fused_launch(2304, 4, False) == (False, 128, 1)
+    assert _residual_fused_launch(4608, 4, False) == (False, 512, 4)
+    assert _dual_norm_launch(2304) == (True, True, 2048, 256, 8)
+    assert _dual_norm_launch(4608) == (True, True, 4096, 512, 8)
+    assert _dual_norm_launch(768) == (True, True, 512, 256, 4)
+    assert _dual_norm_launch(2048) == (True, False, 2048, 1, 8)
+    assert _dual_norm_launch(1000) == (True, False, 1024, 1, 4)
     # Multi-head norm selector
     assert _resolve_l2_clip_multihead_block_h(16, 48, 2) == 8
     assert _resolve_l2_clip_multihead_block_h(16, 24, 2) == 8

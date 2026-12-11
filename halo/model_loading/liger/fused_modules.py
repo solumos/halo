@@ -16,7 +16,13 @@ from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers import rms_norm as liger_rms_norm_mod
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
+from halo.env import uses_direct_flash_replay
 from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.glu_down import (
+    fused_glu_down_proj,
+    fused_packed_glu_down_proj,
+    supports_fused_glu_down_proj,
+)
 from halo.kernels.rms_norm import (
     fused_rms_norm,
     is_narrow_rms_norm,
@@ -26,13 +32,31 @@ from halo.kernels.rms_norm import (
 )
 from halo.model_loading.liger.cross_entropy import build_lce_forward, build_wrapper_lce_forward
 from halo.model_loading.liger.family_specs import WRAPPER_CAUSAL_LM_HEADS, LigerFamilySpec
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.adaptive_checkpointing import is_adaptive_probe_active
+from halo.models.attention.backend_setup import reserve_recompute_replay_bytes
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
+from halo.models.recompute_terminal import (
+    FusedDualLinear,
+    FusedPackedDualLinear,
+    ReplayDualLinear,
+    ReplayPackedDualLinear,
+    can_alias_cat_dim0,
+    get_glu_replay_reserve_fn,
+    is_plain_replay_linear,
+    is_recompute_skip_target,
+    linear_or_skip_recompute,
+    run_with_shared_overlap,
+    try_alias_cat_dim0_no_grad,
+)
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
 # instead of stacking subclasses.
 _PATCHED_MARKER = "_halo_liger_patched_role"
 _WRAPPER_LCE_MARKER = "_halo_wrapper_lce_head"
 _WRAPPER_HEAD_CLASS_NAMES = frozenset(class_name for _, class_name in WRAPPER_CAUSAL_LM_HEADS.values())
+_MIN_PACKED_GU_REPLAY_TOKENS = 2048
+# Minimum intermediate activation bytes before dropping GLU act via fused_glu_down_proj on uncheckpointed layers.
+_FUSED_GLU_DOWN_MIN_ACT_BYTES = 32 << 20
 
 # The resolved fused activation-and-multiply, latched per module at construction.
 _GLU_MUL_ATTR = "_halo_glu_mul"
@@ -235,26 +259,6 @@ def _glu_flag_on(flags: dict) -> bool:
     return any(flags.get(name) for name in GLU_FLAGS)
 
 
-def _try_alias_cat_dim0_no_grad(w1: torch.Tensor, w2: torch.Tensor) -> torch.Tensor | None:
-    """Zero-copy dim-0 concatenation view under ``no_grad`` when two 2-D weights sit back-to-back in FSDP2's buffer."""
-    if (
-        torch.is_grad_enabled()
-        or not (w1.is_contiguous() and w2.is_contiguous())
-        or w1.ndim != 2
-        or w2.ndim != 2
-        or w1.shape[1] != w2.shape[1]
-        or w1.dtype != w2.dtype
-        or w1.device != w2.device
-    ):
-        return None
-    storage = w1.untyped_storage()
-    if storage.data_ptr() != w2.untyped_storage().data_ptr() or w1.data_ptr() + w1.nbytes != w2.data_ptr():
-        return None
-    out = torch.empty((0,), dtype=w1.dtype, device=w1.device)
-    out.set_(storage, w1.storage_offset(), (w1.shape[0] + w2.shape[0], w1.shape[1]), (w1.shape[1], 1))
-    return out
-
-
 def _can_fuse_gate_up_weights(module: nn.Module, x: torch.Tensor) -> bool:
     if not x.is_cuda or x.shape[-1] == 0:
         return False
@@ -263,10 +267,16 @@ def _can_fuse_gate_up_weights(module: nn.Module, x: torch.Tensor) -> bool:
     return (
         type(gate) is nn.Linear
         and type(up) is nn.Linear
+        and "forward" not in vars(gate)
+        and "forward" not in vars(up)
         and gate.bias is None
         and up.bias is None
         and not (
-            gate._forward_hooks
+            nn.modules.module._global_forward_hooks
+            or nn.modules.module._global_forward_pre_hooks
+            or nn.modules.module._global_backward_hooks
+            or nn.modules.module._global_backward_pre_hooks
+            or gate._forward_hooks
             or gate._forward_pre_hooks
             or gate._backward_hooks
             or gate._backward_pre_hooks
@@ -282,22 +292,178 @@ def _can_fuse_gate_up_weights(module: nn.Module, x: torch.Tensor) -> bool:
     )
 
 
+def _can_fuse_glu_down_proj(module: nn.Module, x: torch.Tensor, glu, *, scope=None) -> bool:
+    if (
+        not x.is_cuda
+        or x.dtype not in (torch.bfloat16, torch.float16)
+        or not torch.is_grad_enabled()
+        or torch.is_anomaly_enabled()
+        or torch.compiler.is_compiling()
+        or not supports_fused_glu_down_proj(glu)
+        or not is_plain_replay_linear(module.down_proj, x)
+    ):
+        return False
+    if is_recompute_skip_target(module.down_proj):
+        return True
+    if scope is not None and not is_adaptive_probe_active():
+        return False
+    n_tokens = x.numel() // x.shape[-1] if x.ndim >= 2 and x.shape[-1] > 0 else 0
+    act_bytes = n_tokens * module.down_proj.weight.shape[1] * x.element_size()
+    return act_bytes >= _FUSED_GLU_DOWN_MIN_ACT_BYTES or is_adaptive_probe_active()
+
+
 def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
+    scope = active_recompute_scope()
+    plain_gu: bool | None = None
+    can_replay_gu = (
+        scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and uses_direct_flash_replay()
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+    )
+    if can_replay_gu:
+        plain_gu = is_plain_replay_linear(self.gate_proj, x) and is_plain_replay_linear(self.up_proj, x)
+        can_replay_gu = plain_gu
+    gu_slot = scope.slot(self, "glu_gate_up_replay") if (can_replay_gu and scope is not None) else None
     if (
         not torch.is_grad_enabled()
         and not torch.are_deterministic_algorithms_enabled()
         and hasattr(glu, "packed")
         and _can_fuse_gate_up_weights(self, x)
     ):
-        w_gate_up = _try_alias_cat_dim0_no_grad(self.gate_proj.weight, self.up_proj.weight)
+        w1, w2 = self.gate_proj.weight, self.up_proj.weight
+        w_gate_up = try_alias_cat_dim0_no_grad(w1, w2)
+        gu_packed: torch.Tensor | None = None
         if w_gate_up is not None:
-            return self.down_proj(glu.packed(F.linear(x, w_gate_up)))
-    return self.down_proj(glu(self.gate_proj(x), self.up_proj(x)))
+            gu_packed = F.linear(x, w_gate_up)
+        elif (
+            gu_slot is not None
+            and x.is_cuda
+            and x.numel() > 0
+            and (x.numel() // x.shape[-1]) >= _MIN_PACKED_GU_REPLAY_TOKENS
+            and w1.dtype == x.dtype
+            and (w1.shape[0] % 8) == 0
+        ):
+            if x.nbytes > 2 * (w1.nbytes + w2.nbytes):
+                w_cat = torch.cat((w1, w2), dim=0)
+                gu_packed = F.linear(x, w_cat)
+                del w_cat
+            else:
+                x_2d = x.reshape(-1, x.shape[-1])
+                if 0 in x_2d.stride():
+                    x_2d = x_2d.contiguous()
+                m1 = w1.shape[0]
+                gu_2d = x.new_empty((x_2d.shape[0], 2 * m1))
+                with torch.amp.autocast(x.device.type, enabled=False):
+                    torch.mm(x_2d, w1.t(), out=gu_2d[:, :m1])
+                    torch.mm(x_2d, w2.t(), out=gu_2d[:, m1:])
+                gu_packed = gu_2d.view(*x.shape[:-1], 2 * m1)
+        if gu_packed is not None:
+            if gu_slot is not None and scope is not None and not scope.is_recompute:
+                for stale_k in ("gu_packed", "gu"):
+                    prev_s = gu_slot.pop(stale_k, None)
+                    if prev_s is not None and prev_s[-1] is not None:
+                        prev_s[-1].release()
+                reserve_fn = get_glu_replay_reserve_fn() or reserve_recompute_replay_bytes
+                gu_lease = reserve_fn(gu_packed.device, gu_packed.nbytes)
+                if gu_lease is not None:
+                    gu_slot["gu_packed"] = (gu_packed.detach(), gu_lease)
+            return linear_or_skip_recompute(self.down_proj, glu.packed(gu_packed))
+    if gu_slot is not None and scope is not None:
+        if not torch.is_grad_enabled() and not scope.is_recompute:
+            g_out = self.gate_proj(x)
+            u_out = self.up_proj(x)
+            for stale_k in ("gu_packed", "gu"):
+                prev_s = gu_slot.pop(stale_k, None)
+                if prev_s is not None and prev_s[-1] is not None:
+                    prev_s[-1].release()
+            reserve_fn = get_glu_replay_reserve_fn() or reserve_recompute_replay_bytes
+            gu_lease = reserve_fn(g_out.device, g_out.nbytes + u_out.nbytes)
+            if gu_lease is not None:
+                gu_slot["gu"] = (g_out.detach(), u_out.detach(), gu_lease)
+            return linear_or_skip_recompute(self.down_proj, glu(g_out, u_out))
+        if scope.is_recompute and torch.is_grad_enabled():
+            packed_entry = gu_slot.pop("gu_packed", None)
+            if packed_entry is not None:
+                gu_s, gu_lease = packed_entry
+                if gu_lease is not None:
+                    gu_lease.release()
+                if (
+                    hasattr(glu, "packed")
+                    and self.gate_proj.weight.shape[0] == self.up_proj.weight.shape[0]
+                    and gu_s.shape == (*x.shape[:-1], self.gate_proj.weight.shape[0] + self.up_proj.weight.shape[0])
+                    and gu_s.dtype == x.dtype
+                    and gu_s.device == x.device
+                ):
+                    gu_out = ReplayPackedDualLinear.apply(x, self.gate_proj.weight, self.up_proj.weight, gu_s)
+                    if _can_fuse_glu_down_proj(self, gu_out, glu, scope=scope):
+                        skip_term = is_recompute_skip_target(self.down_proj) and (
+                            gu_out.requires_grad or self.down_proj.weight.requires_grad
+                        )
+                        return fused_packed_glu_down_proj(gu_out, self.down_proj.weight, glu, skip_fwd=skip_term)
+                    return linear_or_skip_recompute(self.down_proj, glu.packed(gu_out))
+            entry = gu_slot.pop("gu", None)
+            if entry is not None:
+                g_s, u_s, gu_lease = entry
+                if gu_lease is not None:
+                    gu_lease.release()
+                if (
+                    g_s.shape == (*x.shape[:-1], self.gate_proj.weight.shape[0])
+                    and u_s.shape == (*x.shape[:-1], self.up_proj.weight.shape[0])
+                    and g_s.dtype == x.dtype
+                    and u_s.dtype == x.dtype
+                    and g_s.device == x.device
+                ):
+                    g_out, u_out = ReplayDualLinear.apply(x, self.gate_proj.weight, self.up_proj.weight, g_s, u_s)
+                    if _can_fuse_glu_down_proj(self, g_out, glu, scope=scope):
+                        skip_term = is_recompute_skip_target(self.down_proj) and (
+                            g_out.requires_grad or u_out.requires_grad or self.down_proj.weight.requires_grad
+                        )
+                        return fused_glu_down_proj(g_out, u_out, self.down_proj.weight, glu, skip_fwd=skip_term)
+                    return linear_or_skip_recompute(self.down_proj, glu(g_out, u_out))
+    if (
+        torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and not torch.is_anomaly_enabled()
+        and (
+            plain_gu
+            if plain_gu is not None
+            else (is_plain_replay_linear(self.gate_proj, x) and is_plain_replay_linear(self.up_proj, x))
+        )
+    ):
+        w1, w2 = self.gate_proj.weight, self.up_proj.weight
+        fuse_down = _can_fuse_glu_down_proj(self, x, glu, scope=scope)
+        is_skip_target = is_recompute_skip_target(self.down_proj) if fuse_down else False
+        if (
+            hasattr(glu, "packed")
+            and not torch.are_deterministic_algorithms_enabled()
+            and _can_fuse_gate_up_weights(self, x)
+            and (
+                can_alias_cat_dim0(w1, w2)
+                or x.nbytes > 2 * (w1.nbytes + w2.nbytes)
+                or (w1.is_contiguous() and w2.is_contiguous() and (w1.shape[0] % 8) == 0)
+            )
+        ):
+            gu_out = FusedPackedDualLinear.apply(x, w1, w2)
+            if fuse_down:
+                skip_term = is_skip_target and (gu_out.requires_grad or self.down_proj.weight.requires_grad)
+                return fused_packed_glu_down_proj(gu_out, self.down_proj.weight, glu, skip_fwd=skip_term)
+            return linear_or_skip_recompute(self.down_proj, glu.packed(gu_out))
+        g_out, u_out = FusedDualLinear.apply(x, w1, w2)
+        if fuse_down:
+            skip_term = is_skip_target and (
+                g_out.requires_grad or u_out.requires_grad or self.down_proj.weight.requires_grad
+            )
+            return fused_glu_down_proj(g_out, u_out, self.down_proj.weight, glu, skip_fwd=skip_term)
+        return linear_or_skip_recompute(self.down_proj, glu(g_out, u_out))
+    return linear_or_skip_recompute(self.down_proj, glu(self.gate_proj(x), self.up_proj(x)))
 
 
 def _fused_glu_forward(self, x: torch.Tensor) -> torch.Tensor:
     """`down(act(gate(x)) * up(x))` with the activation and multiply in one kernel."""
-    return _fused_glu_dispatch(self, x, getattr(self, _GLU_MUL_ATTR))
+    return run_with_shared_overlap(self, x, _fused_glu_dispatch, getattr(self, _GLU_MUL_ATTR))
 
 
 def _fused_glu_mlp_class(original: type) -> type:
@@ -313,7 +479,7 @@ def _fused_glu_mlp_class(original: type) -> type:
             glu = getattr(self, _GLU_MUL_ATTR)
             if glu is None:
                 return original.forward(self, x)
-            return _fused_glu_dispatch(self, x, glu)
+            return run_with_shared_overlap(self, x, _fused_glu_dispatch, glu)
 
     return _rebrand(_FusedGluMLP, original, "glu_mlp")
 

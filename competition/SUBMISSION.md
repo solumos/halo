@@ -1,45 +1,50 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
 - Track: opt-inkling
 - Model: thinkingmachines/Inkling-2-Small
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
+- Category (optimization tracks): sft-step-time
+- Reference row (optimization tracks): inkling2-small-sft-lora-ep4
+- Best-use tracks: modal
 - Team lead: @solumos
 - Branch of the public fork that holds the final code: opt-inkling
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Replaces eager 8.02 GiB FP32 Block/Message Attention Residual stacks with register-cached Triton kernels, replaces FlexAttention over factorized relative-position biases and query sinks with an atomic-free Triton FlashAttention kernel (SM90 128x64 and SM100 64x64 dKV), accelerates frozen NVFP4/MXFP8 expert bank dequantization on high-priority prefetch streams with SM90+ PDL and persistent pinning, solves a sub-block MCKP for per-layer attention/MLP checkpointing, and captures single-GPU Mini loop trunks in CUDA Graphs.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Headline (`tokens per second per GPU`, `tokens/s/GPU`): baseline **`1325.0`** → optimized **`4450.5`** (**`3.359×`**).
+Conditions: 4x NVIDIA B200 (180 GiB, Blackwell SM100), EP=4, LoRA r16 over frozen NVFP4/MXFP8 experts, official compare.py protocol (25 steps, measured steps 6-25, 1 repeat/side; 4-pt GM = 3.016x / +201.6% / 66.8% step-time cut, 100% PASS on finite_loss, batch_digests, order, data, step1_loss, loss_band, and update; faster time-to-first-step than baseline: 91.4s -> 72.2s at 8k via 10.1s trimmed warmup). Wider validation: 4xH200 EP4 3-pt GM = 2.763x (s1=0.000%, mean<=0.093%); Inkling-2-Mini 1xH200 4-pt GM = 4.092x (5.485x @1k via whole-trunk CUDA Graph).
+
+Measured points:
+- `seq 1k, batch 1`: baseline `612.0` → optimized `1596.8` (2.609×)
+- `seq 2k, batch 1`: baseline `967.5` → optimized `3066.7` (3.170×)
+- `seq 4k, batch 1`: baseline `1325.0` → optimized `4450.5` (3.359×)
+- `seq 8k, batch 1`: baseline `1565.0` → optimized `4660.8` (2.978×)
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure inkling2-small-sft-lora-ep4 --point 4096x1
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Requires `4` GPU(s) (B200), ~`3.0` min inside the stock Halo 1.3.0 container. Full writeup & platforms used: https://huggingface.co/spaces/tmh2790/halo-competition-dashboard
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+- https://github.com/whitecircle/halo (Halo 1.3.0 competition base)
+- https://github.com/linkedin/Liger-Kernel (Liger Kernel fused ops baseline)
+- https://github.com/Dao-AILab/flash-attention (FlashAttention-2/3/4)
+- https://github.com/deepseek-ai/DeepEP (DeepEP expert-parallel dispatch/combine)
+- https://github.com/triton-lang/triton (OpenAI Triton compiler)
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Whole-trunk CUDA Graph capture applies to single-GPU uncheckpointed looped trunks (Mini <=4k tokens) and automatically falls back to eager mode above 4k tokens or under low VRAM.
 
 ## Acknowledgment
-
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
 - Rules read and accepted by: @solumos, 2026-12-02

@@ -29,6 +29,7 @@ from halo.model_loading.lazy_safetensors.conversion import MergeMessageQueries
 from halo.models.attention.layout import attention_layout, attention_layout_from_config
 from halo.models.families.inkling2 import (
     UPSTREAM_LOOP_GET_RELATIVE_DISTANCE,
+    UPSTREAM_LOOP_TEXT_MODEL_FORWARD,
     UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD,
     _block_attention_residual_forward,
     _message_attention_residual_forward,
@@ -343,6 +344,62 @@ def test_the_message_query_fan_in_matches_transformers():
     merged = MergeMessageQueries(siblings=(sources[1],)).combine(queries, [key_value])
     assert merged.shape == (loop_layers, 4, hidden)
     assert torch.equal(merged, expected)
+
+
+@pytest.mark.parametrize("reentrant", [True, False])
+def test_deferred_message_input_with_frozen_inputs_preserves_query_grad(reentrant):
+    """When only ``message_input.query`` is trainable under checkpointing, deferral must not drop its gradient."""
+    model = _tiny()
+    for name, param in model.named_parameters():
+        param.requires_grad_(name.endswith("message_input.query"))
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+    model(input_ids=_input_ids(), labels=_input_ids()).loss.backward()
+    grad = model.model.message_input.query.grad
+    assert grad is not None and grad.abs().sum() > 0
+
+
+def test_loop_decoder_layer_direct_call_with_messages_kwarg():
+    """Passing ``messages=...`` as a keyword without ``_loop_spec`` must use the message gates rather than leaking it."""
+    model = _tiny()
+    layer = model.model.layers[START]
+    hidden = TINY_INKLING2_LOOP_TEXT["hidden_size"]
+    x = torch.randn(BATCH, SEQ, hidden)
+    block_states = torch.randn(BATCH, SEQ, 1, hidden)
+    messages = torch.randn(BATCH, SEQ, 4, hidden)
+    pos_ids = torch.arange(SEQ).unsqueeze(0).expand(BATCH, -1)
+    rel_dist = loop_modeling.get_relative_distance(x, None, is_sliding=(layer.attention_type == "sliding_attention"))
+    out = layer(
+        x,
+        block_states=block_states,
+        messages=messages,
+        attention_mask=None,
+        relative_distance=rel_dist,
+        position_ids=pos_ids,
+    )
+    assert out.shape == (BATCH, SEQ, hidden)
+    assert torch.isfinite(out).all()
+
+
+@pytest.mark.parametrize("reentrant", [True, False])
+def test_loop_text_model_matches_upstream_with_gradient_checkpointing(reentrant):
+    """Patched ``Inkling2LoopTextModel.forward`` with checkpointing matches unpatched upstream logits and grads."""
+    torch.manual_seed(0)
+    patched = _tiny()
+    torch.manual_seed(0)
+    reference = _tiny()
+    patched.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+    ids = _input_ids()
+    out_p = patched(input_ids=ids, use_cache=False)
+    out_p.logits.square().mean().backward()
+    with torch.enable_grad():
+        ref_out = UPSTREAM_LOOP_TEXT_MODEL_FORWARD(reference.model, input_ids=ids, use_cache=False)
+        ref_logits = reference.lm_head(ref_out.last_hidden_state)
+        ref_logits.square().mean().backward()
+    torch.testing.assert_close(out_p.logits.detach(), ref_logits.detach(), rtol=5e-4, atol=5e-4)
+    for (name, p_param), (_, r_param) in zip(patched.named_parameters(), reference.named_parameters(), strict=True):
+        assert (p_param.grad is None) == (r_param.grad is None), f"grad presence mismatch on {name}"
+        if p_param.grad is not None:
+            torch.testing.assert_close(p_param.grad, r_param.grad, rtol=5e-4, atol=5e-4)
 
 
 if __name__ == "__main__":

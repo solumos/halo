@@ -248,12 +248,20 @@ def render_offline_grpo_split_from_spec(
             num_workers=max(1, sub_workers),
             scratch_dir=scratch_dir,
         )
-    prompt_col: pa.ChunkedArray = pa.chunked_array(
-        [c for tbl in worker_tables for c in tbl.column("prompt").chunks], type=pa.large_string()
-    )
-    comp_col: pa.ChunkedArray = pa.chunked_array(
-        [c for tbl in worker_tables for c in tbl.column("completions").chunks], type=pa.list_(pa.large_string())
-    )
+    if len(worker_tables) == 1:
+        prompt_col = worker_tables[0].column("prompt")
+        comp_col = worker_tables[0].column("completions")
+        if prompt_col.type != pa.large_string():
+            prompt_col = prompt_col.cast(pa.large_string())
+        if comp_col.type != pa.list_(pa.large_string()):
+            comp_col = comp_col.cast(pa.list_(pa.large_string()))
+    else:
+        prompt_col = pa.chunked_array(
+            [c for tbl in worker_tables for c in tbl.column("prompt").chunks], type=pa.large_string()
+        )
+        comp_col = pa.chunked_array(
+            [c for tbl in worker_tables for c in tbl.column("completions").chunks], type=pa.list_(pa.large_string())
+        )
     if prompt_col.nbytes < _STRING_32BIT_SAFE_BYTES:
         prompt_col = prompt_col.cast(pa.string())
     if comp_col.nbytes < _STRING_32BIT_SAFE_BYTES:
@@ -606,8 +614,15 @@ def tokenize_prompt_completions(
         backend = find_fast_backend_tokenizer(tokenizer) if (completion_cap is None or right_trunc) else None
         if backend is not None and completions:
             encode_batch = getattr(backend, "encode_batch_fast", backend.encode_batch)
-            with unpadded_untruncated(backend):
+            if (
+                backend.padding is None
+                and backend.truncation is None
+                and not getattr(backend, "encode_special_tokens", False)
+            ):
                 encoded = encode_batch([prompt, *completions], add_special_tokens=False)
+            else:
+                with unpadded_untruncated(backend):
+                    encoded = encode_batch([prompt, *completions], add_special_tokens=False)
             prompt_ids = encoded[0].ids
             if completion_cap is None:
                 completion_ids = [enc.ids for enc in encoded[1:]]

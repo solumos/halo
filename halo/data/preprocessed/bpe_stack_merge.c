@@ -1,8 +1,47 @@
 /*
- * Stack-allocated BPE pair merger for short words (<=64 initial symbols),
- * including an L2-resident 128x128 ASCII initial-pair lookup fast path.
+ * Stack-allocated short-word BPE pair merger, L2-resident 128x128 ASCII initial-pair fast path,
+ * and SentencePiece initial-symbol mapping (shared .o between builder and runtime .so).
  */
 #include "bpe_types.h"
+
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
+static inline int sp_cp_lookup(const BpeModel *m, uint32_t cp, int32_t *out_id) {
+    uint32_t pos = (uint32_t)hash_u64((uint64_t)cp) & m->sp_cp_mask;
+    for (;;) {
+        const SpCpSlot *sl = &m->sp_cp_map[pos];
+        if (sl->cp == 0u) return 0;
+        if (sl->cp == cp) {
+            *out_id = sl->id;
+            return 1;
+        }
+        pos = (pos + 1u) & m->sp_cp_mask;
+    }
+}
+
+size_t bpe_sp_map_initial_symbols(const BpeModel *m, const uint8_t *word, size_t wlen, int32_t *syms) {
+    size_t n = 0, i = 0;
+    while (i < wlen) {
+        uint8_t c = word[i];
+        if (__builtin_expect(c < 0x80u, 1)) {
+            syms[n++] = m->sp_ascii_to_id[c];
+            i++;
+        } else {
+            uint32_t cp = 0;
+            size_t clen = decode_utf8_cp(word, i, wlen, &cp);
+            if (clen == 0) {
+                syms[n++] = m->sp_byte_to_id[c];
+                i++;
+            } else {
+                int32_t cid = -1;
+                if (sp_cp_lookup(m, cp, &cid)) syms[n++] = cid;
+                else for (size_t k = 0; k < clen; k++) syms[n++] = m->sp_byte_to_id[word[i + k]];
+                i += clen;
+            }
+        }
+    }
+    return n;
+}
+#endif
 
 static inline int bpe_merge_stack_loop(
     const BpeModel *m, int32_t *syms, uint32_t *pair_rank, int32_t *pair_merged, int n
@@ -153,6 +192,19 @@ int bpe_merge_stack_ascii(const BpeModel *m, const uint8_t *word, int n, int32_t
         syms[0] = s0;
         syms[1] = ap1.merged;
         return 2;
+    }
+    if (n == 4) {
+        AsciiPairMerge ap0 = tbl[((uint32_t)word[0] << 7) | (uint32_t)word[1]];
+        AsciiPairMerge ap1 = tbl[((uint32_t)word[1] << 7) | (uint32_t)word[2]];
+        AsciiPairMerge ap2 = tbl[((uint32_t)word[2] << 7) | (uint32_t)word[3]];
+        syms[0] = a2id[word[0]];
+        syms[1] = a2id[word[1]];
+        syms[2] = a2id[word[2]];
+        syms[3] = a2id[word[3]];
+        if (ap0.rank == UINT32_MAX && ap1.rank == UINT32_MAX && ap2.rank == UINT32_MAX) return 4;
+        uint32_t pair_rank[4] = {ap0.rank, ap1.rank, ap2.rank, UINT32_MAX};
+        int32_t pair_merged[4] = {ap0.merged, ap1.merged, ap2.merged, 0};
+        return bpe_merge_stack_loop(m, syms, pair_rank, pair_merged, 4);
     }
     uint32_t pair_rank[STACK_BPE_LIMIT];
     int32_t pair_merged[STACK_BPE_LIMIT];
