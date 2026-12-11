@@ -13,14 +13,17 @@ import torch.distributed as dist
 from huggingface_hub import constants as hub_constants
 from transformers import TrainingArguments
 
+from halo.callbacks.adaptive_checkpointing import build_adaptive_checkpointing_callback
 from halo.callbacks.balancing import configure_moe_balancing
 from halo.callbacks.early_stop import StopsTrainingEarly
 from halo.callbacks.factory import build_run_callbacks, reorder_integration_callbacks_last
+from halo.callbacks.gc_sync import SynchronizedGCCallback
 from halo.callbacks.gradient_checkpointing_plan import build_gradient_checkpointing_plan_callback
 from halo.config_validation import differs_from_default
 from halo.configs.parallelism_arguments import (
     parallelism_config_from_args,
     reject_frozen_experts_without_peft_adapters,
+    reject_peft_adapters_under_init_from_scratch,
 )
 from halo.configs.parser import HaloArgumentParser, expand_strftime_directives
 from halo.data.pipeline.coordinated_map import datasets_cache_dir
@@ -29,7 +32,8 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.entrypoints.data_setup import carry_image_refusal_above_adapters, reject_pp_media_placeholder_rows
 from halo.entrypoints.run_setup import configure_training_run, install_log_tee, prepare_distributed_resume
-from halo.env import nccl_timeout
+from halo.env import nccl_timeout, uses_synchronized_gc
+from halo.hardware import apply_numa_affinity
 from halo.log import configure_training_logging
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
 from halo.models.attention.selection import effective_attn_implementation, enable_flash_attention_deterministic
@@ -144,6 +148,7 @@ def init_training_script(
     local_rank = get_local_rank()
     if torch.cuda.is_available():  # CUDA-less interpreters (config-parse checks, CPU boxes) stay usable
         torch.cuda.set_device(local_rank)
+        apply_numa_affinity(local_rank)
     _pin_single_process_to_bound_gpu(training_config)
 
     # Before the weight load (after it, this is the first collective a straggler misses and the watchdog times out
@@ -151,6 +156,8 @@ def init_training_script(
     agree_rank_uniform_env()
 
     reject_frozen_experts_without_peft_adapters(dist_args, model_config)
+    if supports_init_from_scratch:  # elsewhere parallelism_config_from_args refuses init_from_scratch itself
+        reject_peft_adapters_under_init_from_scratch(dist_args, model_config)
     # Peeled first: __post_init__ validates expert_lora (PP rejects it) and ep_config caches its EPConfig, so a later
     # assignment would not reach the layers.
     parallelism_config = parallelism_config_from_args(
@@ -292,7 +299,39 @@ def run_trainer(
         for line in extra_start_log or ():
             logger.info(f"  {line}")
 
-    trainer.train(resume_from_checkpoint=context.resume_checkpoint)
+    gc_sync = (
+        SynchronizedGCCallback()
+        if getattr(parallelism_config, "world_size", 1) > 1
+        and uses_synchronized_gc()
+        and hasattr(trainer, "add_callback")
+        and hasattr(trainer, "remove_callback")
+        else None
+    )
+    if gc_sync is not None:
+        trainer.add_callback(gc_sync)
+    single_forward_run = method_name == "SFT" or (
+        method_name == "Offline GRPO"
+        and (
+            float(getattr(trainer, "beta", 0.0) or 0.0) == 0.0
+            or bool(getattr(trainer, "_precompute_reference", False))
+        )
+    )
+    adaptive_ckpt = (
+        build_adaptive_checkpointing_callback(trainer, context, single_forward=single_forward_run)
+        if hasattr(trainer, "add_callback") and hasattr(trainer, "remove_callback")
+        else None
+    )
+    if adaptive_ckpt is not None:
+        trainer.add_callback(adaptive_ckpt)
+    try:
+        trainer.train(resume_from_checkpoint=context.resume_checkpoint)
+    finally:
+        if adaptive_ckpt is not None:
+            adaptive_ckpt.restore()
+            trainer.remove_callback(adaptive_ckpt)
+        if gc_sync is not None:
+            gc_sync.restore()
+            trainer.remove_callback(gc_sync)
 
     trainer.cleanup_ep()
 

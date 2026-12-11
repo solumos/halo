@@ -95,7 +95,7 @@ To build it directly, call `AdamWBF16(model.named_parameters(), lr=1e-4, betas=(
 
 ## Master-weight and grad-reduce options
 
-AdamWBF16 picks the update by each parameter's dtype: bf16 parameters take the fused Triton SR path, and CUDA fp32 parameters take a fused multi-tensor Triton fp32 AdamW kernel (standard in-place AdamW off CUDA or under `use_triton=False`, DTensor-aware). So it composes with `fp32_router` and `fp32_experts`, whose parameters stay fp32, and with `fp32_non_ep_params`.
+AdamWBF16 picks the update by each parameter's dtype: bf16 parameters take the fused Triton SR path, and fp32 parameters take standard in-place AdamW (DTensor-aware). So it composes with `fp32_router` and `fp32_experts`, whose parameters stay fp32, and with `fp32_non_ep_params`.
 
 `fp32_non_ep_params: true` moves the non-expert parameters to fp32 storage (12 B/param) for exact updates, while experts stay bf16 with SR. Use it for headroom on a large-vocabulary `lm_head` and embeddings. On a MoE at `ep_size: 1` it needs `fsdp_shard_ep1_experts: false`; otherwise the FSDP-managed experts would stay bf16 inside an fp32 shard group, and the loader's `reject_unsupported_model` refuses the pair ([Precision control](../parallelism/expert-parallelism.md#precision-control)).
 
@@ -151,7 +151,7 @@ torchrun --nproc_per_node=8 \
 CUDA_VISIBLE_DEVICES=0 python tests/gpu/optimizers/bench_adamw_bf16.py
 ```
 
-`test_adamw_bf16.py` covers the single-GPU claims: SR statistics (weight and `exp_avg_sq`, both paths), mixed dtypes, decay groups, state-dict round-trip, a restored AdamWBF16 and Muon rounding bit-identically to the uninterrupted run, and that every shipped optimizer advances `param._version` across a step (the low-precision weight cache keys on it).
+`test_adamw_bf16.py` covers the single-GPU claims: SR statistics (weight and `exp_avg_sq`, both paths), mixed dtypes, decay groups, state-dict round-trip, a restored AdamWBF16 and Muon rounding bit-identically to the uninterrupted run, that AdamWBF16 and Muon advance `param._version` in their step, and that after a step of AdamWBF16, Muon, FlashAdamW or torch's fused AdamW the low-precision weight cache serves the stepped weight. [Low-Precision MoE](low-precision-moe-kernels.md#the-simulated-path) lists the weight caches' own tests.
 
 `test_bf16_optimizer_ep.py` runs full + LoRA training under EP=8 and asserts the two distributed SR claims: `exp_avg_sq` on a local expert shard tracks an fp32 reference (de-bias), and the SR-rounded weight is bit-identical across the EP replicate group.
 

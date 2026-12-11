@@ -1,0 +1,262 @@
+/*
+ * Shared ByteLevel-BPE and SentencePiece-BPE UTF-8 classifier, contraction matcher, and fast-path
+ * word emitter used by bpe_encode_qwen.c, bpe_encode.c, bpe_encode_tekken.c, bpe_encode_sp.c,
+ * bpe_scan.c, and bpe_doc.c.
+ */
+#ifndef HALO_BPE_UTF8_H
+#define HALO_BPE_UTF8_H
+
+#include "bpe_types.h"
+
+#define CC_UPPER        1u
+#define CC_LOWER        2u
+#define CC_DIGIT        4u
+#define CC_SPACE        8u
+#define CC_NL           16u
+#define CC_OTHER_LETTER 32u
+#define CC_MARK         64u
+#define CC_PUNCT        128u
+#define CC_LETTER       (CC_UPPER | CC_LOWER | CC_OTHER_LETTER)
+#define CC_ALNUM        (CC_LETTER | CC_DIGIT)
+#define CC_NON_WS_ALNUM (CC_MARK | CC_PUNCT)
+
+static const uint8_t ASCII_CLASS[128] = {
+    /* 0x00..0x07 */ CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT,
+    /* 0x08..0x0F */ CC_PUNCT, CC_SPACE, CC_SPACE | CC_NL, CC_SPACE, CC_SPACE, CC_SPACE | CC_NL, CC_PUNCT, CC_PUNCT,
+    /* 0x10..0x17 */ CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT,
+    /* 0x18..0x1F */ CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT,
+    /* 0x20..0x27 */ CC_SPACE, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT,
+    /* 0x28..0x2F */ CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT,
+    /* 0x30..0x37 */ CC_DIGIT, CC_DIGIT, CC_DIGIT, CC_DIGIT, CC_DIGIT, CC_DIGIT, CC_DIGIT, CC_DIGIT,
+    /* 0x38..0x3F */ CC_DIGIT, CC_DIGIT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT,
+    /* 0x40..0x47 */ CC_PUNCT, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER,
+    /* 0x48..0x4F */ CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER,
+    /* 0x50..0x57 */ CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER,
+    /* 0x58..0x5F */ CC_UPPER, CC_UPPER, CC_UPPER, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT,
+    /* 0x60..0x67 */ CC_PUNCT, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER,
+    /* 0x68..0x6F */ CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER,
+    /* 0x70..0x77 */ CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER,
+    /* 0x78..0x7F */ CC_LOWER, CC_LOWER, CC_LOWER, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT,
+};
+
+static const uint8_t NIBBLE_TO_CC[8] = {
+    0u, CC_UPPER, CC_LOWER, CC_OTHER_LETTER, CC_MARK, CC_DIGIT, CC_SPACE, CC_PUNCT
+};
+
+static inline uint8_t classify_utf8_non_ascii(
+    const uint8_t *s, size_t p, size_t end, int has_nfc, size_t *out_len
+) {
+    uint32_t cp = 0;
+    size_t clen = decode_utf8_cp(s, p, end, &cp);
+    if (clen == 0) return 0;
+    uint8_t page = UNI_STAGE1[cp >> 8];
+    uint8_t packed = UNI_STAGE2[((size_t)page << 7) + ((cp & 0xFFu) >> 1)];
+    uint8_t nib = (cp & 1u) ? (packed >> 4) : (packed & 0x0Fu);
+    uint8_t cls_idx = nib & 7u;
+    if (cls_idx == 0u) return 0;
+    if (has_nfc && (nib & 8u) != 0u) return 0;
+    *out_len = clen;
+    return NIBBLE_TO_CC[cls_idx];
+}
+
+static inline size_t decode_cls(const uint8_t *s, size_t p, size_t end, int has_nfc, uint8_t *out_cls) {
+    uint8_t b0 = s[p];
+    if (__builtin_expect(b0 < 0x80u, 1)) {
+        *out_cls = ASCII_CLASS[b0];
+        return 1;
+    }
+    size_t clen = 1;
+    *out_cls = classify_utf8_non_ascii(s, p, end, has_nfc, &clen);
+    return clen;
+}
+
+static inline uint8_t tolower_ascii(uint8_t c) { return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c; }
+
+static inline size_t scan_ascii_alpha(const uint8_t *s, size_t q, size_t end) {
+#ifdef HALO_BPE_SSE2
+    const bpe_v16u v20 = bpe_v16u_splat(0x20u);
+    const bpe_v16u v31 = bpe_v16u_splat(31u);
+    const bpe_v16s vlim = bpe_v16s_splat(-102);
+    while (q + 16 <= end) {
+        bpe_v16u v;
+        memcpy(&v, s + q, 16);
+        bpe_v16s shifted = (bpe_v16s)((v | v20) + v31);
+        bpe_v16c cmp = (bpe_v16c)(shifted < vlim);
+        unsigned non_alpha = bpe_v16_movemask(cmp) ^ 0xFFFFu;
+        if (__builtin_expect(non_alpha != 0u, 1)) return q + (size_t)__builtin_ctz(non_alpha);
+        q += 16;
+    }
+#endif
+    while (q < end && is_ascii_letter(s[q])) q++;
+    return q;
+}
+
+static inline size_t scan_ascii_lower(const uint8_t *s, size_t q, size_t end) {
+#ifdef HALO_BPE_SSE2
+    const bpe_v16u v31 = bpe_v16u_splat(31u);
+    const bpe_v16s vlim = bpe_v16s_splat(-102);
+    while (q + 16 <= end) {
+        bpe_v16u v;
+        memcpy(&v, s + q, 16);
+        bpe_v16s shifted = (bpe_v16s)(v + v31);
+        bpe_v16c cmp = (bpe_v16c)(shifted < vlim);
+        unsigned non_lower = bpe_v16_movemask(cmp) ^ 0xFFFFu;
+        if (__builtin_expect(non_lower != 0u, 1)) return q + (size_t)__builtin_ctz(non_lower);
+        q += 16;
+    }
+#endif
+    while (q < end && (unsigned)(s[q] - 'a') <= 25u) q++;
+    return q;
+}
+
+static inline size_t scan_ascii_upper(const uint8_t *s, size_t q, size_t end) {
+#ifdef HALO_BPE_SSE2
+    const bpe_v16u v63 = bpe_v16u_splat(63u);
+    const bpe_v16s vlim = bpe_v16s_splat(-102);
+    while (q + 16 <= end) {
+        bpe_v16u v;
+        memcpy(&v, s + q, 16);
+        bpe_v16s shifted = (bpe_v16s)(v + v63);
+        bpe_v16c cmp = (bpe_v16c)(shifted < vlim);
+        unsigned non_upper = bpe_v16_movemask(cmp) ^ 0xFFFFu;
+        if (__builtin_expect(non_upper != 0u, 1)) return q + (size_t)__builtin_ctz(non_upper);
+        q += 16;
+    }
+#endif
+    while (q < end && (unsigned)(s[q] - 'A') <= 25u) q++;
+    return q;
+}
+
+#if defined(HALO_BPE_AVX512BW) || defined(HALO_BPE_AVX2)
+#define HALO_BPE_BLOCK64 1
+
+static inline void bpe_block64_alpha_space_masks(
+    const uint8_t *p, uint64_t *out_alpha, uint64_t *out_space, uint64_t *out_non_ascii
+) {
+#if defined(HALO_BPE_AVX512BW)
+    bpe_v64u v = bpe_v64u_loadu(p);
+    bpe_v64s vlim = bpe_v64s_splat(-102);
+    bpe_v64s v0 = bpe_v64s_splat(0);
+    bpe_v64c vsp = bpe_v64c_splat(' ');
+    bpe_v64s sh = (bpe_v64s)((v | bpe_v64u_splat(0x20u)) + bpe_v64u_splat(31u));
+    *out_alpha = (uint64_t)__builtin_ia32_pcmpgtb512_mask((bpe_v64c)vlim, (bpe_v64c)sh, (uint64_t)-1);
+    *out_space = (uint64_t)__builtin_ia32_pcmpeqb512_mask((bpe_v64c)v, vsp, (uint64_t)-1);
+    *out_non_ascii = (uint64_t)__builtin_ia32_pcmpgtb512_mask((bpe_v64c)v0, (bpe_v64c)v, (uint64_t)-1);
+#else
+    bpe_v32u v0 = bpe_v32u_loadu(p);
+    bpe_v32u v1 = bpe_v32u_loadu(p + 32);
+    bpe_v32u v20 = bpe_v32u_splat(0x20u);
+    bpe_v32u v31 = bpe_v32u_splat(31u);
+    bpe_v32s vlim = bpe_v32s_splat(-102);
+    bpe_v32c vsp = bpe_v32_splat(' ');
+    *out_alpha = bpe_v32_movemask64(
+        (bpe_v32c)((bpe_v32s)((v0 | v20) + v31) < vlim),
+        (bpe_v32c)((bpe_v32s)((v1 | v20) + v31) < vlim)
+    );
+    *out_space = bpe_v32_movemask64((bpe_v32c)v0 == vsp, (bpe_v32c)v1 == vsp);
+    *out_non_ascii = bpe_v32_movemask64((bpe_v32c)v0, (bpe_v32c)v1);
+#endif
+}
+
+static inline void bpe_block64_case_space_masks(
+    const uint8_t *p, uint64_t *out_upper, uint64_t *out_lower, uint64_t *out_space, uint64_t *out_non_ascii
+) {
+#if defined(HALO_BPE_AVX512BW)
+    bpe_v64u v = bpe_v64u_loadu(p);
+    bpe_v64s vlim = bpe_v64s_splat(-102);
+    bpe_v64s v0 = bpe_v64s_splat(0);
+    bpe_v64c vsp = bpe_v64c_splat(' ');
+    bpe_v64s sh_u = (bpe_v64s)(v + bpe_v64u_splat(63u));
+    bpe_v64s sh_l = (bpe_v64s)(v + bpe_v64u_splat(31u));
+    *out_upper = (uint64_t)__builtin_ia32_pcmpgtb512_mask((bpe_v64c)vlim, (bpe_v64c)sh_u, (uint64_t)-1);
+    *out_lower = (uint64_t)__builtin_ia32_pcmpgtb512_mask((bpe_v64c)vlim, (bpe_v64c)sh_l, (uint64_t)-1);
+    *out_space = (uint64_t)__builtin_ia32_pcmpeqb512_mask((bpe_v64c)v, vsp, (uint64_t)-1);
+    *out_non_ascii = (uint64_t)__builtin_ia32_pcmpgtb512_mask((bpe_v64c)v0, (bpe_v64c)v, (uint64_t)-1);
+#else
+    bpe_v32u v0 = bpe_v32u_loadu(p);
+    bpe_v32u v1 = bpe_v32u_loadu(p + 32);
+    bpe_v32u v31 = bpe_v32u_splat(31u);
+    bpe_v32u v63 = bpe_v32u_splat(63u);
+    bpe_v32s vlim = bpe_v32s_splat(-102);
+    bpe_v32c vsp = bpe_v32_splat(' ');
+    *out_upper = bpe_v32_movemask64(
+        (bpe_v32c)((bpe_v32s)(v0 + v63) < vlim),
+        (bpe_v32c)((bpe_v32s)(v1 + v63) < vlim)
+    );
+    *out_lower = bpe_v32_movemask64(
+        (bpe_v32c)((bpe_v32s)(v0 + v31) < vlim),
+        (bpe_v32c)((bpe_v32s)(v1 + v31) < vlim)
+    );
+    *out_space = bpe_v32_movemask64((bpe_v32c)v0 == vsp, (bpe_v32c)v1 == vsp);
+    *out_non_ascii = bpe_v32_movemask64((bpe_v32c)v0, (bpe_v32c)v1);
+#endif
+}
+#endif
+
+static inline size_t match_contraction(const uint8_t *s, size_t p, size_t end) {
+    if (p + 1 >= end || s[p] != '\'') return 0;
+    uint8_t c1 = tolower_ascii(s[p + 1]);
+    if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
+    if (p + 2 < end) {
+        if (s[p + 1] == 0xC5u && s[p + 2] == 0xBFu) return 3; /* U+017F long s case-folds to 's' */
+        uint8_t c2 = tolower_ascii(s[p + 2]);
+        if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) return 3;
+    }
+    return 0;
+}
+
+/* Hot-loop inline 2..8B FastWordSlot hit path; misses and 9..16B/long words go out-of-line to
+ * bpe_emit_pretoken_slow so GCC -O2 keeps the hot BLOCK64 loop call-free and wp in a register. */
+#ifdef __GNUC__
+__attribute__((always_inline))
+#endif
+static inline int emit_pretoken_fast_cached_inline(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
+    IdVec *out, int32_t **wp_ptr
+) {
+    size_t wlen = q - p;
+    int32_t *wp = *wp_ptr;
+    if (__builtin_expect(wlen <= 8u && end - p >= 8u, 1)) {
+        uint64_t a;
+        memcpy(&a, s + p, 8);
+        uint64_t w0 = bpe_mask_low_bytes(a, wlen);
+        const FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
+        uint32_t meta = fsl->meta;
+        if (__builtin_expect(fsl->k0 == w0 && (meta >> FAST_META_LEN_SHIFT) == (uint32_t)wlen, 1)) {
+            /* Callers reserve >= (end - start) ids (or stop_at_len + 16), so wp[1] is strictly in bounds. */
+            wp[0] = (int32_t)(meta & FAST_META_VAL0_MASK);
+            wp[1] = fsl->val1;
+            *wp_ptr = wp + 1u + ((meta >> FAST_META_PAIR_SHIFT) & 1u);
+            return 0;
+        }
+    }
+    return bpe_emit_pretoken_miss(m, cache, s, p, q, end, out, wp_ptr);
+}
+
+#ifdef __GNUC__
+__attribute__((always_inline))
+#endif
+static inline int emit_pretoken_fast_inline(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
+    IdVec *out, int32_t **wp_ptr
+) {
+    if (q - p == 1u) {
+        *(*wp_ptr)++ = m->byte_to_id[s[p]];
+        return 0;
+    }
+    return emit_pretoken_fast_cached_inline(m, cache, s, p, q, end, out, wp_ptr);
+}
+
+/* Cold boundary/tail emitter: 1-byte fast path + out-of-line cache/merge fallback. */
+static inline int emit_pretoken_cold(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
+    IdVec *out, int32_t **wp_ptr
+) {
+    if (q - p == 1u) {
+        *(*wp_ptr)++ = m->byte_to_id[s[p]];
+        return 0;
+    }
+    return bpe_emit_pretoken_slow(m, cache, s, p, q, end, out, wp_ptr);
+}
+
+#endif

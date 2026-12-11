@@ -9,21 +9,22 @@ import logging
 import math
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from itertools import groupby
-from operator import itemgetter
-from typing import get_args
+from typing import NamedTuple, get_args
 
 import torch
+from safetensors import safe_open
 
 from halo.checkpoint.atomic import save_safetensors_file
 from halo.checkpoint.config_export import write_config_json
 from halo.checkpoint.format import SAFETENSORS_METADATA, SAFETENSORS_WEIGHTS_FILE
 from halo.checkpoint.reading import (
     SAFETENSORS_FLOAT_DTYPES,
+    advise_willneed,
     checkpoint_shard_files,
     detect_model_types,
-    iter_checkpoint_shard_entries,
+    iter_checkpoint_tensors,
     read_checkpoint_config,
 )
 from halo.checkpoint.tools.compressed_tensors_layout import (
@@ -38,6 +39,7 @@ from halo.checkpoint.tools.compressed_tensors_layout import (
 )
 from halo.checkpoint.tools.offline_export import copy_checkpoint_aux_files, reject_in_place_conversion
 from halo.checkpoint.writing import remove_stale_checkpoint_files, write_merged_index
+from halo.hardware import available_cpu_count
 from halo.kernels.lowp.linear import DENSE_CONTRACTION_AXIS
 from halo.kernels.lowp.quantization import (
     FORMAT_BLOCK_SIZE,
@@ -77,6 +79,40 @@ _DENSE_PROJECTION = re.compile(rf"\.({'|'.join(MLP_PROJECTIONS)})\.weight$")
 # (gate, up, down) spellings whose gate and up an engine loads as one merged layer: the dense MLP's and each per-expert
 # layout's.
 _MERGED_PAIRS = tuple(dict.fromkeys((MLP_PROJECTIONS, *per_expert_layouts())))
+_MAX_EXPORT_WORKERS = 4
+_PARALLEL_HEADER_MIN_SHARDS = 4
+_MAX_HEADER_WORKERS = 8
+
+
+class _TensorHeader(NamedTuple):
+    shard: str
+    name: str
+    shape: tuple[int, ...]
+    dtype: str
+
+
+def _read_shard_headers(shard: str) -> list[_TensorHeader]:
+    with safe_open(shard, framework="pt") as reader:
+        out: list[_TensorHeader] = []
+        for name in reader.keys():  # noqa: SIM118 - safe_open has .keys() but is not a mapping
+            sl = reader.get_slice(name)
+            out.append(_TensorHeader(shard, name, tuple(sl.get_shape()), sl.get_dtype()))
+        return out
+
+
+def _read_checkpoint_headers(shards: list[str]) -> list[_TensorHeader]:
+    """Read every tensor's shape and dtype across ``shards`` in one header-only pass, preserving shard order."""
+    workers = min(len(shards), _MAX_HEADER_WORKERS, available_cpu_count())
+    if len(shards) < _PARALLEL_HEADER_MIN_SHARDS or workers <= 1:
+        headers: list[_TensorHeader] = []
+        for shard in shards:
+            headers.extend(_read_shard_headers(shard))
+        return headers
+    headers = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for shard_headers in pool.map(_read_shard_headers, shards):
+            headers.extend(shard_headers)
+    return headers
 
 
 def _is_expert_weight(name: str, ndim: int) -> bool:
@@ -85,6 +121,27 @@ def _is_expert_weight(name: str, ndim: int) -> bool:
     if ndim == 3 and name.endswith(HF_FUSED_EXPERT_KEYS):
         return True
     return _PER_EXPERT_SEGMENT.search(name) is not None
+
+
+def _should_quantize_shape(
+    name: str,
+    ndim: int,
+    include: re.Pattern,
+    exclude: re.Pattern,
+    *,
+    kept_blocks: frozenset[int] = frozenset(),
+    apply_dense_mlp: bool = LowpSpec.apply_dense_mlp,
+    apply_moe_experts: bool = LowpSpec.apply_moe_experts,
+) -> bool:
+    if include.search(name) is None or exclude.search(name) is not None or ndim < 2:
+        return False
+    if not (name.endswith(".weight") or (ndim == 3 and name.endswith(HF_FUSED_EXPERT_KEYS))):
+        return False
+    if decoder_layer_index(name) in kept_blocks:
+        return False
+    if _is_expert_weight(name, ndim):
+        return apply_moe_experts
+    return apply_dense_mlp and _DENSE_PROJECTION.search(name) is not None
 
 
 def _should_quantize(
@@ -100,18 +157,19 @@ def _should_quantize(
     """Whether the tensor matches --include and not --exclude, is a ``*.weight`` matrix or a fused 3-D expert, and
     falls in the run's low-precision scope. The scope arguments default to training's, so the export reproduces the QAT
     forward."""
-    if include.search(name) is None or exclude.search(name) is not None or tensor.dim() < 2:
-        return False
-    if not (name.endswith(".weight") or (tensor.dim() == 3 and name.endswith(HF_FUSED_EXPERT_KEYS))):
-        return False
-    if decoder_layer_index(name) in kept_blocks:
-        return False
-    if _is_expert_weight(name, tensor.dim()):
-        return apply_moe_experts
-    return apply_dense_mlp and _DENSE_PROJECTION.search(name) is not None
+    return _should_quantize_shape(
+        name,
+        tensor.dim(),
+        include,
+        exclude,
+        kept_blocks=kept_blocks,
+        apply_dense_mlp=apply_dense_mlp,
+        apply_moe_experts=apply_moe_experts,
+    )
 
 
 def _reject_unexportable_experts(
+    headers: list[_TensorHeader],
     input_dir: str,
     include: re.Pattern,
     exclude: re.Pattern,
@@ -126,16 +184,16 @@ def _reject_unexportable_experts(
     if not apply_moe_experts:
         return
     expert_matches = 0
-    for _shard, reader, name in iter_checkpoint_shard_entries(input_dir):
+    for header in headers:
+        name = header.name
         if (
             include.search(name) is None
             or exclude.search(name) is not None
             or decoder_layer_index(name) in kept_blocks
         ):
             continue
-        header = reader.get_slice(name)
-        ndim = len(header.get_shape())
-        if header.get_dtype() not in SAFETENSORS_FLOAT_DTYPES:
+        ndim = len(header.shape)
+        if header.dtype not in SAFETENSORS_FLOAT_DTYPES:
             continue
         if ndim == 3 and not name.endswith(HF_FUSED_EXPERT_KEYS):
             raise ValueError(
@@ -166,13 +224,14 @@ def _fused_expert_axis(input_dir: str) -> int | None:
     return spec.fused_contraction_axis if spec is not None else None
 
 
-def _backbone_block_count(input_dir: str, include: re.Pattern, exclude: re.Pattern) -> int:
+def _backbone_block_count(headers: list[_TensorHeader], include: re.Pattern, exclude: re.Pattern) -> int:
     """Depth of the backbone the export quantizes, off the checkpoint's key names, since a composite config nests the
     layer count and a pruned export contradicts it. Raises when selected keys number blocks under several roots:
     interleaved stacks share one index space, and there is no live module to resolve a text-backbone prefix from."""
     indices: set[int] = set()
     roots: set[str] = set()
-    for _shard, _reader, name in iter_checkpoint_shard_entries(input_dir):
+    for header in headers:
+        name = header.name
         if include.search(name) is None or exclude.search(name) is not None:
             continue
         idx = decoder_layer_index(name)
@@ -204,9 +263,9 @@ def _stored_global_scale(name: str, weight: torch.Tensor, global_scale: torch.Te
     return torch.ones(1, dtype=stored.dtype)
 
 
-def _contraction_axis(name: str, tensor: torch.Tensor, fused_expert_axis: int | None, input_dir: str) -> int:
+def _contraction_axis_for_ndim(name: str, ndim: int, fused_expert_axis: int | None, input_dir: str) -> int:
     """The family's fused-expert axis for a 3-D bank, else the QAT forward's; a 3-D bank no spec claims raises."""
-    if tensor.dim() != 3:
+    if ndim != 3:
         return DENSE_CONTRACTION_AXIS
     if fused_expert_axis is None:
         raise ValueError(
@@ -243,14 +302,13 @@ def _quantized_tensors(
 
 def _round_trip_relerr(name: str, tensor: torch.Tensor, quantized: BlockScaledTensor) -> float:
     """The relative error of ``quantized`` dequantized against ``tensor``; a non-finite one raises."""
-    rel = (
-        (dequantize(quantized).float().cpu() - tensor.float()).norm() / tensor.float().norm().clamp_min(1e-9)
-    ).item()
+    tensor_f = tensor.float()
+    rel = ((dequantize(quantized).float().cpu() - tensor_f).norm() / tensor_f.norm().clamp_min(1e-9)).item()
     # max(x, nan) returns x, so a non-finite weight would read as a clean round-trip.
     if not math.isfinite(rel):
         raise ValueError(
             f"{name!r} round-trips to a non-finite value (relerr={rel}); the source weight "
-            f"contains inf/NaN (max |w| = {tensor.float().abs().max().item()}). Fix the "
+            f"contains inf/NaN (max |w| = {tensor_f.abs().max().item()}). Fix the "
             f"checkpoint — quantizing it produces a corrupt export."
         )
     return rel
@@ -289,10 +347,10 @@ class _ExportTally:
     total_size: int = 0
 
 
-def _plan_selects(name: str, tensor: torch.Tensor, plan: _ExportPlan) -> bool:
-    return _should_quantize(
+def _plan_selects_ndim(name: str, ndim: int, plan: _ExportPlan) -> bool:
+    return _should_quantize_shape(
         name,
-        tensor,
+        ndim,
         plan.include,
         plan.exclude,
         kept_blocks=plan.kept_blocks,
@@ -301,15 +359,14 @@ def _plan_selects(name: str, tensor: torch.Tensor, plan: _ExportPlan) -> bool:
     )
 
 
-def _reject_empty_export(plan: _ExportPlan) -> None:
+def _reject_empty_export(headers: list[_TensorHeader], plan: _ExportPlan) -> None:
     """Refuse an export that block-scales nothing, whose config would still claim ``block_scaled``, which the engines
     refuse. Headers only, ahead of the output directory."""
     block = FORMAT_BLOCK_SIZE[plan.fmt]
-    for _shard, reader, name in iter_checkpoint_shard_entries(plan.input_dir):
-        header = torch.empty(reader.get_slice(name).get_shape(), device="meta")
-        if not _plan_selects(name, header, plan):
+    for header in headers:
+        if not _plan_selects_ndim(header.name, len(header.shape), plan):
             continue
-        axis = _contraction_axis(name, header, plan.fused_expert_axis, plan.input_dir)
+        axis = _contraction_axis_for_ndim(header.name, len(header.shape), plan.fused_expert_axis, plan.input_dir)
         if header.shape[axis] % block == 0:
             return
     raise ValueError(
@@ -356,7 +413,7 @@ def _reject_partial_fused_layers(quantized: list[str], modules: list[str]) -> No
         )
 
 
-def _engine_loadable_modules(plan: _ExportPlan) -> tuple[list[str], list[str]]:
+def _engine_loadable_modules(headers: list[_TensorHeader], plan: _ExportPlan) -> tuple[list[str], list[str]]:
     """``(modules this export quantizes, every module holding a 2-D-or-wider ``*.weight``)`` for a compressed-tensors
     export, refusing what its engines cannot load quantized: a fused 3-D expert bank, where they read one Linear per
     expert, and a selected weight left in high precision or a fused layer selected in part, where they take one scheme
@@ -364,15 +421,16 @@ def _engine_loadable_modules(plan: _ExportPlan) -> tuple[list[str], list[str]]:
     block = FORMAT_BLOCK_SIZE[plan.fmt]
     quantized: list[str] = []
     modules: list[str] = []
-    for _shard, reader, name in iter_checkpoint_shard_entries(plan.input_dir):
-        header = torch.empty(reader.get_slice(name).get_shape(), device="meta")
-        if name.endswith(".weight") and header.dim() >= 2:
+    for header in headers:
+        name = header.name
+        ndim = len(header.shape)
+        if name.endswith(".weight") and ndim >= 2:
             modules.append(name[: -len(".weight")])
-        if not _plan_selects(name, header, plan):
+        if not _plan_selects_ndim(name, ndim, plan):
             continue
-        if header.dim() != 2:
+        if ndim != 2:
             raise ValueError(
-                f"{name!r} is a fused {header.dim()}-D expert bank, which no compressed-tensors loader reads quantized: "
+                f"{name!r} is a fused {ndim}-D expert bank, which no compressed-tensors loader reads quantized: "
                 f"vLLM loads one ``<experts>.<i>.<proj>`` Linear per expert. Un-fuse the checkpoint with "
                 f"scripts/after_training/unfuse_moe_experts.py first, or export with --export_format {BLOCK_SCALED}."
             )
@@ -409,7 +467,7 @@ def _quantize(t: torch.Tensor, fmt: str, axis: int) -> BlockScaledTensor:
     return QUANTIZERS[fmt](_on_export_device(t), axis=axis)
 
 
-def _merged_global_scales(plan: _ExportPlan) -> dict[str, torch.Tensor]:
+def _merged_global_scales(plan: _ExportPlan, headers: list[_TensorHeader] | None = None) -> dict[str, torch.Tensor]:
     """Under compressed-tensors, the nvfp4 global scale each merged-layer partition is written with: the largest of its
     partitions'. vLLM decodes a merged layer under one global scale (a dense layer the largest stored divisor, a MoE
     expert its first partition's), so partitions written with their own scales, as the QAT forward quantized them,
@@ -420,15 +478,35 @@ def _merged_global_scales(plan: _ExportPlan) -> dict[str, torch.Tensor]:
     if plan.fmt != "nvfp4" or plan.export_format != COMPRESSED_TENSORS:
         return {}
     block = FORMAT_BLOCK_SIZE[plan.fmt]
-    amaxes: dict[str, dict[str, torch.Tensor]] = {}
-    for _shard, reader, name in iter_checkpoint_shard_entries(plan.input_dir):
-        key = _merged_layer_key(name)
+    if headers is None:
+        headers = _read_checkpoint_headers(checkpoint_shard_files(plan.input_dir))
+    keys_by_shard: dict[str, list[tuple[str, str]]] = {}
+    for header in headers:
+        key = _merged_layer_key(header.name)
         if key is None:
             continue
-        header = torch.empty(reader.get_slice(name).get_shape(), device="meta")
-        if not _plan_selects(name, header, plan) or header.dim() != 2 or header.shape[DENSE_CONTRACTION_AXIS] % block:
+        shape = header.shape
+        if (
+            not _plan_selects_ndim(header.name, len(shape), plan)
+            or len(shape) != 2
+            or shape[DENSE_CONTRACTION_AXIS] % block
+        ):
             continue
-        amaxes.setdefault(key, {})[name] = _on_export_device(reader.get_tensor(name)).abs().amax()
+        keys_by_shard.setdefault(header.shard, []).append((header.name, key))
+
+    matched_shards = list(keys_by_shard.items())
+    amaxes: dict[str, dict[str, torch.Tensor]] = {}
+    for idx, (shard_path, items) in enumerate(matched_shards):
+        if idx + 1 < len(matched_shards):
+            advise_willneed(matched_shards[idx + 1][0])
+        with safe_open(shard_path, framework="pt") as reader:
+            for name, key in items:
+                t = _on_export_device(reader.get_tensor(name))
+                if t.numel() == 0:
+                    amaxes.setdefault(key, {})[name] = t.abs().amax()
+                else:
+                    lo, hi = torch.aminmax(t)
+                    amaxes.setdefault(key, {})[name] = torch.maximum(hi.abs(), lo.abs())
     shared: dict[str, torch.Tensor] = {}
     layer_amax: dict[str, float] = {}
     stepped_down: set[str] = set()
@@ -441,17 +519,16 @@ def _merged_global_scales(plan: _ExportPlan) -> dict[str, torch.Tensor]:
             if not torch.equal(own, top):
                 stepped_down.add(name)
     rounded, worst_change, worst_relative, worst_name = 0, 0.0, 0.0, None
-    for _shard, reader, name in iter_checkpoint_shard_entries(plan.input_dir):
-        if name not in stepped_down:
-            continue
-        own = _quantize(reader.get_tensor(name), plan.fmt, DENSE_CONTRACTION_AXIS)
-        served, n_rounded = _share_global_scale(own, shared[name])
-        if not n_rounded:
-            continue
-        rounded += 1
-        change = (dequantize(served).float() - dequantize(own).float()).abs().max().item()
-        if change / layer_amax[name] >= worst_relative:
-            worst_change, worst_relative, worst_name = change, change / layer_amax[name], name
+    if stepped_down:
+        for name, tensor in iter_checkpoint_tensors(plan.input_dir, predicate=stepped_down.__contains__):
+            own = _quantize(tensor, plan.fmt, DENSE_CONTRACTION_AXIS)
+            served, n_rounded = _share_global_scale(own, shared[name])
+            if not n_rounded:
+                continue
+            rounded += 1
+            change = (dequantize(served).float() - dequantize(own).float()).abs().max().item()
+            if change / layer_amax[name] >= worst_relative:
+                worst_change, worst_relative, worst_name = change, change / layer_amax[name], name
     logger.info(
         f"{len(stepped_down)} nvfp4 partitions written under their merged layer's larger global scale; {rounded} of "
         f"them round some e4m3 block scales"
@@ -488,32 +565,78 @@ def _share_global_scale(q: BlockScaledTensor, shared: torch.Tensor) -> tuple[Blo
     ), rounded
 
 
-def _export_shard(entries, plan: _ExportPlan, tally: _ExportTally, *, verify: bool) -> dict[str, torch.Tensor]:
+def _quantize_entry(
+    reader,
+    name: str,
+    axis: int,
+    plan: _ExportPlan,
+    *,
+    verify: bool,
+) -> tuple[dict[str, torch.Tensor], bool, float | None]:
+    t = reader.get_tensor(name)
+    q = _quantize(t, plan.fmt, axis)
+    rescaled = False
+    if name in plan.merged_global_scales:
+        shared = plan.merged_global_scales[name]
+        rescaled = not torch.equal(q.global_scale.cpu(), shared)
+        q, _ = _share_global_scale(q, shared)
+    entries = _quantized_tensors(name, t, q, plan.export_format)
+    rel = _round_trip_relerr(name, t, q) if verify else None
+    return entries, rescaled, rel
+
+
+def _export_shard(reader, plan: _ExportPlan, tally: _ExportTally, *, verify: bool) -> dict[str, torch.Tensor]:
     """One input shard's tensors as written: every weight the plan selects block-scaled, the rest unchanged."""
     block = FORMAT_BLOCK_SIZE[plan.fmt]
     out_tensors: dict[str, torch.Tensor] = {}
-    for _shard, reader, name in entries:
-        t = reader.get_tensor(name)
-        if not _plan_selects(name, t, plan):
-            out_tensors[name] = t
+    to_quantize: list[tuple[object, str, int]] = []
+    for name in reader.keys():  # noqa: SIM118 - safetensors reader is not a mapping
+        shape = tuple(reader.get_slice(name).get_shape())
+        if not _plan_selects_ndim(name, len(shape), plan):
+            out_tensors[name] = reader.get_tensor(name)
             tally.copied += 1
             continue
-        axis = _contraction_axis(name, t, plan.fused_expert_axis, plan.input_dir)
-        if t.shape[axis] % block != 0:
-            out_tensors[name] = t  # contraction axis not block-divisible; leave high precision
+        axis = _contraction_axis_for_ndim(name, len(shape), plan.fused_expert_axis, plan.input_dir)
+        if shape[axis] % block != 0:
+            out_tensors[name] = reader.get_tensor(name)  # contraction axis not block-divisible; leave high precision
             tally.skipped.append(name)
             continue
-        q = _quantize(t, plan.fmt, axis)
-        if name in plan.merged_global_scales:
-            shared = plan.merged_global_scales[name]
-            tally.rescaled += not torch.equal(q.global_scale.cpu(), shared)
-            q, _ = _share_global_scale(q, shared)
-        out_tensors.update(_quantized_tensors(name, t, q, plan.export_format))
-        tally.quantized.append(name)
-        tally.weight_axes[name] = axis
-        if verify:
-            rel = _round_trip_relerr(name, t, q)
-            if rel > tally.max_relerr:
+        to_quantize.append((reader, name, axis))
+
+    local_world = max(1, int(os.environ.get("LOCAL_WORLD_SIZE") or "1"))
+    cpu_workers = min(_MAX_EXPORT_WORKERS, max(1, available_cpu_count() // local_world), len(to_quantize))
+    if not torch.cuda.is_available() and cpu_workers > 1:
+        # Bounded sliding window caps concurrent fp32 intermediates while parallelizing CPU quantization.
+        with ThreadPoolExecutor(max_workers=cpu_workers) as pool:
+            window = 2 * cpu_workers
+            pending: list[tuple[str, int, object]] = []
+            idx = 0
+            while idx < len(to_quantize) or pending:
+                while idx < len(to_quantize) and len(pending) < window:
+                    reader, name, axis = to_quantize[idx]
+                    pending.append((name, axis, pool.submit(_quantize_entry, reader, name, axis, plan, verify=verify)))
+                    idx += 1
+                name, axis, fut = pending.pop(0)
+                try:
+                    q_entries, rescaled, rel = fut.result()
+                except BaseException:
+                    for _, _, other in pending:
+                        other.cancel()
+                    raise
+                out_tensors.update(q_entries)
+                tally.quantized.append(name)
+                tally.weight_axes[name] = axis
+                tally.rescaled += rescaled
+                if rel is not None and rel > tally.max_relerr:
+                    tally.max_relerr, tally.worst_relerr_name = rel, name
+    else:
+        for reader, name, axis in to_quantize:
+            q_entries, rescaled, rel = _quantize_entry(reader, name, axis, plan, verify=verify)
+            out_tensors.update(q_entries)
+            tally.quantized.append(name)
+            tally.weight_axes[name] = axis
+            tally.rescaled += rescaled
+            if rel is not None and rel > tally.max_relerr:
                 tally.max_relerr, tally.worst_relerr_name = rel, name
     return out_tensors
 
@@ -623,10 +746,12 @@ def quantize_checkpoint(
     fused_expert_axis = _fused_expert_axis(input_dir)
     # Index-driven: a co-located adapter_model.safetensors is never quantized into the rebuilt index, and a per-rank
     # input is rejected before the output exists, which the lazy walks below would do only after.
-    checkpoint_shard_files(input_dir)
-    n_blocks = _backbone_block_count(input_dir, inc, exc) if (keep_first_blocks or keep_last_blocks) else 0
+    input_shards = checkpoint_shard_files(input_dir)
+    headers = _read_checkpoint_headers(input_shards)
+    n_blocks = _backbone_block_count(headers, inc, exc) if (keep_first_blocks or keep_last_blocks) else 0
     kept_blocks = frozenset(kept_block_indices(n_blocks, keep_first_blocks, keep_last_blocks))
     _reject_unexportable_experts(
+        headers,
         input_dir,
         inc,
         exc,
@@ -637,24 +762,27 @@ def quantize_checkpoint(
     plan = _ExportPlan(
         fmt, inc, exc, kept_blocks, apply_dense_mlp, apply_moe_experts, fused_expert_axis, input_dir, export_format
     )
-    _reject_empty_export(plan)
+    _reject_empty_export(headers, plan)
     targets = None
     if export_format == COMPRESSED_TENSORS:
-        engine_modules, weight_modules = _engine_loadable_modules(plan)
+        engine_modules, weight_modules = _engine_loadable_modules(headers, plan)
         targets = compressed_tensors_targets(engine_modules)
         reject_ambiguous_targets(targets, engine_modules, weight_modules)
     # After the header-only refusals, since it reads the merged partitions' data.
-    plan = replace(plan, merged_global_scales=_merged_global_scales(plan))
+    plan = replace(plan, merged_global_scales=_merged_global_scales(plan, headers))
     tally = _ExportTally()
     os.makedirs(output_dir, exist_ok=True)
-    # Grouping the walk's entries by shard carries the input's shard layout into the output, one file per input file.
-    for shard, entries in groupby(iter_checkpoint_shard_entries(input_dir), key=itemgetter(0)):
-        shard_name = os.path.basename(shard)
-        out_tensors = _export_shard(entries, plan, tally, verify=verify)
-        save_safetensors_file(out_tensors, os.path.join(output_dir, shard_name), metadata=SAFETENSORS_METADATA)
-        for key, tensor in out_tensors.items():
-            tally.weight_map[key] = shard_name
-            tally.total_size += tensor.numel() * tensor.element_size()
+    # One open shard at a time so every worker thread reads while its safe_open handle is live.
+    for idx, shard in enumerate(input_shards):
+        if idx + 1 < len(input_shards):
+            advise_willneed(input_shards[idx + 1])
+        with safe_open(shard, framework="pt") as reader:
+            shard_name = os.path.basename(shard)
+            out_tensors = _export_shard(reader, plan, tally, verify=verify)
+            save_safetensors_file(out_tensors, os.path.join(output_dir, shard_name), metadata=SAFETENSORS_METADATA)
+            for key, tensor in out_tensors.items():
+                tally.weight_map[key] = shard_name
+                tally.total_size += tensor.numel() * tensor.element_size()
 
     # Refused before the index and the config are written, so the rejected export cannot be loaded.
     if verify and tally.max_relerr > _VERIFY_RELERR_TOL[fmt]:

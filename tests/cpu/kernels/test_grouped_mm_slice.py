@@ -12,14 +12,21 @@ import torch
 from halo.env import env_pinned
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.grouped_mm import (
+    _ASYNC_DW_MIN_ROWS,
     _HYBRID_SLICE_MM_MAX_ROWS,
+    _HYBRID_SLICE_MM_MIN_EXPERTS,
     _SLICE_MM_MAX_EXPERTS,
     _SLICE_MM_MIN_ROWS,
     _SLICE_MM_MIN_ROWS_PER_EXPERT,
+    _SLICE_MM_WIDE_EXPERT_MIN_DIM,
     _can_use_slice_mm,
+    _ReplaySliceGroupedMMFunction,
+    _resolve_async_grouped_mm_dw_target,
     _slice_grouped_mm_forward,
     _SliceGroupedMMFunction,
     _uses_hybrid_slice_mm,
+    grouped_mm,
+    grouped_mm_output_replay,
 )
 from halo.kernels.lowp.spec import LowpSpec
 
@@ -123,8 +130,9 @@ class TestSliceGroupedMM(unittest.TestCase):
                 self.is_cuda = True
 
         rows_e8 = max(_SLICE_MM_MIN_ROWS, _SLICE_MM_MIN_ROWS_PER_EXPERT * _SLICE_MM_MAX_EXPERTS)
-        mat_a = _FakeCudaTensor((rows_e8, 2048))
-        mat_b = _FakeCudaTensor((_SLICE_MM_MAX_EXPERTS, 2048, 2048))
+        wide = _SLICE_MM_WIDE_EXPERT_MIN_DIM
+        mat_a = _FakeCudaTensor((rows_e8, wide))
+        mat_b = _FakeCudaTensor((_SLICE_MM_MAX_EXPERTS, wide, wide))
         counts = (rows_e8 // _SLICE_MM_MAX_EXPERTS,) * _SLICE_MM_MAX_EXPERTS
 
         # Default-ON unless HALO_EP_SLICE_MM=0.
@@ -135,20 +143,94 @@ class TestSliceGroupedMM(unittest.TestCase):
             self.assertFalse(_can_use_slice_mm(mat_a, mat_b, counts))
         with env_pinned("HALO_EP_SLICE_MM", "1"):
             self.assertTrue(_can_use_slice_mm(mat_a, mat_b, counts))
-            # Narrow E=16 experts (min(K, N) < 1536, e.g. Gemma 4 M=704) stay on F.grouped_mm.
-            self.assertFalse(
-                _can_use_slice_mm(_FakeCudaTensor((rows_e8, 704)), _FakeCudaTensor((16, 704, 2048)), counts)
+            # E=4 wide experts (EP8 on gpt-oss-20b, N>=1024) engage at 4,096 sorted rows; narrow E=4 needs 16,384;
+            # E=8 (EP4) needs 24,576; E=16/32 wide experts (min(K,N)>=1536) engage hybrid slice-MM at 2,048 rows/expert.
+            self.assertTrue(
+                _can_use_slice_mm(_FakeCudaTensor((4096, 2880)), _FakeCudaTensor((4, 2880, 2880)), (1024,) * 4)
             )
-            # E=4 (EP8 on 32-expert MoE) engages at 16,384 sorted rows; E=16 (EP8 on 128-expert MoE) needs 49,152.
-            self.assertTrue(_can_use_slice_mm(_FakeCudaTensor((16384, 16)), _FakeCudaTensor((4, 16, 16)), (4096,) * 4))
-            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((16384, 2048)), mat_b, (1024,) * _SLICE_MM_MAX_EXPERTS))
+            self.assertFalse(
+                _can_use_slice_mm(_FakeCudaTensor((2048, 2880)), _FakeCudaTensor((4, 2880, 2880)), (512,) * 4)
+            )
+            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((4096, 16)), _FakeCudaTensor((4, 16, 16)), (1024,) * 4))
+            self.assertFalse(
+                _can_use_slice_mm(_FakeCudaTensor((16384, 16)), _FakeCudaTensor((4, 16, 16)), (4096,) * 4)
+            )
+            self.assertTrue(_can_use_slice_mm(_FakeCudaTensor((24576, 16)), _FakeCudaTensor((4, 16, 16)), (6144,) * 4))
+            self.assertFalse(
+                _can_use_slice_mm(_FakeCudaTensor((16384, 2880)), _FakeCudaTensor((8, 2880, 2880)), (2048,) * 8)
+            )
+            self.assertFalse(
+                _can_use_slice_mm(_FakeCudaTensor((49152, 2688)), _FakeCudaTensor((32, 2688, 1856)), (1536,) * 32)
+            )
+            self.assertFalse(
+                _can_use_slice_mm(_FakeCudaTensor((98304, 2688)), _FakeCudaTensor((32, 2688, 1856)), (3072,) * 32)
+            )
+            self.assertTrue(
+                _can_use_slice_mm(_FakeCudaTensor((196608, 2688)), _FakeCudaTensor((32, 2688, 1856)), (6144,) * 32)
+            )
+            # Narrow E=16 experts (e.g. Gemma 4 H=2816, M=704 gate_up=(2816, 1408) / down=(704, 2816)) stay on
+            # F.grouped_mm, while wide E=16 and E=32 experts (e.g. Nemotron-H H=4096, M=1856) use slice_mm.
+            rows_e16 = max(_SLICE_MM_MIN_ROWS, _SLICE_MM_MIN_ROWS_PER_EXPERT * 16)
+            counts_e16 = (rows_e16 // 16,) * 16
+            self.assertFalse(
+                _can_use_slice_mm(_FakeCudaTensor((rows_e16, 2816)), _FakeCudaTensor((16, 2816, 1408)), counts_e16)
+            )
+            self.assertFalse(
+                _can_use_slice_mm(_FakeCudaTensor((rows_e16, 704)), _FakeCudaTensor((16, 704, 2816)), counts_e16)
+            )
+            self.assertTrue(
+                _can_use_slice_mm(_FakeCudaTensor((rows_e16, 4096)), _FakeCudaTensor((16, 4096, 3712)), counts_e16)
+            )
+            self.assertTrue(
+                _can_use_slice_mm(_FakeCudaTensor((rows_e16, 1856)), _FakeCudaTensor((16, 1856, 4096)), counts_e16)
+            )
+            self.assertTrue(
+                _can_use_slice_mm(_FakeCudaTensor((rows_e8, 2688)), _FakeCudaTensor((32, 2688, 1856)), counts)
+            )
+            self.assertFalse(
+                _can_use_slice_mm(_FakeCudaTensor((rows_e8, 704)), _FakeCudaTensor((32, 704, 2816)), counts)
+            )
+            # Exact boundary checks: E=8 allows narrow dims; E=9 enforces min(K, N) >= _SLICE_MM_WIDE_EXPERT_MIN_DIM.
+            e_below = _HYBRID_SLICE_MM_MIN_EXPERTS - 1
+            rows_below = max(_SLICE_MM_MIN_ROWS, _SLICE_MM_MIN_ROWS_PER_EXPERT * e_below)
+            self.assertTrue(
+                _can_use_slice_mm(
+                    _FakeCudaTensor((rows_below, wide - 1)),
+                    _FakeCudaTensor((e_below, wide - 1, wide - 1)),
+                    (rows_below // e_below,) * e_below,
+                )
+            )
+            e_at = _HYBRID_SLICE_MM_MIN_EXPERTS
+            rows_at = max(_SLICE_MM_MIN_ROWS, _SLICE_MM_MIN_ROWS_PER_EXPERT * e_at)
+            counts_at = (rows_at // e_at,) * e_at
+            self.assertFalse(
+                _can_use_slice_mm(
+                    _FakeCudaTensor((rows_at, wide - 1)),
+                    _FakeCudaTensor((e_at, wide - 1, wide)),
+                    counts_at,
+                )
+            )
+            self.assertFalse(
+                _can_use_slice_mm(
+                    _FakeCudaTensor((rows_at, wide)),
+                    _FakeCudaTensor((e_at, wide, wide - 1)),
+                    counts_at,
+                )
+            )
+            self.assertTrue(
+                _can_use_slice_mm(
+                    _FakeCudaTensor((rows_at, wide)),
+                    _FakeCudaTensor((e_at, wide, wide)),
+                    counts_at,
+                )
+            )
             # Too few rows
-            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((1024, 2048)), mat_b, (64,) * _SLICE_MM_MAX_EXPERTS))
+            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((1024, wide)), mat_b, (64,) * _SLICE_MM_MAX_EXPERTS))
             # Too many local experts
             self.assertFalse(
                 _can_use_slice_mm(
-                    _FakeCudaTensor((rows_e8, 2048)),
-                    _FakeCudaTensor((_SLICE_MM_MAX_EXPERTS + 1, 2048, 2048)),
+                    _FakeCudaTensor((rows_e8, wide)),
+                    _FakeCudaTensor((_SLICE_MM_MAX_EXPERTS + 1, wide, wide)),
                     counts + (0,),
                 )
             )
@@ -186,6 +268,140 @@ class TestSliceGroupedMM(unittest.TestCase):
         # E <= 8 always uses full slice, and offs=None falls back to full slice.
         self.assertFalse(_uses_hybrid_slice_mm(_FakeCudaTensor((49152, 16)), (6144,) * 8, offs))
         self.assertFalse(_uses_hybrid_slice_mm(_FakeCudaTensor((49152, 16)), (3072,) * 16, None))
+
+    def test_grouped_mm_output_replay_parity_and_lease_cleanup(self) -> None:
+        torch.manual_seed(7)
+        counts = (0, 5, 0, 7)
+        a = torch.randn((sum(counts), 16), dtype=torch.float32)
+        b = torch.randn((len(counts), 16, 12), dtype=torch.float32)
+        with torch.no_grad():
+            saved = _slice_grouped_mm_forward(a, b, counts)
+
+        a_ref = a.clone().requires_grad_(True)
+        b_ref = b.clone().requires_grad_(True)
+        ref = _SliceGroupedMMFunction.apply(a_ref, b_ref, counts)
+        grad_out = torch.randn_like(ref)
+        ref.backward(grad_out)
+
+        a_rep = a.clone().requires_grad_(True)
+        b_rep = b.clone().requires_grad_(True)
+        rep = _ReplaySliceGroupedMMFunction.apply(a_rep, b_rep, saved, counts)
+        self.assertTrue(torch.equal(rep.detach(), ref.detach()))
+        rep.backward(grad_out)
+        torch.testing.assert_close(a_rep.grad, a_ref.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(b_rep.grad, b_ref.grad, rtol=1e-5, atol=1e-5)
+
+        class _FakeLease:
+            def __init__(self, nbytes: int) -> None:
+                self.nbytes = nbytes
+                self.released = 0
+
+            def release(self) -> None:
+                self.released += 1
+
+        leases: list[_FakeLease] = []
+
+        def _reserve(_dev: torch.device, nbytes: int) -> _FakeLease:
+            lease = _FakeLease(nbytes)
+            leases.append(lease)
+            return lease
+
+        slot: dict[str, object] = {}
+        with (
+            patch("halo.kernels.grouped_mm._can_use_slice_mm", return_value=True),
+            patch("halo.kernels.grouped_mm._uses_hybrid_slice_mm", return_value=False),
+            patch.object(torch.Tensor, "is_cuda", property(lambda _self: True)),
+        ):
+            with torch.no_grad(), grouped_mm_output_replay(slot, is_recompute=False, reserve_fn=_reserve):
+                p1 = grouped_mm(a, b, recv_counts=counts)
+            self.assertEqual(len(leases), 1)
+            self.assertEqual(leases[0].released, 0)
+            self.assertTrue(torch.equal(p1, saved))
+
+            # Pass 2 replays saved output without invoking eager forward and releases its lease.
+            a2 = a.clone().requires_grad_(True)
+            b2 = b.clone().requires_grad_(True)
+            with (
+                patch("halo.kernels.grouped_mm._run_grouped_mm_eager", side_effect=AssertionError("should replay")),
+                grouped_mm_output_replay(slot, is_recompute=True),
+            ):
+                p2 = grouped_mm(a2, b2, recv_counts=counts)
+            self.assertEqual(leases[0].released, 1)
+            self.assertNotIn("gmm_outputs", slot)
+            self.assertTrue(torch.equal(p2.detach(), saved))
+            p2.backward(grad_out)
+            torch.testing.assert_close(a2.grad, a_ref.grad, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(b2.grad, b_ref.grad, rtol=1e-5, atol=1e-5)
+
+            # Pass-1 exception must release any already-acquired leases immediately.
+            leases.clear()
+            with self.assertRaises(RuntimeError):
+                with torch.no_grad(), grouped_mm_output_replay(slot, is_recompute=False, reserve_fn=_reserve):
+                    grouped_mm(a, b, recv_counts=counts)
+                    raise RuntimeError("boom")
+            self.assertEqual(len(leases), 1)
+            self.assertEqual(leases[0].released, 1)
+            self.assertNotIn("gmm_outputs", slot)
+
+    def test_async_dw_gating_guards_ep1_and_autograd_grad(self) -> None:
+        mat_a = torch.empty((_ASYNC_DW_MIN_ROWS, 16), dtype=torch.bfloat16)
+        grad_out = torch.empty((_ASYNC_DW_MIN_ROWS, 16), dtype=torch.bfloat16)
+        mat_b = torch.nn.Parameter(torch.empty((4, 16, 16), dtype=torch.bfloat16))
+        mat_b_fp32 = torch.nn.Parameter(torch.empty((4, 16, 16), dtype=torch.float32))
+        mat_b_cast = mat_b_fp32.to(torch.bfloat16)
+        offs = torch.tensor([256, 512, 768, 1024], dtype=torch.int32)
+        with (
+            patch.object(torch.Tensor, "is_cuda", property(lambda _self: True)),
+            patch("torch._C._current_graph_task_id", return_value=42),
+            patch("halo.kernels.grouped_mm.is_cuda_stream_capturing", return_value=False),
+            env_pinned("HALO_EP_ASYNC_DW", "1"),
+        ):
+            # Explicit EP>1 opt-in required: ep1 (fsdp_shard_ep1_experts) & _warm_expert_gemm pass allow_async_dw=False.
+            self.assertIsNone(_resolve_async_grouped_mm_dw_target(mat_b, mat_a, grad_out, offs, allow_async_dw=False))
+            self.assertIs(
+                _resolve_async_grouped_mm_dw_target(mat_b, mat_a, grad_out, offs, allow_async_dw=True), mat_b
+            )
+            # fp32_experts (ToCopyBackward0 -> AccumulateGrad) resolves directly to the leaf fp32 nn.Parameter.
+            self.assertIs(
+                _resolve_async_grouped_mm_dw_target(mat_b_cast, mat_a, grad_out, offs, allow_async_dw=True),
+                mat_b_fp32,
+            )
+            # retain_grad() on the non-leaf bf16 cast view must be rejected.
+            mat_b_cast_retain = mat_b_fp32.to(torch.bfloat16)
+            mat_b_cast_retain.retain_grad()
+            self.assertIsNone(
+                _resolve_async_grouped_mm_dw_target(mat_b_cast_retain, mat_a, grad_out, offs, allow_async_dw=True)
+            )
+            # Plain Tensor (non-Parameter) or non-leaf or single-expert or short-M must be rejected.
+            self.assertIsNone(
+                _resolve_async_grouped_mm_dw_target(mat_b.detach(), mat_a, grad_out, offs, allow_async_dw=True)
+            )
+            self.assertIsNone(
+                _resolve_async_grouped_mm_dw_target(mat_b * 1.0, mat_a, grad_out, offs, allow_async_dw=True)
+            )
+            self.assertIsNone(
+                _resolve_async_grouped_mm_dw_target(mat_b, mat_a[:512], grad_out[:512], offs, allow_async_dw=True)
+            )
+            self.assertIsNone(_resolve_async_grouped_mm_dw_target(mat_b, mat_a, grad_out, None, allow_async_dw=True))
+            # Parameter with hook (direct or fp32 target) must be rejected.
+            h = mat_b.register_hook(lambda g: g)
+            try:
+                self.assertIsNone(
+                    _resolve_async_grouped_mm_dw_target(mat_b, mat_a, grad_out, offs, allow_async_dw=True)
+                )
+            finally:
+                h.remove()
+            h_fp32 = mat_b_fp32.register_hook(lambda g: g)
+            try:
+                self.assertIsNone(
+                    _resolve_async_grouped_mm_dw_target(mat_b_cast, mat_a, grad_out, offs, allow_async_dw=True)
+                )
+            finally:
+                h_fp32.remove()
+            with env_pinned("HALO_EP_ASYNC_DW", "0"):
+                self.assertIsNone(
+                    _resolve_async_grouped_mm_dw_target(mat_b, mat_a, grad_out, offs, allow_async_dw=True)
+                )
 
 
 if __name__ == "__main__":

@@ -201,8 +201,19 @@ def flash_attention_2_in_place_of_fa4(reason: str) -> str:
     return "flash_attention_2"
 
 
+_ORIG_ENVIRON = os.environ
+_ENVIRON_DATA: dict | None = getattr(os.environ, "_data", None)
+_DET_ENV_KEY_RAW = (
+    os.fsencode(FLASH_ATTENTION_DETERMINISTIC_ENV)
+    if isinstance(next(iter(_ENVIRON_DATA or ()), b""), bytes)
+    else FLASH_ATTENTION_DETERMINISTIC_ENV
+)
+
+
 def flash_attention_deterministic() -> bool:
     """By transformers' own read of the variable: only ``"1"`` turns it on."""
+    if _ENVIRON_DATA is not None and os.environ is _ORIG_ENVIRON:
+        return _ENVIRON_DATA.get(_DET_ENV_KEY_RAW) in (b"1", "1")
     return os.environ.get(FLASH_ATTENTION_DETERMINISTIC_ENV, "0") == "1"
 
 
@@ -254,6 +265,47 @@ def declares_flash_attention(model_config) -> bool:
     sub_configs = (getattr(model_config, name, None) for name in getattr(model_config, "sub_configs", ()))
     classes = (declared_model_class(model_config), *(mapped_model_class(sub, AutoModel) for sub in sub_configs))
     return all(getattr(cls, "_supports_flash_attn", True) for cls in classes)
+
+
+def _attn_support_flag(attn_implementation: str) -> str | None:
+    """The class flag transformers' build check reads for the label: a flash kernel's, flex's, or SDPA's for any label
+    naming it (``sdpa_flex_sliding`` too). ``None`` for a label it reads no flag for, eager among them."""
+    if is_flash_attn_implementation(attn_implementation):
+        return "_supports_flash_attn"
+    if "flex_attention" in attn_implementation:
+        return "_supports_flex_attn"
+    if "sdpa" in attn_implementation:
+        return "_supports_sdpa"
+    return None
+
+
+def _towers_refusing_attn_implementation(model_config, attn_implementation: str) -> tuple[str, ...]:
+    """The sub-configs beside the text one whose model class refuses ``attn_implementation`` at its build. An unmapped
+    class (remote code) is taken to accept it."""
+    if (flag := _attn_support_flag(attn_implementation)) is None:
+        return ()
+    refusing = [
+        name
+        for name in getattr(model_config, "sub_configs", None) or ()
+        if (sub := getattr(model_config, name, None)) is not None
+        and not getattr(mapped_model_class(sub, AutoModel), flag, True)
+    ]
+    text = text_config(model_config) if refusing else None
+    return tuple(name for name in refusing if getattr(model_config, name) is not text)
+
+
+def resolve_build_attn_implementation(model_config, attn_implementation: str | dict | None) -> str | dict | None:
+    """The ``attn_implementation`` a build hands transformers, which sets a string label on every sub-model. Where a
+    tower's class refuses it (Gemma 4's audio tower takes eager alone), the per-sub-config form leaves that tower
+    unpinned, so transformers builds it on its class's default: SDPA where it takes it, else eager. The text sub-model
+    always takes the label, so a decoder refusing it still fails the build."""
+    if not isinstance(attn_implementation, str) or model_config is None:
+        return attn_implementation
+    towers = _towers_refusing_attn_implementation(model_config, attn_implementation)
+    if not towers:
+        return attn_implementation
+    present = [name for name in model_config.sub_configs if getattr(model_config, name, None) is not None]
+    return {"": attn_implementation, **{name: None if name in towers else attn_implementation for name in present}}
 
 
 def remote_code_flash_loses_window(model_config) -> bool:
@@ -494,4 +546,10 @@ def resolve_attn_implementation(
     selected = select_supported_attn_implementation(model_config, attn_implementation, sinks_policy, dtype=dtype)
     _reject_unbuildable_attention(model_config, selected)
     _reject_dropped_attention_dropout(model_config, selected)
+    if (towers := _towers_refusing_attn_implementation(model_config, selected)) and is_global_main_process():
+        logger.info(
+            f"The {', '.join(towers)} tower of {type(model_config).__name__} takes no attn_implementation="
+            f"'{selected}'; it builds on its class's default (eager where SDPA is refused), the rest of the model on "
+            f"the run's attention."
+        )
     return selected

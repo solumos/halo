@@ -9,7 +9,6 @@ import torch
 import triton
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers import rms_norm as liger_rms_norm_mod
-from transformers.models.mistral4.modeling_mistral4 import Mistral4DecoderLayer
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
@@ -17,16 +16,20 @@ from halo.kernels import rms_norm as rms_norm_mod
 from halo.kernels.rms_norm import (
     _dual_llama_rms_norm_split_bwd_kernel,
     _dual_llama_rms_norm_split_fwd_kernel,
-    _residual_add_llama_rms_norm_fwd_kernel,
+    _residual_add_rms_norm_fwd_kernel,
+    _residual_add_rms_norm_scale_with_rstd_split_fwd_kernel,
+    _residual_add_rms_norm_split_fwd_kernel,
     _rms_norm_bwd_1d_kernel,
     _rms_norm_bwd_2d_kernel,
+    _rms_norm_bwd_split_1d_kernel,
     _rms_norm_fwd_2d_kernel,
+    fused_rms_norm,
     is_narrow_rms_norm,
     supports_fused_rms_norm,
+    supports_residual_add_rms_norm,
     uses_fused_rms_norm,
 )
 from halo.model_loading.liger.fused_modules import patch_liger_rms_norm
-from halo.models.families.mistral4 import patch_mistral4_decoder_layer
 from tests.common.repo import probe_findings
 
 _MARKER = "RMS_NORM_MISMATCHES:"
@@ -36,12 +39,12 @@ os.environ["TRITON_INTERPRET"] = "1"
 import torch
 import torch.nn.functional as F
 from transformers.models.mistral4.modeling_mistral4 import Mistral4RMSNorm
-from halo.kernels import rms_norm as rms_norm_mod
 from halo.kernels.rms_norm import (
     fused_dual_llama_rms_norm_split,
     fused_rms_norm,
     llama_rms_norm,
     residual_add_llama_rms_norm,
+    residual_add_rms_norm,
 )
 
 findings = []
@@ -199,6 +202,54 @@ for act_dtype, w_dtype, atol, rtol, dw_tol in (
             dmax = (wf.grad.float() - eager_w.weight.grad.float()).abs().max().item()
             findings.append(f"res dw mismatch {{act_dtype}}/{{w_dtype}} mode={{mode}} max={{dmax:.4g}}")
 
+# 2b. Fused residual-add Gemma-mode RMSNorm (offset 0/1, bf16/fp32, both/norm_only/res_only).
+for act_dtype, w_dtype, offset, atol, rtol, dw_tol in (
+    (torch.float32, torch.float32, 0.0, 1e-5, 1e-5, 1e-5),
+    (torch.bfloat16, torch.bfloat16, 0.0, 2e-2, 2e-2, 5e-2),
+    (torch.bfloat16, torch.float32, 0.0, 2e-2, 2e-2, 5e-2),
+    (torch.bfloat16, torch.bfloat16, 1.0, 2e-2, 2e-2, 5e-2),
+):
+    bsz, seq, hidden = 2, 11, 48
+    r0 = (torch.randn(bsz, seq, hidden) * 2.0).to(act_dtype)
+    d0 = (torch.randn(bsz, seq, hidden) * 2.0).to(act_dtype)
+    w0 = torch.empty(hidden, dtype=w_dtype).normal_(0.0 if offset else 1.0, 0.2)
+    for mode in ("both", "norm_only", "res_only"):
+        rf, re = r0.clone().requires_grad_(True), r0.clone().requires_grad_(True)
+        df, de = d0.clone().requires_grad_(True), d0.clone().requires_grad_(True)
+        wf, we = w0.clone().requires_grad_(True), w0.clone().requires_grad_(True)
+        res_f, norm_f = residual_add_rms_norm(rf, df, wf, 1e-6, casting_mode="gemma", offset=offset)
+        res_e = re + de
+        if w_dtype != act_dtype or offset:
+            norm_e = F.rms_norm(res_e.float(), (hidden,), we.float() + offset, 1e-6).type_as(res_e)
+        else:
+            norm_e = F.rms_norm(res_e, (hidden,), we, 1e-6)
+        if norm_f.dtype != norm_e.dtype:
+            findings.append(f"gemma_res dtype {{act_dtype}}/{{w_dtype}} offset={{offset}} mode={{mode}}")
+        if not torch.allclose(res_f.detach(), res_e.detach(), atol=atol, rtol=rtol):
+            findings.append(f"gemma_res res fwd {{act_dtype}}/{{w_dtype}} offset={{offset}} mode={{mode}}")
+        if not torch.allclose(norm_f.detach(), norm_e.detach(), atol=atol, rtol=rtol):
+            findings.append(f"gemma_res norm fwd {{act_dtype}}/{{w_dtype}} offset={{offset}} mode={{mode}}")
+        dr = torch.randn_like(res_e)
+        dn = torch.randn_like(norm_e)
+        if mode == "both":
+            ((res_f * dr).sum() + (norm_f * dn).sum()).backward()
+            ((res_e * dr).sum() + (norm_e * dn).sum()).backward()
+        elif mode == "norm_only":
+            norm_f.backward(dn)
+            norm_e.backward(dn)
+        else:
+            res_f.backward(dr)
+            res_e.backward(dr)
+        if not torch.allclose(rf.grad, re.grad, atol=atol, rtol=rtol):
+            findings.append(f"gemma_res dr {{act_dtype}}/{{w_dtype}} offset={{offset}} mode={{mode}}")
+        if not torch.allclose(df.grad, de.grad, atol=atol, rtol=rtol):
+            findings.append(f"gemma_res dd {{act_dtype}}/{{w_dtype}} offset={{offset}} mode={{mode}}")
+        if mode == "res_only":
+            if wf.grad is not None:
+                findings.append(f"gemma_res unexpected dw {{act_dtype}}/{{w_dtype}}")
+        elif not torch.allclose(wf.grad, we.grad, atol=dw_tol, rtol=dw_tol):
+            findings.append(f"gemma_res dw {{act_dtype}}/{{w_dtype}} offset={{offset}} mode={{mode}}")
+
 # 3. Fused dual Llama RMSNorm + split parity (pow2/non-pow2, bf16/fp32, no_grad, partial grads, frozen, empty).
 for act_dtype, w_dtype, atol, rtol, dw_tol in (
     (torch.float32, torch.float32, 1e-5, 1e-5, 1e-5),
@@ -325,7 +376,7 @@ def test_uses_fused_rms_norm_gates_on_l2_size_and_mixed_dtype():
     # Warm-up kernels must leave n_rows and rows_per_cta unspecialized so training steps never recompile.
     for kernel, names in (
         (_rms_norm_fwd_2d_kernel, ("n_rows",)),
-        (_residual_add_llama_rms_norm_fwd_kernel, ("n_rows", "rows_per_cta")),
+        (_residual_add_rms_norm_fwd_kernel, ("n_rows", "rows_per_cta")),
         (_rms_norm_bwd_1d_kernel, ("n_rows", "rows_per_cta")),
         (_rms_norm_bwd_2d_kernel, ("n_rows", "rows_per_cta")),
         (_dual_llama_rms_norm_split_fwd_kernel, ("n_rows", "rows_per_cta")),
@@ -349,57 +400,17 @@ def test_patch_liger_rms_norm_keeps_forward_identity():
         liger_rms_norm_mod.LigerRMSNormFunction = orig_fn
 
 
-def test_patch_mistral4_decoder_layer_is_idempotent():
-    original_forward = Mistral4DecoderLayer.forward
-    try:
-        patch_mistral4_decoder_layer()
-        patched = Mistral4DecoderLayer.forward
-        assert patched is not original_forward
-        assert getattr(patched, "_halo_mistral4_residual_rms_norm", False)
-        patch_mistral4_decoder_layer()
-        assert Mistral4DecoderLayer.forward is patched
-    finally:
-        Mistral4DecoderLayer.forward = original_forward
-
-
-@pytest.mark.parametrize("capability", [90, 100, 103])
-def test_dual_rms_fwd_one_warp_has_zero_spills_and_zero_barriers(capability):
-    """Mistral 4 ``dual_rms`` forward (1024/256/64) compiles at ``num_warps=1`` with 0 ``.local`` spills and 0
-    ``bar.sync`` instructions on SM90/100/103."""
-    src = ASTSource(
-        fn=_dual_llama_rms_norm_split_fwd_kernel,
-        signature={
-            "x_ptr": "*bf16",
-            "wq_ptr": "*bf16",
-            "wkv_ptr": "*bf16",
-            "yq_ptr": "*bf16",
-            "ykv_ptr": "*bf16",
-            "yrot_ptr": "*bf16",
-            "rstd_q_ptr": "*fp32",
-            "rstd_kv_ptr": "*fp32",
-            "n_rows": "i32",
-            "x_row_stride": "i32",
-            "d_q": "i32",
-            "d_kv": "i32",
-            "d_rot": "i32",
-            "rows_per_cta": "i32",
-            "eps_q": "fp32",
-            "eps_kv": "fp32",
-        },
-        constexprs={
-            "BLOCK_Q": 1024,
-            "BLOCK_KV": 256,
-            "BLOCK_ROT": 64,
-            "EVEN_Q": True,
-            "EVEN_KV": True,
-            "EVEN_ROT": True,
-            "SAVE_RSTD": True,
-        },
-    )
-    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 64), options={"num_warps": 1})
-    ptx = compiled.asm["ptx"]
-    assert ".local" not in ptx, f"SM{capability} 1-warp dual_rms fwd spilled to .local"
-    assert "bar.sync" not in ptx, f"SM{capability} 1-warp dual_rms fwd emitted bar.sync"
+def test_fused_rms_norm_accepts_out_dtype():
+    """``fused_rms_norm`` honors explicit ``out_dtype`` (used by Inkling 2 fp32-to-bf16 pre-norms)."""
+    x = torch.empty((0, 64), dtype=torch.float32, requires_grad=True)
+    w = torch.ones(64, dtype=torch.float32)
+    y = fused_rms_norm(x, w, 1e-6, casting_mode="gemma", out_dtype=torch.bfloat16)
+    assert y.dtype == torch.bfloat16
+    y.sum().backward()
+    assert x.grad is not None and x.grad.dtype == torch.float32
+    with torch.no_grad():
+        y_ng = fused_rms_norm(x.detach(), w, 1e-6, casting_mode="gemma", out_dtype=torch.bfloat16)
+    assert y_ng.dtype == torch.bfloat16
 
 
 @pytest.mark.parametrize("capability", [90, 100, 103])
@@ -444,15 +455,167 @@ def test_dual_rms_bwd_hoisted_loads_has_zero_spills(capability):
             "COMPUTE_DW_KV": True,
         },
     )
-    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 64), options={"num_warps": 4})
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 4})
     ptx = compiled.asm["ptx"]
     assert ".local" not in ptx, f"SM{capability} hoisted dual_rms bwd spilled to .local"
 
 
+def test_supports_residual_add_rms_norm_gemma_threshold(monkeypatch):
+    """Same-dtype Gemma residual+RMSNorm engages at >= 52 MiB (T=10240 @ H=2880) and skips T<=8192."""
+    monkeypatch.setattr("halo.kernels.rms_norm.supports_fused_rms_norm", lambda x, w: True)
+    w_bf16 = torch.empty(2880, dtype=torch.bfloat16, device="meta")
+    w_fp32 = torch.empty(2880, dtype=torch.float32, device="meta")
+    x_8k = torch.empty(1, 8192, 2880, dtype=torch.bfloat16, device="meta")
+    x_10k = torch.empty(1, 10240, 2880, dtype=torch.bfloat16, device="meta")
+    assert not supports_residual_add_rms_norm(x_8k, w_bf16, casting_mode="gemma")
+    assert supports_residual_add_rms_norm(x_10k, w_bf16, casting_mode="gemma")
+    assert supports_residual_add_rms_norm(x_8k, w_fp32, casting_mode="gemma")
+
+
+def test_residual_add_rms_norm_multi_row_matches_eager_interpreted():
+    """Multi-row ``rows_per_cta=4`` residual+RMSNorm handles non-multiple-of-4 tails, hoisted ``OFFSET_ONE``
+    weights, ``EVEN_H=False``, and both ``llama`` and ``gemma`` modes."""
+    probe = r"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+import halo.kernels.rms_norm as rn
+
+torch.manual_seed(23)
+rn._RES_NORM_MULTI_ROW_MIN_ROWS = 4
+for hidden in (32, 24):
+    for casting_mode, offset in (("llama", 0.0), ("gemma", 0.0), ("gemma", 1.0)):
+        # n_rows=10 exercises two full 4-row CTAs plus a 2-row tail clamp.
+        res = torch.randn(2, 5, hidden, dtype=torch.bfloat16)
+        delta = torch.randn(2, 5, hidden, dtype=torch.bfloat16)
+        w = torch.randn(hidden, dtype=torch.float32) * 0.5
+        gr = torch.randn_like(res)
+        gn = torch.randn(2, 5, hidden, dtype=torch.float32 if casting_mode == "llama" else torch.bfloat16)
+
+        r_ref = res.clone().requires_grad_(True)
+        d_ref = delta.clone().requires_grad_(True)
+        w_ref = w.clone().requires_grad_(True)
+        res_out_ref = r_ref + d_ref
+        x_f32 = res_out_ref.to(torch.float32)
+        rstd = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        w_eff = w_ref + offset
+        if casting_mode == "llama":
+            norm_ref = (x_f32 * rstd).to(res.dtype) * w_eff
+        else:
+            norm_ref = (x_f32 * rstd * w_eff).to(res.dtype)
+        torch.autograd.backward((res_out_ref, norm_ref), (gr, gn))
+
+        r_tri = res.clone().requires_grad_(True)
+        d_tri = delta.clone().requires_grad_(True)
+        w_tri = w.clone().requires_grad_(True)
+        res_out_tri, norm_tri = rn.residual_add_rms_norm(
+            r_tri, d_tri, w_tri, 1e-6, casting_mode=casting_mode, offset=offset
+        )
+        torch.autograd.backward((res_out_tri, norm_tri), (gr, gn))
+
+        assert torch.allclose(res_out_tri, res_out_ref, atol=2e-2, rtol=2e-2), (
+            f"res_out mismatch H={hidden} {casting_mode} off={offset} "
+            f"max={(res_out_tri.float() - res_out_ref.float()).abs().max().item():.4g}"
+        )
+        assert torch.allclose(norm_tri, norm_ref, atol=2e-2, rtol=2e-2), (
+            f"norm mismatch H={hidden} {casting_mode} off={offset} "
+            f"max={(norm_tri.float() - norm_ref.float()).abs().max().item():.4g}"
+        )
+        assert torch.allclose(r_tri.grad, r_ref.grad, atol=5e-2, rtol=5e-2)
+        assert torch.allclose(d_tri.grad, d_ref.grad, atol=5e-2, rtol=5e-2)
+        assert torch.allclose(w_tri.grad, w_ref.grad, atol=5e-2, rtol=5e-2)
+        with torch.no_grad():
+            res_ng, norm_ng = rn.residual_add_rms_norm(
+                res, delta, w, 1e-6, casting_mode=casting_mode, offset=offset
+            )
+        assert torch.allclose(res_ng, res_out_ref.detach(), atol=2e-2, rtol=2e-2)
+        assert torch.allclose(norm_ng, norm_ref.detach(), atol=2e-2, rtol=2e-2)
+print("RES_NORM_MULTI_ROW_PASS")
+"""
+    assert probe_findings(probe, "RES_NORM_MULTI_ROW_PASS") == []
+
+
 @pytest.mark.parametrize("capability", [90, 100, 103])
-def test_residual_rms_bwd_16w_native_w_has_zero_spills(capability):
-    """Mistral 4 residual-add RMSNorm backward (``H=4096, HAS_D_RES=True, 16w``) with native-dtype ``w_raw`` compiles
-    with 0 ``.local`` spills on SM90/100/103."""
+@pytest.mark.parametrize(
+    ("block_h", "even_h", "llama_cast", "offset_one", "num_warps"),
+    [(4096, True, True, False, 8), (4096, False, False, False, 8)],
+    ids=["mistral4_h4096", "gpt_oss_h2880"],
+)
+def test_residual_add_rms_norm_fwd_sm90_sm100_sm103_zero_spills(
+    capability, block_h, even_h, llama_cast, offset_one, num_warps
+):
+    """Multi-row residual-add RMSNorm forward compiles with 0 ``.local`` spills on SM90/100/103."""
+    src = ASTSource(
+        fn=_residual_add_rms_norm_fwd_kernel,
+        signature={
+            "res_ptr": "*bf16",
+            "delta_ptr": "*bf16",
+            "w_ptr": "*fp32" if llama_cast else "*bf16",
+            "res_out_ptr": "*bf16",
+            "norm_out_ptr": "*fp32" if llama_cast else "*bf16",
+            "rstd_ptr": "*fp32",
+            "n_rows": "i32",
+            "hidden": "i32",
+            "rows_per_cta": "i32",
+            "eps": "fp32",
+        },
+        constexprs={
+            "BLOCK_H": block_h,
+            "EVEN_H": even_h,
+            "LLAMA_CAST": llama_cast,
+            "OFFSET_ONE": offset_one,
+            "SAVE_RSTD": True,
+        },
+    )
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": num_warps})
+    assert ".local" not in compiled.asm["ptx"], f"SM{capability} multi-row residual_add_rms_norm spilled to .local"
+
+
+@pytest.mark.parametrize("capability", [90, 100, 103])
+def test_dual_rms_fwd_one_warp_has_zero_spills_and_zero_barriers(capability):
+    """Mistral 4 ``dual_rms`` forward (1024/256/64) compiles at 1 warp with 0 ``.local`` spills and 0 ``bar.sync``."""
+    src = ASTSource(
+        fn=_dual_llama_rms_norm_split_fwd_kernel,
+        signature={
+            "x_ptr": "*bf16",
+            "wq_ptr": "*bf16",
+            "wkv_ptr": "*bf16",
+            "yq_ptr": "*bf16",
+            "ykv_ptr": "*bf16",
+            "yrot_ptr": "*bf16",
+            "rstd_q_ptr": "*fp32",
+            "rstd_kv_ptr": "*fp32",
+            "n_rows": "i32",
+            "x_row_stride": "i32",
+            "d_q": "i32",
+            "d_kv": "i32",
+            "d_rot": "i32",
+            "rows_per_cta": "i32",
+            "eps_q": "fp32",
+            "eps_kv": "fp32",
+        },
+        constexprs={
+            "BLOCK_Q": 1024,
+            "BLOCK_KV": 256,
+            "BLOCK_ROT": 64,
+            "EVEN_Q": True,
+            "EVEN_KV": True,
+            "EVEN_ROT": True,
+            "SAVE_RSTD": True,
+        },
+    )
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 1})
+    ptx = compiled.asm["ptx"]
+    assert ".local" not in ptx, f"SM{capability} 1-warp dual_rms fwd spilled to .local"
+    assert "bar.sync" not in ptx, f"SM{capability} 1-warp dual_rms fwd emitted bar.sync"
+
+
+@pytest.mark.parametrize("capability", [90, 100, 103])
+@pytest.mark.parametrize("compute_db,even_h,emit_y", [(False, True, False), (False, True, True), (True, False, False)])
+def test_residual_rms_bwd_16w_native_w_has_zero_spills(capability, compute_db, even_h, emit_y):
+    """Residual-add RMSNorm backward (16w, ``HAS_D_RES=True``) compiles with 0 ``.local`` spills on SM90/100/103
+    for both Mistral 4 (``H=4096, EVEN_H=True, COMPUTE_DB=False``) and GPT-OSS deferred-bias
+    (``H=2880, BLOCK_H=4096, EVEN_H=False, COMPUTE_DB=True``), including ``EMIT_Y_INPLACE=True``."""
     src = ASTSource(
         fn=_rms_norm_bwd_1d_kernel,
         signature={
@@ -463,6 +626,7 @@ def test_residual_rms_bwd_16w_native_w_has_zero_spills(capability):
             "rstd_ptr": "*fp32",
             "dx_ptr": "*bf16",
             "dw_part_ptr": "*fp32",
+            "db_part_ptr": "*fp32",
             "n_rows": "i32",
             "dy_row_stride": "i32",
             "dres_row_stride": "i32",
@@ -472,19 +636,24 @@ def test_residual_rms_bwd_16w_native_w_has_zero_spills(capability):
         },
         constexprs={
             "BLOCK_H": 4096,
-            "EVEN_H": True,
-            "LLAMA_CAST": True,
+            "EVEN_H": even_h,
+            "LLAMA_CAST": even_h,
             "OFFSET_ONE": False,
             "HAS_D_RES": True,
             "COMPUTE_DX": True,
             "COMPUTE_DW": True,
+            "COMPUTE_DB": compute_db,
+            "FUSED_DW_DB": compute_db,
+            "EMIT_Y_INPLACE": emit_y,
         },
     )
-    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 64), options={"num_warps": 16})
-    assert ".local" not in compiled.asm["ptx"], f"SM{capability} 16w residual_rms bwd spilled to .local"
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 16})
+    assert ".local" not in compiled.asm["ptx"], (
+        f"SM{capability} 16w residual_rms bwd (compute_db={compute_db}, emit_y={emit_y}) spilled to .local"
+    )
 
 
-def test_dual_rms_rstd_pair_keeps_16byte_alignment_for_unaligned_rows(monkeypatch):
+def test_dual_rms_norm_rstd_pair_keeps_16byte_alignment_for_unaligned_rows(monkeypatch):
     """``rstd_pair`` pads row stride to 4 floats so ``rstd_kv = rstd_pair[1]`` stays 16-byte aligned when
     ``n_rows % 4 != 0``, preserving direct C-launcher eligibility."""
     captured = {}
@@ -506,6 +675,113 @@ def test_dual_rms_rstd_pair_keeps_16byte_alignment_for_unaligned_rows(monkeypatc
     assert captured["align_or"] == 0
     assert (captured["rstd_q"].data_ptr() & 15) == 0
     assert (captured["rstd_kv"].data_ptr() & 15) == 0
+
+
+@pytest.mark.parametrize("capability", [90, 100, 103])
+@pytest.mark.parametrize("compute_db,emit_y", [(False, False), (False, True), (True, False)])
+def test_split_tile_rms_norm_kernels_zero_spills(capability, compute_db, emit_y):
+    """Split-tile (2048+1024) forward and backward kernels compile with zero .local register spills on SM90/100/103."""
+    target = GPUTarget("cuda", capability, 32)
+    bwd_src = ASTSource(
+        fn=_rms_norm_bwd_split_1d_kernel,
+        signature={
+            "dy_ptr": "*bf16",
+            "dres_ptr": "*bf16",
+            "x_ptr": "*bf16",
+            "w_ptr": "*bf16",
+            "rstd_ptr": "*fp32",
+            "dx_ptr": "*bf16",
+            "dw_part_ptr": "*fp32",
+            "db_part_ptr": "*fp32",
+            "n_rows": "i32",
+            "dy_row_stride": "i32",
+            "dres_row_stride": "i32",
+            "x_row_stride": "i32",
+            "hidden": "i32",
+            "rows_per_cta": "i32",
+        },
+        constexprs={
+            "BLOCK_0": 2048,
+            "BLOCK_1": 1024,
+            "EVEN_1": False,
+            "LLAMA_CAST": False,
+            "OFFSET_ONE": False,
+            "HAS_D_RES": True,
+            "COMPUTE_DX": True,
+            "COMPUTE_DW": True,
+            "COMPUTE_DB": compute_db,
+            "FUSED_DW_DB": compute_db,
+            "EMIT_Y_INPLACE": emit_y,
+        },
+    )
+    compiled = triton.compile(bwd_src, target=target, options={"num_warps": 8})
+    assert ".local" not in compiled.asm["ptx"], (
+        f"SM{capability} split bwd (compute_db={compute_db}, emit_y={emit_y}) spilled"
+    )
+    if not compute_db and not emit_y:
+        fwd_src = ASTSource(
+            fn=_residual_add_rms_norm_split_fwd_kernel,
+            signature={
+                "res_ptr": "*bf16",
+                "delta_ptr": "*bf16",
+                "w_ptr": "*bf16",
+                "res_out_ptr": "*bf16",
+                "norm_out_ptr": "*bf16",
+                "rstd_ptr": "*fp32",
+                "n_rows": "i32",
+                "hidden": "i32",
+                "rows_per_cta": "i32",
+                "eps": "fp32",
+            },
+            constexprs={
+                "BLOCK_0": 2048,
+                "BLOCK_1": 1024,
+                "EVEN_1": False,
+                "LLAMA_CAST": False,
+                "OFFSET_ONE": False,
+                "SAVE_RSTD": True,
+            },
+        )
+        compiled_fwd = triton.compile(fwd_src, target=target, options={"num_warps": 8})
+        assert ".local" not in compiled_fwd.asm["ptx"], f"SM{capability} split fwd spilled"
+        scale_src = ASTSource(
+            fn=_residual_add_rms_norm_scale_with_rstd_split_fwd_kernel,
+            signature={
+                "res_ptr": "*bf16",
+                "delta_ptr": "*bf16",
+                "w_ptr": "*bf16",
+                "rstd_ptr": "*fp32",
+                "res_out_ptr": "*bf16",
+                "norm_out_ptr": "*bf16",
+                "n_rows": "i32",
+                "hidden": "i32",
+                "rows_per_cta": "i32",
+            },
+            constexprs={
+                "BLOCK_0": 2048,
+                "BLOCK_1": 1024,
+                "EVEN_1": False,
+                "LLAMA_CAST": False,
+                "OFFSET_ONE": False,
+            },
+        )
+        compiled_scale = triton.compile(scale_src, target=target, options={"num_warps": 4})
+        assert ".local" not in compiled_scale.asm["ptx"], f"SM{capability} split scale fwd spilled"
+
+
+def test_bwd_grid_keeps_1k_wide_norms_compact_and_narrow_norms_saturated(monkeypatch):
+    """Wide norms keep min_rows=16 at 1k (avoiding dw_part bloat); narrow 2-warp norms use min_rows=8."""
+    rms_norm_mod._bwd_grid_cached.cache_clear()
+    monkeypatch.setattr(rms_norm_mod, "_sm_count", lambda _dev: 132)
+    try:
+        rows_wide_1k, ctas_wide_1k = rms_norm_mod._bwd_grid_cached(0, 1024, 1, 8, True, 2)
+        assert (rows_wide_1k, ctas_wide_1k) == (16, 64)
+        rows_wide_4k, ctas_wide_4k = rms_norm_mod._bwd_grid_cached(0, 4096, 1, 8, True, 2)
+        assert (rows_wide_4k, ctas_wide_4k) == (16, 256)
+        rows_narrow_1k, ctas_narrow_1k = rms_norm_mod._bwd_grid_cached(0, 1024, 1, 2, True, 12)
+        assert (rows_narrow_1k, ctas_narrow_1k) == (8, 128)
+    finally:
+        rms_norm_mod._bwd_grid_cached.cache_clear()
 
 
 if __name__ == "__main__":

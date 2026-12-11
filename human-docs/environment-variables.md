@@ -89,9 +89,17 @@ the default.
   - `HALO_QSA_KERNEL=off`: the QSA layers of Qwen3.8-Flash-Next, which go back
     to tiled SDPA.
   - `HALO_GATED_RESIDUAL_KERNELS=0`: the gated residuals of Qwen3.8-Flash-Next.
+  - `HALO_FUSED_CAUSAL_CONV1D=0`, `HALO_MAMBA2_SSD_KERNEL=0`, `HALO_GROUPED_GATED_RMSNORM=0`, `HALO_FUSED_RELU2=0`:
+    the Nemotron-H Mamba-2 SSD scan, grouped gated RMSNorm and `relu2` kernels.
   - `HALO_FLEX_SLIDING=0` on every rank: FlexAttention on SDPA runs of
     sliding-window models such as Gemma 4 and Step-3.7. A `full_determinism`
     run of such a model on more than one GPU needs it too.
+  - `HALO_SLIDING_FLASH_ATTN=0`: native FlashAttention on causal sliding
+    layers of `sdpa_flex_sliding` models, which go back to SDPA or FlexAttention.
+  - `HALO_TILED_WIDE_ATTN=0`: query-tiled GQA attention on wide-head global
+    layers such as Gemma 4, which go back to matmul or mem-efficient SDPA.
+  - `HALO_FUSED_GEMMA4_LAYER=0` / `HALO_GEMMA4_FUSED_GATE_UP=0`: Gemma 4's
+    fused decoder-layer norms and stacked dense `gate_proj`/`up_proj` GEMM.
 - **A weight sync that raises naming `HALO_WEIGHT_SYNC_CHUNK_MB`:** set it above the
   held size the message states, as Step-3.7 Flash needs under `fp32_non_ep_params`
   (`1536`).

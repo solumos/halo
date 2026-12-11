@@ -504,6 +504,9 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_nemotron_mamba_mixer.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900
     ),
+    "kernels/test_nemotron_h_fused_kernels.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900
+    ),
     # 900s: FA4 JIT-compiles the 16:1 and head_dim-80 kernels per form, forward and backward, causal and flipped.
     "kernels/test_nemotron_attention_kernels.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900
@@ -576,6 +579,7 @@ MANIFEST: dict[str, TestSpec] = {
     ),
     "kernels/test_block_sparse_attention.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "kernels/test_gated_residual_kernels.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=900),
+    "kernels/test_muse_spark_kernels.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "muse"), timeout=900),
     "kernels/test_fla_l2norm_constant_nb.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=900),
     "kernels/test_sdpa_flex_sliding.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "kernels/test_reward_scorer_flex_sliding.py": TestSpec(
@@ -612,6 +616,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_expert_gemm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_grouped_mm_empty_groups.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
     "kernels/test_liger_family_kernels.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
+    "kernels/test_muse_glimmer_kernels.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "muse"), timeout=900),
     "kernels/test_liger_routed_experts.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "qwen3"), timeout=600
     ),
@@ -641,6 +646,9 @@ MANIFEST: dict[str, TestSpec] = {
             "--precision mxfp4 --native --backward fp8",
             "--precision fp8 --native --backward fp8 --ep-size 1",
             "--precision mxfp4 --native --backward fp8 --ep-size 1",
+            "--precision fp8 --optimizer adamw_torch_fused",
+            "--precision fp8 --native --optimizer adamw_torch_fused",
+            "--precision mxfp4 --native --backward fp8 --optimizer adamw_torch_fused",
         ),
         timeout=900,
     ),
@@ -828,6 +836,9 @@ MANIFEST: dict[str, TestSpec] = {
     ),
     "parallelism/ep/test_ep_buffer_gc_safety.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe"), timeout=300
+    ),
+    "parallelism/ep/test_ep_frozen_shard_and_moe_retain.py": TestSpec(
+        nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe", "muse"), timeout=600
     ),
     # Eleven fresh-interpreter lazy-load probes on top of the in-process checks.
     "parallelism/ep/test_ep_sort_sync_free.py": TestSpec(
@@ -1415,6 +1426,9 @@ MANIFEST: dict[str, TestSpec] = {
     ),
     "parallelism/test_fsdp_tied_embeddings.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "qwen3"), timeout=600
+    ),
+    "parallelism/test_fsdp2_lockstep_frozen_sharding.py": TestSpec(
+        nproc=2, markers=("gpu", "core", "2gpu", "lora", "qwen3"), timeout=600
     ),
     "parallelism/test_fsdp2_reentrant_recompute.py": TestSpec(
         nproc=2,
@@ -2295,6 +2309,15 @@ MANIFEST: dict[str, TestSpec] = {
         ),
         timeout=900,
     ),
+    "trainers/lora/test_lora_shared_tied_copy.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "full", "2gpu", "lora", "qwen3"),
+        args_matrix=(
+            "--mode fsdp",
+            Row("--mode ep2", markers=("gpu", "full", "2gpu", "ep", "moe", "lora", "gemma4")),
+        ),
+        timeout=900,
+    ),
     "trainers/lora/test_lora_pref_heads.py": TestSpec(
         nproc=2,
         markers=("gpu", "core", "2gpu", "lora", "qwen3"),
@@ -3148,6 +3171,7 @@ _UNMANIFESTED_BENCHMARKS = {
     "profiling/benchmark_matmul_precision.py",
     "profiling/benchmark_memory_hierarchy.py",
     "profiling/benchmark_moe_block.py",
+    "profiling/benchmark_muse_spark.py",
     "profiling/benchmark_roofline.py",
     "profiling/benchmark_sft_dense.py",
     "profiling/benchmark_sft_ep.py",

@@ -1,8 +1,8 @@
 """Tree-packing collator: prefix-sharing trees as one flattened row plus tensors giving each token its own path."""
 
-from itertools import chain
 from typing import Any
 
+import numpy as np
 import torch
 from transformers import PreTrainedTokenizerBase
 
@@ -49,8 +49,17 @@ class DataCollatorWithTreePacking(DataCollatorWithPacking):
                 "which pipeline parallelism requires. Disable tree packing under pipeline parallelism."
             )
 
+        def _to_1d_tensor(value: Any, dtype: torch.dtype) -> torch.Tensor:
+            if isinstance(value, np.ndarray) and not value.flags.writeable:
+                value = value.copy()
+            return torch.as_tensor(value, dtype=dtype)
+
         def column(name: str, dtype: torch.dtype) -> torch.Tensor:
-            return torch.tensor(list(chain.from_iterable(example[name] for example in examples)), dtype=dtype)
+            if len(examples) == 1:
+                tensor = _to_1d_tensor(examples[0][name], dtype)
+                return tensor.clone() if isinstance(examples[0][name], torch.Tensor) else tensor
+            parts = [_to_1d_tensor(example[name], dtype) for example in examples]
+            return torch.cat(parts, dim=0) if parts else torch.empty(0, dtype=dtype)
 
         input_ids, position_ids = column("input_ids", torch.long), column(POSITION_COLUMN, torch.long)
         trained = column(TRAINED_COLUMN, torch.bool)

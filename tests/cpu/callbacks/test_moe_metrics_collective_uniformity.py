@@ -107,20 +107,6 @@ def test_wired_callback_caches_agreed_shape_and_batches_counts(recording_dist):
     assert all(c.dtype == torch.int64 for c in cb._run_counts)
 
 
-def test_count_step_accepts_stacked_2d_tensor_and_metrics_match():
-    cb = MoEMetricsCallback(topk=1)
-    step1 = torch.tensor([[1.0, 3.0, 0.0, 4.0], [2.0, 2.0, 2.0, 2.0]])
-    step2 = torch.tensor([[3.0, 1.0, 4.0, 0.0], [0.0, 2.0, 0.0, 2.0]])
-    cb._count_step(1, step1)
-    cb._count_step(2, step2)
-    assert [c.tolist() for c in cb._run_counts] == [[4, 4, 4, 4], [2, 4, 2, 4]]
-    metrics = moe_metrics.compute_moe_load_metrics(step1)
-    assert metrics["moe/load_max_first"] == pytest.approx(2.0)
-    assert metrics["moe/load_max_last"] == pytest.approx(1.0)
-    assert metrics["moe/dead_frac"] == pytest.approx(0.125)
-    assert metrics["moe/num_layers"] == 2.0
-
-
 def test_declined_wiring_issues_no_collective_on_any_step(recording_dist):
     """When on_train_begin declines wiring from rank-uniform config (e.g. moe_balancing=none), on_step_end must not
     issue per-step rank_max collectives."""
@@ -144,6 +130,34 @@ def test_wired_empty_hooks_cache_zero_shape_after_step_one(recording_dist):
 
     cb.on_step_end(args=None, state=_State(global_step=2), control=None)
     assert recording_dist.calls == [(2,)], "step 2 reuses cached empty shape without another rank_max"
+
+
+def test_count_step_accepts_stacked_2d_tensor_and_metrics_match():
+    cb = MoEMetricsCallback(topk=1)
+    step1 = torch.tensor([[1.0, 3.0, 0.0, 4.0], [2.0, 2.0, 2.0, 2.0]])
+    step2 = torch.tensor([[3.0, 1.0, 4.0, 0.0], [0.0, 2.0, 0.0, 2.0]])
+    cb._count_step(1, step1)
+    cb._count_step(2, step2)
+    assert [c.tolist() for c in cb._run_counts] == [[4, 4, 4, 4], [2, 4, 2, 4]]
+    metrics = moe_metrics.compute_moe_load_metrics(step1)
+    assert metrics["moe/load_max_first"] == pytest.approx(2.0)
+    assert metrics["moe/load_max_last"] == pytest.approx(1.0)
+    assert metrics["moe/dead_frac"] == pytest.approx(0.125)
+    assert metrics["moe/num_layers"] == 2.0
+
+
+def test_non_main_rank_joins_collective_but_skips_metric_reduction(recording_dist, monkeypatch):
+    """Non-main ranks still join all_reduce to avoid deadlocks, while skipping the D2H metric reduction."""
+    called = []
+    monkeypatch.setattr(moe_metrics, "is_global_main_process", lambda: False)
+    monkeypatch.setattr(moe_metrics, "compute_moe_load_metrics", lambda *a, **kw: called.append(True) or {})
+    cb = _callback([torch.tensor([3.0, 1.0, 2.0, 2.0])])
+    cb.on_step_end(args=None, state=_State(global_step=1), control=None)
+
+    assert recording_dist.calls == [(2,), (1, 4)], "non-main rank must join dims agreement and all_reduce"
+    assert called == [], "non-main rank must skip compute_moe_load_metrics D2H transfer"
+    assert cb._pending == {}
+    assert [row.tolist() for row in cb._run_counts] == [[3, 1, 2, 2]]
 
 
 if __name__ == "__main__":

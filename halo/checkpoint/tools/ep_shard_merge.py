@@ -6,6 +6,7 @@ import logging
 import os
 import re
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from contextlib import ExitStack
 
 import torch
@@ -33,6 +34,8 @@ from halo.models.moe.family_specs import (
 )
 
 logger = logging.getLogger(__name__)
+
+_MAX_READ_WORKERS = 8
 
 # Derived so a new family's expert shards cannot pass through as non-expert weights.
 EP_EXPERT_SUFFIXES = tuple(sorted(expert_weight_roots(), key=lambda s: (-len(s), s)))
@@ -128,10 +131,17 @@ def _ep_save_layout(input_dir: str, verbose: bool) -> tuple[str, int, list[str]]
 class _RankShards:
     """A per-rank EP save read lazily: a logical key is one tensor or ``ep_size`` slices joined on the expert dim."""
 
-    def __init__(self, key_reader: dict, shard_groups: dict[str, dict[int, str]], verbose: bool):
+    def __init__(
+        self,
+        key_reader: dict,
+        shard_groups: dict[str, dict[int, str]],
+        verbose: bool,
+        executor: ThreadPoolExecutor | None = None,
+    ):
         self.key_reader = key_reader
         self.shard_groups = shard_groups
         self.verbose = verbose
+        self.executor = executor
 
     def logical_keys(self) -> dict:
         """Passthrough keys first, concatenated groups after, the order loading every file into one dict produces."""
@@ -140,12 +150,52 @@ class _RankShards:
         return logical
 
     def read(self, name: str) -> torch.Tensor:
-        tensors = [self.key_reader[key].get_tensor(key) for key in self._input_keys(name)]
+        keys = self._input_keys(name)
         if name not in self.shard_groups:
-            return tensors[0]
-        merged = torch.cat(tensors, dim=0)
+            return self.key_reader[keys[0]].get_tensor(keys[0])
+        if len(keys) == 1:
+            merged = self.key_reader[keys[0]].get_tensor(keys[0])
+        else:
+            slices = [self.key_reader[key].get_slice(key) for key in keys]
+            dtypes = {s.get_dtype() for s in slices}
+            shapes = [s.get_shape() for s in slices]
+            # Fall back to torch.cat if a malformed group mixes dtypes, trailing shapes, or 0-D tensors.
+            if (
+                len(dtypes) != 1
+                or any(len(shape) == 0 for shape in shapes)
+                or len({tuple(shape[1:]) for shape in shapes}) != 1
+            ):
+                merged = torch.cat([self.key_reader[key].get_tensor(key) for key in keys], dim=0)
+            else:
+                first = self.key_reader[keys[0]].get_tensor(keys[0])
+                total_dim0 = sum(shape[0] for shape in shapes)
+                merged = torch.empty((total_dim0, *first.shape[1:]), dtype=first.dtype)
+                merged[: first.shape[0]] = first
+                del first
+                offsets: list[tuple[str, int, int]] = []
+                cursor = shapes[0][0]
+                for key, shape in zip(keys[1:], shapes[1:], strict=True):
+                    offsets.append((key, cursor, cursor + shape[0]))
+                    cursor += shape[0]
+
+                def _copy_slice(key: str, start: int, end: int) -> None:
+                    merged[start:end] = self.key_reader[key].get_tensor(key)
+
+                if self.executor is not None and len(offsets) > 1:
+                    futures = [self.executor.submit(_copy_slice, key, start, end) for key, start, end in offsets]
+                    try:
+                        for fut in as_completed(futures):
+                            fut.result()
+                    except BaseException:
+                        for fut in futures:
+                            fut.cancel()
+                        wait(futures)
+                        raise
+                else:
+                    for key, start, end in offsets:
+                        _copy_slice(key, start, end)
         if self.verbose:
-            logger.info(f"  Merged {name}: {len(tensors)} shards -> {list(merged.shape)}")
+            logger.info(f"  Merged {name}: {len(keys)} shards -> {list(merged.shape)}")
         return merged
 
     def nbytes(self, name: str) -> int:
@@ -190,7 +240,10 @@ def _open_rank_shards(
                 f"across nodes' local disks and must be gathered into one directory first — or "
                 f"save gathered (save_sharded_ep: false) instead."
             )
-    return _RankShards(key_reader, dict(shard_groups), verbose)
+    executor = (
+        stack.enter_context(ThreadPoolExecutor(max_workers=min(_MAX_READ_WORKERS, ep_size))) if ep_size > 1 else None
+    )
+    return _RankShards(key_reader, dict(shard_groups), verbose, executor=executor)
 
 
 def _write_merged_tensors(

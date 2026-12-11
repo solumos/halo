@@ -7,7 +7,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.distributed.expert_parallel.moe_layer.routing import fp32_router_linear
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
+from halo.kernels.moe_glu_down import fused_moe_interleaved_glu_down, fused_moe_separate_glu_down
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
 from halo.models.moe.family_specs import GPT_OSS
@@ -74,14 +76,17 @@ class EPGptOssMoELayer(EPMoELayerBase):
         """``GptOssTopKRouter`` weights at ``indices``: the softmax over the selected logits."""
         return F.softmax(router_logits.float().gather(-1, indices), dim=-1)
 
-    def _route_with_bias(self, router_input: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _route_with_bias(self, flat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Balanced routing through the adopted native ``router.bias``, entering via ``F.linear`` as at serving, so
         selection is the native top-k over bias-inclusive logits."""
-        # The adopted bias integrates sign-steps in fp32 but F.linear rejects a mixed-dtype bias, and under
-        # ep1+fsdp_shard_ep1_experts the router computes in bf16, so cast at the read. ``None``-safe for a
-        # transient-fallback route on a bias-less router.
-        bias = self.router.bias
-        logits = F.linear(router_input, self.router.weight, bias if bias is None else bias.to(router_input.dtype))
+        use_fp32 = self._fp32_router_input
+        active = self._resolve_active_router_module(unshard=True) or self.router
+        bias = getattr(active, "bias", None)
+        weight = active.weight
+        if use_fp32:
+            logits = fp32_router_linear(flat, weight, bias)
+        else:
+            logits = F.linear(flat, weight, bias if bias is None else bias.to(flat.dtype))
         experts, weights = self._biased_route(logits)
         return logits, weights, experts.long()
 
@@ -92,11 +97,10 @@ class EPGptOssMoELayer(EPMoELayerBase):
 
         bias = getattr(self, BALANCING_BIASES_ATTR, None)
         with torch.amp.autocast("cuda", enabled=False):
-            router_input = self._router_input(flat)
             if bias is not None:
-                logits, weights, experts = self._route_with_bias(router_input)
+                logits, weights, experts = self._route_with_bias(flat)
             else:
-                router_out = self.router(router_input)
+                router_out = self.router(self._router_input(flat))
                 if not (isinstance(router_out, tuple) and len(router_out) == 3):
                     raise RuntimeError(
                         f"GptOss router returned {type(router_out)} (expected a 3-tuple of "
@@ -145,11 +149,30 @@ class EPGptOssMoELayer(EPMoELayerBase):
             del sorted_tokens
             gate_bias = getattr(self, "gate_proj_bias", None)
             up_bias = getattr(self, "up_proj_bias", None)
+            gb_cast = None if gate_bias is None else gate_bias.to(output_dtype)
+            ub_cast = None if up_bias is None else up_bias.to(output_dtype)
+            down_ops = self._resolve_fused_down_operands(gate, output_dtype) if fused_glu_enabled() else None
+            if down_ops is not None:
+                down_w, down_la, down_lb, lora_scale = down_ops
+                return fused_moe_separate_glu_down(
+                    gate,
+                    up,
+                    down_w,
+                    offs,
+                    self._gptoss_glu,
+                    gate_bias=gb_cast,
+                    up_bias=ub_cast,
+                    eids=sorted_expert_ids,
+                    recv_counts=recv_counts,
+                    down_lora_a=down_la,
+                    down_lora_b=down_lb,
+                    lora_scaling=lora_scale,
+                )
             gated = self._gptoss_glu.with_bias(
                 gate,
                 up,
-                gate_bias=None if gate_bias is None else gate_bias.to(output_dtype),
-                up_bias=None if up_bias is None else up_bias.to(output_dtype),
+                gate_bias=gb_cast,
+                up_bias=ub_cast,
                 eids=sorted_expert_ids,
                 offs=offs,
             )
@@ -158,9 +181,25 @@ class EPGptOssMoELayer(EPMoELayerBase):
             gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype, recv_counts=recv_counts)
             del sorted_tokens
             gate_up_bias = getattr(self, "gate_up_proj_bias", None)
+            bias_cast = None if gate_up_bias is None else gate_up_bias.to(output_dtype)
+            down_ops = self._resolve_fused_down_operands(gate_up, output_dtype) if fused_glu_enabled() else None
+            if down_ops is not None:
+                down_w, down_la, down_lb, lora_scale = down_ops
+                return fused_moe_interleaved_glu_down(
+                    gate_up,
+                    down_w,
+                    offs,
+                    self._gptoss_glu,
+                    bias=bias_cast,
+                    eids=sorted_expert_ids,
+                    recv_counts=recv_counts,
+                    down_lora_a=down_la,
+                    down_lora_b=down_lb,
+                    lora_scaling=lora_scale,
+                )
             gated = self._gptoss_glu.interleaved(
                 gate_up,
-                bias=None if gate_up_bias is None else gate_up_bias.to(output_dtype),
+                bias=bias_cast,
                 eids=sorted_expert_ids,
                 offs=offs,
             )

@@ -14,9 +14,12 @@ from accelerate import init_empty_weights
 from transformers import PreTrainedModel
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
+from halo.checkpoint.reading import resolve_cached_sharded_dir
+from halo.model_loading.buffer_repair import repair_meta_nonpersistent_buffers
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.model_preparation import find_generation_config
-from halo.models.introspection.config_access import config_sources
+from halo.models.attention.selection import resolve_build_attn_implementation
+from halo.models.introspection.config_access import has_quantization_config
 from halo.models.introspection.model_classes import mapped_model_class
 from halo.models.introspection.param_roles import fp32_pin_matches
 
@@ -73,7 +76,7 @@ def _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_co
     since ``from_config`` hands anything else to ``__init__``."""
     kwargs: dict = {"dtype": dtype}
     if "attn_implementation" in model_kwargs:
-        kwargs["attn_implementation"] = model_kwargs["attn_implementation"]
+        kwargs["attn_implementation"] = resolve_build_attn_implementation(config, model_kwargs["attn_implementation"])
     dropped = sorted(set(model_kwargs) - set(kwargs))
     if dropped:
         logger.info(f"Config-only meta shell for {model_class.__name__} ignores load-only kwargs: {dropped}")
@@ -211,15 +214,21 @@ def _try_graft_from_leaf_module(model: nn.Module, module_name: str, attrs: list[
 def _materialize_nonpersistent_buffers_from_config_twin(
     model: nn.Module, model_class, config, dtype, trust_remote_code: bool, **model_kwargs
 ) -> None:
-    """Graft the non-persistent buffers ``device_map="meta"`` strands. Config-backed leaf modules (rotary embeddings)
-    are rebuilt directly on CPU; only if any buffers still remain stranded (e.g. ctor-arg vision rotaries) do we build
-    a sub-tower or full config-only twin."""
+    """Materialize non-persistent meta buffers without a full model twin whenever possible:
+    (1) local rotary buffer repair, (2) parameterless config-backed leaf rebuild, (3) sub-``PreTrainedModel`` tower
+    twin (e.g. VLM ``vision_tower``), and only as a last resort (4) a full config-only root twin."""
+    repaired_locally = repair_meta_nonpersistent_buffers(model, device="cpu")
     stranded_by_module: dict[str, list[str]] = {}
     for module_name, module in model.named_modules():
         for attr, buf in module._buffers.items():
             if buf is not None and buf.is_meta and attr in module._non_persistent_buffers_set:
                 stranded_by_module.setdefault(module_name, []).append(attr)
     if not stranded_by_module:
+        if repaired_locally:
+            logger.info(
+                f"Materialized {repaired_locally} non-persistent buffer(s) locally on {type(model).__name__} "
+                f"(skipped full config twin)"
+            )
         return
     total_stranded = sum(len(attrs) for attrs in stranded_by_module.values())
     grafted = 0
@@ -235,7 +244,7 @@ def _materialize_nonpersistent_buffers_from_config_twin(
         for module_name, attr in remaining:
             parts = module_name.split(".") if module_name else []
             tower_name: str | None = None
-            for depth in range(len(parts) - 1, 0, -1):
+            for depth in range(len(parts), 0, -1):
                 cand_name = ".".join(parts[:depth])
                 cand = model.get_submodule(cand_name)
                 if isinstance(cand, PreTrainedModel) and getattr(cand, "config", None) is not None:
@@ -253,7 +262,7 @@ def _materialize_nonpersistent_buffers_from_config_twin(
                 except Exception:
                     sub_twins[tower_name] = None
             sub_twin = sub_twins[tower_name]
-            rel_name = module_name[len(tower_name) + 1 :]
+            rel_name = module_name[len(tower_name) + 1 :] if module_name != tower_name else ""
             source = None
             if sub_twin is not None:
                 try:
@@ -281,27 +290,9 @@ def _materialize_nonpersistent_buffers_from_config_twin(
             model.get_submodule(module_name)._buffers[attr] = source.detach().clone()
             grafted += 1
     logger.info(
-        f"Materialized {grafted}/{total_stranded} non-persistent buffer(s) the meta dispatch stranded "
+        f"Materialized {grafted}/{total_stranded} remaining non-persistent buffer(s) the meta dispatch stranded "
         f"for {type(model).__name__}"
     )
-
-
-def _has_quantization_config(config) -> bool:
-    """True when ``config`` or any nested sub-config (text, vision, audio, etc.) declares ``quantization_config``."""
-    stack = list(config_sources(config))
-    seen: set[int] = set()
-    while stack:
-        level = stack.pop()
-        if level is None or id(level) in seen:
-            continue
-        seen.add(id(level))
-        if getattr(level, "quantization_config", None) is not None:
-            return True
-        for name in getattr(level, "sub_configs", None) or ():
-            sub = getattr(level, name, None)
-            if sub is not None:
-                stack.append(sub)
-    return False
 
 
 def _supports_config_only_meta_shell(
@@ -311,14 +302,20 @@ def _supports_config_only_meta_shell(
     trust_remote_code: bool,
     model_kwargs: dict,
 ) -> bool:
-    """True for a local sharded unquantized safetensors checkpoint whose concrete class uses standard HF loading, so
-    building the meta shell from ``config`` skips opening every shard and stranding non-persistent buffers."""
+    """True for a local or cached sharded unquantized safetensors checkpoint whose concrete class uses standard HF
+    loading, so building the meta shell from ``config`` skips opening every shard and stranding non-persistent
+    buffers."""
     if (
-        trust_remote_code
-        or _has_quantization_config(config)
-        or not os.path.isdir(model_name_or_path)
-        or not os.path.isfile(os.path.join(model_name_or_path, "model.safetensors.index.json"))
-        or (set(model_kwargs) - {"attn_implementation", "revision"})
+        (trust_remote_code and bool(getattr(config, "auto_map", None)))
+        or has_quantization_config(config)
+        or not isinstance(model_name_or_path, str)
+        or resolve_cached_sharded_dir(
+            model_name_or_path,
+            revision=model_kwargs.get("revision"),
+            local_files_only=bool(model_kwargs.get("local_files_only", False)),
+        )
+        is None
+        or (set(model_kwargs) - {"attn_implementation", "revision", "local_files_only"})
     ):
         return False
     if getattr(model_class, "from_config", None) is not None:
@@ -335,9 +332,11 @@ def _supports_config_only_meta_shell(
     )
 
 
-def _apply_shell_path_metadata(model: nn.Module, model_name_or_path: str) -> None:
+def _apply_shell_path_metadata(model: nn.Module, model_name_or_path: str, *, allow_repo_id: bool = False) -> None:
     """Match ``from_pretrained``'s ``name_or_path`` attributes on a config-built shell."""
-    if os.path.isdir(model_name_or_path):
+    if os.path.isdir(model_name_or_path) or (
+        allow_repo_id and isinstance(model_name_or_path, str) and model_name_or_path
+    ):
         model.name_or_path = model_name_or_path
         cfg = getattr(model, "config", None)
         if cfg is not None and not getattr(cfg, "_name_or_path", ""):
@@ -354,16 +353,20 @@ def instantiate_on_meta(
     config_only: bool = False,
     **model_kwargs,
 ) -> nn.Module:
-    """Instantiate on meta at the run's ``dtype``. Local sharded unquantized checkpoints with standard HF classes
-    build directly from ``config`` (skipping shard opens and buffer grafting); other checkpoints try
+    """Instantiate on meta at the run's ``dtype``. Local or cached sharded unquantized checkpoints with standard HF
+    classes build directly from ``config`` (skipping shard opens and buffer grafting); other checkpoints try
     ``from_pretrained(device_map="meta")`` first and fall back to ``config`` on failure."""
     revision = model_kwargs.get("revision")
     model_class = _resolve_remote_code_class(model_class, config, trust_remote_code, revision)
     dtype = resolve_load_dtype(dtype, config)
+    if "attn_implementation" in model_kwargs:
+        model_kwargs["attn_implementation"] = resolve_build_attn_implementation(
+            config, model_kwargs["attn_implementation"]
+        )
     if not config_only and _supports_config_only_meta_shell(
         model_name_or_path, model_class, config, trust_remote_code, model_kwargs
     ):
-        config_kwargs = {k: v for k, v in model_kwargs.items() if k != "revision"}
+        config_kwargs = {k: v for k, v in model_kwargs.items() if k not in ("revision", "local_files_only")}
         try:
             model = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **config_kwargs)
         except MetaShellBuildError as e:
@@ -381,7 +384,7 @@ def instantiate_on_meta(
                     if buf is not None and not buf.is_meta and attr not in non_persistent:
                         module._buffers[attr] = buf.to("meta")
             model.eval()
-            _apply_shell_path_metadata(model, model_name_or_path)
+            _apply_shell_path_metadata(model, model_name_or_path, allow_repo_id=True)
             _restore_checkpoint_generation_config(model, model_name_or_path, revision)
             return model
     if not config_only:
@@ -404,8 +407,8 @@ def instantiate_on_meta(
                 model, model_class, config, dtype, trust_remote_code, **model_kwargs
             )
             return model
-    model = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **model_kwargs)
-    model.eval()
+    config_kwargs = {k: v for k, v in model_kwargs.items() if k not in ("revision", "local_files_only")}
+    model = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **config_kwargs)
     _apply_shell_path_metadata(model, model_name_or_path)
     _restore_checkpoint_generation_config(model, model_name_or_path, revision)
     return model

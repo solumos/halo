@@ -4,11 +4,11 @@ moved what it replaces fails at load."""
 import contextlib
 import functools
 import inspect
+import types
 import weakref
 
 _LEGACY_CACHE_NAMES = ("past_key_values", "cache_params")
-
-_cache_name_by_fn: weakref.WeakKeyDictionary[object, str] = weakref.WeakKeyDictionary()
+_cache_name_by_func: weakref.WeakKeyDictionary[object, str] = weakref.WeakKeyDictionary()
 
 
 def takes_legacy_cache_names(forward):
@@ -31,17 +31,17 @@ def takes_legacy_cache_names(forward):
 def resolve_cache_name(forward) -> str:
     """The keyword ``forward`` takes a cache under, and returns it under: ``cache`` on a forward transformers ships, else
     the legacy name a remote-code forward declares. A forward declaring none takes ``cache`` through ``**kwargs``."""
-    key = getattr(forward, "__func__", forward)
+    func = forward.__func__ if isinstance(forward, types.MethodType) else forward
     try:
-        cached = _cache_name_by_fn.get(key)
+        cached = _cache_name_by_func.get(func)
     except TypeError:
         cached = None
     if cached is not None:
         return cached
-    parameters = inspect.signature(forward).parameters
-    name = next((candidate for candidate in ("cache", *_LEGACY_CACHE_NAMES) if candidate in parameters), "cache")
+    parameters = inspect.signature(func).parameters
+    name = next((n for n in ("cache", *_LEGACY_CACHE_NAMES) if n in parameters), "cache")
     with contextlib.suppress(TypeError):
-        _cache_name_by_fn[key] = name
+        _cache_name_by_func[func] = name
     return name
 
 

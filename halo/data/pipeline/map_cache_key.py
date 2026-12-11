@@ -1,6 +1,7 @@
 """What keys a coordinated dataset map's cache: the callable's source and closure, its arguments, the input's
-rank-stable identity and the render-library versions. The source fold follows bare-name globals only, so a helper
-reached as an attribute or a method drops out of the key and editing it would serve stale rows."""
+rank-stable identity, the render-library versions and, for a map that types ``Json``-bearing columns, the typing's
+source. The source fold follows bare-name globals only, so a helper reached as an attribute or a method drops out of
+the key and editing it would serve stale rows."""
 
 import functools
 import hashlib
@@ -12,9 +13,10 @@ import types
 from collections.abc import Callable
 from typing import Any
 
-from datasets import Dataset, DatasetDict
+from datasets import Dataset, DatasetDict, Features
 from transformers import ProcessorMixin
 
+from halo.data.pipeline import map_column_types
 from halo.log import warn_once
 
 logger = logging.getLogger(__name__)
@@ -28,16 +30,25 @@ _FIRST_PARTY_PREFIXES = (__name__.partition(".")[0] + ".", "scripts.")
 # In every cache name, since no third-party source is hashed: a transformers/TRL bump re-keys every map.
 _RENDER_LIBRARY_VERSIONS = f"tf{importlib.metadata.version('transformers')}-trl{importlib.metadata.version('trl')}"
 
+# A typed map writes its rows through this module, so its source keys such a map as a helper's source would, and a
+# cache written before a change is never served after it.
+_JSON_COLUMN_TYPING_ID = hashlib.md5("".join(inspect.getsource(map_column_types).split()).encode()).hexdigest()[:12]
+
 # Anything else takes the one-time skip warning.
 _SCALAR_TYPES = (str, int, float, bool, type(None))
 
 # Per-call state a fast tokenizer's serialized backend carries (any call with ``truncation=``/``padding=``
 # rewrites it): hashed, it would key on the last call and split the writer rank from its peers.
 _MUTABLE_BACKEND_STATE_KEYS = ("padding", "truncation")
+_MAX_TOKENIZER_SIG_CACHE = 64
+_FAST_STRIP_MIN_BYTES = 65536
+_VOCAB_MD5_SENTINEL = "__halo_vocab_md5__"
+_MERGES_MD5_SENTINEL = "__halo_merges_md5__"
 
 _unfingerprintable_warned: set[tuple[str, str]] = set()
 
 _content_sig_failed_warned: set[str] = set()
+_backend_sig_cache: dict[bytes, str] = {}
 
 
 def _code_names(code: types.CodeType) -> list[str]:
@@ -78,6 +89,47 @@ def _template_sig(chat_template: Any) -> str | None:
     return None
 
 
+def _strip_bpe_vocab_merges_spans(raw_bytes: bytes) -> bytes | None:
+    """Replace large deterministic BPE ``vocab`` and ``merges`` JSON spans with their MD5 digests so
+    ``json.loads`` + ``json.dumps(sort_keys=True)`` only parses the small non-vocab tokenizer metadata (~100x faster
+    on 18 MB O200K tokenizers while still canonicalizing every dict such as ``TemplateProcessing.special_tokens``)."""
+    if len(raw_bytes) < _FAST_STRIP_MIN_BYTES or not raw_bytes.endswith(b"}}"):
+        return None
+    model_pos = raw_bytes.find(b'"model":{')
+    if model_pos < 0:
+        return None
+    vocab_key = raw_bytes.find(b'"vocab":{', model_pos)
+    if vocab_key < 0:
+        return None
+    vocab_start = vocab_key + len(b'"vocab":')
+    merges_marker = raw_bytes.find(b'},"merges":[', vocab_start)
+    if merges_marker < 0:
+        return None
+    vocab_end = merges_marker + 1
+    merges_start = merges_marker + len(b'},"merges":')
+    merges_end = len(raw_bytes) - 2
+    if merges_end <= merges_start or raw_bytes[merges_end - 1] != ord("]"):
+        return None
+    if raw_bytes.find(b'},"', merges_start, merges_end) != -1:
+        return None
+    vocab_md5 = hashlib.md5(memoryview(raw_bytes)[vocab_start:vocab_end]).hexdigest().encode("ascii")
+    merges_md5 = hashlib.md5(memoryview(raw_bytes)[merges_start:merges_end]).hexdigest().encode("ascii")
+    return b"".join(
+        (
+            raw_bytes[:vocab_start],
+            b'{"',
+            _VOCAB_MD5_SENTINEL.encode("ascii"),
+            b'":"',
+            vocab_md5,
+            b'"},"merges":["',
+            _MERGES_MD5_SENTINEL.encode("ascii"),
+            b'","',
+            merges_md5,
+            b'"]}}',
+        )
+    )
+
+
 def _tokenizer_content_sig(val: Any) -> str | None:
     """Content hash of what a tokenizer does to text: its fast backend's state minus the per-call keys, else its
     vocab. ``None`` when neither is readable, warned once per type when reading raised: the ``name_or_path``
@@ -85,10 +137,37 @@ def _tokenizer_content_sig(val: Any) -> str | None:
     try:
         backend = getattr(val, "backend_tokenizer", None)
         if backend is not None:
-            state = json.loads(backend.to_str())
+            raw_bytes = backend.to_str().encode()
+            raw_key = hashlib.md5(raw_bytes).digest()
+            cached = _backend_sig_cache.get(raw_key)
+            if cached is not None:
+                return cached
+            state = None
+            stripped = _strip_bpe_vocab_merges_spans(raw_bytes)
+            if stripped is not None:
+                try:
+                    candidate = json.loads(stripped)
+                except ValueError:
+                    candidate = None
+                if (
+                    isinstance(candidate, dict)
+                    and isinstance(candidate.get("model"), dict)
+                    and candidate["model"].get("type") == "BPE"
+                    and isinstance(candidate["model"].get("vocab"), dict)
+                    and _VOCAB_MD5_SENTINEL in candidate["model"]["vocab"]
+                    and isinstance(candidate["model"].get("merges"), list)
+                    and candidate["model"]["merges"][:1] == [_MERGES_MD5_SENTINEL]
+                ):
+                    state = candidate
+            if state is None:
+                state = json.loads(raw_bytes)
             for key in _MUTABLE_BACKEND_STATE_KEYS:
                 state.pop(key, None)
-            return hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
+            digest = hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
+            if len(_backend_sig_cache) >= _MAX_TOKENIZER_SIG_CACHE:
+                _backend_sig_cache.clear()
+            _backend_sig_cache[raw_key] = digest
+            return digest
         get_vocab = getattr(val, "get_vocab", None)
         if callable(get_vocab):
             return hashlib.md5(json.dumps(sorted(get_vocab().items())).encode()).hexdigest()[:16]
@@ -178,7 +257,8 @@ def _scalar_collection_repr(val: Any) -> str | None:
 
 
 def kwargs_fingerprint(kwargs: dict) -> str:
-    """Tokenizers by identity, scalars and JSON-able collections by content, anything else by type name."""
+    """Tokenizers by identity, scalars and JSON-able collections by content, a ``Features`` schema by its dict form
+    in column order, anything else by type name."""
     if not kwargs:
         return ""
     parts = []
@@ -191,6 +271,9 @@ def kwargs_fingerprint(kwargs: dict) -> str:
                 continue
             if isinstance(val, (str, int, float, bool)):
                 parts.append(f"{key}={val}")
+                continue
+            if isinstance(val, Features):
+                parts.append(f"{key}={json.dumps(val.to_dict())}")
                 continue
             content = _scalar_collection_repr(val)
             if content is None:
@@ -298,12 +381,27 @@ def rank_stable_dataset_id(dataset: Dataset) -> str:
 
 
 def carry_cache_key(source: Dataset, derived: Dataset, step: str) -> Dataset:
-    """Stamp ``derived`` with ``source``'s key extended by ``step``: ``datasets`` copies the stamp unchanged, which
-    would key the derived rows like their source. An unstamped ``source`` leaves ``derived`` as it is."""
+    """Stamp ``derived`` with a filename-safe hash of ``source``'s key and ``step``: ``datasets`` copies the stamp
+    unchanged, which would key the derived rows like their source. An unstamped ``source`` leaves ``derived`` as it
+    is."""
     stamp = getattr(source, CACHE_KEY_ATTR, None)
     if stamp:
-        stamp_cache_key(derived, f"{stamp}|{step}")
+        derived_id = hashlib.md5(f"{stamp}|{step}".encode()).hexdigest()
+        stamp_cache_key(derived, f"derived_{derived_id}")
     return derived
+
+
+def keyed_by_fingerprint(dataset: Dataset) -> Dataset:
+    """``dataset`` where it carries a stamp, else a view of it stamped with its ``_fingerprint``, which ``datasets``
+    derives anew for each transform: unstamped, a coordinated map keys on its file paths and row count, which a
+    selection of one file shares with any other of its length. The caller's object stays unstamped, so a split later
+    derived from it is not keyed as it is."""
+    if getattr(dataset, CACHE_KEY_ATTR, None) is not None:
+        return dataset
+    form = dataset.format
+    view = dataset.with_format(form["type"], form["columns"], form["output_all_columns"], **form["format_kwargs"])
+    stamp_cache_key(view, dataset._fingerprint)
+    return view
 
 
 def dataset_identity_key(dataset: Dataset | DatasetDict) -> str:
@@ -322,8 +420,11 @@ def map_cache_file_name(
     desc: str | None,
     kwargs: dict,
     cache_key_extras: dict | None = None,
+    json_typed: bool = False,
+    decode_images: bool = True,
 ) -> str:
-    """Function identity, closure, every kwarg, ``cache_key_extras``, the input and the library versions."""
+    """Function identity, closure, every kwarg, ``cache_key_extras``, the input, the library versions, for a
+    ``json_typed`` map the source of the column typing its rows pass through, and whether it reads images undecoded."""
     func_id = function_cache_id(func)
     closure_fp = _closure_fingerprint(func)
     fn_kwargs_fp = kwargs_fingerprint(kwargs.get("fn_kwargs", {}))
@@ -331,9 +432,12 @@ def map_cache_file_name(
     op_kwargs_fp = kwargs_fingerprint(op_kwargs)
     extras_fp = kwargs_fingerprint(cache_key_extras or {})
     ds_fingerprint = dataset_identity_key(dataset)
+    typing_id = _JSON_COLUMN_TYPING_ID if json_typed else ""
+    # Absent while images decode, so no other map's key moves.
+    undecoded = "" if decode_images else "_undecoded-images"
     cache_key = (
         f"{operation}_{desc or 'default'}_{func_id}_{closure_fp}_{fn_kwargs_fp}_{op_kwargs_fp}"
-        f"_{extras_fp}_{ds_fingerprint}_{_RENDER_LIBRARY_VERSIONS}"
+        f"_{extras_fp}_{ds_fingerprint}_{_RENDER_LIBRARY_VERSIONS}{typing_id}{undecoded}"
     )
     return f"cache-{hashlib.md5(cache_key.encode()).hexdigest()}.arrow"
 

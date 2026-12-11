@@ -7,16 +7,18 @@ import logging
 import os
 import shutil
 from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 
 import torch
 from accelerate.utils import is_peft_model
 from huggingface_hub import is_offline_mode, snapshot_download
+from safetensors import safe_open
 from transformers import AutoModel, AutoModelForSequenceClassification
 from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR
 from transformers.utils import GENERATION_CONFIG_NAME
 
 from halo.checkpoint.atomic import apply_umask_mode, is_atomic_staging_file
-from halo.checkpoint.config_export import finalize_exported_config
+from halo.checkpoint.config_export import finalize_exported_config, hf_architecture_name
 from halo.checkpoint.format import (
     ADAPTER_CONFIG_FILE,
     ADAPTER_WEIGHT_NAMES,
@@ -26,6 +28,7 @@ from halo.checkpoint.format import (
     RESUME_SIDECAR_FILES,
     RESUME_SIDECAR_PREFIXES,
     RUN_INTERNAL_PREFIX,
+    TRAINING_PROVENANCE_FILE,
     UNSUFFIXED_RESUME_ENTRIES,
     WEIGHT_DUMP_DIRS,
     WEIGHT_DUMP_IGNORE_PATTERNS,
@@ -33,7 +36,7 @@ from halo.checkpoint.format import (
     is_per_rank_resume_file,
     optimizer_shard_filename,
 )
-from halo.checkpoint.hub_layout import save_pretrained_layout
+from halo.checkpoint.hub_layout import CheckpointNamespace, save_pretrained_layout
 from halo.checkpoint.model_card import tag_exported_model_card
 from halo.checkpoint.reading import (
     FP8_HEADER_DTYPE,
@@ -47,9 +50,22 @@ from halo.checkpoint.weights_source import config_schema_source
 from halo.checkpoint.writing import sweep_after_full_save
 from halo.hardware import available_host_ram_bytes, free_disk_bytes, nearest_existing_path
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
+from halo.model_loading.checkpoint_keys import build_key_plan
 from halo.model_loading.finalization import drop_dequantized_quantization_config
-from halo.model_loading.model_preparation import auto_load_model, sanitize_generation_config
-from halo.models.introspection.param_roles import declared_fp32_pins, fp32_pin_matches, is_normalization_module
+from halo.model_loading.lazy_safetensors.meta_shell import instantiate_on_meta
+from halo.model_loading.model_preparation import (
+    auto_load_model,
+    resolve_auto_model_class,
+    resolve_build_config,
+    sanitize_generation_config,
+)
+from halo.models.introspection.config_access import config_export_ready
+from halo.models.introspection.param_roles import (
+    declared_fp32_pins,
+    fp32_pin_matches,
+    fp32_pinned_names,
+    is_normalization_module,
+)
 from halo.models.moe.balancing import is_balancing_state_key
 from halo.models.mtp.head import mtp_head_path
 from halo.models.mtp.spec import (
@@ -75,6 +91,22 @@ ADAPTER_TASKS = ("causal_lm", "classification")
 # Tokenizer files transformers 5 reads but no longer writes. Each overrides its fresh neighbour on load,
 # so a copy carried over from the source must not outlive a fresh save.
 _LEGACY_TOKENIZER_SIDECARS = ("special_tokens_map.json", "added_tokens.json", "chat_template.json")
+
+# Standard unquantized safetensors header dtypes safe to cast/copy directly without from_pretrained dequantization.
+_STREAMABLE_FLOAT_DTYPES = frozenset({"F64", "F32", "F16", "BF16"})
+_STREAMABLE_SAFETENSORS_DTYPES = _STREAMABLE_FLOAT_DTYPES | frozenset({"I64", "I32", "I16", "I8", "U8", "BOOL"})
+
+
+@dataclass(frozen=True)
+class StreamingCheckpointPlan:
+    """Validated 0-byte meta shell and shard header map for streaming a local safetensors checkpoint."""
+
+    shell: torch.nn.Module
+    shards: tuple[str, ...]
+    shard_keys: tuple[tuple[str, tuple[str, ...]], ...]
+    stored_dtypes: Mapping[str, str]
+    stored_shapes: Mapping[str, tuple[int, ...]]
+    source_bytes: int
 
 
 def is_non_artifact_entry(name: str, *, is_dir: bool) -> bool:
@@ -248,6 +280,155 @@ def save_full_checkpoint(
     finalize_exported_config(
         model.config, output_dir, source=source_dir or config_schema_source(model), revision=source_revision
     )
+    if processing_class is not None:
+        carried = _file_versions(output_dir, _LEGACY_TOKENIZER_SIDECARS)
+        processing_class.save_pretrained(output_dir)
+        for name, version in carried.items():
+            if _file_versions(output_dir, (name,)).get(name) == version:
+                os.remove(os.path.join(output_dir, name))
+    sweep_after_full_save(output_dir)
+    apply_umask_mode(output_dir)
+
+
+def build_streaming_checkpoint_plan(
+    source_dir: str,
+    *,
+    task: str,
+    target_dtype: torch.dtype,
+    trust_remote_code: bool,
+) -> StreamingCheckpointPlan | None:
+    """Validate whether a local safetensors checkpoint can stream shard-by-shard without a full model load.
+
+    Returns ``None`` on quantized, non-safetensors, renamed/converted, MTP-tail, or missing-key checkpoints so the
+    caller falls back transparently to ``from_pretrained``.
+    """
+    if task not in TASK_MODEL_CLASSES or not os.path.isdir(source_dir):
+        return None
+    raw_config = read_checkpoint_config(source_dir, missing_ok=True)
+    if not isinstance(raw_config, dict) or raw_config.get("quantization_config"):
+        return None
+    if os.path.isfile(os.path.join(source_dir, TRAINING_PROVENANCE_FILE)):
+        return None
+    try:
+        shards = tuple(checkpoint_shard_files(source_dir))
+    except (FileNotFoundError, ValueError):
+        return None
+    if not shards:
+        return None
+
+    try:
+        config = resolve_build_config(source_dir, revision=None, trust_remote_code=trust_remote_code)
+        model_cls = TASK_MODEL_CLASSES[task] or resolve_auto_model_class(config)
+        shell = instantiate_on_meta(
+            source_dir,
+            model_cls,
+            config,
+            dtype=target_dtype,
+            trust_remote_code=trust_remote_code,
+            config_only=True,
+        )
+        # config_only=True builds under init_empty_weights, which leaves tied weights untied until tie_weights().
+        if hasattr(shell, "tie_weights"):
+            shell.tie_weights()
+        namespace = CheckpointNamespace.of(shell)
+    except Exception:
+        return None
+
+    # Bail out when export requires weight renamings or bank unfusing (e.g. fused MoE layouts).
+    if namespace.export_conversions:
+        return None
+
+    # keep_vars=True preserves object identity across tied parameters (e.g. embed_tokens & lm_head).
+    live_state = shell.state_dict(keep_vars=True)
+    stored_dtypes: dict[str, str] = {}
+    stored_shapes: dict[str, tuple[int, ...]] = {}
+    shard_keys: list[tuple[str, tuple[str, ...]]] = []
+    source_bytes = 0
+    try:
+        for shard in shards:
+            source_bytes += os.path.getsize(shard)
+            with safe_open(shard, framework="pt", device="cpu") as reader:
+                keys = tuple(reader.keys())  # noqa: SIM118 - not a mapping
+                for key in keys:
+                    if key in stored_dtypes or key not in live_state:
+                        return None
+                    header = reader.get_slice(key)
+                    dtype_str = header.get_dtype()
+                    if dtype_str not in _STREAMABLE_SAFETENSORS_DTYPES:
+                        return None
+                    shape = tuple(header.get_shape())
+                    if shape != tuple(live_state[key].shape):
+                        return None
+                    stored_dtypes[key] = dtype_str
+                    stored_shapes[key] = shape
+                shard_keys.append((shard, keys))
+    except Exception:
+        return None
+
+    if not stored_dtypes:
+        return None
+    plan = build_key_plan(stored_dtypes, live_state, namespace.conversions, namespace.base_model_prefix)
+    if any(plan.live_groups()) or any(target != src for target, src in plan.live_renames().items()):
+        return None
+    present_tensor_ids = {id(live_state[key]) for key in stored_dtypes}
+    # Bail out when two stored keys alias one tied parameter so from_pretrained + save_pretrained deduplicates them.
+    if len(present_tensor_ids) != len(stored_dtypes):
+        return None
+    missing = set(live_state) - set(stored_dtypes)
+    if missing and any(id(live_state[key]) not in present_tensor_ids for key in missing):
+        return None
+
+    return StreamingCheckpointPlan(
+        shell=shell,
+        shards=shards,
+        shard_keys=tuple(shard_keys),
+        stored_dtypes=stored_dtypes,
+        stored_shapes=stored_shapes,
+        source_bytes=source_bytes,
+    )
+
+
+def resolve_streaming_target_dtypes(shell: torch.nn.Module) -> dict[str, torch.dtype]:
+    """Return ``{key: target_dtype}`` honoring ``shell``'s dtypes and ``_keep_in_fp32_modules*`` pins (incl. buffers)."""
+    target_dtypes = {key: tensor.dtype for key, tensor in shell.state_dict().items()}
+    for pinned in fp32_pinned_names(shell, include_buffers=True):
+        if pinned in target_dtypes:
+            target_dtypes[pinned] = torch.float32
+    return target_dtypes
+
+
+def normalize_shard_size_str(max_shard_size: str | int) -> str | None:
+    """Convert ``int | str`` ``max_shard_size`` into the ``str`` form ``StreamingShardWriter`` parses, or ``None``."""
+    if isinstance(max_shard_size, str):
+        return max_shard_size
+    if isinstance(max_shard_size, int) and not isinstance(max_shard_size, bool) and max_shard_size > 0:
+        return f"{max_shard_size}B"
+    return None
+
+
+def finalize_streaming_checkpoint(
+    shell,
+    output_dir: str,
+    *,
+    target_dtype: torch.dtype,
+    processing_class=None,
+    source_dir: str | None = None,
+) -> None:
+    """Write config, generation config, tokenizer/processor, sweep stale weights, and apply umask after streaming."""
+    sanitize_generation_config(shell)
+    architecture = hf_architecture_name(shell)
+    if architecture is not None:
+        shell.config.architectures = [architecture]
+    shell.config.dtype = target_dtype
+    with config_export_ready(shell.config):
+        shell.config.save_pretrained(output_dir)
+    if shell.can_generate():
+        if getattr(shell, "generation_config", None) is not None:
+            shell.generation_config.save_pretrained(output_dir)
+    else:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(os.path.join(output_dir, GENERATION_CONFIG_NAME))
+    finalize_exported_config(shell.config, output_dir, source=source_dir or config_schema_source(shell))
     if processing_class is not None:
         carried = _file_versions(output_dir, _LEGACY_TOKENIZER_SIDECARS)
         processing_class.save_pretrained(output_dir)

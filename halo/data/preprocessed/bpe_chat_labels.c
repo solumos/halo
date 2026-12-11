@@ -1,0 +1,316 @@
+/*
+ * Multi-threaded C99 completion-only chat label builder.
+ */
+#define _DEFAULT_SOURCE
+#include <pthread.h>
+#include "bpe_types.h"
+
+static inline int is_eos_tok(int32_t tok, const int32_t *eos, int32_t n_eos) {
+    for (int32_t k = 0; k < n_eos; k++) {
+        if (eos[k] == tok) return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    const int32_t *ids;
+    const int32_t *offs;
+    const int32_t *resp;
+    int32_t resp_len;
+    const int32_t *eos;
+    int32_t n_eos;
+    int32_t include_marker;
+    int32_t bound_by_next_start;
+    int32_t eos_fallback_to_end;
+    int32_t last_assistant_only;
+    int32_t turn_opener;
+    int32_t inj_opener;
+    int32_t inj_head;
+    int32_t inj_closer;
+    int32_t segment_closer;
+    int32_t ignore_index;
+    int32_t *out_labels;
+    uint8_t *out_miss;
+    int32_t row_start;
+    int32_t row_end;
+    int err;
+} ChatLabelsTask;
+
+static inline int32_t find_next_turn_upper(
+    const int32_t *seq, int32_t start, int32_t stop, int32_t n,
+    int32_t turn_opener, const int32_t *resp, int32_t m
+) {
+    if (turn_opener < 0) return stop;
+    for (int32_t k = start; k < stop; k++) {
+        if (seq[k] == turn_opener) {
+            int is_resp = (k + m <= n && memcmp(seq + k, resp, (size_t)m * sizeof(int32_t)) == 0);
+            if (!is_resp) return k;
+        }
+    }
+    return stop;
+}
+
+static inline void emit_chat_span(
+    const int32_t *seq, int32_t *lbl, int32_t sp_s, int32_t sp_e,
+    int32_t last_only, int *any_valid_end, int32_t *last_sp_s, int32_t *last_sp_e
+) {
+    if (!last_only) {
+        if (sp_e >= 0) {
+            *any_valid_end = 1;
+            if (sp_s <= sp_e) {
+                memcpy(lbl + sp_s, seq + sp_s, (size_t)(sp_e - sp_s + 1) * sizeof(int32_t));
+            }
+        }
+    } else {
+        *last_sp_s = sp_s;
+        *last_sp_e = sp_e;
+    }
+}
+
+static void *chat_labels_worker(void *arg) {
+    ChatLabelsTask *t = (ChatLabelsTask *)arg;
+    const int32_t *ids = t->ids;
+    const int32_t *offs = t->offs;
+    const int32_t *resp = t->resp;
+    int32_t m = t->resp_len;
+    int32_t resp0 = (m > 0) ? resp[0] : -1;
+    const int32_t *eos = t->eos;
+    int32_t n_eos = t->n_eos;
+    int32_t offset = t->include_marker ? 0 : m;
+    int32_t bound_next = t->bound_by_next_start;
+    int32_t eos_fb = t->eos_fallback_to_end;
+    int32_t last_only = t->last_assistant_only;
+    int32_t turn_opener = t->turn_opener;
+    int32_t inj_opener = t->inj_opener;
+    int32_t inj_head = t->inj_head;
+    int32_t inj_closer = t->inj_closer;
+    int32_t seg_closer = t->segment_closer;
+    int32_t ignore_index = t->ignore_index;
+    int32_t *out_labels = t->out_labels;
+    uint8_t *out_miss = t->out_miss;
+
+    int32_t m_stack[64];
+    int32_t *markers = m_stack;
+    int32_t m_cap = 64;
+
+    for (int32_t r = t->row_start; r < t->row_end; r++) {
+        int32_t s0 = offs[r];
+        int32_t s1 = offs[r + 1];
+        int32_t n = s1 - s0;
+        const int32_t *seq = ids + s0;
+        int32_t *lbl = out_labels + s0;
+        for (int32_t k = 0; k < n; k++) lbl[k] = ignore_index;
+        if (n <= 0 || m <= 0) {
+            out_miss[r] = 0u;
+            continue;
+        }
+        int any_valid_end = 0;
+        int32_t last_sp_s = -1;
+        int32_t last_sp_e = -1;
+
+        if (!bound_next) {
+            int any_marker = 0;
+            int32_t i = 0;
+            while (i <= n - m) {
+                if (seq[i] != resp0 || (m > 1 && memcmp(seq + i, resp, (size_t)m * sizeof(int32_t)) != 0)) {
+                    i++;
+                    continue;
+                }
+                any_marker = 1;
+                int32_t upper = find_next_turn_upper(seq, i + m, n, n, turn_opener, resp, m);
+                int32_t missing = (eos_fb && upper == n) ? (n - 1) : -1;
+                int32_t end = missing;
+                for (int32_t k = i + m; k < upper; k++) {
+                    if (is_eos_tok(seq[k], eos, n_eos)) { end = k; break; }
+                }
+                int32_t cur_last_s = i + offset;
+                int32_t cur_last_e = end;
+                emit_chat_span(seq, lbl, cur_last_s, cur_last_e, last_only, &any_valid_end, &last_sp_s, &last_sp_e);
+
+                int32_t stop = end;
+                while (inj_opener >= 0 && stop != -1 && seq[stop] == inj_opener) {
+                    int32_t pos = stop;
+                    int ok = 1;
+                    while (pos < upper && (seq[pos] == inj_opener || (inj_head >= 0 && seq[pos] == inj_head))) {
+                        int32_t lim = upper;
+                        for (int32_t k = pos + 1; k < upper; k++) {
+                            if (is_eos_tok(seq[k], eos, n_eos)) { lim = k; break; }
+                        }
+                        int32_t closer = -1;
+                        for (int32_t k = pos + 1; k < lim; k++) {
+                            if (seq[k] == inj_closer) { closer = k; break; }
+                        }
+                        if (closer < 0) { ok = 0; break; }
+                        pos = closer + 1;
+                    }
+                    if (!ok || pos >= upper) break;
+                    int32_t resume = pos;
+                    stop = missing;
+                    for (int32_t k = resume; k < upper; k++) {
+                        if (is_eos_tok(seq[k], eos, n_eos)) { stop = k; break; }
+                    }
+                    cur_last_s = resume;
+                    cur_last_e = stop;
+                    emit_chat_span(seq, lbl, resume, stop, last_only, &any_valid_end, &last_sp_s, &last_sp_e);
+                }
+                i = (cur_last_e != -1) ? (cur_last_e + 1) : (cur_last_s > i + m ? cur_last_s : i + m);
+            }
+            if (!any_marker) {
+                out_miss[r] = 1u;
+                continue;
+            }
+        } else {
+            int32_t n_markers = 0;
+            for (int32_t i = 0; i <= n - m; i++) {
+                if (seq[i] == resp0 && (m == 1 || memcmp(seq + i, resp, (size_t)m * sizeof(int32_t)) == 0)) {
+                    if (n_markers == m_cap) {
+                        int32_t ncap = m_cap * 2;
+                        int32_t *nb = (int32_t *)malloc((size_t)ncap * sizeof(int32_t));
+                        if (!nb) { t->err = 1; break; }
+                        memcpy(nb, markers, (size_t)n_markers * sizeof(int32_t));
+                        if (markers != m_stack) free(markers);
+                        markers = nb;
+                        m_cap = ncap;
+                    }
+                    markers[n_markers++] = i;
+                }
+            }
+            if (t->err) break;
+            if (n_markers == 0) {
+                out_miss[r] = 1u;
+                continue;
+            }
+            int has_any_eos = 1;
+            if (eos_fb) {
+                has_any_eos = 0;
+                for (int32_t k = n - 1; k >= 0; k--) {
+                    if (is_eos_tok(seq[k], eos, n_eos)) { has_any_eos = 1; break; }
+                }
+            }
+            int32_t j_start = (last_only && seg_closer < 0) ? (n_markers - 1) : 0;
+            int continues = 0;
+            int32_t cur_sp_s = 0;
+            for (int32_t j = j_start; j < n_markers; j++) {
+                int32_t start = markers[j];
+                int32_t next_start = (j + 1 < n_markers) ? markers[j + 1] : n;
+                int32_t upper = find_next_turn_upper(seq, start + m, next_start, n, turn_opener, resp, m);
+                int32_t end = -1;
+                if (eos_fb && !has_any_eos) {
+                    if (n - 1 > start && n - 1 < upper) end = n - 1;
+                } else {
+                    for (int32_t k = start + 1; k < upper; k++) {
+                        if (is_eos_tok(seq[k], eos, n_eos)) { end = k; break; }
+                    }
+                }
+                int32_t span_s = continues ? cur_sp_s : (start + offset);
+                cur_sp_s = span_s;
+                emit_chat_span(seq, lbl, span_s, end, last_only, &any_valid_end, &last_sp_s, &last_sp_e);
+
+                int32_t stop = end;
+                while (inj_opener >= 0 && stop != -1 && seq[stop] == inj_opener) {
+                    int32_t pos = stop;
+                    int ok = 1;
+                    while (pos < upper && (seq[pos] == inj_opener || (inj_head >= 0 && seq[pos] == inj_head))) {
+                        int32_t lim = upper;
+                        for (int32_t k = pos + 1; k < upper; k++) {
+                            if (is_eos_tok(seq[k], eos, n_eos)) { lim = k; break; }
+                        }
+                        int32_t closer = -1;
+                        for (int32_t k = pos + 1; k < lim; k++) {
+                            if (seq[k] == inj_closer) { closer = k; break; }
+                        }
+                        if (closer < 0) { ok = 0; break; }
+                        pos = closer + 1;
+                    }
+                    if (!ok || pos >= upper) break;
+                    int32_t resume = pos;
+                    stop = -1;
+                    for (int32_t k = resume; k < upper; k++) {
+                        if (is_eos_tok(seq[k], eos, n_eos)) { stop = k; break; }
+                    }
+                    emit_chat_span(seq, lbl, resume, stop, last_only, &any_valid_end, &last_sp_s, &last_sp_e);
+                }
+
+                continues = 0;
+                if (end == -1 && seg_closer >= 0 && upper == next_start && next_start < n) {
+                    int32_t content_start = start + m;
+                    if (upper - 1 >= content_start && seq[upper - 1] == seg_closer) {
+                        int opens = (start == 0 || is_eos_tok(seq[start - 1], eos, n_eos) || seq[start - 1] == seg_closer);
+                        if (opens) {
+                            int has_earlier = 0;
+                            for (int32_t k = content_start; k < upper - 1; k++) {
+                                if (seq[k] == seg_closer) { has_earlier = 1; break; }
+                            }
+                            if (!has_earlier) continues = 1;
+                        }
+                    }
+                }
+            }
+        }
+        if (last_only) {
+            if (last_sp_e >= 0) {
+                any_valid_end = 1;
+                if (last_sp_s <= last_sp_e) {
+                    memcpy(lbl + last_sp_s, seq + last_sp_s, (size_t)(last_sp_e - last_sp_s + 1) * sizeof(int32_t));
+                }
+            }
+        }
+        out_miss[r] = any_valid_end ? 0u : 2u;
+    }
+    if (markers != m_stack) free(markers);
+    return NULL;
+}
+
+int bpe_build_chat_labels(
+    const int32_t *ids, const int32_t *offs, int32_t num_rows,
+    const int32_t *resp, int32_t resp_len, const int32_t *eos, int32_t n_eos,
+    int32_t include_marker, int32_t bound_by_next_start, int32_t eos_fallback_to_end,
+    int32_t last_assistant_only, int32_t turn_opener,
+    int32_t inj_opener, int32_t inj_head, int32_t inj_closer, int32_t segment_closer,
+    int32_t ignore_index, int32_t num_threads, int32_t *out_labels, uint8_t *out_miss
+) {
+    if (num_rows <= 0) return 0;
+    int32_t threads = num_threads > 1 ? num_threads : 1;
+    if (threads > 16) threads = 16;
+    if (num_rows < 256) threads = 1;
+    if (threads > num_rows) threads = num_rows;
+
+    ChatLabelsTask tasks[16];
+    pthread_t tids[16];
+    int32_t spawned = 0;
+    for (int32_t t = 0; t < threads; t++) {
+        int32_t r0 = (int32_t)(((int64_t)num_rows * t) / threads);
+        int32_t r1 = (int32_t)(((int64_t)num_rows * (t + 1)) / threads);
+        tasks[t].ids = ids;
+        tasks[t].offs = offs;
+        tasks[t].resp = resp;
+        tasks[t].resp_len = resp_len;
+        tasks[t].eos = eos;
+        tasks[t].n_eos = n_eos;
+        tasks[t].include_marker = include_marker;
+        tasks[t].bound_by_next_start = bound_by_next_start;
+        tasks[t].eos_fallback_to_end = eos_fallback_to_end;
+        tasks[t].last_assistant_only = last_assistant_only;
+        tasks[t].turn_opener = turn_opener;
+        tasks[t].inj_opener = inj_opener;
+        tasks[t].inj_head = inj_head;
+        tasks[t].inj_closer = inj_closer;
+        tasks[t].segment_closer = segment_closer;
+        tasks[t].ignore_index = ignore_index;
+        tasks[t].out_labels = out_labels;
+        tasks[t].out_miss = out_miss;
+        tasks[t].row_start = r0;
+        tasks[t].row_end = r1;
+        tasks[t].err = 0;
+    }
+    for (int32_t t = 1; t < threads; t++) {
+        if (pthread_create(&tids[spawned], NULL, chat_labels_worker, &tasks[t]) == 0) spawned++;
+        else chat_labels_worker(&tasks[t]);
+    }
+    chat_labels_worker(&tasks[0]);
+    for (int32_t i = 0; i < spawned; i++) pthread_join(tids[i], NULL);
+    for (int32_t t = 0; t < threads; t++) {
+        if (tasks[t].err) return -1;
+    }
+    return 0;
+}

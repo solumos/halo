@@ -5,9 +5,9 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
+from halo.distributed.expert_parallel.moe_layer.routing import fp32_router_linear
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.muse_spark import (
     MAX_FUSED_POST_EXPERT_HIDDEN,
@@ -85,8 +85,7 @@ class EPMuseSparkMoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         weight is frozen on CUDA."""
         if self._can_use_split3_router(flat):
             return split3_fp32_linear(flat, self._get_split3_router_weight(), float(self.gate.output_multiplier))
-        with torch.amp.autocast("cuda", enabled=False):
-            logits = F.linear(flat.float(), self.gate.weight.float())
+        logits = fp32_router_linear(flat, self._unsharded_router_weight(), force_fp32=True)
         return logits * self.gate.output_multiplier
 
     def _route_hidden_states(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:

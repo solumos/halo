@@ -17,13 +17,6 @@ def is_plain_int_seq(value: Any) -> bool:
     return False
 
 
-def is_plain_float_seq(value: Any) -> bool:
-    """True for a Python list or tuple that is empty or starts with an exact ``float`` or ``int``."""
-    if isinstance(value, (list, tuple)):
-        return not value or type(value[0]) in (float, int)
-    return False
-
-
 def is_cpu_long_1d(value: Any) -> bool:
     """True for a 1D CPU ``torch.long`` tensor."""
     return (
@@ -72,25 +65,6 @@ def try_flatten_int_sequences(seqs: Sequence[Any]) -> torch.Tensor | None:
     except (TypeError, ValueError, RuntimeError):
         return None
     if tensor.ndim != 1 or tensor.dtype != torch.long or tensor.shape[0] != len(flat):
-        return None
-    return tensor
-
-
-def try_flatten_float_sequences(seqs: Sequence[Any]) -> torch.Tensor | None:
-    """Concatenate plain Python numeric sequences into one 1D ``torch.float32`` tensor, or ``None``."""
-    flat: list[float] = []
-    for seq in seqs:
-        if not is_plain_float_seq(seq):
-            return None
-        if seq:
-            flat.extend(seq)
-    if not flat:
-        return None
-    try:
-        tensor = torch.tensor(flat, dtype=torch.float32)
-    except (TypeError, ValueError, RuntimeError):
-        return None
-    if tensor.ndim != 1 or tensor.shape[0] != len(flat):
         return None
     return tensor
 

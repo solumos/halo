@@ -4,7 +4,9 @@ block-wise grid and Mistral 3/4's static per-matrix scales."""
 import logging
 import math
 import os
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,6 +18,7 @@ from halo.checkpoint.format import DEFAULT_MAX_SHARD_SIZE
 from halo.checkpoint.reading import (
     FP8_HEADER_DTYPE,
     SAFETENSORS_FLOAT_DTYPES,
+    advise_willneed,
     checkpoint_shard_files,
     header_nbytes,
     header_numel,
@@ -26,16 +29,17 @@ from halo.checkpoint.tools.offline_export import (
     copy_checkpoint_aux_files,
     preflight_resource_warning,
     reject_in_place_conversion,
-    reject_source_without_fp8,
     resolve_checkpoint_source,
 )
 from halo.checkpoint.writing import StreamingShardWriter, cast_to_save_dtype
+from halo.hardware import available_cpu_count
 from halo.kernels.lowp.block_fp8 import SCALE_SUFFIX
 
 logger = logging.getLogger(__name__)
 
 # Mistral's quant sidecars, matched exactly: the per-weight dequant scale and the static activation scales.
 _STATIC_SIDECAR_SUFFIXES = (SCALE_SUFFIX, "_activation_scale", ".activation_scale")
+_MAX_DEQUANT_WORKERS = 4
 
 
 @dataclass(frozen=True)
@@ -50,27 +54,69 @@ class DequantRules:
 
 
 def _preflight_dequant_shards(source: str, output_dir: str, *, tool: str, rules: DequantRules) -> int:
-    """Validate every shard's headers before any write, so a fault fails here, not hours in; returns output bytes."""
+    """Validate every shard's headers in one pass before any write; returns output bytes."""
     scale_suffix = rules.scale_suffix
     output_bytes = 0
+    has_fp8 = False
+    first_error: ValueError | None = None
     for shard, reader in iter_checkpoint_shards(source):
         headers = {name: reader.get_slice(name) for name in reader.keys()}  # noqa: SIM118 - not a mapping
         for name in sorted(headers):
-            if rules.is_sidecar(name):
-                if name.endswith(scale_suffix) and name[: -len(scale_suffix)] not in headers:
-                    raise ValueError(f"{name} has no co-located weight in {os.path.basename(shard)}")
-                continue
             header = headers[name]
-            if header.get_dtype() != FP8_HEADER_DTYPE:
+            is_fp8 = header.get_dtype() == FP8_HEADER_DTYPE
+            if is_fp8:
+                has_fp8 = True
+            if rules.is_sidecar(name):
+                if first_error is None and name.endswith(scale_suffix) and name[: -len(scale_suffix)] not in headers:
+                    first_error = ValueError(f"{name} has no co-located weight in {os.path.basename(shard)}")
+                continue
+            if not is_fp8:
                 output_bytes += rules.passthrough_nbytes(header)
                 continue
             scale = headers.get(f"{name}{scale_suffix}")
             if scale is None:
-                raise ValueError(f"FP8 tensor {name} has no co-located {name}{scale_suffix}")
-            rules.validate_scale(name, tuple(header.get_shape()), tuple(scale.get_shape()))
+                if first_error is None:
+                    first_error = ValueError(f"FP8 tensor {name} has no co-located {name}{scale_suffix}")
+                continue
+            if first_error is None:
+                try:
+                    rules.validate_scale(name, tuple(header.get_shape()), tuple(scale.get_shape()))
+                except ValueError as exc:
+                    first_error = exc
             output_bytes += header_numel(header) * torch.bfloat16.itemsize
+    if not has_fp8:
+        raise ValueError(
+            f"{source} stores no fp8 tensor: the checkpoint is not the fp8 release {tool} dequantizes. An "
+            f"already-BF16 checkpoint trains directly; point model_name_or_path at it instead."
+        )
+    if first_error is not None:
+        raise first_error
     preflight_resource_warning(tool, output_dir, disk_bytes=output_bytes, ram_bytes=None)
     return output_bytes
+
+
+def _dequant_workers() -> int:
+    local_world = max(1, int(os.environ.get("LOCAL_WORLD_SIZE") or "1"))
+    return min(_MAX_DEQUANT_WORKERS, max(1, available_cpu_count() // local_world))
+
+
+def _iter_dequant_inputs(
+    input_shards: list[str], rules: DequantRules
+) -> Iterator[tuple[str, torch.Tensor, torch.Tensor | None]]:
+    for index, shard_path in enumerate(input_shards, start=1):
+        logger.info("Converting input shard %d/%d: %s", index, len(input_shards), os.path.basename(shard_path))
+        advise_willneed(shard_path)
+        with safe_open(shard_path, framework="pt", device="cpu") as shard:
+            keys = set(shard.keys())
+            for name in sorted(keys):
+                if rules.is_sidecar(name):
+                    continue
+                tensor = shard.get_tensor(name)
+                scale_name = f"{name}{rules.scale_suffix}"
+                scale = shard.get_tensor(scale_name) if scale_name in keys else None
+                if scale is None and tensor.dtype == torch.float8_e4m3fn:
+                    raise ValueError(f"FP8 tensor {name} has no co-located {scale_name}")
+                yield name, tensor, scale
 
 
 def _stream_dequantized_checkpoint(
@@ -78,20 +124,30 @@ def _stream_dequantized_checkpoint(
 ) -> int:
     """Stream every weight through ``rules.convert`` into a new HF checkpoint; sorted keys keep reruns identical."""
     os.makedirs(output_dir, exist_ok=False)
+    workers = _dequant_workers()
     with StreamingShardWriter(output_dir, max_shard_size, enabled=True) as writer:
-        for index, shard_path in enumerate(input_shards, start=1):
-            logger.info("Converting input shard %d/%d: %s", index, len(input_shards), os.path.basename(shard_path))
-            with safe_open(shard_path, framework="pt", device="cpu") as shard:
-                keys = set(shard.keys())
-                for name in sorted(keys):
-                    if rules.is_sidecar(name):
-                        continue
-                    tensor = shard.get_tensor(name)
-                    scale_name = f"{name}{rules.scale_suffix}"
-                    scale = shard.get_tensor(scale_name) if scale_name in keys else None
-                    if scale is None and tensor.dtype == torch.float8_e4m3fn:
-                        raise ValueError(f"FP8 tensor {name} has no co-located {scale_name}")
-                    writer.add(name, rules.convert(name, tensor, scale))
+        if workers <= 1:
+            for name, tensor, scale in _iter_dequant_inputs(input_shards, rules):
+                writer.add(name, rules.convert(name, tensor, scale))
+            return writer.close_as_hf_checkpoint()
+
+        max_in_flight = workers * 2
+        pool = ThreadPoolExecutor(max_workers=workers)
+        pending: deque[tuple[str, Future[torch.Tensor]]] = deque()
+        try:
+            for name, tensor, scale in _iter_dequant_inputs(input_shards, rules):
+                pending.append((name, pool.submit(rules.convert, name, tensor, scale)))
+                if len(pending) >= max_in_flight:
+                    done_name, fut = pending.popleft()
+                    writer.add(done_name, fut.result())
+            while pending:
+                done_name, fut = pending.popleft()
+                writer.add(done_name, fut.result())
+        except BaseException:
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
         return writer.close_as_hf_checkpoint()
 
 
@@ -121,7 +177,6 @@ def run_dequant_conversion(
     reject_in_place_conversion(source, destination)
 
     conversion = rules(source)
-    reject_source_without_fp8(source, tool=tool)
     output_bytes = _preflight_dequant_shards(source, destination, tool=tool, rules=conversion)
     logger.info("Validated %d input shards; BF16 output will be %.1f GiB", len(input_shards), output_bytes / 1024**3)
 
@@ -164,10 +219,25 @@ def dequantize_block_fp8(
             f"{name}: scale grid {tuple(scale_inv.shape)} does not match "
             f"ceil({rows}/{block_rows}) x ceil({cols}/{block_cols}) = {grid}"
         )
-    # Expand then crop, so a tail block short of the block size still gets its own scale entry.
-    scales = scale_inv.float().repeat_interleave(block_rows, dim=0)[:rows]
-    scales = scales.repeat_interleave(block_cols, dim=1)[:, :cols]
-    return (weight.float() * scales).to(torch.bfloat16)
+    w_f = weight.to(torch.float32, copy=True)
+    s_f = scale_inv.float()
+    n_br = rows // block_rows
+    n_bc = cols // block_cols
+    full_rows = n_br * block_rows
+    full_cols = n_bc * block_cols
+    # Zero-copy 4D broadcast avoids materializing a full-sized fp32 scale matrix (3x lower peak RAM).
+    if full_rows > 0 and full_cols > 0:
+        w_f[:full_rows, :full_cols].unflatten(0, (n_br, block_rows)).unflatten(2, (n_bc, block_cols)).mul_(
+            s_f[:n_br, None, :n_bc, None]
+        )
+    if full_cols < cols and full_rows > 0:
+        w_f[:full_rows, full_cols:].unflatten(0, (n_br, block_rows)).mul_(s_f[:n_br, None, -1:])
+    if full_rows < rows:
+        if full_cols > 0:
+            w_f[full_rows:, :full_cols].unflatten(1, (n_bc, block_cols)).mul_(s_f[-1:, :n_bc, None])
+        if full_cols < cols:
+            w_f[full_rows:, full_cols:].mul_(s_f[-1, -1])
+    return w_f.to(torch.bfloat16)
 
 
 def block_fp8_rules(source: str) -> DequantRules:
@@ -211,9 +281,9 @@ def _scale_layout_ok(weight_shape: tuple[int, ...], scale_shape: tuple[int, ...]
 def _dequantize_static_fp8(weight: torch.Tensor, scale: torch.Tensor, name: str) -> torch.Tensor:
     scale = scale.squeeze().float()
     if scale.numel() == 1:
-        return (weight.float() * scale).to(torch.bfloat16)
+        return weight.to(torch.float32, copy=True).mul_(scale).to(torch.bfloat16)
     if scale.dim() == 1 and weight.dim() == 3 and scale.shape[0] == weight.shape[0]:
-        return (weight.float() * scale.view(-1, 1, 1)).to(torch.bfloat16)
+        return weight.to(torch.float32, copy=True).mul_(scale.view(-1, 1, 1)).to(torch.bfloat16)
     raise ValueError(
         f"Unsupported FP8 scale layout for {name}: weight={tuple(weight.shape)}, scale={tuple(scale.shape)}"
     )

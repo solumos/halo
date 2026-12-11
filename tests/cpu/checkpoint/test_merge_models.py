@@ -627,7 +627,7 @@ def test_each_method_working_set_bound_covers_its_peak(method, n_models, dtype, 
 
     copy_bytes = torch.float32.itemsize * _WORKING_SET_NUMEL
     bound = spec.fp32_copies(n_models) * copy_bytes
-    assert peak > copy_bytes, f"measured {peak} bytes, under one fp32 copy — the probe measured nothing"
+    assert peak >= copy_bytes, f"measured {peak} bytes, under one fp32 copy — the probe measured nothing"
     assert peak <= bound + _SCALAR_SLACK_BYTES, f"peak {peak / copy_bytes:.3f} fp32 copies exceeds the bound"
     if dtype == torch.bfloat16:
         assert bound <= 1.1 * peak, f"bound {bound / copy_bytes} is far above the peak {peak / copy_bytes:.3f}"

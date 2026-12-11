@@ -13,11 +13,6 @@ logger = logging.getLogger(__name__)
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off"}
-_ORIG_ENVIRON = os.environ
-_ENVIRON_DATA = getattr(_ORIG_ENVIRON, "_data", None)
-_ENVIRON_KEY_IS_BYTES = (
-    isinstance(_ENVIRON_DATA, dict) and bool(_ENVIRON_DATA) and isinstance(next(iter(_ENVIRON_DATA)), bytes)
-)
 
 DEFAULT_NCCL_TIMEOUT_MINUTES = 30
 # Past this fraction of the NCCL watchdog, a rollout straggler leaves the cancelled rank too little margin to unwind.
@@ -29,7 +24,14 @@ DEFAULT_FS_PROBE_TIMEOUT_SECONDS = 60
 
 # Per name, as some flags are read on every call.
 _warned_flags: set[str] = set()
-_flag_key_bytes: dict[str, bytes] = {}
+_orig_environ = os.environ
+_environ_data = getattr(os.environ, "_data", None)
+if not isinstance(_environ_data, dict):
+    _environ_data = None
+_encode_env_key = getattr(os.environ, "encodekey", os.fsencode)
+_decode_env_val = getattr(os.environ, "decodevalue", os.fsdecode)
+_flag_encoded_keys: dict[str, bytes | str] = {}
+_flag_cache: dict[tuple[str, bool], tuple[bytes | str | None, bool]] = {}
 
 
 def _is_set(raw: str | None) -> TypeGuard[str]:
@@ -51,27 +53,46 @@ def parse_flag(raw: str) -> bool | None:
 def env_flag(name: str, default: bool = False) -> bool:
     """Boolean env var, any case: ``1/true/yes/on`` → True, ``0/false/no/off`` → False, unset → ``default``. Any other
     value warns once per name and falls back to ``default``, so a typo cannot flip a default-on knob off."""
-    if _ENVIRON_KEY_IS_BYTES and os.environ is _ORIG_ENVIRON:
-        key_b = _flag_key_bytes.get(name)
+    if _environ_data is not None and os.environ is _orig_environ:
+        key_b = _flag_encoded_keys.get(name)
         if key_b is None:
-            key_b = os.fsencode(name)
-            _flag_key_bytes[name] = key_b
-        raw_b = _ENVIRON_DATA.get(key_b)
+            key_b = _encode_env_key(name)
+            _flag_encoded_keys[name] = key_b
+        raw_b = _environ_data.get(key_b)
+        cache_key = (name, default)
+        cached = _flag_cache.get(cache_key)
+        if cached is not None and cached[0] == raw_b:
+            return cached[1]
         if raw_b is None:
-            return default
-        if raw_b == b"1":
-            return True
-        if raw_b == b"0":
-            return False
-        raw: str | None = os.fsdecode(raw_b)
-    else:
-        raw = os.environ.get(name)
-        if raw is None:
-            return default
-        if raw == "1":
-            return True
-        if raw == "0":
-            return False
+            val = default
+        elif raw_b in (b"1", "1"):
+            val = True
+        elif raw_b in (b"0", "0"):
+            val = False
+        else:
+            raw = _decode_env_val(raw_b) if isinstance(raw_b, bytes) else raw_b
+            if not _is_set(raw):
+                val = default
+            else:
+                parsed = parse_flag(raw)
+                if parsed is not None:
+                    val = parsed
+                else:
+                    if name not in _warned_flags:
+                        _warned_flags.add(name)
+                        logger.warning(
+                            f"Ignoring invalid {name}={raw!r} (expected 1/true/yes/on or 0/false/no/off); using {default}."
+                        )
+                    return default
+        _flag_cache[cache_key] = (raw_b, val)
+        return val
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    if raw == "1":
+        return True
+    if raw == "0":
+        return False
     if not _is_set(raw):
         return default
     value = parse_flag(raw)
@@ -170,14 +191,84 @@ def uses_ep_slice_mm() -> bool:
     return env_flag("HALO_EP_SLICE_MM", True)
 
 
+def uses_ep_async_dw() -> bool:
+    """Whether plain bf16 leaf expert weight gradients and parallel dense MLP branches overlap with DeepEP on a shared
+    side CUDA stream."""
+    return env_flag("HALO_EP_ASYNC_DW", True)
+
+
 def uses_fused_moe_routing() -> bool:
     """Whether single-group ``EPGroupLimitedMoELayerBase`` routing uses the fused Triton kernel on CUDA."""
     return env_flag("HALO_FUSED_MOE_ROUTING", True)
 
 
+def uses_gemma4_fused_layer() -> bool:
+    """Whether Gemma 4 decoder layers fuse the shared-residual RMSNorms on long batches."""
+    return env_flag("HALO_FUSED_GEMMA4_LAYER", True)
+
+
+def uses_gemma4_fused_gate_up() -> bool:
+    """Whether Gemma 4 dense MLPs concatenate ``gate_proj`` and ``up_proj`` weights into one GEMM + packed GLU."""
+    return env_flag("HALO_GEMMA4_FUSED_GATE_UP", True)
+
+
+def uses_gemma4_fused_qkv_sep() -> bool:
+    """Whether Gemma 4 attention fuses QKV/QK RMSNorm + RoPE over separate FSDP2 projection outputs."""
+    return env_flag("HALO_GEMMA4_FUSED_QKV_SEP", True)
+
+
+def uses_gptoss_fused_aux_loss() -> bool:
+    """Whether GptOss Switch-Transformer aux loss uses the 1-pass multi-layer Triton kernel on CUDA."""
+    return env_flag("HALO_GPTOSS_FUSED_AUX_LOSS", True)
+
+
+def uses_gptoss_fused_router() -> bool:
+    """Whether ``GptOssTopKRouter`` fuses ``topk`` + ``softmax`` in the 1-warp Triton kernel on CUDA."""
+    return env_flag("HALO_GPTOSS_FUSED_ROUTER", True)
+
+
+def uses_gptoss_residual_norm() -> bool:
+    """Whether ``GptOssDecoderLayer`` fuses ``residual + attn_out`` with ``post_attention_layernorm`` on CUDA."""
+    return env_flag("HALO_GPTOSS_RESIDUAL_NORM", True)
+
+
 def uses_fsdp_forward_prefetch() -> bool:
     """Whether FSDP2 chains consecutive non-looped trunk shard units with depth-1 forward prefetch."""
     return env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
+
+
+def uses_fsdp_shard_frozen() -> bool:
+    """Whether ZeRO-2 (``fsdp_reshard_after_forward=False``) shards large frozen non-EP modules (non-tied
+    ``embed_tokens`` and per-layer LoRA ``base_layer`` groups) with lockstep resharding."""
+    return env_flag("HALO_FSDP_SHARD_FROZEN", True)
+
+
+def uses_direct_flash_replay() -> bool:
+    """Whether reentrant gradient checkpointing caches Pass-1 direct FlashAttention / wide-head tiled attention
+    outputs and LSE to skip Pass-2 forward recompute on long sequences."""
+    return env_flag("HALO_DIRECT_FLASH_REPLAY", True)
+
+
+def uses_mamba2_replay() -> bool:
+    """Whether reentrant gradient checkpointing caches Pass-1 Mamba-2 core intermediates to skip Pass-2
+    conv1d + 5-stage SSD + grouped gated RMSNorm forward recompute."""
+    return env_flag("HALO_MAMBA2_REPLAY", True)
+
+
+def uses_numa_affinity() -> bool:
+    """Whether each rank binds its process CPU affinity to its bound CUDA device's local NUMA node at startup."""
+    return env_flag("HALO_NUMA_AFFINITY", True)
+
+
+def uses_synchronized_gc() -> bool:
+    """Whether multi-rank training freezes long-lived Python objects and runs cyclic GC in lockstep across ranks."""
+    return env_flag("HALO_SYNC_GC", True)
+
+
+def uses_adaptive_checkpointing() -> bool:
+    """Whether CUDA training runs with gradient checkpointing measure one step and relax checkpointing on layers that
+    fit safely within spare device memory."""
+    return env_flag("HALO_ADAPTIVE_CHECKPOINT", True)
 
 
 def watchdog_bounded_seconds() -> float:
@@ -238,3 +329,8 @@ def is_accelerate_fsdp_launch() -> bool:
 def is_accelerate_launch() -> bool:
     """``accelerate launch`` sets ``ACCELERATE_MIXED_PRECISION`` for every config; torchrun never does."""
     return env_str("ACCELERATE_MIXED_PRECISION") is not None or is_accelerate_fsdp_launch()
+
+
+def has_accelerate_env() -> bool:
+    """Whether any ``ACCELERATE_*`` launch variable is set in the process environment."""
+    return any(key.startswith("ACCELERATE_") for key in os.environ)

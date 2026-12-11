@@ -16,7 +16,7 @@ from transformers.models.qwen3_5_moe import (
     Qwen3_5MoeForConditionalGeneration,
 )
 
-from halo.checkpoint import config_export
+from halo.checkpoint import config_export, reading
 from halo.checkpoint.tools import vision_reattach
 from halo.checkpoint.tools.offline_export import save_full_checkpoint
 from halo.checkpoint.tools.vision_reattach import reattach_vision_tower
@@ -424,6 +424,65 @@ def test_an_export_of_another_tower_spelling_is_refused(declared_composite, tmp_
     with pytest.raises(ValueError, match="address no module of the base's text tower"):
         reattach_vision_tower(export_dir, base_dir, str(out), trust_remote_code=False)
     assert not out.exists()
+
+
+def _resave_sharded(src_dir: str, dst_dir: str, n_shards: int) -> None:
+    os.makedirs(dst_dir)
+    tensors = load_file(os.path.join(src_dir, "model.safetensors"))
+    keys = sorted(tensors)
+    weight_map: dict[str, str] = {}
+    for idx in range(n_shards):
+        chunk_keys = keys[idx::n_shards]
+        shard_name = f"model-{idx + 1:05d}-of-{n_shards:05d}.safetensors"
+        save_file({k: tensors[k] for k in chunk_keys}, os.path.join(dst_dir, shard_name), metadata={"format": "pt"})
+        for k in chunk_keys:
+            weight_map[k] = shard_name
+    with open(os.path.join(dst_dir, "model.safetensors.index.json"), "w") as f:
+        json.dump({"metadata": {}, "weight_map": weight_map}, f)
+    AutoConfig.from_pretrained(src_dir).save_pretrained(dst_dir)
+
+
+def test_reattach_reads_sharded_headers_in_single_pass(artifacts, tmp_path, monkeypatch):
+    """Header validation opens each input and base shard once (parallelized when >= 4 shards), not 3x."""
+    base_dir, export_dir = artifacts
+    sharded_base = str(tmp_path / "sharded_base")
+    sharded_export = str(tmp_path / "sharded_export")
+    _resave_sharded(base_dir, sharded_base, 5)
+    _resave_sharded(export_dir, sharded_export, 5)
+
+    header_opens: list[str] = []
+    stream_opens: list[str] = []
+    real_open = vision_reattach.safe_open
+
+    def _counting_header_open(path, *args, **kwargs):
+        header_opens.append(os.path.abspath(path))
+        return real_open(path, *args, **kwargs)
+
+    def _counting_stream_open(path, *args, **kwargs):
+        stream_opens.append(os.path.abspath(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(vision_reattach, "safe_open", _counting_header_open)
+    monkeypatch.setattr(reading, "safe_open", _counting_stream_open)
+    out = str(tmp_path / "out_sharded")
+    reattach_vision_tower(sharded_export, sharded_base, out, trust_remote_code=False)
+
+    export_hdr = [p for p in header_opens if p.startswith(os.path.abspath(sharded_export))]
+    base_hdr = [p for p in header_opens if p.startswith(os.path.abspath(sharded_base))]
+    export_stream = [p for p in stream_opens if p.startswith(os.path.abspath(sharded_export))]
+    base_stream = [p for p in stream_opens if p.startswith(os.path.abspath(sharded_base))]
+    assert len(export_hdr) == 5 and len(set(export_hdr)) == 5, f"expected 1 header pass, got {len(export_hdr)}"
+    assert len(base_hdr) == 5 and len(set(base_hdr)) == 5, f"expected 1 header pass, got {len(base_hdr)}"
+    assert len(export_stream) == 5, f"expected 1 stream pass on export, got {len(export_stream)}"
+    assert len(base_stream) <= 5, f"expected <=1 stream pass on base, got {len(base_stream)}"
+
+    out_ref = str(tmp_path / "out_ref")
+    reattach_vision_tower(export_dir, base_dir, out_ref, trust_remote_code=False)
+    ref_tensors = load_file(os.path.join(out_ref, "model.safetensors"))
+    got_tensors = load_file(os.path.join(out, "model.safetensors"))
+    assert set(got_tensors) == set(ref_tensors)
+    for k in ref_tensors:
+        assert torch.equal(got_tensors[k], ref_tensors[k]), k
 
 
 if __name__ == "__main__":

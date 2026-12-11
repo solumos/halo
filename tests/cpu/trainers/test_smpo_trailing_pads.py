@@ -167,5 +167,34 @@ def test_the_flush_reads_nothing_back_from_the_device(cp_size):
         assert out[key].is_meta and out[key].shape == (2 * len(_PROMPTS), width), key
 
 
+@pytest.mark.parametrize("cp_size", [1, 4])
+def test_concatenate_pairs_matches_reference_with_cp_and_vision_keys(cp_size):
+    """Fused preallocated concat + flush + CP tail matches an explicit pad/cat/roll reference bit-for-bit."""
+    prompts = [[11, _IMAGE, 13], [21, _IMAGE, _IMAGE, 24, 25, 26]]
+    batch = _image_batch(prompts, _CHOSEN, _REJECTED)
+    got = concatenate_pairs(batch, pad_token_id=PAD_TOKEN_ID, cp_size=cp_size)
+
+    max_comp = max(batch["chosen_input_ids"].size(1), batch["rejected_input_ids"].size(1))
+    b = batch["prompt_input_ids"].size(0)
+    raw_width = batch["prompt_input_ids"].size(1) + max_comp
+    tail = -raw_width % cp_size if cp_size > 1 else 0
+    for row_idx in range(b):
+        p = prompts[row_idx]
+        p_mm = [int(t == _IMAGE) for t in p]
+        for side_idx, comp in enumerate((_CHOSEN[row_idx], _REJECTED[row_idx])):
+            r = side_idx * b + row_idx
+            real_len = len(p) + len(comp)
+            total_len = raw_width + tail
+            exp_ids = p + comp + [PAD_TOKEN_ID] * (total_len - real_len)
+            exp_mask = [1] * real_len + [0] * (total_len - real_len)
+            exp_labels = [-100] * len(p) + comp + [-100] * (total_len - real_len)
+            exp_mm = p_mm + [0] * (total_len - len(p_mm))
+            assert any(exp_mm), "premise: mm_token_type_ids must be non-zero to verify flush alignment"
+            assert got["input_ids"][r].tolist() == exp_ids
+            assert got["attention_mask"][r].tolist() == exp_mask
+            assert got["labels"][r].tolist() == exp_labels
+            assert got["mm_token_type_ids"][r].tolist() == exp_mm
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

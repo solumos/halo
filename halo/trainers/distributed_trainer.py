@@ -7,6 +7,7 @@ from typing import Any, ClassVar, Literal
 import torch
 import torch.nn as nn
 
+from halo.checkpoint.parallel.adapters import reject_adapters_over_drawn_weights
 from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
 from halo.configs.script_arguments import DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS
 from halo.distributed.expert_parallel.deepep.backends import free_retired_ep_buffers, free_unclaimed_ep_buffers
@@ -309,6 +310,7 @@ class DistributedTrainerMixin(
         self._grad_bucket_cache = None
         self._norm_topology_cache = None
         self._defer_optim_cache = None
+        self._custom_clip_installed = False
         self._deferred_expert_divisor_step = None
         self._defer_router_sync_wait = False
         self._pending_router_sync = None
@@ -421,6 +423,8 @@ class DistributedTrainerMixin(
             self._top_level_model(), accelerate_manages_fsdp=self._accelerate_manages_fsdp
         )
         reject_unsaved_grown_vocabulary(self._top_level_model(), accelerate_manages_fsdp=self._accelerate_manages_fsdp)
+        # Before any step: every adapter save of such a run raises, or names the wrong base under accelerate's FSDP.
+        reject_adapters_over_drawn_weights(self._top_level_model())
         # FSDP2 needs one dtype per group; before the fp32_non_ep upcast so that mode wins.
         self._cast_peft_params_to_compute_dtype()
         # FP32 master weights before FSDP2 wrapping so it sees fp32 params and produces fp32 grads.
@@ -575,7 +579,7 @@ class DistributedTrainerMixin(
         if peft_model is not None and model_has_expert_lora(self.model):
             install_ep_aware_disable_adapter(peft_model)
         # Ahead of the merged-save gate, whose fold refusal names no export path for this mix.
-        reject_unexportable_tied_embedding_lora(self.model)
+        reject_unexportable_tied_embedding_lora(self.model, merge_expert_lora_on_save=config.merge_expert_lora_on_save)
         reject_unmergeable_expert_lora_save(
             self.model,
             merge_expert_lora_on_save=config.merge_expert_lora_on_save,
@@ -591,6 +595,13 @@ class DistributedTrainerMixin(
         # FSDP2's dynamic subclass is absent from _CAN_RECORD_REGISTRY, so router logits go uncaptured.
         if self._fsdp_wrapped:
             self._register_output_capturing_for_fsdp()
+        if (
+            not getattr(self, "_custom_clip_installed", False)
+            and not self._accelerate_manages_fsdp
+            and not getattr(self.args, "fp16", False)
+            and getattr(self.accelerator, "scaler", None) is None
+        ):
+            self._install_dp_clip()
         self._apply_torch_compile()
 
     def _move_model_to_device(self, model, device):
