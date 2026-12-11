@@ -43,6 +43,7 @@ from transformers.loss import loss_utils
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 from transformers.models.muse_spark import modeling_muse_spark
 
+from halo.hardware import is_cuda_stream_capturing, read_cuda_memory_watermarks
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.kernels.lowp.frozen_bank import evict_persistent_for_headroom
 from halo.kernels.muse_glimmer import fused_scale_softcap, scatter_active_rows
@@ -94,7 +95,7 @@ _UPSTREAM_MUSE_GLIMMER_FORWARD = modeling_muse_glimmer.MuseGlimmerForConditional
 _UPSTREAM_MUSE_SPARK_FORWARD = modeling_muse_spark.MuseSparkForConditionalGeneration.forward
 _TORCH_CROSS_ENTROPY = F.cross_entropy
 # Transient logits budget for sync-free FLCE: bounded <= 512 MiB by default (1/2/5 GiB on >=120 GiB GPUs with
-# >=3/8/20 GiB free and 8 GiB on >=220 GiB GPUs with >=24 GiB free when training lm_head; 1/2/4/8 GiB with
+# >=3/8/12 GiB free and 8 GiB on >=220 GiB GPUs with >=20 GiB free when training lm_head; 1/2/4/8 GiB with
 # >=3/6/12/24 GiB free when lm_head is frozen under LoRA), stepped down to 256/128 MiB under tight memory.
 _FLCE_LOGITS_BUDGET_BYTES = 512 * 1024 * 1024
 _FLCE_LOW_VRAM_BUDGET_BYTES = 256 * 1024 * 1024
@@ -117,8 +118,8 @@ _FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES = 120 * 1024**3
 _FLCE_TRAINED_MAX_VRAM_THRESHOLD_BYTES = 220 * 1024**3
 _FLCE_TRAINED_LARGE_MIN_FREE_BYTES = 3 * 1024 * 1024 * 1024
 _FLCE_TRAINED_XL_MIN_FREE_BYTES = 8 * 1024 * 1024 * 1024
-_FLCE_TRAINED_XXL_MIN_FREE_BYTES = 20 * 1024 * 1024 * 1024
-_FLCE_TRAINED_MAX_MIN_FREE_BYTES = 24 * 1024 * 1024 * 1024
+_FLCE_TRAINED_XXL_MIN_FREE_BYTES = 12 * 1024 * 1024 * 1024
+_FLCE_TRAINED_MAX_MIN_FREE_BYTES = 20 * 1024 * 1024 * 1024
 _FLCE_APPLICABLE_PARAMS = frozenset(inspect.signature(_UPSTREAM_FLCE).parameters)
 _SCALE_BLOCK_SIZE = 4096
 _SCALE_COLS_PER_CTA = 16384
@@ -218,7 +219,7 @@ def _launch_async_mask_probe(
     with _compact_lock:
         side = _compact_streams.get(dev)
         if side is None:
-            side = torch.cuda.Stream(device=device)
+            side = torch.cuda.Stream(device=device, priority=-1)
             _compact_streams[dev] = side
         ring = _mask_probe_rings.get(dev)
         if ring is None:
@@ -270,7 +271,7 @@ def _launch_async_label_compaction(shift_labels: torch.Tensor, ignore_index: int
     with _compact_lock:
         side = _compact_streams.get(dev)
         if side is None:
-            side = torch.cuda.Stream(device=device)
+            side = torch.cuda.Stream(device=device, priority=-1)
             _compact_streams[dev] = side
         if use_i32:
             ring = _compact_host_rings.get(dev)
@@ -1485,7 +1486,11 @@ def _softcap_scale_ce_kernel(
         y_beaten = x_y_eff_log2 != x_y_eff_log2
         for start in range(0, full_end, BLOCK_SIZE):
             tile_ptr = row_ptr + start
-            x = tl.load(tile_ptr + offs, eviction_policy="evict_first").to(tl.float32)
+            x = (
+                tl.load(tile_ptr + offs).to(tl.float32)
+                if HAS_GRADIENTS
+                else tl.load(tile_ptr + offs, eviction_policy="evict_first").to(tl.float32)
+            )
             x_eff = softcap_log2 * _fast_tanh(x * inv_softcap) if HAS_SOFTCAP else x * logit_scale_log2
             blk_max = tl.max(x_eff, axis=0)
             if RETURN_PREDICTED_TOKENS:
@@ -1500,13 +1505,18 @@ def _softcap_scale_ce_kernel(
                     elif start < y:
                         left_max = tl.max(tl.where(offs < (y - start), x_eff, -float("inf")), axis=0)
                         y_beaten = y_beaten | (left_max >= x_y_eff_log2)
-            m_new = tl.maximum(m, blk_max)
-            d = d * tl.math.exp2(m - m_new) + tl.sum(tl.math.exp2(x_eff - m_new), axis=0)
-            m = m_new
+            if blk_max > m:
+                d = d * tl.math.exp2(m - blk_max)
+                m = blk_max
+            d += tl.sum(tl.math.exp2(x_eff - m), axis=0)
         if full_end < valid_cols:
             tile_ptr = row_ptr + full_end
             mask = offs < (valid_cols - full_end)
-            x = tl.load(tile_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            x = (
+                tl.load(tile_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+                if HAS_GRADIENTS
+                else tl.load(tile_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            )
             x_eff = softcap_log2 * _fast_tanh(x * inv_softcap) if HAS_SOFTCAP else x * logit_scale_log2
             x_masked = tl.where(mask, x_eff, -float("inf"))
             blk_max = tl.max(x_masked, axis=0)
@@ -1522,9 +1532,10 @@ def _softcap_scale_ce_kernel(
                     elif full_end < y:
                         left_max = tl.max(tl.where(offs < (y - full_end), x_masked, -float("inf")), axis=0)
                         y_beaten = y_beaten | (left_max >= x_y_eff_log2)
-            m_new = tl.maximum(m, blk_max)
-            d = d * tl.math.exp2(m - m_new) + tl.sum(tl.math.exp2(x_masked - m_new), axis=0)
-            m = m_new
+            if blk_max > m:
+                d = d * tl.math.exp2(m - blk_max)
+                m = blk_max
+            d += tl.sum(tl.math.exp2(x_masked - m), axis=0)
         lse_log2 = m + tl.math.log2(d)
 
     tl.store(loss_ptr + row * loss_stride, (lse_log2 - x_y_eff_log2) * _LN2)
@@ -1889,11 +1900,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 row_to_compact = cand_row_to_compact
 
         active_rows = int(valid_idx.shape[0]) if valid_idx is not None else n_rows
-        pad_compacted_mm = (
-            valid_idx is not None
-            and not (weight_needs_grad and needs_any_grad)
-            and not (bias_needs_grad and needs_any_grad)
-        )
+        pad_compacted_mm = valid_idx is not None and bias is None
         grad_input_rows = (
             triton.cdiv(active_rows, _FLCE_WORK_ROWS_ALIGN) * _FLCE_WORK_ROWS_ALIGN
             if (pad_compacted_mm and active_rows > 0)
@@ -1903,7 +1910,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             input_requires_grad
             and device.type == "cuda"
             and grad_input_rows > 0
-            and not torch.cuda.is_current_stream_capturing()
+            and not is_cuda_stream_capturing()
             and not torch.compiler.is_compiling()
             and torch.cuda.get_sync_debug_mode() == 0
         ):
@@ -2000,13 +2007,12 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         if (
             device.type == "cuda"
             and full_logits_bytes > _FLCE_TIGHT_VRAM_BUDGET_BYTES
-            and not torch.cuda.is_current_stream_capturing()
+            and not is_cuda_stream_capturing()
             and not torch.compiler.is_compiling()
             and torch.cuda.get_sync_debug_mode() == 0
         ):
             gw_reserve = weight.numel() * gw_req_dtype.itemsize if want_grad_weight else 0
-            cur_alloc = torch.cuda.memory_allocated(device)
-            cur_reserved = torch.cuda.memory_reserved(device)
+            cur_alloc, cur_reserved, _, _ = read_cuda_memory_watermarks(device, need_peak_alloc=False)
             raw_cached_free = max(0, cur_reserved - cur_alloc)
             cached_free = max(0, raw_cached_free - gw_reserve)
             if not weight_needs_grad:
@@ -2059,7 +2065,6 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 dev_idx_flce = device.index if device.index is not None else torch.cuda.current_device()
                 flce_key = (
                     dev_idx_flce,
-                    full_logits_bytes,
                     hidden_size,
                     vocab_size,
                     h_mm.element_size(),
@@ -2088,8 +2093,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                         device, _FLCE_TIGHT_VRAM_MIN_FREE_BYTES + gw_reserve
                     ):
                         evicted = True
-                        cur_alloc = torch.cuda.memory_allocated(device)
-                        cur_reserved = torch.cuda.memory_reserved(device)
+                        cur_alloc, cur_reserved, _, _ = read_cuda_memory_watermarks(device, need_peak_alloc=False)
                         raw_cached_free = max(0, cur_reserved - cur_alloc)
                         cuda_free, _ = torch.cuda.mem_get_info(device)
                         live_free = max(0, raw_cached_free + cuda_free - gw_reserve)
@@ -2133,10 +2137,8 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             else None
         )
         sm_major = _cuda_major(device_idx) if device.type == "cuda" else 0
-        is_single_chunk = active_rows <= chunk_size
         can_segmented_bf16_dw = (
             want_grad_weight
-            and is_single_chunk
             and 0 < active_rows <= (1 << 30)
             and weight.dtype == torch.bfloat16
             and h_mm.dtype == torch.bfloat16
@@ -2472,13 +2474,15 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     )
 
             if grad_weight is not None:
-                grad_logits_t = logits_chunk.t()
+                use_padded_dw = pad_rows > chunk_rows and not single_pass_unnorm
+                grad_logits_t = logits_mm.t() if use_padded_dw else logits_chunk.t()
                 is_first = start_idx == 0
                 if single_pass_unnorm:
+                    h_unpadded = hidden_chunk[:chunk_rows] if pad_rows > chunk_rows else hidden_chunk
                     h_scaled_chunk = h_scaled_storage[:chunk_rows]
                     h_target_chunk = h_target_storage[:chunk_rows] if h_target_storage is not None else None
                     _scale_hidden_for_single_pass_dw(
-                        hidden_chunk,
+                        h_unpadded,
                         h_scaled_chunk,
                         h_target_chunk,
                         target_chunk,
@@ -2489,7 +2493,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     )
                     h_for_mm = h_scaled_chunk
                 else:
-                    h_for_mm = hidden_chunk
+                    h_for_mm = hidden_chunk if use_padded_dw else hidden_chunk[:chunk_rows]
                 if (
                     sm_major >= 8
                     and grad_weight.dtype == torch.float32
@@ -2520,7 +2524,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     if use_segmented_bf16_dw:
                         _segmented_target_add_grad_weight(
                             grad_weight,
-                            hidden_chunk,
+                            hidden_chunk[:chunk_rows] if pad_rows > chunk_rows else hidden_chunk,
                             target_chunk,
                             dy_coeff_slice,
                             ignore_index,
@@ -3075,7 +3079,7 @@ def _wrap_upstream_lce_forward(orig_forward: Callable) -> Callable:
                 with _compact_lock:
                     side = _compact_streams.get(dev)
                     if side is None:
-                        side = torch.cuda.Stream(device=flat_targets.device)
+                        side = torch.cuda.Stream(device=flat_targets.device, priority=-1)
                         _compact_streams[dev] = side
                 side.wait_stream(torch.cuda.current_stream(flat_targets.device))
                 start_async_flash_mask_check(attention_mask, side)
@@ -3252,10 +3256,23 @@ def _build_active_row_maps_sync_free(mask_flat: torch.Tensor, n_active: int) -> 
     active_idx = torch.empty((n_active,), dtype=torch.int64, device=mask_flat.device)
     inv_idx = torch.empty((n_rows,), dtype=torch.int32, device=mask_flat.device)
     if n_rows > 0:
-        grid = (triton.cdiv(n_rows, _COMPACT_SCATTER_BLOCK),)
-        _scatter_valid_indices_kernel[grid](
-            mask_u8, pos, active_idx, inv_idx, n_rows, BLOCK_SIZE=_COMPACT_SCATTER_BLOCK
+        gx = triton.cdiv(n_rows, _COMPACT_SCATTER_BLOCK)
+        dev_idx = (mask_u8.device.index or 0) if mask_u8.is_cuda else -1
+        align_or = ((mask_u8.data_ptr() | pos.data_ptr() | active_idx.data_ptr() | inv_idx.data_ptr()) & 15) | (
+            n_rows >> 31
         )
+        key = (_scatter_valid_indices_kernel, dev_idx, _COMPACT_SCATTER_BLOCK)
+        args = (mask_u8, pos, active_idx, inv_idx, n_rows)
+        if not try_direct_launch(_scatter_valid_indices_kernel, gx, 1, 1, key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _scatter_valid_indices_kernel,
+                (gx,),
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {"BLOCK_SIZE": _COMPACT_SCATTER_BLOCK},
+            )
     return active_idx, inv_idx
 
 
@@ -4580,7 +4597,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                         with _compact_lock:
                             side = _compact_streams.get(dev)
                             if side is None:
-                                side = torch.cuda.Stream(device=src_labels.device)
+                                side = torch.cuda.Stream(device=src_labels.device, priority=-1)
                                 _compact_streams[dev] = side
                         start_async_flash_mask_check(attention_mask, side)
                     if shift_labels is None:
@@ -4626,7 +4643,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                         with _compact_lock:
                             side = _compact_streams.get(dev)
                             if side is None:
-                                side = torch.cuda.Stream(device=src_labels.device)
+                                side = torch.cuda.Stream(device=src_labels.device, priority=-1)
                                 _compact_streams[dev] = side
                         start_async_flash_mask_check(attention_mask, side)
                     if _uses_async_mask_probe(self):
@@ -4664,7 +4681,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             with _compact_lock:
                 side = _compact_streams.get(dev)
                 if side is None:
-                    side = torch.cuda.Stream(device=attention_mask.device)
+                    side = torch.cuda.Stream(device=attention_mask.device, priority=-1)
                     _compact_streams[dev] = side
             if (
                 self.training

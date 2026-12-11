@@ -15,12 +15,13 @@ static inline int encode_segment(
     const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len, int has_nfc
 ) {
     int mode = m->regex_mode;
-#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
+    (void)mode;
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == BPE_REGEX_SP_REPLACE_SPACE
     if (mode == BPE_REGEX_SP_REPLACE_SPACE) {
         return bpe_encode_segment_sp(m, cache, s, start, end, out, stop_at_len);
     }
 #endif
-#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 1
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == BPE_REGEX_QWEN3 || BPE_ACTIVE_FAMILY == BPE_REGEX_LLAMA3
     if (mode == BPE_REGEX_QWEN3) {
         return bpe_encode_segment_qwen3_llama3(m, cache, s, start, end, out, stop_at_len, has_nfc, 1);
     }
@@ -28,12 +29,12 @@ static inline int encode_segment(
         return bpe_encode_segment_qwen3_llama3(m, cache, s, start, end, out, stop_at_len, has_nfc, 3);
     }
 #endif
-#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 3
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == BPE_REGEX_O200K
     if (mode == BPE_REGEX_O200K) {
         return bpe_encode_segment_o200k(m, cache, s, start, end, out, stop_at_len, has_nfc);
     }
 #endif
-#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 4
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == BPE_REGEX_TEKKEN
     if (mode == BPE_REGEX_TEKKEN) {
         return bpe_encode_segment_tekken(m, cache, s, start, end, out, stop_at_len, has_nfc);
     }
@@ -73,7 +74,8 @@ static int encode_piece_no_added(
             if (is_safe_boundary(s, bp, plen)) { b_lo = bp; break; }
         }
         if (b_lo > seg_start) {
-            if (encode_segment(m, cache, s, seg_start, b_lo, ids, -1, eff_nfc) != 0) return -1;
+            if (encode_segment(m, cache, s, seg_start, b_lo, ids, stop_at, eff_nfc) != 0) return -1;
+            if (stop_at >= 0 && (int64_t)ids->len >= stop_at) break;
         }
         size_t b_hi = plen;
         size_t scan = k + 1;
@@ -241,7 +243,9 @@ int bpe_encode_one_doc_flags(
             if (is_safe_boundary(s, bp, dlen)) { b_lo = bp; break; }
         }
         if (b_lo > seg_start) {
-            if (encode_segment(m, cache, s, seg_start, b_lo, ids, -1, eff_nfc) != 0) return -1;
+            int64_t pre_stop = (cap >= 0 && fb->len == doc_fb_start) ? (doc_id_start + (int64_t)cap) : -1;
+            if (encode_segment(m, cache, s, seg_start, b_lo, ids, pre_stop, eff_nfc) != 0) return -1;
+            if (pre_stop >= 0 && (int64_t)ids->len >= pre_stop) break;
         }
         size_t b_hi = dlen;
         size_t scan = k + 1;

@@ -11,6 +11,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh
 
+from halo.hardware import is_cuda_stream_capturing
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 # Maximum block count supported by the single-CTA direct-pointer kernels (Inkling-2-Small has 8 blocks).
@@ -35,7 +36,7 @@ _dummy_tensors: dict[tuple[str, int, torch.dtype], torch.Tensor] = {}
 
 
 def _get_dummy_tensor(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+    if device.type == "cuda" and is_cuda_stream_capturing():
         return torch.empty((1,), device=device, dtype=dtype)
     dev = -1 if device.type != "cuda" else (device.index if device.index is not None else torch.cuda.current_device())
     key = (device.type, dev, dtype)
@@ -69,17 +70,15 @@ def _residual_tiled_launch(
         p0 = 1 << (hidden.bit_length() - 1)
         p1 = hidden - p0
         if hidden <= _SINGLE_TILE_MAX_H and 256 <= p1 < p0 <= 4096 and (p1 & (p1 - 1)) == 0:
-            return True, True, min(512, p1), p0, p1, 4
+            return True, True, min(512, p1), p0, p1, 8 if (num_q == 3 and p0 >= 4096) else 4
         if num_q == 1 and hidden <= 4096 and (hidden & (hidden - 1)) == 0:
             return False, False, 1, 1, 1, 1
         return True, False, 256, 1, 1, 1
-    if num_q == 1:
-        if max_blocks == 1 and (hidden % 512) == 0:
-            return True, False, 512, 1, 1, 4
-        if max_blocks <= 3:
-            return True, False, 128, 1, 1, 1
-        return True, False, 256, 1, 1, 1
-    return True, False, 256, 1, 1, 1
+    if num_q == 1 and max_blocks <= 3 and (hidden % 512) == 0:
+        return True, False, 512, 1, 1, 4
+    if num_q == 1 and (hidden % 256) == 0:
+        return True, False, 256, 1, 1, 2 if max_blocks == 1 else 4
+    return True, False, 128, 1, 1, 1
 
 
 def _residual_fused_launch(
@@ -90,15 +89,21 @@ def _residual_fused_launch(
         block_h = triton.next_power_of_2(max(hidden, 16))
         num_warps = 16 if block_h >= 8192 else (8 if block_h >= 4096 else 4)
         return True, block_h, num_warps
+    if num_q == 4 and not fuse_rms_norm and 128 <= hidden <= 2560 and (hidden % 128) == 0:
+        return False, 128, 1
     block_h = min(256, _single_cta_block_h(hidden)) if (num_q > 1 and fuse_rms_norm) else _single_cta_block_h(hidden)
     return False, block_h, 4
 
 
-def _dual_norm_launch(hidden: int) -> tuple[bool, int, int]:
+def _dual_norm_launch(hidden: int) -> tuple[bool, bool, int, int, int]:
+    p0 = 1 << (hidden.bit_length() - 1) if hidden > 0 else 1
+    p1 = hidden - p0
+    if hidden <= _SINGLE_TILE_MAX_H and 256 <= p1 < p0 <= 4096 and (p1 & (p1 - 1)) == 0:
+        return True, True, p0, p1, 8 if p0 >= 2048 else 4
     if hidden <= _DUAL_NORM_SINGLE_PASS_MAX_H:
         block_h = triton.next_power_of_2(max(hidden, 16))
-        return True, block_h, 8 if block_h >= 2048 else 4
-    return False, _RESIDUAL_MAX_BLOCK_H, 4
+        return True, False, block_h, 1, 8 if block_h >= 2048 else 4
+    return False, False, _RESIDUAL_MAX_BLOCK_H, 1, 4
 
 
 def _q_pad(num_queries: int) -> int:
@@ -1405,6 +1410,16 @@ def _residual_tiled_fwd_kernel(
             tl.store(out_ptr + o2_off + cols, y2.to(out_ptr.dtype.element_ty))
 
 
+@triton.jit
+def _bwd_reduce_3q_block(g0, g1, g2, y0, y1, y2, x):
+    """Fuse the six per-block Pass-1 dot-products for ``NUM_Q == 3`` into two ``tl.sum`` reductions."""
+    sp0, sp1 = tl.split(tl.sum(tl.join(tl.join(g0 * x, g1 * x), tl.join(g2 * x, y0 * x)), axis=0))
+    dg0, dg1 = tl.split(sp0)
+    dg2, dy0 = tl.split(sp1)
+    dy1, dy2 = tl.split(tl.sum(tl.join(y1 * x, y2 * x), axis=0))
+    return dg0, dg1, dg2, dy0, dy1, dy2
+
+
 @triton.jit(do_not_specialize=["num_rows", "num_blocks", "block_row_stride", "write_mask"])
 def _residual_tiled_bwd_kernel(
     b0_ptr,
@@ -1539,29 +1554,41 @@ def _residual_tiled_bwd_kernel(
                 cols = start + offs
                 xp = tl.load(partial_ptr + p_off + cols).to(tl.float32)
                 y = cp * xp
-                if MAX_BLOCKS == 1:
-                    x0_t = tl.zeros((TILE_H,), dtype=tl.float32)
-                    if num_blocks > 0:
-                        x0_t = tl.load(b0_ptr + b_off + cols).to(tl.float32)
-                        y += c0 * x0_t
-                else:
-                    if num_blocks > 0:
-                        y += c0 * tl.load(b0_ptr + b_off + cols).to(tl.float32)
+                # Cache block tiles in native dtype (2 VGPRs/block at TILE_H=128, 1w) to avoid reloading per tile.
+                x0_raw = tl.zeros((TILE_H,), dtype=b0_ptr.dtype.element_ty)
+                if num_blocks > 0:
+                    x0_raw = tl.load(b0_ptr + b_off + cols)
+                    y += c0 * x0_raw.to(tl.float32)
+                if MAX_BLOCKS > 1:
+                    x1_raw = tl.zeros((TILE_H,), dtype=b1_ptr.dtype.element_ty)
+                    x2_raw = tl.zeros((TILE_H,), dtype=b2_ptr.dtype.element_ty)
                     if num_blocks > 1:
-                        y += c1 * tl.load(b1_ptr + b_off + cols).to(tl.float32)
+                        x1_raw = tl.load(b1_ptr + b_off + cols)
+                        y += c1 * x1_raw.to(tl.float32)
                     if num_blocks > 2:
-                        y += c2 * tl.load(b2_ptr + b_off + cols).to(tl.float32)
-                    if MAX_BLOCKS > 3:
-                        if num_blocks > 3:
-                            y += c3 * tl.load(b3_ptr + b_off + cols).to(tl.float32)
-                        if num_blocks > 4:
-                            y += c4 * tl.load(b4_ptr + b_off + cols).to(tl.float32)
-                        if num_blocks > 5:
-                            y += c5 * tl.load(b5_ptr + b_off + cols).to(tl.float32)
-                        if num_blocks > 6:
-                            y += c6 * tl.load(b6_ptr + b_off + cols).to(tl.float32)
-                        if num_blocks > 7:
-                            y += c7 * tl.load(b7_ptr + b_off + cols).to(tl.float32)
+                        x2_raw = tl.load(b2_ptr + b_off + cols)
+                        y += c2 * x2_raw.to(tl.float32)
+                if MAX_BLOCKS > 3:
+                    x3_raw = tl.zeros((TILE_H,), dtype=b3_ptr.dtype.element_ty)
+                    x4_raw = tl.zeros((TILE_H,), dtype=b4_ptr.dtype.element_ty)
+                    x5_raw = tl.zeros((TILE_H,), dtype=b5_ptr.dtype.element_ty)
+                    x6_raw = tl.zeros((TILE_H,), dtype=b6_ptr.dtype.element_ty)
+                    x7_raw = tl.zeros((TILE_H,), dtype=b7_ptr.dtype.element_ty)
+                    if num_blocks > 3:
+                        x3_raw = tl.load(b3_ptr + b_off + cols)
+                        y += c3 * x3_raw.to(tl.float32)
+                    if num_blocks > 4:
+                        x4_raw = tl.load(b4_ptr + b_off + cols)
+                        y += c4 * x4_raw.to(tl.float32)
+                    if num_blocks > 5:
+                        x5_raw = tl.load(b5_ptr + b_off + cols)
+                        y += c5 * x5_raw.to(tl.float32)
+                    if num_blocks > 6:
+                        x6_raw = tl.load(b6_ptr + b_off + cols)
+                        y += c6 * x6_raw.to(tl.float32)
+                    if num_blocks > 7:
+                        x7_raw = tl.load(b7_ptr + b_off + cols)
+                        y += c7 * x7_raw.to(tl.float32)
                 dz = tl.load(grad_out_ptr + p_off + cols).to(tl.float32)
                 nw = tl.load(norm_w_ptr + cols).to(tl.float32)
                 g = dz * nw
@@ -1572,81 +1599,82 @@ def _residual_tiled_bwd_kernel(
                 acc_yxp += y * xp
                 if MAX_BLOCKS == 1:
                     if num_blocks > 0:
-                        acc_gx0 += g * x0_t
-                        acc_yx0 += y * x0_t
+                        x = x0_raw.to(tl.float32)
+                        acc_gx0 += g * x
+                        acc_yx0 += y * x
                 elif HOIST_ACC:
                     if num_blocks > 0:
-                        x = tl.load(b0_ptr + b_off + cols).to(tl.float32)
+                        x = x0_raw.to(tl.float32)
                         acc_gx0 += g * x
                         acc_yx0 += y * x
                     if num_blocks > 1:
-                        x = tl.load(b1_ptr + b_off + cols).to(tl.float32)
+                        x = x1_raw.to(tl.float32)
                         acc_gx1 += g * x
                         acc_yx1 += y * x
                     if num_blocks > 2:
-                        x = tl.load(b2_ptr + b_off + cols).to(tl.float32)
+                        x = x2_raw.to(tl.float32)
                         acc_gx2 += g * x
                         acc_yx2 += y * x
                     if MAX_BLOCKS > 3:
                         if num_blocks > 3:
-                            x = tl.load(b3_ptr + b_off + cols).to(tl.float32)
+                            x = x3_raw.to(tl.float32)
                             acc_gx3 += g * x
                             acc_yx3 += y * x
                         if num_blocks > 4:
-                            x = tl.load(b4_ptr + b_off + cols).to(tl.float32)
+                            x = x4_raw.to(tl.float32)
                             acc_gx4 += g * x
                             acc_yx4 += y * x
                         if num_blocks > 5:
-                            x = tl.load(b5_ptr + b_off + cols).to(tl.float32)
+                            x = x5_raw.to(tl.float32)
                             acc_gx5 += g * x
                             acc_yx5 += y * x
                         if num_blocks > 6:
-                            x = tl.load(b6_ptr + b_off + cols).to(tl.float32)
+                            x = x6_raw.to(tl.float32)
                             acc_gx6 += g * x
                             acc_yx6 += y * x
                         if num_blocks > 7:
-                            x = tl.load(b7_ptr + b_off + cols).to(tl.float32)
+                            x = x7_raw.to(tl.float32)
                             acc_gx7 += g * x
                             acc_yx7 += y * x
                 else:
                     if num_blocks > 0:
-                        x = tl.load(b0_ptr + b_off + cols).to(tl.float32)
+                        x = x0_raw.to(tl.float32)
                         dg, dyx = tl.split(tl.sum(tl.join(g * x, y * x), axis=0))
                         gx0 += dg
                         yx0 += dyx
                     if num_blocks > 1:
-                        x = tl.load(b1_ptr + b_off + cols).to(tl.float32)
+                        x = x1_raw.to(tl.float32)
                         dg, dyx = tl.split(tl.sum(tl.join(g * x, y * x), axis=0))
                         gx1 += dg
                         yx1 += dyx
                     if num_blocks > 2:
-                        x = tl.load(b2_ptr + b_off + cols).to(tl.float32)
+                        x = x2_raw.to(tl.float32)
                         dg, dyx = tl.split(tl.sum(tl.join(g * x, y * x), axis=0))
                         gx2 += dg
                         yx2 += dyx
                     if MAX_BLOCKS > 3:
                         if num_blocks > 3:
-                            x = tl.load(b3_ptr + b_off + cols).to(tl.float32)
+                            x = x3_raw.to(tl.float32)
                             dg, dyx = tl.split(tl.sum(tl.join(g * x, y * x), axis=0))
                             gx3 += dg
                             yx3 += dyx
                         if num_blocks > 4:
-                            x = tl.load(b4_ptr + b_off + cols).to(tl.float32)
+                            x = x4_raw.to(tl.float32)
                             dg, dyx = tl.split(tl.sum(tl.join(g * x, y * x), axis=0))
                             gx4 += dg
                             yx4 += dyx
                         if num_blocks > 5:
-                            x = tl.load(b5_ptr + b_off + cols).to(tl.float32)
+                            x = x5_raw.to(tl.float32)
                             dg, dyx = tl.split(tl.sum(tl.join(g * x, y * x), axis=0))
                             gx5 += dg
                             yx5 += dyx
                         if num_blocks > 6:
-                            x = tl.load(b6_ptr + b_off + cols).to(tl.float32)
+                            x = x6_raw.to(tl.float32)
                             dg, dyx = tl.split(tl.sum(tl.join(g * x, y * x), axis=0))
                             gx6 += dg
                             yx6 += dyx
                         if num_blocks > 7:
-                            x = tl.load(b7_ptr + b_off + cols).to(tl.float32)
+                            x = x7_raw.to(tl.float32)
                             dg, dyx = tl.split(tl.sum(tl.join(g * x, y * x), axis=0))
                             gx7 += dg
                             yx7 += dyx
@@ -1860,24 +1888,40 @@ def _residual_tiled_bwd_kernel(
                 if FUSE_RMS_NORM:
                     xp = tl.load(partial_ptr + p_off + cols, eviction_policy="evict_first").to(tl.float32)
                     y = cp * xp
+                    x0_raw = tl.zeros((TILE_H,), dtype=b0_ptr.dtype.element_ty)
                     if num_blocks > 0:
-                        y += c0 * tl.load(b0_ptr + b_off + cols).to(tl.float32)
+                        x0_raw = tl.load(b0_ptr + b_off + cols, eviction_policy="evict_first")
+                        y += c0 * x0_raw.to(tl.float32)
                     if MAX_BLOCKS > 1:
+                        x1_raw = tl.zeros((TILE_H,), dtype=b1_ptr.dtype.element_ty)
+                        x2_raw = tl.zeros((TILE_H,), dtype=b2_ptr.dtype.element_ty)
                         if num_blocks > 1:
-                            y += c1 * tl.load(b1_ptr + b_off + cols).to(tl.float32)
+                            x1_raw = tl.load(b1_ptr + b_off + cols, eviction_policy="evict_first")
+                            y += c1 * x1_raw.to(tl.float32)
                         if num_blocks > 2:
-                            y += c2 * tl.load(b2_ptr + b_off + cols).to(tl.float32)
+                            x2_raw = tl.load(b2_ptr + b_off + cols, eviction_policy="evict_first")
+                            y += c2 * x2_raw.to(tl.float32)
                     if MAX_BLOCKS > 3:
+                        x3_raw = tl.zeros((TILE_H,), dtype=b3_ptr.dtype.element_ty)
+                        x4_raw = tl.zeros((TILE_H,), dtype=b4_ptr.dtype.element_ty)
+                        x5_raw = tl.zeros((TILE_H,), dtype=b5_ptr.dtype.element_ty)
+                        x6_raw = tl.zeros((TILE_H,), dtype=b6_ptr.dtype.element_ty)
+                        x7_raw = tl.zeros((TILE_H,), dtype=b7_ptr.dtype.element_ty)
                         if num_blocks > 3:
-                            y += c3 * tl.load(b3_ptr + b_off + cols).to(tl.float32)
+                            x3_raw = tl.load(b3_ptr + b_off + cols, eviction_policy="evict_first")
+                            y += c3 * x3_raw.to(tl.float32)
                         if num_blocks > 4:
-                            y += c4 * tl.load(b4_ptr + b_off + cols).to(tl.float32)
+                            x4_raw = tl.load(b4_ptr + b_off + cols, eviction_policy="evict_first")
+                            y += c4 * x4_raw.to(tl.float32)
                         if num_blocks > 5:
-                            y += c5 * tl.load(b5_ptr + b_off + cols).to(tl.float32)
+                            x5_raw = tl.load(b5_ptr + b_off + cols, eviction_policy="evict_first")
+                            y += c5 * x5_raw.to(tl.float32)
                         if num_blocks > 6:
-                            y += c6 * tl.load(b6_ptr + b_off + cols).to(tl.float32)
+                            x6_raw = tl.load(b6_ptr + b_off + cols, eviction_policy="evict_first")
+                            y += c6 * x6_raw.to(tl.float32)
                         if num_blocks > 7:
-                            y += c7 * tl.load(b7_ptr + b_off + cols).to(tl.float32)
+                            x7_raw = tl.load(b7_ptr + b_off + cols, eviction_policy="evict_first")
+                            y += c7 * x7_raw.to(tl.float32)
                     dz = tl.load(grad_out_ptr + p_off + cols, eviction_policy="evict_first").to(tl.float32)
                     nw = tl.load(norm_w_ptr + cols).to(tl.float32)
                     dy = out_rstd * (dz * nw - c_norm * y)
@@ -1896,14 +1940,22 @@ def _residual_tiled_bwd_kernel(
                         eviction_policy="evict_first",
                     )
                 if (write_mask & 1) != 0:
-                    x = tl.load(b0_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                    x = (
+                        x0_raw.to(tl.float32)
+                        if FUSE_RMS_NORM
+                        else tl.load(b0_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                    )
                     dx = c0 * dy + cda0 * qv - p0 * x
                     if ACCUM_DX_BLOCKS:
                         dx += tl.load(dx0_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
                     tl.store(dx0_ptr + b_off + cols, dx.to(dx0_ptr.dtype.element_ty), eviction_policy="evict_first")
                 if MAX_BLOCKS > 1:
                     if (write_mask & 2) != 0:
-                        x = tl.load(b1_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                        x = (
+                            x1_raw.to(tl.float32)
+                            if FUSE_RMS_NORM
+                            else tl.load(b1_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                        )
                         dx = c1 * dy + cda1 * qv - p1 * x
                         if ACCUM_DX_BLOCKS:
                             dx += tl.load(dx1_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
@@ -1911,7 +1963,11 @@ def _residual_tiled_bwd_kernel(
                             dx1_ptr + b_off + cols, dx.to(dx1_ptr.dtype.element_ty), eviction_policy="evict_first"
                         )
                     if (write_mask & 4) != 0:
-                        x = tl.load(b2_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                        x = (
+                            x2_raw.to(tl.float32)
+                            if FUSE_RMS_NORM
+                            else tl.load(b2_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                        )
                         dx = c2 * dy + cda2 * qv - p2 * x
                         if ACCUM_DX_BLOCKS:
                             dx += tl.load(dx2_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
@@ -1920,7 +1976,11 @@ def _residual_tiled_bwd_kernel(
                         )
                 if MAX_BLOCKS > 3:
                     if (write_mask & 8) != 0:
-                        x = tl.load(b3_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                        x = (
+                            x3_raw.to(tl.float32)
+                            if FUSE_RMS_NORM
+                            else tl.load(b3_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                        )
                         dx = c3 * dy + cda3 * qv - p3 * x
                         if ACCUM_DX_BLOCKS:
                             dx += tl.load(dx3_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
@@ -1928,7 +1988,11 @@ def _residual_tiled_bwd_kernel(
                             dx3_ptr + b_off + cols, dx.to(dx3_ptr.dtype.element_ty), eviction_policy="evict_first"
                         )
                     if (write_mask & 16) != 0:
-                        x = tl.load(b4_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                        x = (
+                            x4_raw.to(tl.float32)
+                            if FUSE_RMS_NORM
+                            else tl.load(b4_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                        )
                         dx = c4 * dy + cda4 * qv - p4 * x
                         if ACCUM_DX_BLOCKS:
                             dx += tl.load(dx4_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
@@ -1936,7 +2000,11 @@ def _residual_tiled_bwd_kernel(
                             dx4_ptr + b_off + cols, dx.to(dx4_ptr.dtype.element_ty), eviction_policy="evict_first"
                         )
                     if (write_mask & 32) != 0:
-                        x = tl.load(b5_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                        x = (
+                            x5_raw.to(tl.float32)
+                            if FUSE_RMS_NORM
+                            else tl.load(b5_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                        )
                         dx = c5 * dy + cda5 * qv - p5 * x
                         if ACCUM_DX_BLOCKS:
                             dx += tl.load(dx5_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
@@ -1944,7 +2012,11 @@ def _residual_tiled_bwd_kernel(
                             dx5_ptr + b_off + cols, dx.to(dx5_ptr.dtype.element_ty), eviction_policy="evict_first"
                         )
                     if (write_mask & 64) != 0:
-                        x = tl.load(b6_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                        x = (
+                            x6_raw.to(tl.float32)
+                            if FUSE_RMS_NORM
+                            else tl.load(b6_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                        )
                         dx = c6 * dy + cda6 * qv - p6 * x
                         if ACCUM_DX_BLOCKS:
                             dx += tl.load(dx6_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
@@ -1952,7 +2024,11 @@ def _residual_tiled_bwd_kernel(
                             dx6_ptr + b_off + cols, dx.to(dx6_ptr.dtype.element_ty), eviction_policy="evict_first"
                         )
                     if (write_mask & 128) != 0:
-                        x = tl.load(b7_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                        x = (
+                            x7_raw.to(tl.float32)
+                            if FUSE_RMS_NORM
+                            else tl.load(b7_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                        )
                         dx = c7 * dy + cda7 * qv - p7 * x
                         if ACCUM_DX_BLOCKS:
                             dx += tl.load(dx7_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
@@ -2084,8 +2160,11 @@ def _residual_tiled_bwd_kernel(
             cols = start + offs
             xp = tl.load(partial_ptr + p_off + cols).to(tl.float32)
             y0, y1, y2 = cp0 * xp, cp1 * xp, cp2 * xp
+            x0_raw = tl.zeros((TILE_H,), dtype=b0_ptr.dtype.element_ty)
+            x1_raw = tl.zeros((TILE_H,), dtype=b1_ptr.dtype.element_ty)
             if num_blocks > 0:
-                x = tl.load(b0_ptr + b_off + cols).to(tl.float32)
+                x0_raw = tl.load(b0_ptr + b_off + cols)
+                x = x0_raw.to(tl.float32)
                 if HOIST_C:
                     y0 += c0_0 * x
                     y1 += c0_1 * x
@@ -2096,7 +2175,8 @@ def _residual_tiled_bwd_kernel(
                     y1 += (tl.load(weights_ptr + wb + 1) * rstd0) * x
                     y2 += (tl.load(weights_ptr + wb + 2) * rstd0) * x
             if num_blocks > 1:
-                x = tl.load(b1_ptr + b_off + cols).to(tl.float32)
+                x1_raw = tl.load(b1_ptr + b_off + cols)
+                x = x1_raw.to(tl.float32)
                 if HOIST_C:
                     y0 += c1_0 * x
                     y1 += c1_1 * x
@@ -2107,8 +2187,11 @@ def _residual_tiled_bwd_kernel(
                     y1 += (tl.load(weights_ptr + wb + 1) * rstd1) * x
                     y2 += (tl.load(weights_ptr + wb + 2) * rstd1) * x
             if MAX_BLOCKS > 2:
+                x2_raw = tl.zeros((TILE_H,), dtype=b2_ptr.dtype.element_ty)
+                x3_raw = tl.zeros((TILE_H,), dtype=b3_ptr.dtype.element_ty)
                 if num_blocks > 2:
-                    x = tl.load(b2_ptr + b_off + cols).to(tl.float32)
+                    x2_raw = tl.load(b2_ptr + b_off + cols)
+                    x = x2_raw.to(tl.float32)
                     if HOIST_C:
                         y0 += c2_0 * x
                         y1 += c2_1 * x
@@ -2119,7 +2202,8 @@ def _residual_tiled_bwd_kernel(
                         y1 += (tl.load(weights_ptr + wb + 1) * rstd2) * x
                         y2 += (tl.load(weights_ptr + wb + 2) * rstd2) * x
                 if num_blocks > 3:
-                    x = tl.load(b3_ptr + b_off + cols).to(tl.float32)
+                    x3_raw = tl.load(b3_ptr + b_off + cols)
+                    x = x3_raw.to(tl.float32)
                     if HOIST_C:
                         y0 += c3_0 * x
                         y1 += c3_1 * x
@@ -2130,26 +2214,34 @@ def _residual_tiled_bwd_kernel(
                         y1 += (tl.load(weights_ptr + wb + 1) * rstd3) * x
                         y2 += (tl.load(weights_ptr + wb + 2) * rstd3) * x
             if MAX_BLOCKS > 4:
+                x4_raw = tl.zeros((TILE_H,), dtype=b4_ptr.dtype.element_ty)
+                x5_raw = tl.zeros((TILE_H,), dtype=b5_ptr.dtype.element_ty)
+                x6_raw = tl.zeros((TILE_H,), dtype=b6_ptr.dtype.element_ty)
+                x7_raw = tl.zeros((TILE_H,), dtype=b7_ptr.dtype.element_ty)
                 if num_blocks > 4:
-                    x = tl.load(b4_ptr + b_off + cols).to(tl.float32)
+                    x4_raw = tl.load(b4_ptr + b_off + cols)
+                    x = x4_raw.to(tl.float32)
                     wb = (s_base + 4) * 3
                     y0 += (tl.load(weights_ptr + wb + 0) * rstd4) * x
                     y1 += (tl.load(weights_ptr + wb + 1) * rstd4) * x
                     y2 += (tl.load(weights_ptr + wb + 2) * rstd4) * x
                 if num_blocks > 5:
-                    x = tl.load(b5_ptr + b_off + cols).to(tl.float32)
+                    x5_raw = tl.load(b5_ptr + b_off + cols)
+                    x = x5_raw.to(tl.float32)
                     wb = (s_base + 5) * 3
                     y0 += (tl.load(weights_ptr + wb + 0) * rstd5) * x
                     y1 += (tl.load(weights_ptr + wb + 1) * rstd5) * x
                     y2 += (tl.load(weights_ptr + wb + 2) * rstd5) * x
                 if num_blocks > 6:
-                    x = tl.load(b6_ptr + b_off + cols).to(tl.float32)
+                    x6_raw = tl.load(b6_ptr + b_off + cols)
+                    x = x6_raw.to(tl.float32)
                     wb = (s_base + 6) * 3
                     y0 += (tl.load(weights_ptr + wb + 0) * rstd6) * x
                     y1 += (tl.load(weights_ptr + wb + 1) * rstd6) * x
                     y2 += (tl.load(weights_ptr + wb + 2) * rstd6) * x
                 if num_blocks > 7:
-                    x = tl.load(b7_ptr + b_off + cols).to(tl.float32)
+                    x7_raw = tl.load(b7_ptr + b_off + cols)
+                    x = x7_raw.to(tl.float32)
                     wb = (s_base + 7) * 3
                     y0 += (tl.load(weights_ptr + wb + 0) * rstd7) * x
                     y1 += (tl.load(weights_ptr + wb + 1) * rstd7) * x
@@ -2165,81 +2257,87 @@ def _residual_tiled_bwd_kernel(
             g0 = dz0 * tl.load(norm_w_ptr + cols).to(tl.float32)
             g1 = dz1 * tl.load(norm_w_ptr + hidden + cols).to(tl.float32)
             g2 = dz2 * tl.load(norm_w_ptr + 2 * hidden + cols).to(tl.float32)
-            gy0 += tl.sum(g0 * y0, axis=0)
-            gy1 += tl.sum(g1 * y1, axis=0)
-            gy2 += tl.sum(g2 * y2, axis=0)
-            gxp0 += tl.sum(g0 * xp, axis=0)
-            gxp1 += tl.sum(g1 * xp, axis=0)
-            gxp2 += tl.sum(g2 * xp, axis=0)
-            yxp0 += tl.sum(y0 * xp, axis=0)
-            yxp1 += tl.sum(y1 * xp, axis=0)
+            sp_a, sp_b = tl.split(tl.sum(tl.join(tl.join(g0 * y0, g1 * y1), tl.join(g2 * y2, g0 * xp)), axis=0))
+            d_gy0, d_gy1 = tl.split(sp_a)
+            d_gy2, d_gxp0 = tl.split(sp_b)
+            sp_c, sp_d = tl.split(tl.sum(tl.join(tl.join(g1 * xp, g2 * xp), tl.join(y0 * xp, y1 * xp)), axis=0))
+            d_gxp1, d_gxp2 = tl.split(sp_c)
+            d_yxp0, d_yxp1 = tl.split(sp_d)
+            gy0 += d_gy0
+            gy1 += d_gy1
+            gy2 += d_gy2
+            gxp0 += d_gxp0
+            gxp1 += d_gxp1
+            gxp2 += d_gxp2
+            yxp0 += d_yxp0
+            yxp1 += d_yxp1
             yxp2 += tl.sum(y2 * xp, axis=0)
             if num_blocks > 0:
-                x = tl.load(b0_ptr + b_off + cols).to(tl.float32)
-                gx0_0 += tl.sum(g0 * x, axis=0)
-                gx0_1 += tl.sum(g1 * x, axis=0)
-                gx0_2 += tl.sum(g2 * x, axis=0)
-                yx0_0 += tl.sum(y0 * x, axis=0)
-                yx0_1 += tl.sum(y1 * x, axis=0)
-                yx0_2 += tl.sum(y2 * x, axis=0)
+                dg0, dg1, dg2, dy0, dy1, dy2 = _bwd_reduce_3q_block(g0, g1, g2, y0, y1, y2, x0_raw.to(tl.float32))
+                gx0_0 += dg0
+                gx0_1 += dg1
+                gx0_2 += dg2
+                yx0_0 += dy0
+                yx0_1 += dy1
+                yx0_2 += dy2
             if num_blocks > 1:
-                x = tl.load(b1_ptr + b_off + cols).to(tl.float32)
-                gx1_0 += tl.sum(g0 * x, axis=0)
-                gx1_1 += tl.sum(g1 * x, axis=0)
-                gx1_2 += tl.sum(g2 * x, axis=0)
-                yx1_0 += tl.sum(y0 * x, axis=0)
-                yx1_1 += tl.sum(y1 * x, axis=0)
-                yx1_2 += tl.sum(y2 * x, axis=0)
+                dg0, dg1, dg2, dy0, dy1, dy2 = _bwd_reduce_3q_block(g0, g1, g2, y0, y1, y2, x1_raw.to(tl.float32))
+                gx1_0 += dg0
+                gx1_1 += dg1
+                gx1_2 += dg2
+                yx1_0 += dy0
+                yx1_1 += dy1
+                yx1_2 += dy2
             if MAX_BLOCKS > 2:
                 if num_blocks > 2:
-                    x = tl.load(b2_ptr + b_off + cols).to(tl.float32)
-                    gx2_0 += tl.sum(g0 * x, axis=0)
-                    gx2_1 += tl.sum(g1 * x, axis=0)
-                    gx2_2 += tl.sum(g2 * x, axis=0)
-                    yx2_0 += tl.sum(y0 * x, axis=0)
-                    yx2_1 += tl.sum(y1 * x, axis=0)
-                    yx2_2 += tl.sum(y2 * x, axis=0)
+                    dg0, dg1, dg2, dy0, dy1, dy2 = _bwd_reduce_3q_block(g0, g1, g2, y0, y1, y2, x2_raw.to(tl.float32))
+                    gx2_0 += dg0
+                    gx2_1 += dg1
+                    gx2_2 += dg2
+                    yx2_0 += dy0
+                    yx2_1 += dy1
+                    yx2_2 += dy2
                 if num_blocks > 3:
-                    x = tl.load(b3_ptr + b_off + cols).to(tl.float32)
-                    gx3_0 += tl.sum(g0 * x, axis=0)
-                    gx3_1 += tl.sum(g1 * x, axis=0)
-                    gx3_2 += tl.sum(g2 * x, axis=0)
-                    yx3_0 += tl.sum(y0 * x, axis=0)
-                    yx3_1 += tl.sum(y1 * x, axis=0)
-                    yx3_2 += tl.sum(y2 * x, axis=0)
+                    dg0, dg1, dg2, dy0, dy1, dy2 = _bwd_reduce_3q_block(g0, g1, g2, y0, y1, y2, x3_raw.to(tl.float32))
+                    gx3_0 += dg0
+                    gx3_1 += dg1
+                    gx3_2 += dg2
+                    yx3_0 += dy0
+                    yx3_1 += dy1
+                    yx3_2 += dy2
             if MAX_BLOCKS > 4:
                 if num_blocks > 4:
-                    x = tl.load(b4_ptr + b_off + cols).to(tl.float32)
-                    gx4_0 += tl.sum(g0 * x, axis=0)
-                    gx4_1 += tl.sum(g1 * x, axis=0)
-                    gx4_2 += tl.sum(g2 * x, axis=0)
-                    yx4_0 += tl.sum(y0 * x, axis=0)
-                    yx4_1 += tl.sum(y1 * x, axis=0)
-                    yx4_2 += tl.sum(y2 * x, axis=0)
+                    dg0, dg1, dg2, dy0, dy1, dy2 = _bwd_reduce_3q_block(g0, g1, g2, y0, y1, y2, x4_raw.to(tl.float32))
+                    gx4_0 += dg0
+                    gx4_1 += dg1
+                    gx4_2 += dg2
+                    yx4_0 += dy0
+                    yx4_1 += dy1
+                    yx4_2 += dy2
                 if num_blocks > 5:
-                    x = tl.load(b5_ptr + b_off + cols).to(tl.float32)
-                    gx5_0 += tl.sum(g0 * x, axis=0)
-                    gx5_1 += tl.sum(g1 * x, axis=0)
-                    gx5_2 += tl.sum(g2 * x, axis=0)
-                    yx5_0 += tl.sum(y0 * x, axis=0)
-                    yx5_1 += tl.sum(y1 * x, axis=0)
-                    yx5_2 += tl.sum(y2 * x, axis=0)
+                    dg0, dg1, dg2, dy0, dy1, dy2 = _bwd_reduce_3q_block(g0, g1, g2, y0, y1, y2, x5_raw.to(tl.float32))
+                    gx5_0 += dg0
+                    gx5_1 += dg1
+                    gx5_2 += dg2
+                    yx5_0 += dy0
+                    yx5_1 += dy1
+                    yx5_2 += dy2
                 if num_blocks > 6:
-                    x = tl.load(b6_ptr + b_off + cols).to(tl.float32)
-                    gx6_0 += tl.sum(g0 * x, axis=0)
-                    gx6_1 += tl.sum(g1 * x, axis=0)
-                    gx6_2 += tl.sum(g2 * x, axis=0)
-                    yx6_0 += tl.sum(y0 * x, axis=0)
-                    yx6_1 += tl.sum(y1 * x, axis=0)
-                    yx6_2 += tl.sum(y2 * x, axis=0)
+                    dg0, dg1, dg2, dy0, dy1, dy2 = _bwd_reduce_3q_block(g0, g1, g2, y0, y1, y2, x6_raw.to(tl.float32))
+                    gx6_0 += dg0
+                    gx6_1 += dg1
+                    gx6_2 += dg2
+                    yx6_0 += dy0
+                    yx6_1 += dy1
+                    yx6_2 += dy2
                 if num_blocks > 7:
-                    x = tl.load(b7_ptr + b_off + cols).to(tl.float32)
-                    gx7_0 += tl.sum(g0 * x, axis=0)
-                    gx7_1 += tl.sum(g1 * x, axis=0)
-                    gx7_2 += tl.sum(g2 * x, axis=0)
-                    yx7_0 += tl.sum(y0 * x, axis=0)
-                    yx7_1 += tl.sum(y1 * x, axis=0)
-                    yx7_2 += tl.sum(y2 * x, axis=0)
+                    dg0, dg1, dg2, dy0, dy1, dy2 = _bwd_reduce_3q_block(g0, g1, g2, y0, y1, y2, x7_raw.to(tl.float32))
+                    gx7_0 += dg0
+                    gx7_1 += dg1
+                    gx7_2 += dg2
+                    yx7_0 += dy0
+                    yx7_1 += dy1
+                    yx7_2 += dy2
 
         cn0 = gy0 * inv_h * or0 * or0
         cn1 = gy1 * inv_h * or1 * or1
@@ -2611,8 +2709,11 @@ def _residual_tiled_bwd_kernel(
             if FUSE_RMS_NORM:
                 xp = tl.load(partial_ptr + p_off + cols, eviction_policy="evict_first").to(tl.float32)
                 y0, y1, y2 = cp0 * xp, cp1 * xp, cp2 * xp
+                x0_raw = tl.zeros((TILE_H,), dtype=b0_ptr.dtype.element_ty)
+                x1_raw = tl.zeros((TILE_H,), dtype=b1_ptr.dtype.element_ty)
                 if num_blocks > 0:
-                    x = tl.load(b0_ptr + b_off + cols).to(tl.float32)
+                    x0_raw = tl.load(b0_ptr + b_off + cols, eviction_policy="evict_first")
+                    x = x0_raw.to(tl.float32)
                     if HOIST_C:
                         y0 += c0_0 * x
                         y1 += c0_1 * x
@@ -2623,7 +2724,8 @@ def _residual_tiled_bwd_kernel(
                         y1 += (tl.load(weights_ptr + wb + 1) * rstd0) * x
                         y2 += (tl.load(weights_ptr + wb + 2) * rstd0) * x
                 if num_blocks > 1:
-                    x = tl.load(b1_ptr + b_off + cols).to(tl.float32)
+                    x1_raw = tl.load(b1_ptr + b_off + cols, eviction_policy="evict_first")
+                    x = x1_raw.to(tl.float32)
                     if HOIST_C:
                         y0 += c1_0 * x
                         y1 += c1_1 * x
@@ -2634,8 +2736,11 @@ def _residual_tiled_bwd_kernel(
                         y1 += (tl.load(weights_ptr + wb + 1) * rstd1) * x
                         y2 += (tl.load(weights_ptr + wb + 2) * rstd1) * x
                 if MAX_BLOCKS > 2:
+                    x2_raw = tl.zeros((TILE_H,), dtype=b2_ptr.dtype.element_ty)
+                    x3_raw = tl.zeros((TILE_H,), dtype=b3_ptr.dtype.element_ty)
                     if num_blocks > 2:
-                        x = tl.load(b2_ptr + b_off + cols).to(tl.float32)
+                        x2_raw = tl.load(b2_ptr + b_off + cols, eviction_policy="evict_first")
+                        x = x2_raw.to(tl.float32)
                         if HOIST_C:
                             y0 += c2_0 * x
                             y1 += c2_1 * x
@@ -2646,7 +2751,8 @@ def _residual_tiled_bwd_kernel(
                             y1 += (tl.load(weights_ptr + wb + 1) * rstd2) * x
                             y2 += (tl.load(weights_ptr + wb + 2) * rstd2) * x
                     if num_blocks > 3:
-                        x = tl.load(b3_ptr + b_off + cols).to(tl.float32)
+                        x3_raw = tl.load(b3_ptr + b_off + cols, eviction_policy="evict_first")
+                        x = x3_raw.to(tl.float32)
                         if HOIST_C:
                             y0 += c3_0 * x
                             y1 += c3_1 * x
@@ -2657,26 +2763,34 @@ def _residual_tiled_bwd_kernel(
                             y1 += (tl.load(weights_ptr + wb + 1) * rstd3) * x
                             y2 += (tl.load(weights_ptr + wb + 2) * rstd3) * x
                 if MAX_BLOCKS > 4:
+                    x4_raw = tl.zeros((TILE_H,), dtype=b4_ptr.dtype.element_ty)
+                    x5_raw = tl.zeros((TILE_H,), dtype=b5_ptr.dtype.element_ty)
+                    x6_raw = tl.zeros((TILE_H,), dtype=b6_ptr.dtype.element_ty)
+                    x7_raw = tl.zeros((TILE_H,), dtype=b7_ptr.dtype.element_ty)
                     if num_blocks > 4:
-                        x = tl.load(b4_ptr + b_off + cols).to(tl.float32)
+                        x4_raw = tl.load(b4_ptr + b_off + cols, eviction_policy="evict_first")
+                        x = x4_raw.to(tl.float32)
                         wb = (s_base + 4) * 3
                         y0 += (tl.load(weights_ptr + wb + 0) * rstd4) * x
                         y1 += (tl.load(weights_ptr + wb + 1) * rstd4) * x
                         y2 += (tl.load(weights_ptr + wb + 2) * rstd4) * x
                     if num_blocks > 5:
-                        x = tl.load(b5_ptr + b_off + cols).to(tl.float32)
+                        x5_raw = tl.load(b5_ptr + b_off + cols, eviction_policy="evict_first")
+                        x = x5_raw.to(tl.float32)
                         wb = (s_base + 5) * 3
                         y0 += (tl.load(weights_ptr + wb + 0) * rstd5) * x
                         y1 += (tl.load(weights_ptr + wb + 1) * rstd5) * x
                         y2 += (tl.load(weights_ptr + wb + 2) * rstd5) * x
                     if num_blocks > 6:
-                        x = tl.load(b6_ptr + b_off + cols).to(tl.float32)
+                        x6_raw = tl.load(b6_ptr + b_off + cols, eviction_policy="evict_first")
+                        x = x6_raw.to(tl.float32)
                         wb = (s_base + 6) * 3
                         y0 += (tl.load(weights_ptr + wb + 0) * rstd6) * x
                         y1 += (tl.load(weights_ptr + wb + 1) * rstd6) * x
                         y2 += (tl.load(weights_ptr + wb + 2) * rstd6) * x
                     if num_blocks > 7:
-                        x = tl.load(b7_ptr + b_off + cols).to(tl.float32)
+                        x7_raw = tl.load(b7_ptr + b_off + cols, eviction_policy="evict_first")
+                        x = x7_raw.to(tl.float32)
                         wb = (s_base + 7) * 3
                         y0 += (tl.load(weights_ptr + wb + 0) * rstd7) * x
                         y1 += (tl.load(weights_ptr + wb + 1) * rstd7) * x
@@ -2713,7 +2827,11 @@ def _residual_tiled_bwd_kernel(
                     eviction_policy="evict_first",
                 )
             if (write_mask & 1) != 0:
-                x = tl.load(b0_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                x = (
+                    x0_raw.to(tl.float32)
+                    if FUSE_RMS_NORM
+                    else tl.load(b0_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                )
                 if HOIST_C:
                     dx = c0_0 * dy0 + c0_1 * dy1 + c0_2 * dy2 + cda0_0 * q0 + cda0_1 * q1 + cda0_2 * q2 - p0 * x
                 else:
@@ -2731,7 +2849,11 @@ def _residual_tiled_bwd_kernel(
                     dx += tl.load(dx0_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
                 tl.store(dx0_ptr + b_off + cols, dx.to(dx0_ptr.dtype.element_ty), eviction_policy="evict_first")
             if (write_mask & 2) != 0:
-                x = tl.load(b1_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                x = (
+                    x1_raw.to(tl.float32)
+                    if FUSE_RMS_NORM
+                    else tl.load(b1_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                )
                 if HOIST_C:
                     dx = c1_0 * dy0 + c1_1 * dy1 + c1_2 * dy2 + cda1_0 * q0 + cda1_1 * q1 + cda1_2 * q2 - p1 * x
                 else:
@@ -2750,7 +2872,11 @@ def _residual_tiled_bwd_kernel(
                 tl.store(dx1_ptr + b_off + cols, dx.to(dx1_ptr.dtype.element_ty), eviction_policy="evict_first")
             if MAX_BLOCKS > 2:
                 if (write_mask & 4) != 0:
-                    x = tl.load(b2_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                    x = (
+                        x2_raw.to(tl.float32)
+                        if FUSE_RMS_NORM
+                        else tl.load(b2_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                    )
                     if HOIST_C:
                         dx = c2_0 * dy0 + c2_1 * dy1 + c2_2 * dy2 + cda2_0 * q0 + cda2_1 * q1 + cda2_2 * q2 - p2 * x
                     else:
@@ -2768,7 +2894,11 @@ def _residual_tiled_bwd_kernel(
                         dx += tl.load(dx2_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
                     tl.store(dx2_ptr + b_off + cols, dx.to(dx2_ptr.dtype.element_ty), eviction_policy="evict_first")
                 if (write_mask & 8) != 0:
-                    x = tl.load(b3_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                    x = (
+                        x3_raw.to(tl.float32)
+                        if FUSE_RMS_NORM
+                        else tl.load(b3_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                    )
                     if HOIST_C:
                         dx = c3_0 * dy0 + c3_1 * dy1 + c3_2 * dy2 + cda3_0 * q0 + cda3_1 * q1 + cda3_2 * q2 - p3 * x
                     else:
@@ -2787,7 +2917,11 @@ def _residual_tiled_bwd_kernel(
                     tl.store(dx3_ptr + b_off + cols, dx.to(dx3_ptr.dtype.element_ty), eviction_policy="evict_first")
             if MAX_BLOCKS > 4:
                 if (write_mask & 16) != 0:
-                    x = tl.load(b4_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                    x = (
+                        x4_raw.to(tl.float32)
+                        if FUSE_RMS_NORM
+                        else tl.load(b4_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                    )
                     wb = (s_base + 4) * 3
                     dx = (
                         (rstd4 * tl.load(weights_ptr + wb + 0)) * dy0
@@ -2802,7 +2936,11 @@ def _residual_tiled_bwd_kernel(
                         dx += tl.load(dx4_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
                     tl.store(dx4_ptr + b_off + cols, dx.to(dx4_ptr.dtype.element_ty), eviction_policy="evict_first")
                 if (write_mask & 32) != 0:
-                    x = tl.load(b5_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                    x = (
+                        x5_raw.to(tl.float32)
+                        if FUSE_RMS_NORM
+                        else tl.load(b5_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                    )
                     wb = (s_base + 5) * 3
                     dx = (
                         (rstd5 * tl.load(weights_ptr + wb + 0)) * dy0
@@ -2817,7 +2955,11 @@ def _residual_tiled_bwd_kernel(
                         dx += tl.load(dx5_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
                     tl.store(dx5_ptr + b_off + cols, dx.to(dx5_ptr.dtype.element_ty), eviction_policy="evict_first")
                 if (write_mask & 64) != 0:
-                    x = tl.load(b6_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                    x = (
+                        x6_raw.to(tl.float32)
+                        if FUSE_RMS_NORM
+                        else tl.load(b6_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                    )
                     wb = (s_base + 6) * 3
                     dx = (
                         (rstd6 * tl.load(weights_ptr + wb + 0)) * dy0
@@ -2832,7 +2974,11 @@ def _residual_tiled_bwd_kernel(
                         dx += tl.load(dx6_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
                     tl.store(dx6_ptr + b_off + cols, dx.to(dx6_ptr.dtype.element_ty), eviction_policy="evict_first")
                 if (write_mask & 128) != 0:
-                    x = tl.load(b7_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                    x = (
+                        x7_raw.to(tl.float32)
+                        if FUSE_RMS_NORM
+                        else tl.load(b7_ptr + b_off + cols, eviction_policy="evict_first").to(tl.float32)
+                    )
                     wb = (s_base + 7) * 3
                     dx = (
                         (rstd7 * tl.load(weights_ptr + wb + 0)) * dy0
@@ -5511,6 +5657,56 @@ class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
         )
 
 
+class _ReplayBlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
+    """Zero-launch Pass-2 replay for :class:`_BlockAttentionResidualBlocksRmsNormFunction` reusing Pass-1 ``saved_out``
+    and reduction stats while keeping live cross-layer ``dx_blocks`` boxes intact."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        partial_block_states: torch.Tensor,
+        queries: torch.Tensor,
+        norm_weights: torch.Tensor,
+        replay_payload: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        _unused: None,
+        out_dtype: torch.dtype,
+        skip_dxp_box: list[torch.Tensor | None] | None,
+        accum_dx_blocks_box: list[list[torch.Tensor | None] | None] | None,
+        emit_dx_blocks_box: list[list[torch.Tensor | None] | None] | None,
+        emit_block_grad_mask: int,
+        emit_last_skip_box: list[torch.Tensor | None] | None,
+        *blocks: torch.Tensor,
+    ) -> torch.Tensor:
+        saved_out, rstd, logits, weights, out_rstd = replay_payload
+        hidden = partial_block_states.shape[-1]
+        num_rows = partial_block_states.numel() // hidden
+        num_blocks = len(blocks)
+        num_q = queries.shape[0]
+        scale = hidden**-0.5
+        meta = (num_rows, num_blocks, hidden, num_q, scale, partial_block_states.shape, out_dtype)
+        if num_rows == 0:
+            ctx.save_for_backward(partial_block_states, queries, norm_weights, *blocks)
+        elif any(ctx.needs_input_grad) or emit_block_grad_mask != 0:
+            partial_2d = partial_block_states.contiguous().reshape(num_rows, hidden)
+            queries_2d = queries.contiguous().reshape(num_q, hidden)
+            norm_w_2d = norm_weights.contiguous().reshape(num_q, hidden)
+            blocks_2d = [b.contiguous().reshape(num_rows, hidden) for b in blocks]
+            ctx.save_for_backward(partial_2d, queries_2d, norm_w_2d, rstd, logits, weights, out_rstd, *blocks_2d)
+        ctx.meta = meta
+        ctx.skip_dxp_box = skip_dxp_box
+        ctx.accum_dx_blocks_box = accum_dx_blocks_box
+        ctx.emit_dx_blocks_box = emit_dx_blocks_box
+        ctx.emit_block_grad_mask = emit_block_grad_mask
+        ctx.emit_last_skip_box = emit_last_skip_box
+        out_view = saved_out.detach()
+        return out_view.view_as(out_view)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        return _BlockAttentionResidualBlocksRmsNormFunction.backward(ctx, grad_out)
+
+
 @triton.jit(do_not_specialize=["num_rows"])
 def _dual_norm_cat_fwd_kernel(
     a_ptr,
@@ -5523,6 +5719,8 @@ def _dual_norm_cat_fwd_kernel(
     eps,
     SINGLE_PASS: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    SPLIT_TILE: tl.constexpr = False,
+    BLOCK_H1: tl.constexpr = 1,
 ):
     """Unweighted RMSNorm of ``a`` and ``b`` concatenated along the last dim into ``out``."""
     row = tl.program_id(0).to(tl.int64)
@@ -5531,7 +5729,23 @@ def _dual_norm_cat_fwd_kernel(
     out_b_base = out_a_base + hidden
     out_dtype = out_ptr.dtype.element_ty
 
-    if SINGLE_PASS:
+    if SPLIT_TILE:
+        c0 = tl.arange(0, BLOCK_H)
+        c1 = BLOCK_H + tl.arange(0, BLOCK_H1)
+        # Finish independent half ``a`` before loading ``b`` to halve live registers at H=4608 (4096+512).
+        a0 = tl.load(a_ptr + in_base + c0, eviction_policy="evict_first").to(tl.float32)
+        a1 = tl.load(a_ptr + in_base + c1, eviction_policy="evict_first").to(tl.float32)
+        rstd_a = tl.rsqrt((tl.sum(a0 * a0, axis=0) + tl.sum(a1 * a1, axis=0)) / hidden + eps)
+        tl.store(rstd_a_ptr + row, rstd_a)
+        tl.store(out_ptr + out_a_base + c0, (a0 * rstd_a).to(out_dtype))
+        tl.store(out_ptr + out_a_base + c1, (a1 * rstd_a).to(out_dtype))
+        b0 = tl.load(b_ptr + in_base + c0, eviction_policy="evict_first").to(tl.float32)
+        b1 = tl.load(b_ptr + in_base + c1, eviction_policy="evict_first").to(tl.float32)
+        rstd_b = tl.rsqrt((tl.sum(b0 * b0, axis=0) + tl.sum(b1 * b1, axis=0)) / hidden + eps)
+        tl.store(rstd_b_ptr + row, rstd_b)
+        tl.store(out_ptr + out_b_base + c0, (b0 * rstd_b).to(out_dtype))
+        tl.store(out_ptr + out_b_base + c1, (b1 * rstd_b).to(out_dtype))
+    elif SINGLE_PASS:
         cols = tl.arange(0, BLOCK_H)
         in_col = cols < hidden
         a = tl.load(a_ptr + in_base + cols, mask=in_col, other=0.0).to(tl.float32)
@@ -5579,6 +5793,8 @@ def _dual_norm_cat_bwd_kernel(
     hidden,
     SINGLE_PASS: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    SPLIT_TILE: tl.constexpr = False,
+    BLOCK_H1: tl.constexpr = 1,
 ):
     """Unweighted RMSNorm backward for both concatenated halves."""
     row = tl.program_id(0).to(tl.int64)
@@ -5588,7 +5804,27 @@ def _dual_norm_cat_bwd_kernel(
     rstd_a = tl.load(rstd_a_ptr + row)
     rstd_b = tl.load(rstd_b_ptr + row)
 
-    if SINGLE_PASS:
+    if SPLIT_TILE:
+        c0 = tl.arange(0, BLOCK_H)
+        c1 = BLOCK_H + tl.arange(0, BLOCK_H1)
+        da_dtype = da_ptr.dtype.element_ty
+        db_dtype = db_ptr.dtype.element_ty
+        # Finish independent half ``a`` before loading ``b`` to halve live registers (72 -> 36 fp32 regs/thread).
+        a0 = tl.load(a_ptr + in_base + c0, eviction_policy="evict_first").to(tl.float32)
+        a1 = tl.load(a_ptr + in_base + c1, eviction_policy="evict_first").to(tl.float32)
+        ga0 = tl.load(grad_out_ptr + out_a_base + c0, eviction_policy="evict_first").to(tl.float32)
+        ga1 = tl.load(grad_out_ptr + out_a_base + c1, eviction_policy="evict_first").to(tl.float32)
+        coeff_a = rstd_a * rstd_a * rstd_a * (tl.sum(ga0 * a0, axis=0) + tl.sum(ga1 * a1, axis=0)) / hidden
+        tl.store(da_ptr + in_base + c0, (ga0 * rstd_a - a0 * coeff_a).to(da_dtype), eviction_policy="evict_first")
+        tl.store(da_ptr + in_base + c1, (ga1 * rstd_a - a1 * coeff_a).to(da_dtype), eviction_policy="evict_first")
+        b0 = tl.load(b_ptr + in_base + c0, eviction_policy="evict_first").to(tl.float32)
+        b1 = tl.load(b_ptr + in_base + c1, eviction_policy="evict_first").to(tl.float32)
+        gb0 = tl.load(grad_out_ptr + out_b_base + c0, eviction_policy="evict_first").to(tl.float32)
+        gb1 = tl.load(grad_out_ptr + out_b_base + c1, eviction_policy="evict_first").to(tl.float32)
+        coeff_b = rstd_b * rstd_b * rstd_b * (tl.sum(gb0 * b0, axis=0) + tl.sum(gb1 * b1, axis=0)) / hidden
+        tl.store(db_ptr + in_base + c0, (gb0 * rstd_b - b0 * coeff_b).to(db_dtype), eviction_policy="evict_first")
+        tl.store(db_ptr + in_base + c1, (gb1 * rstd_b - b1 * coeff_b).to(db_dtype), eviction_policy="evict_first")
+    elif SINGLE_PASS:
         cols = tl.arange(0, BLOCK_H)
         in_col = cols < hidden
         a = tl.load(a_ptr + in_base + cols, mask=in_col, other=0.0).to(tl.float32)
@@ -5637,20 +5873,41 @@ class _DualNormCatFunction(torch.autograd.Function):
         rstd_a = torch.empty((num_rows,), device=a.device, dtype=torch.float32)
         rstd_b = torch.empty((num_rows,), device=a.device, dtype=torch.float32)
         if num_rows > 0:
-            single_pass, block_h, num_warps = _dual_norm_launch(hidden)
-            _dual_norm_cat_fwd_kernel[(num_rows,)](
-                a_2d,
-                b_2d,
-                out,
-                rstd_a,
-                rstd_b,
-                num_rows,
+            single_pass, split_tile, block_h, block_h1, num_warps = _dual_norm_launch(hidden)
+            dev_idx = (a_2d.device.index or 0) if a_2d.is_cuda else -1
+            align_or = (
+                (a_2d.data_ptr() | b_2d.data_ptr() | out.data_ptr() | rstd_a.data_ptr() | rstd_b.data_ptr()) & 15
+            ) | ((num_rows | hidden) >> 31)
+            key = (
+                _dual_norm_cat_fwd_kernel,
+                dev_idx,
+                a_2d.dtype,
+                b_2d.dtype,
+                out_dtype,
                 hidden,
-                eps,
-                SINGLE_PASS=single_pass,
-                BLOCK_H=block_h,
-                num_warps=num_warps,
+                single_pass,
+                split_tile,
+                block_h,
+                block_h1,
+                num_warps,
             )
+            args = (a_2d, b_2d, out, rstd_a, rstd_b, num_rows, hidden, eps)
+            if not try_direct_launch(_dual_norm_cat_fwd_kernel, num_rows, 1, 1, key, dev_idx, align_or, args):
+                launch_triton_kernel(
+                    _dual_norm_cat_fwd_kernel,
+                    (num_rows,),
+                    key,
+                    dev_idx,
+                    align_or,
+                    args,
+                    {
+                        "SINGLE_PASS": single_pass,
+                        "BLOCK_H": block_h,
+                        "SPLIT_TILE": split_tile,
+                        "BLOCK_H1": block_h1,
+                        "num_warps": num_warps,
+                    },
+                )
         ctx.save_for_backward(a_2d, b_2d, rstd_a, rstd_b)
         ctx.shapes = (a.shape, b.shape, num_rows, hidden)
         return out.reshape(*lead_shape, 2 * hidden)
@@ -5664,21 +5921,50 @@ class _DualNormCatFunction(torch.autograd.Function):
         db = torch.empty_like(b_2d)
         if num_rows > 0:
             grad_2d = grad_out.contiguous().reshape(num_rows, 2 * hidden)
-            single_pass, block_h, num_warps = _dual_norm_launch(hidden)
-            _dual_norm_cat_bwd_kernel[(num_rows,)](
-                a_2d,
-                b_2d,
-                grad_2d,
-                rstd_a,
-                rstd_b,
-                da,
-                db,
-                num_rows,
+            single_pass, split_tile, block_h, block_h1, num_warps = _dual_norm_launch(hidden)
+            dev_idx = (a_2d.device.index or 0) if a_2d.is_cuda else -1
+            align_or = (
+                (
+                    a_2d.data_ptr()
+                    | b_2d.data_ptr()
+                    | grad_2d.data_ptr()
+                    | rstd_a.data_ptr()
+                    | rstd_b.data_ptr()
+                    | da.data_ptr()
+                    | db.data_ptr()
+                )
+                & 15
+            ) | ((num_rows | hidden) >> 31)
+            key = (
+                _dual_norm_cat_bwd_kernel,
+                dev_idx,
+                a_2d.dtype,
+                b_2d.dtype,
+                grad_2d.dtype,
                 hidden,
-                SINGLE_PASS=single_pass,
-                BLOCK_H=block_h,
-                num_warps=num_warps,
+                single_pass,
+                split_tile,
+                block_h,
+                block_h1,
+                num_warps,
             )
+            args = (a_2d, b_2d, grad_2d, rstd_a, rstd_b, da, db, num_rows, hidden)
+            if not try_direct_launch(_dual_norm_cat_bwd_kernel, num_rows, 1, 1, key, dev_idx, align_or, args):
+                launch_triton_kernel(
+                    _dual_norm_cat_bwd_kernel,
+                    (num_rows,),
+                    key,
+                    dev_idx,
+                    align_or,
+                    args,
+                    {
+                        "SINGLE_PASS": single_pass,
+                        "BLOCK_H": block_h,
+                        "SPLIT_TILE": split_tile,
+                        "BLOCK_H1": block_h1,
+                        "num_warps": num_warps,
+                    },
+                )
         return (
             da.reshape(a_shape) if ctx.needs_input_grad[0] else None,
             db.reshape(b_shape) if ctx.needs_input_grad[1] else None,
@@ -5737,9 +6023,32 @@ class _TanhGateBlendFunction(torch.autograd.Function):
         n_elements = hidden_c.numel()
         out = torch.empty(hidden_c.shape, device=hidden_c.device, dtype=torch.float32)
         if n_elements > 0:
-            _tanh_gate_blend_fwd_kernel[(triton.cdiv(n_elements, _BLEND_BLOCK),)](
-                hidden_c, message_c, forget_c, msg_logits_c, out, n_elements, BLOCK=_BLEND_BLOCK
+            gx = triton.cdiv(n_elements, _BLEND_BLOCK)
+            dev_idx = (hidden_c.device.index or 0) if hidden_c.is_cuda else -1
+            align_or = (
+                (
+                    hidden_c.data_ptr()
+                    | message_c.data_ptr()
+                    | forget_c.data_ptr()
+                    | msg_logits_c.data_ptr()
+                    | out.data_ptr()
+                )
+                & 15
+            ) | (n_elements >> 31)
+            key = (
+                _tanh_gate_blend_fwd_kernel,
+                dev_idx,
+                hidden_c.dtype,
+                message_c.dtype,
+                forget_c.dtype,
+                msg_logits_c.dtype,
+                _BLEND_BLOCK,
             )
+            args = (hidden_c, message_c, forget_c, msg_logits_c, out, n_elements)
+            if not try_direct_launch(_tanh_gate_blend_fwd_kernel, gx, 1, 1, key, dev_idx, align_or, args):
+                launch_triton_kernel(
+                    _tanh_gate_blend_fwd_kernel, (gx,), key, dev_idx, align_or, args, {"BLOCK": _BLEND_BLOCK}
+                )
         ctx.save_for_backward(hidden_c, message_c, forget_c, msg_logits_c)
         return out
 
@@ -5753,25 +6062,824 @@ class _TanhGateBlendFunction(torch.autograd.Function):
         df = torch.empty_like(forget_c)
         dm = torch.empty_like(msg_logits_c)
         if n_elements > 0:
-            _tanh_gate_blend_bwd_kernel[(triton.cdiv(n_elements, _BLEND_BLOCK),)](
-                hidden_c,
-                message_c,
-                forget_c,
-                msg_logits_c,
-                grad_out.contiguous(),
-                dh,
-                dmsg,
-                df,
-                dm,
-                n_elements,
-                BLOCK=_BLEND_BLOCK,
+            grad_c = grad_out.contiguous()
+            gx = triton.cdiv(n_elements, _BLEND_BLOCK)
+            dev_idx = (hidden_c.device.index or 0) if hidden_c.is_cuda else -1
+            align_or = (
+                (
+                    hidden_c.data_ptr()
+                    | message_c.data_ptr()
+                    | forget_c.data_ptr()
+                    | msg_logits_c.data_ptr()
+                    | grad_c.data_ptr()
+                    | dh.data_ptr()
+                    | dmsg.data_ptr()
+                    | df.data_ptr()
+                    | dm.data_ptr()
+                )
+                & 15
+            ) | (n_elements >> 31)
+            key = (
+                _tanh_gate_blend_bwd_kernel,
+                dev_idx,
+                hidden_c.dtype,
+                message_c.dtype,
+                forget_c.dtype,
+                msg_logits_c.dtype,
+                grad_c.dtype,
+                _BLEND_BLOCK,
             )
+            args = (hidden_c, message_c, forget_c, msg_logits_c, grad_c, dh, dmsg, df, dm, n_elements)
+            if not try_direct_launch(_tanh_gate_blend_bwd_kernel, gx, 1, 1, key, dev_idx, align_or, args):
+                launch_triton_kernel(
+                    _tanh_gate_blend_bwd_kernel, (gx,), key, dev_idx, align_or, args, {"BLOCK": _BLEND_BLOCK}
+                )
         return (
             dh if ctx.needs_input_grad[0] else None,
             dmsg if ctx.needs_input_grad[1] else None,
             df if ctx.needs_input_grad[2] else None,
             dm if ctx.needs_input_grad[3] else None,
         )
+
+
+@triton.jit(do_not_specialize=["num_rows", "hidden"])
+def _tanh_gate_blend_rms_norm_fwd_kernel(
+    h_ptr,
+    msg_ptr,
+    f_ptr,
+    m_ptr,
+    w_ptr,
+    out_ptr,
+    rstd_ptr,
+    num_rows,
+    hidden,
+    eps,
+    SAVE_RSTD: tl.constexpr,
+    SINGLE_PASS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    SPLIT_TILE: tl.constexpr = False,
+    BLOCK_H1: tl.constexpr = 1,
+    PACKED_FM: tl.constexpr = False,
+):
+    """Fused ``RMSNorm((1 - tanh(f)) * h + tanh(m) * msg, w).to(out_dtype)`` without materializing fp32 ``blended``."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= num_rows:
+        return
+    base = row * hidden
+    f_base = (2 * base) if PACKED_FM else base
+    m_base = (f_base + hidden) if PACKED_FM else base
+    out_dtype = out_ptr.dtype.element_ty
+    inv_h = 1.0 / hidden
+
+    if SPLIT_TILE:
+        c0 = tl.arange(0, BLOCK_H)
+        c1 = BLOCK_H + tl.arange(0, BLOCK_H1)
+        h0 = tl.load(h_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
+        h1 = tl.load(h_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
+        msg0 = tl.load(msg_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
+        msg1 = tl.load(msg_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
+        tf0 = tanh(tl.load(f_ptr + f_base + c0, eviction_policy="evict_first").to(tl.float32))
+        tf1 = tanh(tl.load(f_ptr + f_base + c1, eviction_policy="evict_first").to(tl.float32))
+        tm0 = tanh(tl.load(m_ptr + m_base + c0, eviction_policy="evict_first").to(tl.float32))
+        tm1 = tanh(tl.load(m_ptr + m_base + c1, eviction_policy="evict_first").to(tl.float32))
+        y0 = (1.0 - tf0) * h0 + tm0 * msg0
+        y1 = (1.0 - tf1) * h1 + tm1 * msg1
+        rstd = tl.rsqrt((tl.sum(y0 * y0, axis=0) + tl.sum(y1 * y1, axis=0)) * inv_h + eps)
+        if SAVE_RSTD:
+            tl.store(rstd_ptr + row, rstd)
+        w0 = tl.load(w_ptr + c0).to(tl.float32)
+        w1 = tl.load(w_ptr + c1).to(tl.float32)
+        tl.store(out_ptr + base + c0, (y0 * rstd * w0).to(out_dtype))
+        tl.store(out_ptr + base + c1, (y1 * rstd * w1).to(out_dtype))
+    elif SINGLE_PASS:
+        cols = tl.arange(0, BLOCK_H)
+        in_col = cols < hidden
+        h = tl.load(h_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        msg = tl.load(msg_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        tf = tanh(tl.load(f_ptr + f_base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32))
+        tm = tanh(tl.load(m_ptr + m_base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32))
+        y = (1.0 - tf) * h + tm * msg
+        rstd = tl.rsqrt(tl.sum(y * y, axis=0) * inv_h + eps)
+        if SAVE_RSTD:
+            tl.store(rstd_ptr + row, rstd)
+        w = tl.load(w_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+        tl.store(out_ptr + base + cols, (y * rstd * w).to(out_dtype), mask=in_col, eviction_policy="evict_first")
+    else:
+        sq = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for start in range(0, hidden, BLOCK_H):
+            cols = start + tl.arange(0, BLOCK_H)
+            in_col = cols < hidden
+            h = tl.load(h_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            msg = tl.load(msg_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            tf = tanh(tl.load(f_ptr + f_base + cols, mask=in_col, other=0.0).to(tl.float32))
+            tm = tanh(tl.load(m_ptr + m_base + cols, mask=in_col, other=0.0).to(tl.float32))
+            y = (1.0 - tf) * h + tm * msg
+            sq += y * y
+        rstd = tl.rsqrt(tl.sum(sq, axis=0) * inv_h + eps)
+        if SAVE_RSTD:
+            tl.store(rstd_ptr + row, rstd)
+        for start in range(0, hidden, BLOCK_H):
+            cols = start + tl.arange(0, BLOCK_H)
+            in_col = cols < hidden
+            h = tl.load(h_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            msg = tl.load(msg_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            tf = tanh(
+                tl.load(f_ptr + f_base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            )
+            tm = tanh(
+                tl.load(m_ptr + m_base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            )
+            y = (1.0 - tf) * h + tm * msg
+            w = tl.load(w_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+            tl.store(out_ptr + base + cols, (y * rstd * w).to(out_dtype), mask=in_col, eviction_policy="evict_first")
+
+
+@triton.jit(do_not_specialize=["num_rows", "hidden"])
+def _tanh_gate_blend_rms_norm_bwd_kernel(
+    h_ptr,
+    msg_ptr,
+    f_ptr,
+    m_ptr,
+    w_ptr,
+    rstd_ptr,
+    dy_ptr,
+    dh_ptr,
+    dmsg_ptr,
+    df_ptr,
+    dm_ptr,
+    dw_part_ptr,
+    num_rows,
+    hidden,
+    NEED_H: tl.constexpr,
+    NEED_MSG: tl.constexpr,
+    NEED_F: tl.constexpr,
+    NEED_M: tl.constexpr,
+    NEED_W: tl.constexpr,
+    SINGLE_PASS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    DNW_STRIPES: tl.constexpr,
+    SPLIT_TILE: tl.constexpr = False,
+    BLOCK_H1: tl.constexpr = 1,
+    PACKED_FM: tl.constexpr = False,
+):
+    """Fused backward recomputing ``y`` in registers so fp32 ``blended`` is never saved."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= num_rows:
+        return
+    base = row * hidden
+    f_base = (2 * base) if PACKED_FM else base
+    m_base = (f_base + hidden) if PACKED_FM else base
+    inv_h = 1.0 / hidden
+    rstd = tl.load(rstd_ptr + row).to(tl.float32)
+    stripe_base = (row % DNW_STRIPES) * hidden
+
+    if SPLIT_TILE:
+        c0 = tl.arange(0, BLOCK_H)
+        c1 = BLOCK_H + tl.arange(0, BLOCK_H1)
+        h0 = tl.load(h_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
+        h1 = tl.load(h_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
+        msg0 = tl.load(msg_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
+        msg1 = tl.load(msg_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
+        tf0 = tanh(tl.load(f_ptr + f_base + c0, eviction_policy="evict_first").to(tl.float32))
+        tf1 = tanh(tl.load(f_ptr + f_base + c1, eviction_policy="evict_first").to(tl.float32))
+        tm0 = tanh(tl.load(m_ptr + m_base + c0, eviction_policy="evict_first").to(tl.float32))
+        tm1 = tanh(tl.load(m_ptr + m_base + c1, eviction_policy="evict_first").to(tl.float32))
+        y0 = (1.0 - tf0) * h0 + tm0 * msg0
+        y1 = (1.0 - tf1) * h1 + tm1 * msg1
+        dy0 = tl.load(dy_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
+        dy1 = tl.load(dy_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
+        if NEED_W:
+            tl.atomic_add(dw_part_ptr + stripe_base + c0, dy0 * (y0 * rstd))
+            tl.atomic_add(dw_part_ptr + stripe_base + c1, dy1 * (y1 * rstd))
+        if NEED_H or NEED_MSG or NEED_F or NEED_M:
+            w0 = tl.load(w_ptr + c0).to(tl.float32)
+            w1 = tl.load(w_ptr + c1).to(tl.float32)
+            dy_w0 = dy0 * w0
+            dy_w1 = dy1 * w1
+            coeff = rstd * rstd * rstd * ((tl.sum(dy_w0 * y0, axis=0) + tl.sum(dy_w1 * y1, axis=0)) * inv_h)
+            dy_y0 = dy_w0 * rstd - y0 * coeff
+            dy_y1 = dy_w1 * rstd - y1 * coeff
+            if NEED_H:
+                dh_dtype = dh_ptr.dtype.element_ty
+                tl.store(dh_ptr + base + c0, (dy_y0 * (1.0 - tf0)).to(dh_dtype), eviction_policy="evict_first")
+                tl.store(dh_ptr + base + c1, (dy_y1 * (1.0 - tf1)).to(dh_dtype), eviction_policy="evict_first")
+            if NEED_MSG:
+                dmsg_dtype = dmsg_ptr.dtype.element_ty
+                tl.store(dmsg_ptr + base + c0, (dy_y0 * tm0).to(dmsg_dtype), eviction_policy="evict_first")
+                tl.store(dmsg_ptr + base + c1, (dy_y1 * tm1).to(dmsg_dtype), eviction_policy="evict_first")
+            if NEED_F:
+                df_dtype = df_ptr.dtype.element_ty
+                tl.store(
+                    df_ptr + f_base + c0, (-dy_y0 * h0 * (1.0 - tf0 * tf0)).to(df_dtype), eviction_policy="evict_first"
+                )
+                tl.store(
+                    df_ptr + f_base + c1, (-dy_y1 * h1 * (1.0 - tf1 * tf1)).to(df_dtype), eviction_policy="evict_first"
+                )
+            if NEED_M:
+                dm_dtype = dm_ptr.dtype.element_ty
+                tl.store(
+                    dm_ptr + m_base + c0,
+                    (dy_y0 * msg0 * (1.0 - tm0 * tm0)).to(dm_dtype),
+                    eviction_policy="evict_first",
+                )
+                tl.store(
+                    dm_ptr + m_base + c1,
+                    (dy_y1 * msg1 * (1.0 - tm1 * tm1)).to(dm_dtype),
+                    eviction_policy="evict_first",
+                )
+    elif SINGLE_PASS:
+        cols = tl.arange(0, BLOCK_H)
+        in_col = cols < hidden
+        h = tl.load(h_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        msg = tl.load(msg_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        tf = tanh(tl.load(f_ptr + f_base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32))
+        tm = tanh(tl.load(m_ptr + m_base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32))
+        y = (1.0 - tf) * h + tm * msg
+        dy = tl.load(dy_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        if NEED_W:
+            tl.atomic_add(dw_part_ptr + stripe_base + cols, dy * (y * rstd), mask=in_col)
+        if NEED_H or NEED_MSG or NEED_F or NEED_M:
+            w = tl.load(w_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+            dy_w = dy * w
+            coeff = rstd * rstd * rstd * (tl.sum(dy_w * y, axis=0) * inv_h)
+            dy_y = dy_w * rstd - y * coeff
+            if NEED_H:
+                tl.store(
+                    dh_ptr + base + cols,
+                    (dy_y * (1.0 - tf)).to(dh_ptr.dtype.element_ty),
+                    mask=in_col,
+                    eviction_policy="evict_first",
+                )
+            if NEED_MSG:
+                tl.store(
+                    dmsg_ptr + base + cols,
+                    (dy_y * tm).to(dmsg_ptr.dtype.element_ty),
+                    mask=in_col,
+                    eviction_policy="evict_first",
+                )
+            if NEED_F:
+                tl.store(
+                    df_ptr + f_base + cols,
+                    (-dy_y * h * (1.0 - tf * tf)).to(df_ptr.dtype.element_ty),
+                    mask=in_col,
+                    eviction_policy="evict_first",
+                )
+            if NEED_M:
+                tl.store(
+                    dm_ptr + m_base + cols,
+                    (dy_y * msg * (1.0 - tm * tm)).to(dm_ptr.dtype.element_ty),
+                    mask=in_col,
+                    eviction_policy="evict_first",
+                )
+    else:
+        dot = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for start in range(0, hidden, BLOCK_H):
+            cols = start + tl.arange(0, BLOCK_H)
+            in_col = cols < hidden
+            h = tl.load(h_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            msg = tl.load(msg_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            tf = tanh(tl.load(f_ptr + f_base + cols, mask=in_col, other=0.0).to(tl.float32))
+            tm = tanh(tl.load(m_ptr + m_base + cols, mask=in_col, other=0.0).to(tl.float32))
+            y = (1.0 - tf) * h + tm * msg
+            dy = tl.load(dy_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            if NEED_W:
+                tl.atomic_add(dw_part_ptr + stripe_base + cols, dy * (y * rstd), mask=in_col)
+            if NEED_H or NEED_MSG or NEED_F or NEED_M:
+                w = tl.load(w_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+                dot += (dy * w) * y
+        if NEED_H or NEED_MSG or NEED_F or NEED_M:
+            coeff = rstd * rstd * rstd * (tl.sum(dot, axis=0) * inv_h)
+            for start in range(0, hidden, BLOCK_H):
+                cols = start + tl.arange(0, BLOCK_H)
+                in_col = cols < hidden
+                h = tl.load(h_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                msg = tl.load(msg_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                tf = tanh(
+                    tl.load(f_ptr + f_base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+                )
+                tm = tanh(
+                    tl.load(m_ptr + m_base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+                )
+                y = (1.0 - tf) * h + tm * msg
+                dy = tl.load(dy_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                w = tl.load(w_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+                dy_y = (dy * w) * rstd - y * coeff
+                if NEED_H:
+                    tl.store(
+                        dh_ptr + base + cols,
+                        (dy_y * (1.0 - tf)).to(dh_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
+                if NEED_MSG:
+                    tl.store(
+                        dmsg_ptr + base + cols,
+                        (dy_y * tm).to(dmsg_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
+                if NEED_F:
+                    tl.store(
+                        df_ptr + f_base + cols,
+                        (-dy_y * h * (1.0 - tf * tf)).to(df_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
+                if NEED_M:
+                    tl.store(
+                        dm_ptr + m_base + cols,
+                        (dy_y * msg * (1.0 - tm * tm)).to(dm_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
+
+
+def _launch_tanh_gate_blend_rms_norm_fwd(
+    hidden: torch.Tensor,
+    message: torch.Tensor,
+    forget_logits: torch.Tensor,
+    message_logits: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    out_dtype: torch.dtype,
+    *,
+    save_rstd: bool,
+    packed_fm: bool = False,
+):
+    h_dim = hidden.shape[-1]
+    lead_shape = hidden.shape[:-1]
+    num_rows = hidden.numel() // h_dim
+    h_2d = hidden.contiguous().reshape(num_rows, h_dim)
+    msg_2d = message.contiguous().reshape(num_rows, h_dim)
+    if packed_fm:
+        f_2d = forget_logits.contiguous().reshape(num_rows, 2 * h_dim)
+        m_2d = f_2d
+    else:
+        f_2d = forget_logits.contiguous().reshape(num_rows, h_dim)
+        m_2d = message_logits.contiguous().reshape(num_rows, h_dim)
+    w_1d = norm_weight.contiguous().reshape(h_dim)
+    out = torch.empty((num_rows, h_dim), device=hidden.device, dtype=out_dtype)
+    rstd = torch.empty((num_rows,), device=hidden.device, dtype=torch.float32) if save_rstd else None
+    if num_rows > 0:
+        single_pass, split_tile, block_h, block_h1, num_warps = _dual_norm_launch(h_dim)
+        rstd_arg = rstd if rstd is not None else out
+        dev_idx = (h_2d.device.index or 0) if h_2d.is_cuda else -1
+        align_or = (
+            (
+                h_2d.data_ptr()
+                | msg_2d.data_ptr()
+                | f_2d.data_ptr()
+                | m_2d.data_ptr()
+                | w_1d.data_ptr()
+                | out.data_ptr()
+                | rstd_arg.data_ptr()
+            )
+            & 15
+        ) | ((num_rows | (2 * h_dim if packed_fm else h_dim)) >> 31)
+        key = (
+            _tanh_gate_blend_rms_norm_fwd_kernel,
+            dev_idx,
+            h_2d.dtype,
+            msg_2d.dtype,
+            f_2d.dtype,
+            m_2d.dtype,
+            w_1d.dtype,
+            out_dtype,
+            rstd_arg.dtype,
+            save_rstd,
+            single_pass,
+            split_tile,
+            block_h,
+            block_h1,
+            packed_fm,
+            num_warps,
+        )
+        args = (h_2d, msg_2d, f_2d, m_2d, w_1d, out, rstd_arg, num_rows, h_dim, float(eps))
+        if not try_direct_launch(_tanh_gate_blend_rms_norm_fwd_kernel, num_rows, 1, 1, key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _tanh_gate_blend_rms_norm_fwd_kernel,
+                (num_rows,),
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {
+                    "SAVE_RSTD": save_rstd,
+                    "SINGLE_PASS": single_pass,
+                    "BLOCK_H": block_h,
+                    "SPLIT_TILE": split_tile,
+                    "BLOCK_H1": block_h1,
+                    "PACKED_FM": packed_fm,
+                    "num_warps": num_warps,
+                },
+            )
+    return out.reshape(*lead_shape, h_dim), h_2d, msg_2d, f_2d, m_2d, w_1d, rstd, num_rows, h_dim
+
+
+def _launch_tanh_gate_blend_rms_norm_bwd(
+    h_2d: torch.Tensor,
+    msg_2d: torch.Tensor,
+    f_2d: torch.Tensor,
+    m_2d: torch.Tensor,
+    w_1d: torch.Tensor,
+    rstd: torch.Tensor,
+    grad_out: torch.Tensor,
+    dh: torch.Tensor,
+    dmsg: torch.Tensor,
+    df: torch.Tensor,
+    dm: torch.Tensor,
+    dw_part: torch.Tensor,
+    num_rows: int,
+    h_dim: int,
+    *,
+    need_h: bool,
+    need_msg: bool,
+    need_f: bool,
+    need_m: bool,
+    need_w: bool,
+    packed_fm: bool = False,
+) -> None:
+    if num_rows <= 0:
+        return
+    dy_2d = grad_out.contiguous().reshape(num_rows, h_dim)
+    single_pass, split_tile, block_h, block_h1, num_warps = _dual_norm_launch(h_dim)
+    dev_idx = (h_2d.device.index or 0) if h_2d.is_cuda else -1
+    align_or = (
+        (
+            h_2d.data_ptr()
+            | msg_2d.data_ptr()
+            | f_2d.data_ptr()
+            | m_2d.data_ptr()
+            | w_1d.data_ptr()
+            | rstd.data_ptr()
+            | dy_2d.data_ptr()
+            | dh.data_ptr()
+            | dmsg.data_ptr()
+            | df.data_ptr()
+            | dm.data_ptr()
+            | dw_part.data_ptr()
+        )
+        & 15
+    ) | ((num_rows | (2 * h_dim if packed_fm else h_dim)) >> 31)
+    key = (
+        _tanh_gate_blend_rms_norm_bwd_kernel,
+        dev_idx,
+        h_2d.dtype,
+        msg_2d.dtype,
+        f_2d.dtype,
+        m_2d.dtype,
+        w_1d.dtype,
+        dy_2d.dtype,
+        dw_part.dtype,
+        need_h,
+        need_msg,
+        need_f,
+        need_m,
+        need_w,
+        single_pass,
+        split_tile,
+        block_h,
+        block_h1,
+        _DNW_STRIPES,
+        packed_fm,
+        num_warps,
+    )
+    args = (h_2d, msg_2d, f_2d, m_2d, w_1d, rstd, dy_2d, dh, dmsg, df, dm, dw_part, num_rows, h_dim)
+    if not try_direct_launch(_tanh_gate_blend_rms_norm_bwd_kernel, num_rows, 1, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _tanh_gate_blend_rms_norm_bwd_kernel,
+            (num_rows,),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "NEED_H": need_h,
+                "NEED_MSG": need_msg,
+                "NEED_F": need_f,
+                "NEED_M": need_m,
+                "NEED_W": need_w,
+                "SINGLE_PASS": single_pass,
+                "BLOCK_H": block_h,
+                "DNW_STRIPES": _DNW_STRIPES,
+                "SPLIT_TILE": split_tile,
+                "BLOCK_H1": block_h1,
+                "PACKED_FM": packed_fm,
+                "num_warps": num_warps,
+            },
+        )
+
+
+class _TanhGateBlendRmsNormFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        hidden: torch.Tensor,
+        message: torch.Tensor,
+        forget_logits: torch.Tensor,
+        message_logits: torch.Tensor,
+        norm_weight: torch.Tensor,
+        eps: float,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        need_any = any(ctx.needs_input_grad[:5])
+        out, h_2d, msg_2d, f_2d, m_2d, w_1d, rstd, num_rows, h_dim = _launch_tanh_gate_blend_rms_norm_fwd(
+            hidden, message, forget_logits, message_logits, norm_weight, eps, out_dtype, save_rstd=need_any
+        )
+        if need_any:
+            ctx.save_for_backward(h_2d, msg_2d, f_2d, m_2d, w_1d, rstd)
+            ctx.meta = (
+                hidden.shape,
+                message.shape,
+                forget_logits.shape,
+                message_logits.shape,
+                norm_weight.shape,
+                num_rows,
+                h_dim,
+            )
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        need_h, need_msg, need_f, need_m, need_w = ctx.needs_input_grad[:5]
+        if not (need_h or need_msg or need_f or need_m or need_w):
+            return None, None, None, None, None, None, None
+        h_2d, msg_2d, f_2d, m_2d, w_1d, rstd = ctx.saved_tensors
+        h_shape, msg_shape, f_shape, m_shape, w_shape, num_rows, h_dim = ctx.meta
+        dh = torch.empty_like(h_2d) if need_h else h_2d
+        dmsg = torch.empty_like(msg_2d) if need_msg else msg_2d
+        df = torch.empty_like(f_2d) if need_f else f_2d
+        dm = torch.empty_like(m_2d) if need_m else m_2d
+        dw_part = torch.zeros((_DNW_STRIPES, h_dim), device=h_2d.device, dtype=torch.float32) if need_w else w_1d
+        _launch_tanh_gate_blend_rms_norm_bwd(
+            h_2d,
+            msg_2d,
+            f_2d,
+            m_2d,
+            w_1d,
+            rstd,
+            grad_out,
+            dh,
+            dmsg,
+            df,
+            dm,
+            dw_part,
+            num_rows,
+            h_dim,
+            need_h=need_h,
+            need_msg=need_msg,
+            need_f=need_f,
+            need_m=need_m,
+            need_w=need_w,
+            packed_fm=False,
+        )
+        dw = dw_part.sum(dim=0).to(w_1d.dtype).reshape(w_shape) if need_w else None
+        return (
+            dh.reshape(h_shape) if need_h else None,
+            dmsg.reshape(msg_shape) if need_msg else None,
+            df.reshape(f_shape) if need_f else None,
+            dm.reshape(m_shape) if need_m else None,
+            dw,
+            None,
+            None,
+        )
+
+
+def _project_packed_fm(
+    gh_2d: torch.Tensor,
+    forget_w: torch.Tensor,
+    forget_b: torch.Tensor | None,
+    msg_w: torch.Tensor,
+    msg_b: torch.Tensor | None,
+    proj_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    h_dim = forget_w.shape[0]
+    gh_c = gh_2d if gh_2d.dtype == proj_dtype else gh_2d.to(proj_dtype)
+    wf_c = forget_w if forget_w.dtype == proj_dtype else forget_w.to(proj_dtype)
+    wm_c = msg_w if msg_w.dtype == proj_dtype else msg_w.to(proj_dtype)
+    w_fm = torch.cat((wf_c, wm_c), dim=0)
+    b_fm: torch.Tensor | None = None
+    if forget_b is not None or msg_b is not None:
+        fb = (
+            (forget_b if forget_b.dtype == proj_dtype else forget_b.to(proj_dtype))
+            if forget_b is not None
+            else torch.zeros(h_dim, device=forget_w.device, dtype=proj_dtype)
+        )
+        mb = (
+            (msg_b if msg_b.dtype == proj_dtype else msg_b.to(proj_dtype))
+            if msg_b is not None
+            else torch.zeros(h_dim, device=msg_w.device, dtype=proj_dtype)
+        )
+        b_fm = torch.cat((fb, mb), dim=0)
+    with torch.amp.autocast(gh_c.device.type, enabled=False):
+        fm_2d = torch.nn.functional.linear(gh_c, w_fm, b_fm)
+    return fm_2d, gh_c, w_fm
+
+
+class _Rank64TanhGateBlendRmsNormFunction(torch.autograd.Function):
+    """Fused rank-64 ``[forget_gate_proj; message_gate_proj]`` + tanh-gate blend + RMSNorm: drops saving ``[T, 2H]``
+    gate logits across backward (``-72/-144 MiB/gate @8k``, ``-6.75/-13.5 GiB`` across 96 Inkling-2-Mini gates) by
+    recomputing them from compact ``gate_hidden [T, 64]`` in one stacked GEMM."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden: torch.Tensor,
+        message: torch.Tensor,
+        gate_hidden: torch.Tensor,
+        forget_w: torch.Tensor,
+        forget_b: torch.Tensor | None,
+        msg_w: torch.Tensor,
+        msg_b: torch.Tensor | None,
+        norm_weight: torch.Tensor,
+        eps: float,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        need_any = any(ctx.needs_input_grad[:8])
+        h_dim = hidden.shape[-1]
+        num_rows = hidden.numel() // h_dim
+        gate_dim = gate_hidden.shape[-1]
+        proj_dtype = (
+            torch.get_autocast_dtype("cuda")
+            if (hidden.is_cuda and torch.is_autocast_enabled("cuda"))
+            else forget_w.dtype
+        )
+        gh_2d = gate_hidden.contiguous().reshape(num_rows, gate_dim)
+        fm_2d, _, _ = _project_packed_fm(gh_2d, forget_w, forget_b, msg_w, msg_b, proj_dtype)
+        out, h_2d, msg_2d, _, _, w_1d, rstd, _, _ = _launch_tanh_gate_blend_rms_norm_fwd(
+            hidden, message, fm_2d, fm_2d, norm_weight, eps, out_dtype, save_rstd=need_any, packed_fm=True
+        )
+        del fm_2d
+        if need_any:
+            ctx.save_for_backward(h_2d, msg_2d, gh_2d, forget_w, forget_b, msg_w, msg_b, w_1d, rstd)
+            ctx.meta = (
+                hidden.shape,
+                message.shape,
+                gate_hidden.shape,
+                gate_hidden.dtype,
+                norm_weight.shape,
+                num_rows,
+                h_dim,
+                proj_dtype,
+            )
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        need_h, need_msg, need_gh, need_wf, need_bf, need_wm, need_bm, need_nw = ctx.needs_input_grad[:8]
+        need_f = need_gh or need_wf or need_bf
+        need_m = need_gh or need_wm or need_bm
+        if not (need_h or need_msg or need_f or need_m or need_nw):
+            return (None,) * 10
+        h_2d, msg_2d, gh_2d, forget_w, forget_b, msg_w, msg_b, w_1d, rstd = ctx.saved_tensors
+        h_shape, msg_shape, gh_shape, gh_dtype, w_shape, num_rows, h_dim, proj_dtype = ctx.meta
+        if num_rows == 0:
+            return (
+                torch.zeros(h_shape, device=h_2d.device, dtype=h_2d.dtype) if need_h else None,
+                torch.zeros(msg_shape, device=msg_2d.device, dtype=msg_2d.dtype) if need_msg else None,
+                torch.zeros(gh_shape, device=gh_2d.device, dtype=gh_dtype) if need_gh else None,
+                torch.zeros_like(forget_w) if need_wf else None,
+                torch.zeros_like(forget_b) if (need_bf and forget_b is not None) else None,
+                torch.zeros_like(msg_w) if need_wm else None,
+                torch.zeros_like(msg_b) if (need_bm and msg_b is not None) else None,
+                torch.zeros(w_shape, device=w_1d.device, dtype=w_1d.dtype) if need_nw else None,
+                None,
+                None,
+            )
+        fm_2d, gh_c, w_fm = _project_packed_fm(gh_2d, forget_w, forget_b, msg_w, msg_b, proj_dtype)
+        dh = torch.empty_like(h_2d) if need_h else h_2d
+        dmsg = torch.empty_like(msg_2d) if need_msg else msg_2d
+        dfm_2d = torch.empty_like(fm_2d) if (need_f or need_m) else fm_2d
+        dw_part = torch.zeros((_DNW_STRIPES, h_dim), device=h_2d.device, dtype=torch.float32) if need_nw else w_1d
+        _launch_tanh_gate_blend_rms_norm_bwd(
+            h_2d,
+            msg_2d,
+            fm_2d,
+            fm_2d,
+            w_1d,
+            rstd,
+            grad_out,
+            dh,
+            dmsg,
+            dfm_2d,
+            dfm_2d,
+            dw_part,
+            num_rows,
+            h_dim,
+            need_h=need_h,
+            need_msg=need_msg,
+            need_f=need_f,
+            need_m=need_m,
+            need_w=need_nw,
+            packed_fm=True,
+        )
+        del fm_2d
+        dgh: torch.Tensor | None = None
+        dw_f: torch.Tensor | None = None
+        dw_m: torch.Tensor | None = None
+        db_f: torch.Tensor | None = None
+        db_m: torch.Tensor | None = None
+        with torch.amp.autocast(h_2d.device.type, enabled=False):
+            if need_gh:
+                dgh_2d = torch.mm(dfm_2d, w_fm)
+                dgh = (dgh_2d if dgh_2d.dtype == gh_dtype else dgh_2d.to(gh_dtype)).reshape(gh_shape)
+            if need_wf and need_wm:
+                dw_fm = torch.mm(dfm_2d.t(), gh_c)
+                dw_f = dw_fm[:h_dim].to(forget_w.dtype).contiguous()
+                dw_m = dw_fm[h_dim:].to(msg_w.dtype).contiguous()
+            elif need_wf:
+                dw_f = torch.mm(dfm_2d[:, :h_dim].t(), gh_c).to(forget_w.dtype)
+            elif need_wm:
+                dw_m = torch.mm(dfm_2d[:, h_dim:].t(), gh_c).to(msg_w.dtype)
+            if need_bf and forget_b is not None:
+                db_f = (
+                    dfm_2d[:, :h_dim].sum(dim=0, dtype=torch.float32)
+                    if forget_b.dtype == torch.float32
+                    else dfm_2d[:, :h_dim].sum(dim=0).to(forget_b.dtype)
+                )
+            if need_bm and msg_b is not None:
+                db_m = (
+                    dfm_2d[:, h_dim:].sum(dim=0, dtype=torch.float32)
+                    if msg_b.dtype == torch.float32
+                    else dfm_2d[:, h_dim:].sum(dim=0).to(msg_b.dtype)
+                )
+        del dfm_2d, w_fm
+        dw_norm = dw_part.sum(dim=0).to(w_1d.dtype).reshape(w_shape) if need_nw else None
+        return (
+            dh.reshape(h_shape) if need_h else None,
+            dmsg.reshape(msg_shape) if need_msg else None,
+            dgh,
+            dw_f,
+            db_f,
+            dw_m,
+            db_m,
+            dw_norm,
+            None,
+            None,
+        )
+
+
+def fused_rank64_tanh_gate_blend_rms_norm(
+    hidden: torch.Tensor,
+    message: torch.Tensor,
+    gate_hidden: torch.Tensor,
+    forget_w: torch.Tensor,
+    forget_b: torch.Tensor | None,
+    msg_w: torch.Tensor,
+    msg_b: torch.Tensor | None,
+    norm_weight: torch.Tensor,
+    eps: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Fused stacked ``[forget_gate_proj; message_gate_proj]`` + tanh-gate blend + RMSNorm dropping ``[T, 2H]``
+    gate logits across backward."""
+    if not torch.is_grad_enabled():
+        h_dim = hidden.shape[-1]
+        num_rows = hidden.numel() // h_dim
+        proj_dtype = (
+            torch.get_autocast_dtype("cuda")
+            if (hidden.is_cuda and torch.is_autocast_enabled("cuda"))
+            else forget_w.dtype
+        )
+        gh_2d = gate_hidden.contiguous().reshape(num_rows, gate_hidden.shape[-1])
+        fm_2d, _, _ = _project_packed_fm(gh_2d, forget_w, forget_b, msg_w, msg_b, proj_dtype)
+        out, *_ = _launch_tanh_gate_blend_rms_norm_fwd(
+            hidden, message, fm_2d, fm_2d, norm_weight, eps, out_dtype, save_rstd=False, packed_fm=True
+        )
+        return out
+    return _Rank64TanhGateBlendRmsNormFunction.apply(
+        hidden, message, gate_hidden, forget_w, forget_b, msg_w, msg_b, norm_weight, float(eps), out_dtype
+    )
+
+
+def fused_tanh_gate_blend_rms_norm(
+    hidden: torch.Tensor,
+    message: torch.Tensor,
+    forget_logits: torch.Tensor,
+    message_logits: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Fused ``RMSNorm((1 - tanh(f)) * h + tanh(m) * msg, norm_weight).to(out_dtype)`` in one Triton pass."""
+    if not torch.is_grad_enabled():
+        out, *_ = _launch_tanh_gate_blend_rms_norm_fwd(
+            hidden, message, forget_logits, message_logits, norm_weight, eps, out_dtype, save_rstd=False
+        )
+        return out
+    return _TanhGateBlendRmsNormFunction.apply(
+        hidden, message, forget_logits, message_logits, norm_weight, float(eps), out_dtype
+    )
 
 
 def supports_fused_attention_residual(*tensors: torch.Tensor) -> bool:
@@ -5861,10 +6969,12 @@ def fused_attention_residual_blocks_rms_norm(
     emit_dx_blocks_box: list[list[torch.Tensor | None] | None] | None = None,
     emit_block_grad_mask: int = 0,
     emit_last_skip_box: list[torch.Tensor | None] | None = None,
+    stats_slot: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None] | None = None,
 ) -> torch.Tensor:
     """Fused zero-copy attention residual + ``Inkling2RMSNorm`` + cast returning contiguous ``[num_q, *lead, H]``."""
     if not torch.is_grad_enabled():
-        out, _, _ = _run_attention_residual_blocks_rms_norm_fwd(
+        want_stats = stats_slot is not None
+        out, saved, _ = _run_attention_residual_blocks_rms_norm_fwd(
             partial_block_states,
             queries,
             norm_weights,
@@ -5872,8 +6982,11 @@ def fused_attention_residual_blocks_rms_norm(
             float(norm_eps),
             out_dtype,
             blocks,
-            save_stats=False,
+            save_stats=want_stats,
         )
+        if want_stats and stats_slot is not None and saved is not None:
+            rstd, logits, weights, out_rstd = saved[3], saved[4], saved[5], saved[6]
+            stats_slot[0] = (rstd.detach(), logits.detach(), weights.detach(), out_rstd.detach())
         return out
     return _BlockAttentionResidualBlocksRmsNormFunction.apply(
         partial_block_states,
@@ -5881,6 +6994,43 @@ def fused_attention_residual_blocks_rms_norm(
         norm_weights,
         float(eps),
         float(norm_eps),
+        out_dtype,
+        skip_dxp_box,
+        accum_dx_blocks_box,
+        emit_dx_blocks_box,
+        int(emit_block_grad_mask),
+        emit_last_skip_box,
+        *blocks,
+    )
+
+
+def replay_attention_residual_blocks_rms_norm(
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+    norm_weights: torch.Tensor,
+    saved_out: torch.Tensor,
+    rstd: torch.Tensor,
+    logits: torch.Tensor,
+    weights: torch.Tensor,
+    out_rstd: torch.Tensor,
+    out_dtype: torch.dtype,
+    *blocks: torch.Tensor,
+    skip_dxp_box: list[torch.Tensor | None] | None = None,
+    accum_dx_blocks_box: list[list[torch.Tensor | None] | None] | None = None,
+    emit_dx_blocks_box: list[list[torch.Tensor | None] | None] | None = None,
+    emit_block_grad_mask: int = 0,
+    emit_last_skip_box: list[torch.Tensor | None] | None = None,
+) -> torch.Tensor:
+    """Zero-launch Pass-2 replay of :func:`fused_attention_residual_blocks_rms_norm`."""
+    if not torch.is_grad_enabled():
+        out_view = saved_out.detach()
+        return out_view.view_as(out_view)
+    return _ReplayBlockAttentionResidualBlocksRmsNormFunction.apply(
+        partial_block_states,
+        queries,
+        norm_weights,
+        (saved_out, rstd, logits, weights, out_rstd),
+        None,
         out_dtype,
         skip_dxp_box,
         accum_dx_blocks_box,
@@ -6002,6 +7152,15 @@ def warm_inkling2_residual_kernels(
                                 )
                                 torch.autograd.grad(out_rn_both.sum(), rn_targets)
         if with_message_gate:
+            for num_q in sorted(set(query_counts)):
+                for partial_dtype in {block_dtype, torch.float32}:
+                    partial_mg = torch.zeros(1, hidden, device=device, dtype=partial_dtype, requires_grad=True)
+                    blk_mg = torch.zeros(1, hidden, device=device, dtype=block_dtype, requires_grad=True)
+                    q_mg = torch.zeros(num_q, hidden, device=device, dtype=query_dtype)
+                    with torch.no_grad():
+                        fused_attention_residual_blocks(partial_mg.detach(), q_mg, eps, blk_mg.detach())
+                    out_mg = fused_attention_residual_blocks(partial_mg, q_mg, eps, blk_mg)
+                    torch.autograd.grad(out_mg.sum(), (partial_mg, blk_mg))
             for h_dtype in {block_dtype, torch.float32}:
                 h = torch.zeros(1, hidden, device=device, dtype=h_dtype, requires_grad=True)
                 msg = torch.zeros(1, hidden, device=device, dtype=torch.float32, requires_grad=True)
@@ -6012,3 +7171,37 @@ def warm_inkling2_residual_kernels(
                     m_log = torch.zeros(1, hidden, device=device, dtype=proj_dtype, requires_grad=True)
                     blended = fused_tanh_gate_blend(h, msg, f_log, m_log)
                     torch.autograd.grad(blended.sum(), (h, msg, f_log, m_log))
+                    gh_w = torch.zeros(1, 64, device=device, dtype=proj_dtype, requires_grad=True)
+                    wf_w = torch.zeros(hidden, 64, device=device, dtype=proj_dtype)
+                    wm_w = torch.zeros(hidden, 64, device=device, dtype=proj_dtype)
+                    for nw_dtype in {block_dtype, torch.float32}:
+                        nw_mg = torch.ones(hidden, device=device, dtype=nw_dtype)
+                        with torch.no_grad():
+                            fused_tanh_gate_blend_rms_norm(
+                                h.detach(), msg.detach(), f_log.detach(), m_log.detach(), nw_mg, eps, block_dtype
+                            )
+                        for req_w in (False, True):
+                            nw_r = torch.ones(hidden, device=device, dtype=nw_dtype, requires_grad=req_w)
+                            out_bm = fused_tanh_gate_blend_rms_norm(h, msg, f_log, m_log, nw_r, eps, block_dtype)
+                            targs = (h, msg, f_log, m_log, nw_r) if req_w else (h, msg, f_log, m_log)
+                            torch.autograd.grad(out_bm.sum(), targs)
+                        with torch.no_grad():
+                            fused_rank64_tanh_gate_blend_rms_norm(
+                                h.detach(),
+                                msg.detach(),
+                                gh_w.detach(),
+                                wf_w,
+                                None,
+                                wm_w,
+                                None,
+                                nw_mg,
+                                eps,
+                                block_dtype,
+                            )
+                        for req_w in (False, True):
+                            nw_r = torch.ones(hidden, device=device, dtype=nw_dtype, requires_grad=req_w)
+                            out_r64 = fused_rank64_tanh_gate_blend_rms_norm(
+                                h, msg, gh_w, wf_w, None, wm_w, None, nw_r, eps, block_dtype
+                            )
+                            targs_r64 = (h, msg, gh_w, nw_r) if req_w else (h, msg, gh_w)
+                            torch.autograd.grad(out_r64.sum(), targs_r64)

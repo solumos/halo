@@ -159,7 +159,12 @@ def test_resolve_tile_budget_and_should_save_probs_gates(monkeypatch):
         )
     assert tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, 80_000_000, records_grad=True, has_docs=False)
     assert not tiled_attn._should_save_probs(cuda_dev, torch.float16, 80_000_000, records_grad=True, has_docs=False)
-    assert not tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, 40_000_000, records_grad=True, has_docs=False)
+    assert not tiled_attn._should_save_probs(
+        cuda_dev, torch.bfloat16, tiled_attn._SAVE_PROBS_MIN_ELEMS - 1, records_grad=True, has_docs=False
+    )
+    assert tiled_attn._should_save_probs(
+        cuda_dev, torch.bfloat16, tiled_attn._SAVE_PROBS_MIN_ELEMS, records_grad=True, has_docs=False
+    )
     assert not tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, 80_000_000, records_grad=False, has_docs=False)
     assert not tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, 80_000_000, records_grad=True, has_docs=True)
     assert not tiled_attn._should_save_probs(cuda_dev, torch.float32, 80_000_000, records_grad=True, has_docs=False)
@@ -167,6 +172,34 @@ def test_resolve_tile_budget_and_should_save_probs_gates(monkeypatch):
     assert not tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, too_many, records_grad=True, has_docs=False)
     monkeypatch.setattr(tiled_attn, "_has_cuda_headroom", lambda _dev, _need: False)
     assert not tiled_attn._should_save_probs(cuda_dev, torch.bfloat16, 80_000_000, records_grad=True, has_docs=False)
+
+
+def test_tiled_gqa_multi_batch_reverse_tile_parity(monkeypatch):
+    """Multi-batch reverse-tile backward overwrites d_k/d_v cleanly without zero-init across every batch chunk."""
+    monkeypatch.setattr(tiled_attn, "TILE_SCORE_ELEMENTS", 256)
+    torch.manual_seed(77)
+    batch, h_q, h_kv, seq, d = 4, 4, 2, 24, 16
+    q = torch.randn(batch, h_q, seq, d, dtype=torch.float32, requires_grad=True)
+    k = torch.randn(batch, h_kv, seq, d, dtype=torch.float32, requires_grad=True)
+    v = torch.randn(batch, h_kv, seq, d, dtype=torch.float32, requires_grad=True)
+    q_ref = q.detach().clone().requires_grad_(True)
+    k_ref = k.detach().clone().requires_grad_(True)
+    v_ref = v.detach().clone().requires_grad_(True)
+
+    out = tiled_attn.tiled_gqa_causal_attention(q, k, v, scaling=d**-0.5)
+    k_rep = k_ref.repeat_interleave(h_q // h_kv, dim=1)
+    v_rep = v_ref.repeat_interleave(h_q // h_kv, dim=1)
+    out_ref = torch.nn.functional.scaled_dot_product_attention(
+        q_ref, k_rep, v_rep, is_causal=True, scale=d**-0.5
+    ).transpose(1, 2)
+
+    go = torch.randn_like(out)
+    out.backward(go)
+    out_ref.backward(go)
+    torch.testing.assert_close(out, out_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(q.grad, q_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(k.grad, k_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(v.grad, v_ref.grad, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":

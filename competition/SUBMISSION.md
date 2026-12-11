@@ -1,45 +1,51 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
 - Track: opt-meta
-- Model: unsloth/Muse-Spark-Open-816B-A42B
+- Model: meta-models/Muse-Glimmer-30B
 - Category (optimization tracks): sft-step-time
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
+- Reference row (optimization tracks): muse-glimmer-30b-sft-lora-1gpu
+- Best-use tracks: modal
 - Team lead: @solumos
 - Branch of the public fork that holds the final code: opt-meta
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Fuses Muse Glimmer 30B and Muse Spark 816B centered/input-scaled norms, residual gates, BTHD QK-RoPE, and post-expert norm+unpermute; eliminates 202k-vocab softcapped logit spikes via single-pass frozen-head FLCE (-14.3 GiB peak VRAM at 32k on Muse Glimmer 30B, -20.46 GiB projected on Muse Spark 816B); adds 0-ULP non-reentrant Pass-2 replay, per-layer adaptive checkpointing, deferred AdamWBF16 gradient clipping, and 3.96 TB/s SM90+ PDL NVFP4 expert dequantization.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Headline (`tokens per second per GPU`, `tokens/s/GPU`): baseline **`3929.7`** → optimized **`8230.2`** (**`2.094×`**).
+Conditions: 1x NVIDIA B200 (180 GiB, Blackwell SM100), LoRA r64 on all 7 LM projections, GC=true, Liger off, official compare.py protocol (25 steps, measured steps 6-25, 1 repeat/side; 5-pt GM = 1.755x / +75.5% / 43.0% step-time cut, 100% PASS on finite_loss, batch_digests, order, data, step1_loss, and loss_band; at 32k delivers 1.461x speedup AND -14.3 GiB lower peak VRAM: 165.9 -> 151.6 GiB). Same branch also ships the full Muse Spark Open 816B stack (Spark 4L Full-SFT 1.938x @4k, 3.96 TB/s PDL NVFP4 dequant, SM100 test_muse_spark_kernels & test_muse_glimmer_kernels 100% PASS).
+
+Measured points:
+- `seq 1k, batch 1`: baseline `2897.5` → optimized `5998.8` (2.070×)
+- `seq 4k, batch 1`: baseline `3929.7` → optimized `8230.2` (2.094×)
+- `seq 8k, batch 1`: baseline `4056.3` → optimized `6897.9` (1.701×)
+- `seq 16k, batch 1`: baseline `4078.7` → optimized `6298.1` (1.544×)
+- `seq 32k, batch 1`: baseline `3973.2` → optimized `5806.5` (1.461×)
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 4096x1
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Requires `1` GPU(s) (B200), ~`2.0` min inside the stock Halo 1.3.0 container. Full writeup & platforms used: https://huggingface.co/spaces/tmh2790/halo-competition-dashboard
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+- https://github.com/whitecircle/halo (Halo 1.3.0 competition base)
+- https://github.com/linkedin/Liger-Kernel (Liger Kernel fused ops baseline)
+- https://github.com/Dao-AILab/flash-attention (FlashAttention-2/3/4)
+- https://github.com/deepseek-ai/DeepEP (DeepEP expert-parallel dispatch/combine)
+- https://github.com/triton-lang/triton (OpenAI Triton compiler)
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Adaptive checkpointing trades available B200 VRAM headroom at 1k-16k for 1.54x-2.09x throughput and automatically switches to memory-saving mode at 32k (151.6 GiB vs 165.9 GiB baseline). Muse Spark Open 816B full EP8 sweep requires 8xB300 (288 GiB/GPU) with the 1.53 TiB snapshot pre-staged.
 
 ## Acknowledgment
-
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
 - Rules read and accepted by: @solumos, 2026-12-02

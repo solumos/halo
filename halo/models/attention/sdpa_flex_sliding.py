@@ -15,14 +15,15 @@ from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.env import env_flag
-from halo.hardware import is_hopper_gpu
+from halo.env import env_flag, uses_direct_flash_replay
+from halo.hardware import is_cuda_stream_capturing, is_hopper_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.kernels.tiled_gqa_causal_attention import (
     tiled_gqa_causal_attention,
     warm_tiled_gqa_causal_kernels,
 )
 from halo.log import warn_once
+from halo.models.attention.backend_setup import has_attention_replay_headroom, run_replayed_direct_flash
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.inkling2_relative_flex import consume_mask_probe
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
@@ -34,6 +35,7 @@ from halo.models.attention.selection import (
     has_attention_logit_softcap,
     has_head_dim_beyond_flash,
 )
+from halo.models.gradient_checkpointing import active_recompute_scope
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +77,7 @@ _TUNED_HEAD_DIM = 256
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
+FLEX_BLOCK_TILE = _TILE
 # The narrowest query/key or value head Inductor's FlexAttention kernel takes (``tl.dot``'s minimum); a narrower
 # one keeps SDPA, as a head wider than FLASH_MAX_HEAD_DIM does.
 FLEX_MIN_HEAD_DIM = 16
@@ -93,10 +96,14 @@ _TILED_WIDE_MIN_SEQ = 512
 _TILED_PREFER_OVER_MATMUL_SEQ = 2048
 _TILED_PREFER_OVER_MATMUL_BATCHED_SEQ = 1024
 _TILED_PREFER_OVER_MATMUL_MIN_TOKENS = 2048
-# Minimum B*S on Hopper where FA3's WGMMA throughput overcomes its launch overhead over PyTorch flash SDPA.
-_FA3_UNWINDOWED_MIN_TOKENS = 2048
+# Minimum B*S on Hopper/Blackwell where FA3/FA4 WGMMA throughput overcomes launch overhead over PyTorch flash SDPA.
+# Hopper FA3 wins from >=1k tokens (avoiding BSHD transpose copies on D=256 sliding layers); keep FA4 gated at 2k.
+_FA3_UNWINDOWED_MIN_TOKENS = 1024
+_FA4_UNWINDOWED_MIN_TOKENS = 2048
 # Bounded LRU size for analytic O(S) sliding-window ``BlockMask`` entries keyed on ``(seq, window, device)``.
 _SLIDING_BLOCK_MASK_CACHE_LIMIT = 64
+# Bounded cache size for causal upper-triangle masks used by small-sequence ``_matmul_global_attention``.
+_CAUSAL_UPPER_MASK_CACHE_LIMIT = 32
 # ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
 _CAUSAL_FROM_TOP_LEFT = 1
 
@@ -112,6 +119,18 @@ _flex_call_cache: weakref.WeakKeyDictionary[torch.nn.Module, AttentionCall | Non
 
 _warned_unwarmed_calls: set[tuple] = set()
 _sliding_block_mask_cache: dict[tuple[int, int, torch.device], BlockMask] = {}
+_causal_upper_mask_cache: dict[tuple[int, int, torch.device], torch.Tensor] = {}
+
+
+def _prefers_tiled_over_matmul(batch: int, seq: int) -> bool:
+    if seq >= _TILED_PREFER_OVER_MATMUL_SEQ or (
+        seq >= _TILED_PREFER_OVER_MATMUL_BATCHED_SEQ and batch * seq >= _TILED_PREFER_OVER_MATMUL_MIN_TOKENS
+    ):
+        return True
+    if seq >= _TILED_PREFER_OVER_MATMUL_BATCHED_SEQ and uses_direct_flash_replay():
+        scope = active_recompute_scope()
+        return scope is not None and scope.is_reentrant and scope.grad_enabled
+    return False
 
 
 def _pad_to_tile(length: int) -> int:
@@ -247,6 +266,11 @@ def _normalize_device(device: torch.device) -> torch.device:
     return device
 
 
+def cached_sliding_block_mask(seq: int, window: int, device: torch.device) -> BlockMask:
+    """Return the cached analytic O(S) pure causal sliding-window ``BlockMask`` for ``(seq, window, device)``."""
+    return _cached_sliding_block_mask(seq, window, device)
+
+
 def _cached_sliding_block_mask(seq: int, window: int, device: torch.device) -> BlockMask:
     """Analytic O(S) pure causal sliding-window ``BlockMask`` cached by ``(seq, window, device)``."""
     device = _normalize_device(device)
@@ -264,6 +288,21 @@ def _cached_sliding_block_mask(seq: int, window: int, device: torch.device) -> B
         _sliding_block_mask_cache.pop(next(iter(_sliding_block_mask_cache)))
     _sliding_block_mask_cache[key] = block_mask
     return block_mask
+
+
+def _cached_causal_upper_mask(q_len: int, kv_len: int, device: torch.device) -> torch.Tensor:
+    if torch.compiler.is_compiling() or (device.type == "cuda" and is_cuda_stream_capturing()):
+        return torch.ones(q_len, kv_len, dtype=torch.bool, device=device).triu(diagonal=1)
+    device = _normalize_device(device)
+    key = (q_len, kv_len, device)
+    cached = _causal_upper_mask_cache.get(key)
+    if cached is None:
+        if len(_causal_upper_mask_cache) >= _CAUSAL_UPPER_MASK_CACHE_LIMIT:
+            _causal_upper_mask_cache.clear()
+        with torch.inference_mode(False), torch.no_grad():
+            cached = torch.ones(q_len, kv_len, dtype=torch.bool, device=device).triu(diagonal=1)
+        _causal_upper_mask_cache[key] = cached
+    return cached
 
 
 def _materialize_block_mask(
@@ -634,16 +673,15 @@ def _matmul_global_attention(
         scores.mul_(scaling)
     scores = scores.view(batch, kv_heads, group, q_len, kv_len)
     if causal:
-        allowed = torch.ones(q_len, kv_len, dtype=torch.bool, device=query.device).tril()
+        scores = scores.masked_fill(
+            _cached_causal_upper_mask(q_len, kv_len, query.device), torch.finfo(scores.dtype).min
+        )
     elif attention_mask is not None:
         allowed = (
             attention_mask[:, :, None]
             if attention_mask.shape[1] == 1
             else attention_mask.view(batch, kv_heads, group, q_len, kv_len)
         )
-    else:
-        allowed = None
-    if allowed is not None:
         scores = scores.masked_fill(~allowed, torch.finfo(scores.dtype).min)
     # Rebound, so the fp32 logits are freed before the 16-bit copy of the weights is made.
     scores = torch.softmax(scores, dim=-1)
@@ -835,12 +873,57 @@ def _supports_wide_flash_sdpa() -> bool:
     return torch.cuda.get_device_properties().shared_memory_per_block_optin > _COMPACT_SHARED_MEMORY_BYTES
 
 
+def _run_tiled_gqa_causal(
+    module: torch.nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    scale: float,
+    *,
+    doc_ids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run ``tiled_gqa_causal_attention`` with Pass-2 ``(out, lse)`` replay under reentrant gradient checkpointing."""
+    batch = query.shape[0]
+    seq = query.shape[2] if query.ndim == 5 else query.shape[-2]
+    scope = active_recompute_scope()
+    if (
+        scope is not None
+        and scope.is_reentrant
+        and scope.grad_enabled
+        and uses_direct_flash_replay()
+        and query.is_cuda
+        and _prefers_tiled_over_matmul(batch, seq)
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+    ):
+        slot = scope.slot(module, "tiled_gqa_replay")
+        headroom = False
+        if not scope.is_recompute:
+            heads = query.shape[1] * query.shape[3] if query.ndim == 5 else query.shape[1]
+            out_bytes = query.numel() * query.element_size()
+            lse_bytes = batch * heads * seq * 4
+            headroom = has_attention_replay_headroom(query.device, out_bytes + lse_bytes)
+        return tiled_gqa_causal_attention(
+            query,
+            key,
+            value,
+            scale,
+            doc_ids=doc_ids,
+            replay_slot=slot,
+            is_recompute=scope.is_recompute,
+            replay_headroom=headroom,
+        )
+    return tiled_gqa_causal_attention(query, key, value, scale, doc_ids=doc_ids)
+
+
 def _flash_sliding_attention(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
     scale: float,
     window: int | None,
+    *,
+    module: torch.nn.Module | None = None,
 ) -> torch.Tensor:
     """Native FlashAttention for pure-causal sliding-window layers (``D <= 256``): Hopper FA3 (with ``window_size``
     when ``seq > window`` or large unwindowed batches), Blackwell FA4 for large unwindowed ``seq <= window`` batches
@@ -849,7 +932,7 @@ def _flash_sliding_attention(
     query, key, value = to_autocast_dtype(query, key, value)
     n_tokens = query.shape[0] * query.shape[-2]
     fa3_func = _hopper_fa3_func()
-    fa4_func = _blackwell_fa4_func() if window is None and n_tokens >= _FA3_UNWINDOWED_MIN_TOKENS else None
+    fa4_func = _blackwell_fa4_func() if window is None and n_tokens >= _FA4_UNWINDOWED_MIN_TOKENS else None
     use_fa3 = fa3_func is not None and (window is not None or n_tokens >= _FA3_UNWINDOWED_MIN_TOKENS)
     if use_fa3 or fa4_func is not None:
         q = query.transpose(1, 2)
@@ -862,12 +945,33 @@ def _flash_sliding_attention(
         if v.stride(-1) != 1:
             v = v.contiguous()
         with torch.autocast(query.device.type, enabled=False):
+            has_replay_scope = module is not None and active_recompute_scope() is not None
             if use_fa3:
                 window_size = (window - 1, 0) if window is not None else (-1, -1)
+                if has_replay_scope:
+                    return run_replayed_direct_flash(
+                        module,
+                        "flash_attention_3",
+                        fa3_func,
+                        q,
+                        k,
+                        v,
+                        {"softmax_scale": scale, "causal": True, "window_size": window_size},
+                    )
                 out = fa3_func(q, k, v, softmax_scale=scale, causal=True, window_size=window_size)
-            else:
-                out = fa4_func(q, k, v, softmax_scale=scale, causal=True, window_size=(None, None))
-        return out[0] if isinstance(out, tuple) else out
+                return out[0] if isinstance(out, tuple) else out
+            if has_replay_scope:
+                return run_replayed_direct_flash(
+                    module,
+                    "flash_attention_4",
+                    fa4_func,
+                    q,
+                    k,
+                    v,
+                    {"softmax_scale": scale, "causal": True, "window_size": (None, None)},
+                )
+            out = fa4_func(q, k, v, softmax_scale=scale, causal=True, window_size=(None, None))
+            return out[0] if isinstance(out, tuple) else out
 
     enable_gqa = query.shape[1] != key.shape[1]
     with sdpa_kernel([SDPBackend.FLASH_ATTENTION]), torch.autocast(query.device.type, enabled=False):
@@ -905,7 +1009,7 @@ def _flash_sliding_window(
         n_tokens = query.shape[0] * seq
         if _hopper_fa3_func() is not None and n_tokens >= _FA3_UNWINDOWED_MIN_TOKENS:
             return True, None
-        if _blackwell_fa4_func() is not None and n_tokens >= _FA3_UNWINDOWED_MIN_TOKENS:
+        if _blackwell_fa4_func() is not None and n_tokens >= _FA4_UNWINDOWED_MIN_TOKENS:
             return True, None
         return False, None
     if (
@@ -950,7 +1054,6 @@ def uses_bshd_sliding_flash(
     if (
         device.type != "cuda"
         or sliding_window is None
-        or seq > 4096
         or dropout
         or not causal
         or kwargs.get("output_attentions", False)
@@ -973,8 +1076,8 @@ def uses_bshd_sliding_flash(
         if head_dim <= 192 or _supports_wide_flash_sdpa():
             return True
         n_tokens = batch * seq
-        return n_tokens >= _FA3_UNWINDOWED_MIN_TOKENS and (
-            _hopper_fa3_func() is not None or _blackwell_fa4_func() is not None
+        return (_hopper_fa3_func() is not None and n_tokens >= _FA3_UNWINDOWED_MIN_TOKENS) or (
+            _blackwell_fa4_func() is not None and n_tokens >= _FA4_UNWINDOWED_MIN_TOKENS
         )
     return (
         isinstance(attention_mask, BlockMask)
@@ -1016,10 +1119,7 @@ def uses_gh_tiled_wide(
         and q_heads % kv_heads == 0
         and (dtype in (torch.bfloat16, torch.float16) or torch.is_autocast_enabled(device.type))
         and tiled_wide_attn_enabled()
-        and (
-            seq >= _TILED_PREFER_OVER_MATMUL_SEQ
-            or (seq >= _TILED_PREFER_OVER_MATMUL_BATCHED_SEQ and batch * seq >= _TILED_PREFER_OVER_MATMUL_MIN_TOKENS)
-        )
+        and _prefers_tiled_over_matmul(batch, seq)
     )
 
 
@@ -1045,7 +1145,7 @@ def flex_sliding_attention(
             query = query.transpose(2, 3).reshape(query.shape[0], -1, query.shape[2], query.shape[4]).contiguous()
         else:
             scale = query.shape[-1] ** -0.5 if scaling is None else scaling
-            return tiled_gqa_causal_attention(query, key, value, scale), None
+            return _run_tiled_gqa_causal(module, query, key, value, scale), None
     is_block_mask = isinstance(attention_mask, BlockMask)
     boolean_mask = attention_mask is None or is_block_mask or attention_mask.dtype == torch.bool
     eligible = (
@@ -1074,21 +1174,15 @@ def flex_sliding_attention(
             query, key, value, attention_mask, sliding_window, causal
         )
         if use_flash_sliding:
-            return _flash_sliding_attention(query, key, value, scale, active_window), None
+            return _flash_sliding_attention(query, key, value, scale, active_window, module=module), None
     if (
         mem_efficient_only
         and attention_mask is None
         and causal
-        and (
-            query.shape[-2] >= _TILED_PREFER_OVER_MATMUL_SEQ
-            or (
-                query.shape[-2] >= _TILED_PREFER_OVER_MATMUL_BATCHED_SEQ
-                and query.shape[0] * query.shape[-2] >= _TILED_PREFER_OVER_MATMUL_MIN_TOKENS
-            )
-        )
+        and _prefers_tiled_over_matmul(query.shape[0], query.shape[-2])
         and _tiled_wide_serves(query, key)
     ):
-        return tiled_gqa_causal_attention(query, key, value, scale), None
+        return _run_tiled_gqa_causal(module, query, key, value, scale), None
     if (
         mem_efficient_only
         and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
@@ -1096,11 +1190,11 @@ def flex_sliding_attention(
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
     if mem_efficient_only and _tiled_wide_serves(query, key):
         if attention_mask is None and causal:
-            return tiled_gqa_causal_attention(query, key, value, scale), None
+            return _run_tiled_gqa_causal(module, query, key, value, scale), None
         if _varlen_serves(query, key, attention_mask):
             doc_ids = _document_ids(attention_mask)
             if doc_ids is not None:
-                return tiled_gqa_causal_attention(query, key, value, scale, doc_ids=doc_ids), None
+                return _run_tiled_gqa_causal(module, query, key, value, scale, doc_ids=doc_ids), None
     if eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
         if is_block_mask:
             return _block_sparse_attention(query, key, value, attention_mask, scaling), None
@@ -1215,8 +1309,8 @@ def warm_flex_sliding_kernels(
                 and call.head_dim == call.v_head_dim
                 and dtype in (torch.bfloat16, torch.float16)
             ):
-                fa4_seq = min(call.window, _FA3_UNWINDOWED_MIN_TOKENS)
-                fa4_batch = max(1, (_FA3_UNWINDOWED_MIN_TOKENS + fa4_seq - 1) // fa4_seq)
+                fa4_seq = min(call.window, _FA4_UNWINDOWED_MIN_TOKENS)
+                fa4_batch = max(1, (_FA4_UNWINDOWED_MIN_TOKENS + fa4_seq - 1) // fa4_seq)
                 q = torch.zeros(
                     (fa4_batch, call.heads, fa4_seq, call.head_dim), device=device, dtype=dtype, requires_grad=True
                 )

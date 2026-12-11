@@ -3,6 +3,15 @@
  */
 #include "bpe_tables.h"
 
+#ifdef __GNUC__
+__attribute__((noinline))
+#endif
+static int merges_vocab_lookup(
+    const MergeSliceTask *t, const uint8_t *p, size_t len, uint64_t h, int32_t *out_id
+) {
+    return vocab_seg_lookup_h(t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, p, len, h, out_id);
+}
+
 #if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
 static inline int is_sp_byte_token(const uint8_t *p, size_t len) {
     if (len != 6u || p[0] != '<' || p[1] != '0' || p[2] != 'x' || p[5] != '>') return 0;
@@ -33,11 +42,9 @@ static int emit_merge_entry(
     uint32_t rank
 ) {
     int32_t id1 = -1, id2 = -1, id12 = -1;
-    if (vocab_seg_lookup_h(t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, p1, l1, h1, &id1) &&
-        vocab_seg_lookup_h(t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, p2, l2, h2, &id2) &&
-        vocab_seg_lookup_h(
-            t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, cbuf, l1 + l2, h12, &id12
-        )) {
+    if (merges_vocab_lookup(t, p1, l1, h1, &id1) &&
+        merges_vocab_lookup(t, p2, l2, h2, &id2) &&
+        merges_vocab_lookup(t, cbuf, l1 + l2, h12, &id12)) {
 #if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
         if (t->is_sp_mode) {
             if (is_sp_byte_token(p1, l1) || is_sp_byte_token(p2, l2)) {
@@ -243,21 +250,33 @@ void *bpe_merge_insert_worker(void *arg) {
         size_t i0 = segmented ? sl->seg_off[seg] : 0u;
         size_t i1 = segmented ? sl->seg_off[seg + 1] : sl->count;
         for (size_t i = i0; i < i1; i++) {
+            if (i + 8u < i1) {
+                uint32_t ppos = (uint32_t)sl->recs[i + 8u].hash & t->seg_mask;
+                __builtin_prefetch(&t->merges[base + ppos], 1, 0);
+            }
             uint64_t k = sl->recs[i].key;
             uint32_t pos = (uint32_t)sl->recs[i].hash & t->seg_mask;
             uint32_t rank = rbase + sl->recs[i].rank;
+            int32_t merged = sl->recs[i].merged;
+            if (t->merged_id_bits != NULL && (uint32_t)merged < BPE_MERGED_ID_BITS_MAX) {
+                uint32_t w = (uint32_t)merged >> 6;
+                uint64_t bit = 1ULL << ((uint32_t)merged & 63u);
+                if (!(__atomic_load_n(&t->merged_id_bits[w], __ATOMIC_RELAXED) & bit)) {
+                    __atomic_fetch_or(&t->merged_id_bits[w], bit, __ATOMIC_RELAXED);
+                }
+            }
             for (;;) {
                 MergeSlot *ms = &t->merges[base + pos];
                 if (ms->key == MERGE_EMPTY_KEY) {
                     ms->key = k;
                     ms->rank = rank;
-                    ms->merged = sl->recs[i].merged;
+                    ms->merged = merged;
                     break;
                 }
                 if (ms->key == k) {
                     if (rank < ms->rank) {
                         ms->rank = rank;
-                        ms->merged = sl->recs[i].merged;
+                        ms->merged = merged;
                     }
                     break;
                 }

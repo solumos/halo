@@ -14,7 +14,8 @@ from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _CONV_WIDTH = 4
-_BLOCK_D = 256
+_BLOCK_D = 512
+_BLOCK_D_SMALL = 256
 _REDUCE_BLOCK_D = 128
 _BLOCK_L_FWD = 128
 _BLOCK_L_FWD_SMALL = 64
@@ -22,6 +23,11 @@ _SMALL_FWD_MAX_SEQLEN = 2048
 _MIN_BWD_TOKENS_PER_BLOCK = 64
 _MAX_BWD_TIME_BLOCKS = 64
 _SUPPORTED_ACTIVATIONS = (None, "silu", "swish")
+
+
+def _resolve_block_d_warps(dim: int) -> tuple[int, int]:
+    """Use ``BLOCK_D=256, 4w`` (46+ warps/SM on Hopper without bwd spills) across all widths."""
+    return _BLOCK_D_SMALL, 4
 
 
 def uses_fused_causal_conv1d_kernel() -> bool:
@@ -64,6 +70,70 @@ def _prepare_seq_idx(seq_idx: torch.Tensor | None, x: torch.Tensor) -> tuple[tor
     return seq_idx.to(device=x.device, dtype=torch.int32).contiguous(), True
 
 
+@triton.jit
+def _causal_conv1d_fwd_interior(
+    x_row_ptr,
+    out_row_ptr,
+    t_start,
+    t_end,
+    stride_x_l,
+    stride_out_l,
+    w0,
+    w1,
+    w2,
+    w3,
+    bias,
+    x_m3,
+    x_m2,
+    x_m1,
+    mask_d,
+    EVEN_D: tl.constexpr,
+    HAS_SILU: tl.constexpr,
+):
+    """Branch-free 2-row unrolled interior pipeline for width-4 causal conv1d forward."""
+    t = t_start
+    while t + 1 < t_end:
+        t64 = tl.zeros((), dtype=tl.int64) + t
+        if EVEN_D:
+            x_0 = tl.load(x_row_ptr + t64 * stride_x_l, eviction_policy="evict_first").to(tl.float32)
+            x_1 = tl.load(x_row_ptr + (t64 + 1) * stride_x_l, eviction_policy="evict_first").to(tl.float32)
+        else:
+            x_0 = tl.load(x_row_ptr + t64 * stride_x_l, mask=mask_d, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            x_1 = tl.load(
+                x_row_ptr + (t64 + 1) * stride_x_l, mask=mask_d, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
+        z0 = bias + w3 * x_0 + w2 * x_m1 + w1 * x_m2 + w0 * x_m3
+        z1 = bias + w3 * x_1 + w2 * x_0 + w1 * x_m1 + w0 * x_m2
+        y0 = z0 * tl.sigmoid(z0) if HAS_SILU else z0
+        y1 = z1 * tl.sigmoid(z1) if HAS_SILU else z1
+        if EVEN_D:
+            tl.store(out_row_ptr + t64 * stride_out_l, y0.to(out_row_ptr.dtype.element_ty))
+            tl.store(out_row_ptr + (t64 + 1) * stride_out_l, y1.to(out_row_ptr.dtype.element_ty))
+        else:
+            tl.store(out_row_ptr + t64 * stride_out_l, y0.to(out_row_ptr.dtype.element_ty), mask=mask_d)
+            tl.store(out_row_ptr + (t64 + 1) * stride_out_l, y1.to(out_row_ptr.dtype.element_ty), mask=mask_d)
+        x_m3 = x_m1
+        x_m2 = x_0
+        x_m1 = x_1
+        t += 2
+    if t < t_end:
+        t64 = tl.zeros((), dtype=tl.int64) + t
+        if EVEN_D:  # noqa: SIM108
+            x_0 = tl.load(x_row_ptr + t64 * stride_x_l, eviction_policy="evict_first").to(tl.float32)
+        else:
+            x_0 = tl.load(x_row_ptr + t64 * stride_x_l, mask=mask_d, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+        z0 = bias + w3 * x_0 + w2 * x_m1 + w1 * x_m2 + w0 * x_m3
+        y0 = z0 * tl.sigmoid(z0) if HAS_SILU else z0
+        if EVEN_D:
+            tl.store(out_row_ptr + t64 * stride_out_l, y0.to(out_row_ptr.dtype.element_ty))
+        else:
+            tl.store(out_row_ptr + t64 * stride_out_l, y0.to(out_row_ptr.dtype.element_ty), mask=mask_d)
+
+
 @triton.jit(do_not_specialize=["seqlen", "dim", "stride_x_l", "stride_out_l"])
 def _causal_conv1d_fwd_kernel(
     x_ptr,
@@ -78,6 +148,7 @@ def _causal_conv1d_fwd_kernel(
     BLOCK_D: tl.constexpr,
     BLOCK_L: tl.constexpr,
     EVEN_D: tl.constexpr,
+    ALIGNED: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     HAS_SILU: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
@@ -85,6 +156,10 @@ def _causal_conv1d_fwd_kernel(
     pid_d = tl.program_id(0)
     pid_l = tl.program_id(1)
     pid_b = tl.program_id(2).to(tl.int64)
+    if ALIGNED:
+        dim = tl.multiple_of(dim, 8)
+        stride_x_l = tl.multiple_of(stride_x_l, 8)
+        stride_out_l = tl.multiple_of(stride_out_l, 8)
 
     offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
     if EVEN_D:
@@ -117,44 +192,228 @@ def _causal_conv1d_fwd_kernel(
     x_m2 = tl.load(x_row_ptr + t_m2 * stride_x_l, mask=m2, other=0.0, eviction_policy="evict_first").to(tl.float32)
     x_m1 = tl.load(x_row_ptr + t_m1 * stride_x_l, mask=m1, other=0.0, eviction_policy="evict_first").to(tl.float32)
 
-    s_m3 = tl.load(seq_idx_ptr + row_base + t_m3, mask=t_start >= 3, other=0) if HAS_SEQ_IDX else 0
-    s_m2 = tl.load(seq_idx_ptr + row_base + t_m2, mask=t_start >= 2, other=0) if HAS_SEQ_IDX else 0
-    s_m1 = tl.load(seq_idx_ptr + row_base + t_m1, mask=t_start >= 1, other=0) if HAS_SEQ_IDX else 0
+    mask_d = offs_d < dim
+    if not HAS_SEQ_IDX:
+        _causal_conv1d_fwd_interior(
+            x_row_ptr,
+            out_row_ptr,
+            t_start,
+            t_end,
+            stride_x_l,
+            stride_out_l,
+            w0,
+            w1,
+            w2,
+            w3,
+            bias,
+            x_m3,
+            x_m2,
+            x_m1,
+            mask_d,
+            EVEN_D=EVEN_D,
+            HAS_SILU=HAS_SILU,
+        )
+    else:
+        s_m3 = tl.load(seq_idx_ptr + row_base + t_m3, mask=t_start >= 3, other=0)
+        s_m2 = tl.load(seq_idx_ptr + row_base + t_m2, mask=t_start >= 2, other=0)
+        s_m1 = tl.load(seq_idx_ptr + row_base + t_m1, mask=t_start >= 1, other=0)
+        offs_l = tl.arange(0, BLOCK_L)
+        t_tile = t_start + offs_l
+        in_tile = t_tile < t_end
+        s_tile = tl.load(seq_idx_ptr + row_base + t_tile, mask=in_tile, other=s_m1)
+        s_min = tl.min(s_tile, axis=0)
+        s_max = tl.max(s_tile, axis=0)
+        is_interior = (t_start >= 3) & (s_m3 == s_m1) & (s_m2 == s_m1) & (s_min == s_m1) & (s_max == s_m1)
+        if is_interior:
+            _causal_conv1d_fwd_interior(
+                x_row_ptr,
+                out_row_ptr,
+                t_start,
+                t_end,
+                stride_x_l,
+                stride_out_l,
+                w0,
+                w1,
+                w2,
+                w3,
+                bias,
+                x_m3,
+                x_m2,
+                x_m1,
+                mask_d,
+                EVEN_D=EVEN_D,
+                HAS_SILU=HAS_SILU,
+            )
+        else:
+            for t in range(t_start, t_end):
+                t64 = tl.zeros((), dtype=tl.int64) + t
+                if EVEN_D:  # noqa: SIM108
+                    x_0 = tl.load(x_row_ptr + t64 * stride_x_l, eviction_policy="evict_first").to(tl.float32)
+                else:
+                    x_0 = tl.load(
+                        x_row_ptr + t64 * stride_x_l, mask=mask_d, other=0.0, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                s_0 = tl.load(seq_idx_ptr + row_base + t64)
+                v1 = (t >= 1) & (s_m1 == s_0)
+                v2 = v1 & (t >= 2) & (s_m2 == s_0)
+                v3 = v2 & (t >= 3) & (s_m3 == s_0)
+                xm1_m = tl.where(v1, x_m1, 0.0)
+                xm2_m = tl.where(v2, x_m2, 0.0)
+                xm3_m = tl.where(v3, x_m3, 0.0)
+                s_m3 = s_m2
+                s_m2 = s_m1
+                s_m1 = s_0
 
-    for t in range(t_start, t_end):
+                z = bias + w3 * x_0 + w2 * xm1_m + w1 * xm2_m + w0 * xm3_m
+                y = z * tl.sigmoid(z) if HAS_SILU else z
+                if EVEN_D:
+                    tl.store(out_row_ptr + t64 * stride_out_l, y.to(out_ptr.dtype.element_ty))
+                else:
+                    tl.store(out_row_ptr + t64 * stride_out_l, y.to(out_ptr.dtype.element_ty), mask=mask_d)
+
+                x_m3 = x_m2
+                x_m2 = x_m1
+                x_m1 = x_0
+
+
+@triton.jit
+def _causal_conv1d_bwd_interior(
+    x_row_ptr,
+    dy_row_ptr,
+    dx_row_ptr,
+    t_warm_end,
+    t_end,
+    stride_x_l,
+    stride_dy_l,
+    stride_dx_l,
+    mask_d,
+    w0,
+    w1,
+    w2,
+    w3,
+    bias,
+    x_m3,
+    x_m2,
+    x_m1,
+    dx_m3,
+    dx_m2,
+    dx_m1,
+    dw0,
+    dw1,
+    dw2,
+    dw3,
+    db,
+    EVEN_D: tl.constexpr,
+    HAS_SILU: tl.constexpr,
+    NEEDS_DW: tl.constexpr,
+    NEEDS_DB: tl.constexpr,
+):
+    """Branch-free 2-row unrolled interior pipeline for width-4 causal conv1d backward."""
+    t = t_warm_end
+    while t + 1 < t_end:
         t64 = tl.zeros((), dtype=tl.int64) + t
-        if EVEN_D:  # noqa: SIM108
+        if EVEN_D:
             x_0 = tl.load(x_row_ptr + t64 * stride_x_l, eviction_policy="evict_first").to(tl.float32)
+            x_1 = tl.load(x_row_ptr + (t64 + 1) * stride_x_l, eviction_policy="evict_first").to(tl.float32)
+            dy_0 = tl.load(dy_row_ptr + t64 * stride_dy_l, eviction_policy="evict_first").to(tl.float32)
+            dy_1 = tl.load(dy_row_ptr + (t64 + 1) * stride_dy_l, eviction_policy="evict_first").to(tl.float32)
         else:
             x_0 = tl.load(x_row_ptr + t64 * stride_x_l, mask=mask_d, other=0.0, eviction_policy="evict_first").to(
                 tl.float32
             )
-        if HAS_SEQ_IDX:
-            s_0 = tl.load(seq_idx_ptr + row_base + t64)
-            v1 = (t >= 1) & (s_m1 == s_0)
-            v2 = v1 & (t >= 2) & (s_m2 == s_0)
-            v3 = v2 & (t >= 3) & (s_m3 == s_0)
-            xm1_m = tl.where(v1, x_m1, 0.0)
-            xm2_m = tl.where(v2, x_m2, 0.0)
-            xm3_m = tl.where(v3, x_m3, 0.0)
-            s_m3 = s_m2
-            s_m2 = s_m1
-            s_m1 = s_0
-        else:
-            xm1_m = x_m1
-            xm2_m = x_m2
-            xm3_m = x_m3
+            x_1 = tl.load(
+                x_row_ptr + (t64 + 1) * stride_x_l, mask=mask_d, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
+            dy_0 = tl.load(dy_row_ptr + t64 * stride_dy_l, mask=mask_d, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            dy_1 = tl.load(
+                dy_row_ptr + (t64 + 1) * stride_dy_l, mask=mask_d, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
 
-        z = bias + w3 * x_0 + w2 * xm1_m + w1 * xm2_m + w0 * xm3_m
-        y = z * tl.sigmoid(z) if HAS_SILU else z
-        if EVEN_D:
-            tl.store(out_row_ptr + t64 * stride_out_l, y.to(out_ptr.dtype.element_ty))
+        if HAS_SILU:
+            z0 = bias + w3 * x_0 + w2 * x_m1 + w1 * x_m2 + w0 * x_m3
+            z1 = bias + w3 * x_1 + w2 * x_0 + w1 * x_m1 + w0 * x_m2
+            sig0 = tl.sigmoid(z0)
+            sig1 = tl.sigmoid(z1)
+            dz0 = dy_0 * sig0 * (1.0 + z0 * (1.0 - sig0))
+            dz1 = dy_1 * sig1 * (1.0 + z1 * (1.0 - sig1))
         else:
-            tl.store(out_row_ptr + t64 * stride_out_l, y.to(out_ptr.dtype.element_ty), mask=mask_d)
+            dz0 = dy_0
+            dz1 = dy_1
+
+        if NEEDS_DW:
+            dw0 += dz0 * x_m3 + dz1 * x_m2
+            dw1 += dz0 * x_m2 + dz1 * x_m1
+            dw2 += dz0 * x_m1 + dz1 * x_0
+            dw3 += dz0 * x_0 + dz1 * x_1
+        if NEEDS_DB:
+            db += dz0 + dz1
+
+        out_m3 = dx_m3 + w0 * dz0
+        out_m2 = dx_m2 + w1 * dz0 + w0 * dz1
+        dx_m3 = dx_m1 + w2 * dz0 + w1 * dz1
+        dx_m2 = w3 * dz0 + w2 * dz1
+        dx_m1 = w3 * dz1
+
+        if EVEN_D:
+            tl.store(dx_row_ptr + (t64 - 3) * stride_dx_l, out_m3.to(dx_row_ptr.dtype.element_ty))
+            tl.store(dx_row_ptr + (t64 - 2) * stride_dx_l, out_m2.to(dx_row_ptr.dtype.element_ty))
+        else:
+            tl.store(dx_row_ptr + (t64 - 3) * stride_dx_l, out_m3.to(dx_row_ptr.dtype.element_ty), mask=mask_d)
+            tl.store(dx_row_ptr + (t64 - 2) * stride_dx_l, out_m2.to(dx_row_ptr.dtype.element_ty), mask=mask_d)
+
+        x_m3 = x_m1
+        x_m2 = x_0
+        x_m1 = x_1
+        t += 2
+
+    if t < t_end:
+        t64 = tl.zeros((), dtype=tl.int64) + t
+        if EVEN_D:
+            x_0 = tl.load(x_row_ptr + t64 * stride_x_l, eviction_policy="evict_first").to(tl.float32)
+            dy_0 = tl.load(dy_row_ptr + t64 * stride_dy_l, eviction_policy="evict_first").to(tl.float32)
+        else:
+            x_0 = tl.load(x_row_ptr + t64 * stride_x_l, mask=mask_d, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            dy_0 = tl.load(dy_row_ptr + t64 * stride_dy_l, mask=mask_d, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+
+        if HAS_SILU:
+            z = bias + w3 * x_0 + w2 * x_m1 + w1 * x_m2 + w0 * x_m3
+            sig = tl.sigmoid(z)
+            dz = dy_0 * sig * (1.0 + z * (1.0 - sig))
+        else:
+            dz = dy_0
+
+        if NEEDS_DW:
+            dw0 += dz * x_m3
+            dw1 += dz * x_m2
+            dw2 += dz * x_m1
+            dw3 += dz * x_0
+        if NEEDS_DB:
+            db += dz
+
+        dx_m3 += w0 * dz
+        dx_m2 += w1 * dz
+        dx_m1 += w2 * dz
+        dx_0 = w3 * dz
+
+        if EVEN_D:
+            tl.store(dx_row_ptr + (t64 - 3) * stride_dx_l, dx_m3.to(dx_row_ptr.dtype.element_ty))
+        else:
+            tl.store(dx_row_ptr + (t64 - 3) * stride_dx_l, dx_m3.to(dx_row_ptr.dtype.element_ty), mask=mask_d)
 
         x_m3 = x_m2
         x_m2 = x_m1
         x_m1 = x_0
+        dx_m3 = dx_m2
+        dx_m2 = dx_m1
+        dx_m1 = dx_0
+
+    return x_m3, x_m2, x_m1, dx_m3, dx_m2, dx_m1, dw0, dw1, dw2, dw3, db
 
 
 @triton.jit(
@@ -187,6 +446,7 @@ def _causal_conv1d_bwd_kernel(
     n_parts,
     BLOCK_D: tl.constexpr,
     EVEN_D: tl.constexpr,
+    ALIGNED: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     HAS_SILU: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
@@ -196,6 +456,11 @@ def _causal_conv1d_bwd_kernel(
     pid_d = tl.program_id(0)
     pid_l = tl.program_id(1)
     pid_b = tl.program_id(2).to(tl.int64)
+    if ALIGNED:
+        dim = tl.multiple_of(dim, 8)
+        stride_x_l = tl.multiple_of(stride_x_l, 8)
+        stride_dy_l = tl.multiple_of(stride_dy_l, 8)
+        stride_dx_l = tl.multiple_of(stride_dx_l, 8)
 
     offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
     if EVEN_D:
@@ -243,8 +508,9 @@ def _causal_conv1d_bwd_kernel(
     dw3 = tl.zeros((BLOCK_D,), dtype=tl.float32)
     db = tl.zeros((BLOCK_D,), dtype=tl.float32)
 
-    # Main owned-token loop: every t in [t_start, t_end) is in-bounds and owned (no in_seq / owned / t_safe masks).
-    for t in range(t_start, t_end):
+    # Peel the first 3 warmup tokens so the hot main loop never checks ``t >= t_start + 3`` or ``t >= 1/2/3``.
+    t_warm_end = tl.minimum(t_start + 3, t_end)
+    for t in range(t_start, t_warm_end):
         t64 = tl.zeros((), dtype=tl.int64) + t
         if EVEN_D:
             x_0 = tl.load(x_row_ptr + t64 * stride_x_l, eviction_policy="evict_first").to(tl.float32)
@@ -298,16 +564,142 @@ def _causal_conv1d_bwd_kernel(
         x_m3 = x_m2
         x_m2 = x_m1
         x_m1 = x_0
-
-        if t >= t_start + 3:
-            if EVEN_D:
-                tl.store(dx_row_ptr + (t64 - 3) * stride_dx_l, dx_m3.to(dx_ptr.dtype.element_ty))
-            else:
-                tl.store(dx_row_ptr + (t64 - 3) * stride_dx_l, dx_m3.to(dx_ptr.dtype.element_ty), mask=mask_d)
-
         dx_m3 = dx_m2
         dx_m2 = dx_m1
         dx_m1 = dx_0
+
+    # Main owned-token loop: every t in [t_warm_end, t_end) satisfies t >= t_start + 3 >= 3.
+    mask_d = offs_d < dim
+    if not HAS_SEQ_IDX:
+        x_m3, x_m2, x_m1, dx_m3, dx_m2, dx_m1, dw0, dw1, dw2, dw3, db = _causal_conv1d_bwd_interior(
+            x_row_ptr,
+            dy_row_ptr,
+            dx_row_ptr,
+            t_warm_end,
+            t_end,
+            stride_x_l,
+            stride_dy_l,
+            stride_dx_l,
+            mask_d,
+            w0,
+            w1,
+            w2,
+            w3,
+            bias,
+            x_m3,
+            x_m2,
+            x_m1,
+            dx_m3,
+            dx_m2,
+            dx_m1,
+            dw0,
+            dw1,
+            dw2,
+            dw3,
+            db,
+            EVEN_D,
+            HAS_SILU,
+            NEEDS_DW,
+            NEEDS_DB,
+        )
+    else:
+        # Check once whether [t_warm_end - 3, t_end) all share one document id so ~96% of packed 8k tiles run
+        # the mask-free interior loop while preserving s_m3==s_m2==s_m1 for the 3-token lookahead epilogue.
+        is_interior = (t_warm_end >= 3) & (s_m3 == s_m1) & (s_m2 == s_m1)
+        if is_interior:
+            offs_64 = tl.arange(0, 64)
+            for t_chk in range(t_warm_end, t_end, 64):
+                t_main = t_chk + offs_64
+                in_main = t_main < t_end
+                s_main = tl.load(seq_idx_ptr + row_base + t_main, mask=in_main, other=s_m1)
+                is_interior = is_interior & (tl.min(s_main, axis=0) == s_m1) & (tl.max(s_main, axis=0) == s_m1)
+        if is_interior:
+            x_m3, x_m2, x_m1, dx_m3, dx_m2, dx_m1, dw0, dw1, dw2, dw3, db = _causal_conv1d_bwd_interior(
+                x_row_ptr,
+                dy_row_ptr,
+                dx_row_ptr,
+                t_warm_end,
+                t_end,
+                stride_x_l,
+                stride_dy_l,
+                stride_dx_l,
+                mask_d,
+                w0,
+                w1,
+                w2,
+                w3,
+                bias,
+                x_m3,
+                x_m2,
+                x_m1,
+                dx_m3,
+                dx_m2,
+                dx_m1,
+                dw0,
+                dw1,
+                dw2,
+                dw3,
+                db,
+                EVEN_D,
+                HAS_SILU,
+                NEEDS_DW,
+                NEEDS_DB,
+            )
+        else:
+            for t in range(t_warm_end, t_end):
+                t64 = tl.zeros((), dtype=tl.int64) + t
+                if EVEN_D:
+                    x_0 = tl.load(x_row_ptr + t64 * stride_x_l, eviction_policy="evict_first").to(tl.float32)
+                    dy_0 = tl.load(dy_row_ptr + t64 * stride_dy_l, eviction_policy="evict_first").to(tl.float32)
+                else:
+                    x_0 = tl.load(
+                        x_row_ptr + t64 * stride_x_l, mask=mask_d, other=0.0, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                    dy_0 = tl.load(
+                        dy_row_ptr + t64 * stride_dy_l, mask=mask_d, other=0.0, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                s_0 = tl.load(seq_idx_ptr + row_base + t64)
+                v1 = s_m1 == s_0
+                v2 = v1 & (s_m2 == s_0)
+                v3 = v2 & (s_m3 == s_0)
+                xm1_m = tl.where(v1, x_m1, 0.0)
+                xm2_m = tl.where(v2, x_m2, 0.0)
+                xm3_m = tl.where(v3, x_m3, 0.0)
+                s_m3 = s_m2
+                s_m2 = s_m1
+                s_m1 = s_0
+
+                if HAS_SILU:
+                    z = bias + w3 * x_0 + w2 * xm1_m + w1 * xm2_m + w0 * xm3_m
+                    sig = tl.sigmoid(z)
+                    dz = dy_0 * sig * (1.0 + z * (1.0 - sig))
+                else:
+                    dz = dy_0
+
+                if NEEDS_DW:
+                    dw0 += dz * xm3_m
+                    dw1 += dz * xm2_m
+                    dw2 += dz * xm1_m
+                    dw3 += dz * x_0
+                if NEEDS_DB:
+                    db += dz
+
+                dx_m3 += tl.where(v3, w0 * dz, 0.0)
+                dx_m2 += tl.where(v2, w1 * dz, 0.0)
+                dx_m1 += tl.where(v1, w2 * dz, 0.0)
+                dx_0 = w3 * dz
+
+                if EVEN_D:
+                    tl.store(dx_row_ptr + (t64 - 3) * stride_dx_l, dx_m3.to(dx_ptr.dtype.element_ty))
+                else:
+                    tl.store(dx_row_ptr + (t64 - 3) * stride_dx_l, dx_m3.to(dx_ptr.dtype.element_ty), mask=mask_d)
+
+                x_m3 = x_m2
+                x_m2 = x_m1
+                x_m1 = x_0
+                dx_m3 = dx_m2
+                dx_m2 = dx_m1
+                dx_m1 = dx_0
 
     # 3-token lookahead epilogue: propagates tail dx contributions into [t_end-3..t_end-1] without touching dw/db.
     for e in tl.static_range(3):
@@ -474,17 +866,14 @@ def _causal_conv1d_reduce_dw_db_kernel(
                 ab += tl.load(part_ptr + 4 * row_stride + col_off, mask=mask_d, other=0.0)
     if NEEDS_DW:
         dw_dtype = dw_ptr.dtype.element_ty
-        base_dw = offs_d * 4
+        dw_01 = tl.join(a0.to(dw_dtype), a1.to(dw_dtype))
+        dw_23 = tl.join(a2.to(dw_dtype), a3.to(dw_dtype))
+        dw_flat = tl.reshape(tl.permute(tl.join(dw_01, dw_23), (0, 2, 1)), (4 * BLOCK_D,))
+        dw_offs = pid_d * (4 * BLOCK_D) + tl.arange(0, 4 * BLOCK_D)
         if EVEN_D:
-            tl.store(dw_ptr + base_dw + 0, a0.to(dw_dtype))
-            tl.store(dw_ptr + base_dw + 1, a1.to(dw_dtype))
-            tl.store(dw_ptr + base_dw + 2, a2.to(dw_dtype))
-            tl.store(dw_ptr + base_dw + 3, a3.to(dw_dtype))
+            tl.store(dw_ptr + dw_offs, dw_flat)
         else:
-            tl.store(dw_ptr + base_dw + 0, a0.to(dw_dtype), mask=mask_d)
-            tl.store(dw_ptr + base_dw + 1, a1.to(dw_dtype), mask=mask_d)
-            tl.store(dw_ptr + base_dw + 2, a2.to(dw_dtype), mask=mask_d)
-            tl.store(dw_ptr + base_dw + 3, a3.to(dw_dtype), mask=mask_d)
+            tl.store(dw_ptr + dw_offs, dw_flat, mask=dw_offs < dim * 4)
     if NEEDS_DB:
         db_dtype = db_ptr.dtype.element_ty
         if EVEN_D:
@@ -517,9 +906,11 @@ def causal_conv1d_fwd(
     align_or = ((x_s.data_ptr() | w_c.data_ptr() | b_c.data_ptr() | seq_arg.data_ptr() | out.data_ptr()) & 15) | (
         (seqlen | dim | stride_x_l) >> 31
     )
-    even_d = (dim % _BLOCK_D) == 0
+    block_d, num_warps = _resolve_block_d_warps(dim)
+    even_d = (dim % block_d) == 0
+    aligned = (dim % 8 == 0) and (stride_x_l % 8 == 0)
     block_l = _BLOCK_L_FWD_SMALL if seqlen <= _SMALL_FWD_MAX_SEQLEN else _BLOCK_L_FWD
-    gx = triton.cdiv(dim, _BLOCK_D)
+    gx = triton.cdiv(dim, block_d)
     gy = triton.cdiv(seqlen, block_l)
     key = (
         _causal_conv1d_fwd_kernel,
@@ -527,11 +918,14 @@ def causal_conv1d_fwd(
         x_s.dtype,
         w_c.dtype,
         b_c.dtype,
+        block_d,
         block_l,
         even_d,
+        aligned,
         has_bias,
         has_silu,
         has_seq,
+        num_warps,
     )
     args = (x_s, w_c, b_c, seq_arg, out, seqlen, dim, stride_x_l, dim)
     if not try_direct_launch(_causal_conv1d_fwd_kernel, gx, gy, batch, key, dev_idx, align_or, args):
@@ -543,13 +937,14 @@ def causal_conv1d_fwd(
             align_or,
             args,
             {
-                "BLOCK_D": _BLOCK_D,
+                "BLOCK_D": block_d,
                 "BLOCK_L": block_l,
                 "EVEN_D": even_d,
+                "ALIGNED": aligned,
                 "HAS_BIAS": has_bias,
                 "HAS_SILU": has_silu,
                 "HAS_SEQ_IDX": has_seq,
-                "num_warps": 4,
+                "num_warps": num_warps,
             },
         )
     return out
@@ -617,8 +1012,10 @@ def causal_conv1d_bwd(
         )
         & 15
     ) | ((seqlen | dim | stride_x_l | stride_dy_l | stride_dx_l) >> 31)
-    even_d = (dim % _BLOCK_D) == 0
-    gx = triton.cdiv(dim, _BLOCK_D)
+    block_d, num_warps = _resolve_block_d_warps(dim)
+    even_d = (dim % block_d) == 0
+    aligned = (dim % 8 == 0) and (stride_x_l % 8 == 0) and (stride_dy_l % 8 == 0) and (stride_dx_l % 8 == 0)
+    gx = triton.cdiv(dim, block_d)
     key = (
         _causal_conv1d_bwd_kernel,
         dev_idx,
@@ -626,12 +1023,15 @@ def causal_conv1d_bwd(
         dy_s.dtype,
         w_c.dtype,
         b_c.dtype,
+        block_d,
         even_d,
+        aligned,
         has_bias,
         has_silu,
         has_seq,
         needs_dw,
         compute_db,
+        num_warps,
     )
     args = (
         dy_s,
@@ -659,14 +1059,15 @@ def causal_conv1d_bwd(
             align_or,
             args,
             {
-                "BLOCK_D": _BLOCK_D,
+                "BLOCK_D": block_d,
                 "EVEN_D": even_d,
+                "ALIGNED": aligned,
                 "HAS_BIAS": has_bias,
                 "HAS_SILU": has_silu,
                 "HAS_SEQ_IDX": has_seq,
                 "NEEDS_DW": needs_dw,
                 "NEEDS_DB": compute_db,
-                "num_warps": 4,
+                "num_warps": num_warps,
             },
         )
 

@@ -5,6 +5,7 @@ CPU fallbacks, fused multi/single LoRA parity, CUDA head wrapper signature, and 
 from __future__ import annotations
 
 import copy
+import functools
 import inspect
 import os
 import re
@@ -40,7 +41,9 @@ from halo.model_loading.liger.cross_entropy import (
     apply_muse_glimmer_cuda_head_patch,
     fused_head_ce_sum,
 )
+from halo.models import gradient_checkpointing as gc_mod
 from halo.models import head_transform, kernel_warmups
+from halo.models import recompute_terminal as rt
 from halo.models.attention import backend_setup
 from halo.models.attention.backend_setup import mark_all_ones_mask, warm_fa4_kernels
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
@@ -1235,6 +1238,385 @@ def test_wave26_two_phase_fa4_pack_gqa_domain_rope_min_batch_and_forward_cache(m
     assert family._layer_type_uses_raw_forward(_DynSub, family._RAW_DECODER_LAYER_FORWARD) is True
     _DynSub.forward = lambda self, *a, **kw: None  # type: ignore[method-assign]
     assert family._layer_type_uses_raw_forward(_DynSub, family._RAW_DECODER_LAYER_FORWARD) is False
+
+
+def test_non_reentrant_terminal_skip_and_flash_replay_parity(monkeypatch):
+    """Non-reentrant ``NonReentrantSkipFwdLinear``, ``_FusedSingleProjLoRA(skip_fwd=True)``, and
+    ``run_replayed_direct_flash`` preserve exact saved-tensor symmetry and gradients while skipping Pass-2 work."""
+    torch.manual_seed(42)
+    x0 = torch.randn(2, 4, 16, dtype=torch.float32)
+    w0 = torch.randn(12, 16, dtype=torch.float32)
+    cot = torch.randn(2, 4, 12, dtype=torch.float32)
+
+    # 1. NonReentrantSkipFwdLinear under use_reentrant=False matches eager F.linear exactly, including detect_anomaly.
+    proj_ref = nn.Linear(16, 12, bias=False)
+    proj_nr = nn.Linear(16, 12, bias=False)
+    with torch.no_grad():
+        proj_ref.weight.copy_(w0)
+        proj_nr.weight.copy_(w0)
+    xr = x0.clone().requires_grad_(True)
+    out_r = proj_ref(xr)
+    (out_r * cot).sum().backward()
+
+    ckpt_nr = gc_mod.scoped_checkpoint_func(functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant=False))
+    x_nr = x0.clone().requires_grad_(True)
+    seen_skips: list[bool] = []
+
+    def _run_nr(inp: torch.Tensor) -> torch.Tensor:
+        scope = gc_mod.active_recompute_scope()
+        assert scope is not None and not scope.is_reentrant
+        skip = scope.is_recompute and torch.is_grad_enabled() and not torch.is_anomaly_enabled()
+        seen_skips.append(skip)
+        return rt.linear_or_skip_non_reentrant(proj_nr, inp, skip_fwd=skip)
+
+    out_nr = ckpt_nr(_run_nr, x_nr)
+    (out_nr * cot).sum().backward()
+    assert seen_skips == [False, True]
+    torch.testing.assert_close(out_nr, out_r, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(x_nr.grad, xr.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(proj_nr.weight.grad, proj_ref.weight.grad, rtol=1e-5, atol=1e-5)
+
+    # Anomaly detection enabled only on backward must still pass non-reentrant saved-tensor check without CheckpointError.
+    proj_nr.weight.grad = None
+    x_an = x0.clone().requires_grad_(True)
+    out_an = ckpt_nr(_run_nr, x_an)
+    with torch.autograd.detect_anomaly():
+        (out_an * cot).sum().backward()
+    torch.testing.assert_close(x_an.grad, xr.grad, rtol=1e-5, atol=1e-5)
+
+    # 2. _FusedSingleProjLoRA(skip_fwd=True) under use_reentrant=False matches skip_fwd=False bit-for-bit.
+    wa0 = torch.randn(4, 16, dtype=torch.float32)
+    wb0 = torch.randn(12, 4, dtype=torch.float32)
+    x_lr = x0.clone().requires_grad_(True)
+    wa_r = wa0.clone().requires_grad_(True)
+    wb_r = wb0.clone().requires_grad_(True)
+    out_lr = family._FusedSingleProjLoRA.apply(x_lr, w0, wa_r, wb_r, 0.5, False)
+    (out_lr * cot).sum().backward()
+
+    x_ls = x0.clone().requires_grad_(True)
+    wa_s = wa0.clone().requires_grad_(True)
+    wb_s = wb0.clone().requires_grad_(True)
+
+    def _run_lora(inp: torch.Tensor) -> torch.Tensor:
+        scope = gc_mod.active_recompute_scope()
+        assert scope is not None
+        return family._FusedSingleProjLoRA.apply(inp, w0, wa_s, wb_s, 0.5, scope.is_recompute)
+
+    out_ls = ckpt_nr(_run_lora, x_ls)
+    (out_ls * cot).sum().backward()
+    torch.testing.assert_close(out_ls, out_lr, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(x_ls.grad, x_lr.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wa_s.grad, wa_r.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wb_s.grad, wb_r.grad, rtol=1e-5, atol=1e-5)
+
+    # 3. _ensure_layer_recompute_scope wraps unscoped gradient_checkpointing_func idempotently.
+    dummy_layer = nn.Module()
+    dummy_layer.gradient_checkpointing = True
+    dummy_layer._gradient_checkpointing_func = functools.partial(
+        torch.utils.checkpoint.checkpoint, use_reentrant=False
+    )
+    family._ensure_layer_recompute_scope(dummy_layer)
+    assert getattr(dummy_layer._gradient_checkpointing_func, "_ep_scoped", False) is True
+    wrapped = dummy_layer._gradient_checkpointing_func
+    family._ensure_layer_recompute_scope(dummy_layer)
+    assert dummy_layer._gradient_checkpointing_func is wrapped
+
+    # 4. Non-reentrant run_replayed_direct_flash calls flash_fn ONCE when lease granted and TWICE when denied.
+    q0 = torch.randn(1, 8, 2, 8, dtype=torch.float32)
+    k0 = torch.randn(1, 8, 2, 8, dtype=torch.float32)
+    v0 = torch.randn(1, 8, 2, 8, dtype=torch.float32)
+    cot_a = torch.randn_like(q0)
+    flash_calls = 0
+
+    def _fake_flash(q, k, v, **kw):
+        nonlocal flash_calls
+        flash_calls += 1
+        out = q + 0.5 * k + 0.25 * v
+        lse = torch.zeros(q.shape[0], q.shape[2], q.shape[1], dtype=torch.float32)
+        return (out, lse) if kw.get("return_lse") else out
+
+    def _fake_fa4_bwd(q, k, v, out, dout, lse, scale, causal, dropout, **_kw):
+        return dout.clone(), 0.5 * dout, 0.25 * dout
+
+    monkeypatch.setattr(backend_setup, "_replay_flash_backward_fn", lambda impl: _fake_fa4_bwd)
+    monkeypatch.setattr(backend_setup, "_can_replay_direct_flash", lambda *_a, **_kw: (False, None, None, None, None))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    released: list[int] = []
+
+    class _FakeLease:
+        def release(self):
+            released.append(1)
+
+    mod = nn.Module()
+    call_kw = {"softmax_scale": 0.25, "causal": True, "deterministic": False}
+    for grant_lease, expected_calls in ((True, 1), (False, 2)):
+        flash_calls = 0
+        released.clear()
+        monkeypatch.setattr(
+            backend_setup,
+            "reserve_recompute_replay_bytes",
+            (lambda *_a, **_kw: _FakeLease()) if grant_lease else (lambda *_a, **_kw: None),
+        )
+        q_in = q0.clone().requires_grad_(True)
+        k_in = k0.clone().requires_grad_(True)
+        v_in = v0.clone().requires_grad_(True)
+
+        def _run_attn(qq, kk, vv):
+            return backend_setup.run_replayed_direct_flash(
+                mod, "flash_attention_4", _fake_flash, qq, kk, vv, call_kw, min_seq_len=1
+            )
+
+        out_a = ckpt_nr(_run_attn, q_in, k_in, v_in)
+        (out_a * cot_a).sum().backward()
+        assert flash_calls == expected_calls
+        assert len(released) == (1 if grant_lease else 0)
+        torch.testing.assert_close(q_in.grad, cot_a)
+        torch.testing.assert_close(k_in.grad, 0.5 * cot_a)
+        torch.testing.assert_close(v_in.grad, 0.25 * cot_a)
+
+
+def test_muse_glimmer_non_reentrant_same_arity_proj_replay(monkeypatch):
+    """Non-reentrant (``use_reentrant=False, debug=True``) Pass-1->Pass-2 replay for ``NonReentrantReplayLinear``,
+    ``_FusedStackedLinear``, ``_FusedMultiProjLinear``, ``_FusedContigMultiProjLinear``, ``_FusedMultiProjLoRA``
+    (with 2-byte zero stubs), and ``_FusedSingleProjLoRA`` skips Pass-2 GEMMs with exact gradient parity, and
+    ``ReplayLinear`` handles stride-0 broadcast gradients."""
+    torch.manual_seed(17)
+    ckpt_nr = gc_mod.scoped_checkpoint_func(
+        functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant=False, debug=True)
+    )
+    x0 = torch.randn(2, 4, 16, dtype=torch.float32)
+    w1_0 = torch.randn(12, 16, dtype=torch.float32)
+    w2_0 = torch.randn(8, 16, dtype=torch.float32)
+
+    # 1. NonReentrantReplayLinear skips F.linear in Pass 2 and matches eager gradients.
+    proj_ref = nn.Linear(16, 12, bias=False)
+    proj_nr = nn.Linear(16, 12, bias=False)
+    with torch.no_grad():
+        proj_ref.weight.copy_(w1_0)
+        proj_nr.weight.copy_(w1_0)
+    xr = x0.clone().requires_grad_(True)
+    cot = torch.randn(2, 4, 12, dtype=torch.float32)
+    out_r = proj_ref(xr)
+    (out_r * cot).sum().backward()
+
+    linear_calls = 0
+    orig_linear = torch.nn.functional.linear
+
+    def _counting_linear(*args, **kwargs):
+        nonlocal linear_calls
+        linear_calls += 1
+        return orig_linear(*args, **kwargs)
+
+    saved_box: dict[str, torch.Tensor] = {}
+    x_nr = x0.clone().requires_grad_(True)
+
+    def _run_nr_replay(inp: torch.Tensor) -> torch.Tensor:
+        scope = gc_mod.active_recompute_scope()
+        assert scope is not None
+        if not scope.is_recompute:
+            out = rt.linear_or_replay_non_reentrant(proj_nr, inp, replay_out=None)
+            saved_box["out"] = out.detach()
+            return out
+        return rt.linear_or_replay_non_reentrant(proj_nr, inp, replay_out=saved_box["out"])
+
+    monkeypatch.setattr(torch.nn.functional, "linear", _counting_linear)
+    out_nr = ckpt_nr(_run_nr_replay, x_nr)
+    (out_nr * cot).sum().backward()
+    monkeypatch.setattr(torch.nn.functional, "linear", orig_linear)
+    assert linear_calls == 1
+    torch.testing.assert_close(out_nr, out_r, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(x_nr.grad, xr.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(proj_nr.weight.grad, proj_ref.weight.grad, rtol=1e-5, atol=1e-5)
+
+    # 2. ReplayLinear.backward handles stride-0 broadcast grad_out cleanly.
+    x_b = x0.clone().requires_grad_(True)
+    w_b = w1_0.clone().requires_grad_(True)
+    out_b = rt.ReplayLinear.apply(x_b, w_b, out_r.detach())
+    grad_bcast = torch.tensor([[[1.5]]], dtype=torch.float32).expand_as(out_b)
+    assert 0 in grad_bcast.stride()
+    out_b.backward(grad_bcast)
+    x_b_ref = x0.clone().requires_grad_(True)
+    w_b_ref = w1_0.clone().requires_grad_(True)
+    torch.nn.functional.linear(x_b_ref, w_b_ref).backward(grad_bcast.contiguous())
+    torch.testing.assert_close(x_b.grad, x_b_ref.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(w_b.grad, w_b_ref.grad, rtol=1e-5, atol=1e-5)
+
+    # 3. _FusedStackedLinear & _FusedMultiProjLinear & _FusedContigMultiProjLinear (with None stub) under debug=True.
+    for cls, stub_mask in (
+        (family._FusedStackedLinear, None),
+        (family._FusedMultiProjLinear, (False, False)),
+        (family._FusedContigMultiProjLinear, (True, False)),
+    ):
+        xr = x0.clone().requires_grad_(True)
+        w1r, w2r = w1_0.clone().requires_grad_(True), w2_0.clone().requires_grad_(True)
+        outr = cls.apply(xr, w1r, w2r)
+        if isinstance(outr, tuple):
+            c1, c2 = torch.randn_like(outr[0]), torch.randn_like(outr[1])
+            ((outr[0] * c1).sum() + (outr[1] * c2).sum()).backward()
+        else:
+            c0 = torch.randn_like(outr)
+            (outr * c0).sum().backward()
+
+        stash: dict = {}
+        xp = x0.clone().requires_grad_(True)
+        w1p, w2p = w1_0.clone().requires_grad_(True), w2_0.clone().requires_grad_(True)
+
+        def _run_fused(inp, a, b, _cls=cls, _stash=stash, _mask=stub_mask):
+            scope = gc_mod.active_recompute_scope()
+            assert scope is not None
+            spec = ("replay", _stash) if scope.is_recompute else ("stash", _stash, _mask)
+            with family._scoped_proj_replay(spec):
+                outs = _cls.apply(inp, a, b)
+            return outs if isinstance(outs, tuple) else (outs,)
+
+        linear_calls = 0
+        monkeypatch.setattr(torch.nn.functional, "linear", _counting_linear)
+        outp = ckpt_nr(_run_fused, xp, w1p, w2p)
+        if stub_mask is not None:
+            ((outp[0] * c1).sum() + (outp[1] * c2).sum()).backward()
+        else:
+            (outp[0] * c0).sum().backward()
+        monkeypatch.setattr(torch.nn.functional, "linear", orig_linear)
+        assert stash.get("used") is True
+        assert linear_calls == (1 if stub_mask is None else 2)
+        torch.testing.assert_close(xp.grad, xr.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(w1p.grad, w1r.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(w2p.grad, w2r.grad, rtol=1e-5, atol=1e-5)
+
+    # 4. _FusedMultiProjLoRA (with frozen sibling + 2-byte zero stub) and _FusedSingleProjLoRA under debug=True.
+    wa1_0 = torch.randn(4, 16, dtype=torch.float32)
+    wb1_0 = torch.randn(12, 4, dtype=torch.float32)
+    wf_0 = torch.randn(8, 16, dtype=torch.float32)
+    xr = x0.clone().requires_grad_(True)
+    wa_r, wb_r = wa1_0.clone().requires_grad_(True), wb1_0.clone().requires_grad_(True)
+    o1r, o2r = family._FusedMultiProjLoRA.apply(xr, (0.5,), 1, w1_0, wa_r, wb_r, wf_0)
+    c1, c2 = torch.randn_like(o1r), torch.randn_like(o2r)
+    ((o1r * c1).sum() + (o2r * c2).sum()).backward()
+
+    stash_ml: dict = {}
+    xp = x0.clone().requires_grad_(True)
+    wa_p, wb_p = wa1_0.clone().requires_grad_(True), wb1_0.clone().requires_grad_(True)
+
+    def _run_ml(inp, wa, wb):
+        scope = gc_mod.active_recompute_scope()
+        assert scope is not None
+        spec = ("replay", stash_ml) if scope.is_recompute else ("stash", stash_ml, (True, False))
+        with family._scoped_proj_replay(spec):
+            return family._FusedMultiProjLoRA.apply(inp, (0.5,), 1, w1_0, wa, wb, wf_0)
+
+    linear_calls = 0
+    monkeypatch.setattr(torch.nn.functional, "linear", _counting_linear)
+    o1p, o2p = ckpt_nr(_run_ml, xp, wa_p, wb_p)
+    ((o1p * c1).sum() + (o2p * c2).sum()).backward()
+    monkeypatch.setattr(torch.nn.functional, "linear", orig_linear)
+    assert stash_ml.get("used") is True
+    assert linear_calls == 3  # Pass 1 only (h_all + base + frozen); 0 in Pass 2!
+    torch.testing.assert_close(xp.grad, xr.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wa_p.grad, wa_r.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wb_p.grad, wb_r.grad, rtol=1e-5, atol=1e-5)
+
+    xr = x0.clone().requires_grad_(True)
+    wa_r, wb_r = wa1_0.clone().requires_grad_(True), wb1_0.clone().requires_grad_(True)
+    osr = family._FusedSingleProjLoRA.apply(xr, w1_0, wa_r, wb_r, 0.5, False)
+    (osr * c1).sum().backward()
+    stash_sl: dict = {}
+    xp = x0.clone().requires_grad_(True)
+    wa_p, wb_p = wa1_0.clone().requires_grad_(True), wb1_0.clone().requires_grad_(True)
+
+    def _run_sl(inp, wa, wb):
+        scope = gc_mod.active_recompute_scope()
+        assert scope is not None
+        spec = ("replay", stash_sl) if scope.is_recompute else ("stash", stash_sl)
+        with family._scoped_proj_replay(spec):
+            return family._FusedSingleProjLoRA.apply(inp, w1_0, wa, wb, 0.5, False)
+
+    linear_calls = 0
+    monkeypatch.setattr(torch.nn.functional, "linear", _counting_linear)
+    osp = ckpt_nr(_run_sl, xp, wa_p, wb_p)
+    (osp * c1).sum().backward()
+    monkeypatch.setattr(torch.nn.functional, "linear", orig_linear)
+    assert stash_sl.get("used") is True
+    assert linear_calls == 2  # Pass 1 only (h + base); 0 in Pass 2!
+    torch.testing.assert_close(xp.grad, xr.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wa_p.grad, wa_r.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(wb_p.grad, wb_r.grad, rtol=1e-5, atol=1e-5)
+
+
+def test_tiny_kv_pair_fusion_contig_and_lora_parity(monkeypatch):
+    """Fusing adjacent tiny (k, v) projections matches independent F.linear + LoRA and returns contiguous outputs,
+    while skipping non-aliased weight cat below the L2-spill floor."""
+    torch.manual_seed(29)
+    bsz, seq, hidden = 2, 48, 256
+    dq, dk, dv, dg = 128, 16, 16, 128
+    x0 = torch.randn(bsz, seq, hidden, dtype=torch.float32)
+    ws = [torch.randn(d, hidden, dtype=torch.float32) for d in (dq, dk, dv, dg)]
+    cs = [torch.randn(bsz, seq, d, dtype=torch.float32) for d in (dq, dk, dv, dg)]
+
+    # Below the 32 MiB L2-spill floor, non-aliased tiny pair weights must not pay torch.cat copy.
+    assert family._try_fuse_tiny_pair_w(ws[1], ws[2], x0.nbytes) is None
+    # Exercise the fused pair path explicitly for Full-SFT & LoRA parity.
+    monkeypatch.setattr(family, "_TINY_PAIR_CAT_MIN_X_BYTES", 0)
+    assert family._try_fuse_tiny_pair_w(ws[1], ws[2], x0.nbytes * 2) is not None
+
+    # 1. Full-SFT _FusedContigMultiProjLinear
+    x_ref = x0.clone().requires_grad_(True)
+    ws_ref = [w.clone().requires_grad_(True) for w in ws]
+    outs_ref = tuple(torch.nn.functional.linear(x_ref, w) for w in ws_ref)
+    sum((o * c).sum() for o, c in zip(outs_ref, cs, strict=True)).backward()
+
+    x_fus = x0.clone().requires_grad_(True)
+    ws_fus = [w.clone().requires_grad_(True) for w in ws]
+    outs_fus = family._FusedContigMultiProjLinear.apply(x_fus, *ws_fus)
+    assert all(o.is_contiguous() for o in outs_fus)
+    sum((o * c).sum() for o, c in zip(outs_fus, cs, strict=True)).backward()
+
+    for o_f, o_r in zip(outs_fus, outs_ref, strict=True):
+        torch.testing.assert_close(o_f, o_r, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(x_fus.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+    for w_f, w_r in zip(ws_fus, ws_ref, strict=True):
+        assert w_f.grad is not None and w_f.grad.is_contiguous()
+        torch.testing.assert_close(w_f.grad, w_r.grad, rtol=1e-5, atol=1e-5)
+
+    # 2. LoRA _FusedMultiProjLoRA
+    rank = 8
+    scales = (0.5, 1.0, 0.25, 1.0)
+    as0 = [torch.randn(rank, hidden, dtype=torch.float32) for _ in range(4)]
+    bs0 = [torch.randn(d, rank, dtype=torch.float32) for d in (dq, dk, dv, dg)]
+
+    xl_ref = x0.clone().requires_grad_(True)
+    as_ref = [a.clone().requires_grad_(True) for a in as0]
+    bs_ref = [b.clone().requires_grad_(True) for b in bs0]
+    ol_ref = tuple(
+        torch.nn.functional.linear(xl_ref, w)
+        + s * torch.nn.functional.linear(torch.nn.functional.linear(xl_ref, a), b)
+        for w, a, b, s in zip(ws, as_ref, bs_ref, scales, strict=True)
+    )
+    sum((o * c).sum() for o, c in zip(ol_ref, cs, strict=True)).backward()
+
+    xl_fus = x0.clone().requires_grad_(True)
+    as_fus = [a.clone().requires_grad_(True) for a in as0]
+    bs_fus = [b.clone().requires_grad_(True) for b in bs0]
+    ol_fus = family._FusedMultiProjLoRA.apply(xl_fus, scales, 0, *ws, *as_fus, *bs_fus)
+    assert all(o.is_contiguous() for o in ol_fus)
+    sum((o * c).sum() for o, c in zip(ol_fus, cs, strict=True)).backward()
+
+    for o_f, o_r in zip(ol_fus, ol_ref, strict=True):
+        torch.testing.assert_close(o_f, o_r, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(xl_fus.grad, xl_ref.grad, rtol=1e-4, atol=1e-4)
+    for a_f, a_r in zip(as_fus, as_ref, strict=True):
+        torch.testing.assert_close(a_f.grad, a_r.grad, rtol=1e-4, atol=1e-4)
+    for b_f, b_r in zip(bs_fus, bs_ref, strict=True):
+        torch.testing.assert_close(b_f.grad, b_r.grad, rtol=1e-4, atol=1e-4)
+
+
+def test_cached_zero_1_skips_cache_during_cuda_capture(monkeypatch):
+    family._zero_1_cache.clear()
+    fake_dev = SimpleNamespace(type="cuda")
+    monkeypatch.setattr(family, "is_cuda_stream_capturing", lambda: True)
+    monkeypatch.setattr(torch, "zeros", lambda shape, device=None, dtype=None: torch.empty(shape, dtype=dtype).zero_())
+    z_cap = family._cached_zero_1(fake_dev, torch.float32)  # type: ignore[arg-type]
+    assert z_cap.shape == (1, 1) and len(family._zero_1_cache) == 0
 
 
 if __name__ == "__main__":

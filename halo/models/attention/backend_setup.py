@@ -21,8 +21,14 @@ from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations import sdpa_attention as _sdpa_mod
 from transformers.integrations.flex_attention import WrappedFlexAttention, flex_attention
 
-from halo.env import env_pinned
-from halo.hardware import is_hopper_gpu
+from halo.env import env_pinned, uses_direct_flash_replay
+from halo.hardware import (
+    is_cuda_memory_stats_monkeypatched,
+    is_cuda_stream_capturing,
+    is_hopper_gpu,
+    is_recompute_replay_paused,
+    read_cuda_memory_watermarks,
+)
 from halo.models.attention.fa4_entry_points import install_fa4_entry_point_wrapper
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import attention_calls, non_causal_attention_calls
@@ -32,6 +38,7 @@ from halo.models.attention.selection import (
     flash_attention_deterministic,
     flash_kernel,
 )
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.kernel_warmups import (
     active_kernel_warmup_scope,
     current_warmup_hints,
@@ -495,7 +502,7 @@ def resolve_flash_mask_check(attention_mask: torch.Tensor | None) -> tuple[torch
         or attention_mask.is_floating_point()
         or attention_mask.is_inference()
         or torch.cuda.get_sync_debug_mode() != 0
-        or torch.cuda.is_current_stream_capturing()
+        or is_cuda_stream_capturing()
         or torch.compiler.is_compiling()
     ):
         return None
@@ -524,7 +531,7 @@ def start_async_flash_mask_check(attention_mask: torch.Tensor | None, side_strea
         or attention_mask.is_floating_point()
         or attention_mask.is_inference()
         or torch.cuda.get_sync_debug_mode() != 0
-        or torch.cuda.is_current_stream_capturing()
+        or is_cuda_stream_capturing()
         or torch.compiler.is_compiling()
     ):
         return
@@ -591,7 +598,7 @@ def start_async_unpad_stats_check(
         or attention_mask.is_inference()
         or attention_mask.numel() < WHOLE_BACKBONE_UNPAD_MIN_TOKENS
         or torch.cuda.get_sync_debug_mode() != 0
-        or torch.cuda.is_current_stream_capturing()
+        or is_cuda_stream_capturing()
         or torch.compiler.is_compiling()
     ):
         return
@@ -870,6 +877,11 @@ _ALLOWED_DIRECT_FLASH_KWARGS = frozenset(
     (
         "position_ids",
         "output_attentions",
+        "output_hidden_states",
+        "output_router_logits",
+        "return_dict",
+        "use_cache",
+        "cache_position",
         "head_mask",
         "is_causal",
         "cu_seq_lens_q",
@@ -942,6 +954,928 @@ def _extract_varlen_bounds(kwargs: dict) -> tuple[torch.Tensor, torch.Tensor, in
     return None
 
 
+_FA_REPLAY_MIN_FREE_BYTES = 16 * 1024**3
+_FA_REPLAY_DEFAULT_MIN_SEQ_LEN = 1024
+_REPLAY_BUDGET_MIN_FREE_BYTES = 20 * 1024**3
+_REPLAY_STEP2_MARGIN_BYTES = 20 * 1024**3
+_REPLAY_SNAPSHOT_REFRESH_INTERVAL = 16
+_REPLAY_SNAPSHOT_SAFE_HEADROOM_BYTES = 4 * 1024**3
+_REPLAY_SNAPSHOT_MAX_LEASE_DELTA_BYTES = 2 * 1024**3
+_REPLAY_SNAPSHOT_CAP_MARGIN_BYTES = 1 * 1024**3
+_FA_REPLAY_ALLOWED_KWARGS = frozenset(
+    {"causal", "softmax_scale", "deterministic", "dropout_p", "window_size", "s_aux", "learnable_sink"}
+)
+_FA_REPLAY_VARLEN_ALLOWED_KWARGS = _FA_REPLAY_ALLOWED_KWARGS | frozenset(
+    {"cu_seqlens_q", "cu_seqlens_k", "max_seqlen_q", "max_seqlen_k"}
+)
+_replay_budget_lock = threading.Lock()
+
+
+def reset_recompute_replay_watermark() -> None:
+    """Re-baseline Pass-1 replay watermarks after adaptive checkpointing changes activation memory."""
+    with _replay_budget_lock:
+        _replay_completed_peak_bytes.clear()
+        _replay_current_peak_bytes.clear()
+        _replay_mem_snapshot.clear()
+        for dev_idx, steps in list(_replay_completed_steps.items()):
+            _replay_completed_steps[dev_idx] = min(steps, 1)
+
+
+_replay_live_bytes: dict[int, int] = {}
+_replay_current_peak_bytes: dict[int, int] = {}
+_replay_completed_peak_bytes: dict[int, int] = {}
+_replay_completed_steps: dict[int, int] = {}
+_replay_optimizer_steps: dict[int, int] = {}
+# Cached (allocated, reserved, peak_alloc, live_at_snap, hits) per CUDA device to avoid ~1,000 stats dicts/step.
+_replay_mem_snapshot: dict[int, tuple[int, int, int, int, int]] = {}
+
+
+def record_replay_optimizer_step(device: torch.device | int) -> None:
+    """Record that an optimizer step completed on ``device`` so Pass-1 replay knows lazy optimizer states are live."""
+    if isinstance(device, torch.device):
+        if device.type != "cuda":
+            return
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    else:
+        dev_idx = device
+    with _replay_budget_lock:
+        _replay_optimizer_steps[dev_idx] = _replay_optimizer_steps.get(dev_idx, 0) + 1
+        _replay_mem_snapshot.pop(dev_idx, None)
+
+
+class _ReplayByteLease:
+    """Tracks live Pass-1 replay bytes on ``dev_idx`` and latches completed step peak when live bytes drain to zero."""
+
+    __slots__ = ("_dev_idx", "_nbytes")
+
+    def __init__(self, dev_idx: int, nbytes: int):
+        self._dev_idx = dev_idx
+        self._nbytes = nbytes
+
+    def release(self) -> None:
+        lock = _replay_budget_lock
+        if lock is None:
+            self._nbytes = 0
+            return
+        with lock:
+            nbytes = self._nbytes
+            if nbytes <= 0:
+                return
+            self._nbytes = 0
+            dev_idx = self._dev_idx
+            cur = _replay_live_bytes.get(dev_idx, 0) - nbytes
+            if cur <= 0:
+                _replay_live_bytes[dev_idx] = 0
+                _replay_mem_snapshot.pop(dev_idx, None)
+                cur_peak = _replay_current_peak_bytes.pop(dev_idx, 0)
+                if cur_peak > 0:
+                    _replay_completed_peak_bytes[dev_idx] = cur_peak
+                    _replay_completed_steps[dev_idx] = _replay_completed_steps.get(dev_idx, 0) + 1
+            else:
+                _replay_live_bytes[dev_idx] = cur
+
+    def __del__(self) -> None:
+        self.release()
+
+
+@functools.cache
+def _device_total_memory(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).total_memory
+
+
+def has_attention_replay_headroom(device: torch.device, extra_bytes: int) -> bool:
+    """True when stashing one layer's Pass-1 ``(out, lse)`` keeps at least 16 GiB above allocated CUDA memory."""
+    if is_recompute_replay_paused() or extra_bytes <= 0 or device.type != "cuda":
+        return False
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    monkeypatched = is_cuda_memory_stats_monkeypatched()
+    try:
+        total_mem = _device_total_memory(dev_idx)
+        if not monkeypatched:
+            with _replay_budget_lock:
+                snap = _replay_mem_snapshot.get(dev_idx)
+                live = _replay_live_bytes.get(dev_idx, 0)
+                completed_steps = _replay_completed_steps.get(dev_idx, 0)
+                if (
+                    snap is not None
+                    and live > 0
+                    and completed_steps >= 2
+                    and snap[4] < _REPLAY_SNAPSHOT_REFRESH_INTERVAL
+                    and (live - snap[3]) < _REPLAY_SNAPSHOT_MAX_LEASE_DELTA_BYTES
+                ):
+                    est_alloc = snap[0] + max(0, live - snap[3])
+                    if (total_mem - est_alloc - _FA_REPLAY_MIN_FREE_BYTES - extra_bytes) >= (
+                        _REPLAY_SNAPSHOT_SAFE_HEADROOM_BYTES
+                    ):
+                        next_alloc = snap[0] + extra_bytes
+                        _replay_mem_snapshot[dev_idx] = (
+                            next_alloc,
+                            snap[1],
+                            max(snap[2], next_alloc),
+                            snap[3],
+                            snap[4] + 1,
+                        )
+                        return True
+        allocated, _, _, _ = read_cuda_memory_watermarks(
+            dev_idx, monkeypatched=monkeypatched, need_reserved=False, need_peak_alloc=False
+        )
+    except RuntimeError:
+        return False
+    return (total_mem - allocated - _FA_REPLAY_MIN_FREE_BYTES) >= extra_bytes
+
+
+def _resolve_replay_cap(
+    total_mem: int,
+    max_cap: int,
+    extra_bytes: int,
+    reserved: int,
+    peak_alloc: int,
+    completed_steps: int,
+    completed_peak: int,
+    opt_steps: int,
+    eff_step2_margin: int,
+) -> int | None:
+    if completed_steps < 2:
+        if extra_bytes > total_mem // 128:
+            return None
+        return total_mem // 16
+    effective_used = max(reserved, peak_alloc)
+    if opt_steps >= 2 or reserved >= (total_mem * 3) // 5:
+        unreserved_budget = completed_peak + (total_mem - effective_used) - eff_step2_margin
+        return min(max_cap, max(0, unreserved_budget))
+    # Before the first optimizer step (or with plain PyTorch AdamW on low-VRAM runs), keep an extra
+    # ``effective_used`` buffer for lazy AdamW states while still unlocking replay when >60% VRAM is idle.
+    safe_unopt_budget = completed_peak + total_mem - 2 * effective_used - eff_step2_margin
+    if safe_unopt_budget > total_mem // 16:
+        return min(max_cap, safe_unopt_budget)
+    if extra_bytes > total_mem // 128:
+        return None
+    return total_mem // 16
+
+
+def reserve_recompute_replay_bytes(
+    device: torch.device,
+    extra_bytes: int,
+    *,
+    reserve_margin_bytes: int = 0,
+    max_cap_ratio: tuple[int, int] = (1, 4),
+    min_free_bytes: int | None = None,
+) -> _ReplayByteLease | None:
+    """Reserve ``extra_bytes`` from a step-wide Pass-1 replay cap that accounts for backward transient peaks and
+    Step-1 lazy AdamW optimizer-state creation (Steps 1–2 reject single-layer stashes above 1/128 VRAM and cap total
+    replay at 1/16 VRAM until Step 2 finishes with live optimizer states; Step 3+ credits the prior completed-step
+    replay peak against ``max(memory_reserved, max_memory_allocated)``), or return ``None``."""
+    if is_recompute_replay_paused() or extra_bytes <= 0 or device.type != "cuda":
+        return None
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    try:
+        total_mem = _device_total_memory(dev_idx)
+    except RuntimeError:
+        return None
+    eff_min_free = _REPLAY_BUDGET_MIN_FREE_BYTES if min_free_bytes is None else min_free_bytes
+    eff_step2_margin = _REPLAY_STEP2_MARGIN_BYTES if min_free_bytes is None else min_free_bytes
+    max_cap = (total_mem * max_cap_ratio[0]) // max_cap_ratio[1]
+    monkeypatched = is_cuda_memory_stats_monkeypatched()
+    with _replay_budget_lock:
+        live = _replay_live_bytes.get(dev_idx, 0)
+        completed_steps = _replay_completed_steps.get(dev_idx, 0)
+        completed_peak = _replay_completed_peak_bytes.get(dev_idx, 0)
+        opt_steps = _replay_optimizer_steps.get(dev_idx, 0)
+        used_snapshot = False
+        if not monkeypatched and live > 0 and completed_steps >= 2:
+            snap = _replay_mem_snapshot.get(dev_idx)
+            if (
+                snap is not None
+                and snap[4] < _REPLAY_SNAPSHOT_REFRESH_INTERVAL
+                and (live - snap[3]) < _REPLAY_SNAPSHOT_MAX_LEASE_DELTA_BYTES
+            ):
+                s_alloc, s_res, s_peak, s_live, s_hits = snap
+                est_alloc = s_alloc + max(0, live - s_live)
+                if (total_mem - est_alloc - eff_min_free - extra_bytes) >= _REPLAY_SNAPSHOT_SAFE_HEADROOM_BYTES:
+                    allocated = est_alloc
+                    reserved = s_res
+                    peak_alloc = max(s_peak, est_alloc + extra_bytes)
+                    used_snapshot = True
+                    _replay_mem_snapshot[dev_idx] = (s_alloc, s_res, s_peak, s_live, s_hits + 1)
+        if not used_snapshot:
+            try:
+                allocated, reserved, peak_alloc, _ = read_cuda_memory_watermarks(dev_idx, monkeypatched=monkeypatched)
+            except RuntimeError:
+                return None
+            if not monkeypatched and completed_steps >= 2:
+                _replay_mem_snapshot[dev_idx] = (allocated, reserved, peak_alloc, live, 0)
+        if (total_mem - allocated - eff_min_free) < extra_bytes:
+            return None
+        cap = _resolve_replay_cap(
+            total_mem,
+            max_cap,
+            extra_bytes,
+            reserved,
+            peak_alloc,
+            completed_steps,
+            completed_peak,
+            opt_steps,
+            eff_step2_margin,
+        )
+        if cap is None:
+            return None
+        need_total = live + extra_bytes + reserve_margin_bytes
+        if used_snapshot and (cap - need_total) < _REPLAY_SNAPSHOT_CAP_MARGIN_BYTES:
+            try:
+                allocated, reserved, peak_alloc, _ = read_cuda_memory_watermarks(dev_idx, monkeypatched=False)
+            except RuntimeError:
+                return None
+            _replay_mem_snapshot[dev_idx] = (allocated, reserved, peak_alloc, live, 0)
+            if (total_mem - allocated - eff_min_free) < extra_bytes:
+                return None
+            cap = _resolve_replay_cap(
+                total_mem,
+                max_cap,
+                extra_bytes,
+                reserved,
+                peak_alloc,
+                completed_steps,
+                completed_peak,
+                opt_steps,
+                eff_step2_margin,
+            )
+            if cap is None:
+                return None
+        if need_total > cap:
+            return None
+        new_live = live + extra_bytes
+        _replay_live_bytes[dev_idx] = new_live
+        if new_live > _replay_current_peak_bytes.get(dev_idx, 0):
+            _replay_current_peak_bytes[dev_idx] = new_live
+        return _ReplayByteLease(dev_idx, extra_bytes)
+
+
+@functools.cache
+def _replay_flash_backward_fn(impl: str):
+    """Return the backend backward kernel for Pass-2 FlashAttention replay, or ``None`` if unavailable."""
+    if impl == "flash_attention_3":
+        try:
+            import flash_attn_interface  # noqa: PLC0415
+        except ImportError:
+            return None
+        fn = getattr(flash_attn_interface, "_flash_attn_backward", None)
+        return fn if callable(fn) else None
+    if impl == "flash_attention_4":
+        try:
+            from flash_attn.cute import interface as fa4_interface  # noqa: PLC0415
+        except ImportError:
+            return None
+        fn = getattr(fa4_interface, "_flash_attn_bwd", None)
+        return fn if callable(fn) else None
+    return None
+
+
+@functools.cache
+def _replay_fa4_varlen_params() -> tuple[bool, frozenset[str]] | None:
+    """Return ``(has_var_kw, param_names)`` for FA4 ``_flash_attn_bwd`` if it supports varlen ``cu_seqlens_{q,k}``."""
+    bwd_fn = _replay_flash_backward_fn("flash_attention_4")
+    if bwd_fn is None:
+        return None
+    try:
+        params = inspect.signature(bwd_fn).parameters
+    except (TypeError, ValueError):
+        return None
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    names = frozenset(params)
+    if not has_var_kw and ("cu_seqlens_q" not in names or "cu_seqlens_k" not in names):
+        return None
+    return has_var_kw, names
+
+
+def run_direct_flash_backward(
+    impl: str,
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    *,
+    softmax_scale: float,
+    causal: bool,
+    window_left: int | None,
+    window_right: int | None,
+    deterministic: bool,
+    cu_seqlens_q: torch.Tensor | None = None,
+    cu_seqlens_k: torch.Tensor | None = None,
+    max_seqlen_q: int | None = None,
+    max_seqlen_k: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run FA3 or FA4 backward directly (dense 4-D BSHD or varlen 3-D) and return ``(dq, dk, dv)``."""
+    if dout.stride(-1) != 1:
+        dout = dout.contiguous()
+    bwd_fn = _replay_flash_backward_fn(impl)
+    if impl == "flash_attention_3":
+        dq = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+        dk = torch.empty(k.shape, dtype=k.dtype, device=k.device)
+        dv = torch.empty(v.shape, dtype=v.dtype, device=v.device)
+        bwd_fn(
+            dout,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            None,
+            None,
+            max_seqlen_q,
+            max_seqlen_k,
+            dq,
+            dk,
+            dv,
+            softmax_scale,
+            causal,
+            -1 if window_left is None else int(window_left),
+            -1 if window_right is None else int(window_right),
+            0.0,
+            deterministic,
+            0,
+        )
+        return dq, dk, dv
+    bwd_kwargs: dict = {
+        "window_size_left": window_left,
+        "window_size_right": window_right,
+        "deterministic": deterministic,
+    }
+    if cu_seqlens_q is not None:
+        fa4_varlen = _replay_fa4_varlen_params()
+        has_var_kw, param_names = fa4_varlen if fa4_varlen is not None else (False, frozenset())
+        bwd_kwargs["cu_seqlens_q"] = cu_seqlens_q
+        bwd_kwargs["cu_seqlens_k"] = cu_seqlens_k
+        if has_var_kw or "seqused_q" in param_names:
+            bwd_kwargs["seqused_q"] = None
+        if has_var_kw or "seqused_k" in param_names:
+            bwd_kwargs["seqused_k"] = None
+        if max_seqlen_q is not None and (has_var_kw or "max_seqlen_q" in param_names):
+            bwd_kwargs["max_seqlen_q"] = max_seqlen_q
+        if max_seqlen_k is not None and (has_var_kw or "max_seqlen_k" in param_names):
+            bwd_kwargs["max_seqlen_k"] = max_seqlen_k
+    dq, dk, dv = bwd_fn(q, k, v, out, dout, lse, softmax_scale, causal, 0.0, **bwd_kwargs)
+    return dq, dk, dv
+
+
+def resolve_direct_flash_lse_backward_spec(
+    impl: str,
+    call_kwargs: dict,
+    *,
+    is_varlen: bool,
+) -> tuple[str, int | None, int | None, torch.Tensor | None, torch.Tensor | None, int | None, int | None] | None:
+    """Return ``(lse_key, window_left, window_right, cu_q, cu_k, max_q, max_k)`` when sink-free FA3/FA4 supports
+    direct LSE forward + :func:`run_direct_flash_backward`, else ``None``."""
+    if not (
+        impl in ("flash_attention_3", "flash_attention_4")
+        and _replay_flash_backward_fn(impl) is not None
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and call_kwargs.get("s_aux") is None
+        and call_kwargs.get("learnable_sink") is None
+        and call_kwargs.get("dropout_p", 0.0) == 0.0
+    ):
+        return None
+    window = _parse_replay_window(impl, call_kwargs.get("window_size"))
+    if window is None:
+        return None
+    cu_q = cu_k = None
+    max_q = max_k = None
+    if is_varlen:
+        if impl == "flash_attention_4" and _replay_fa4_varlen_params() is None:
+            return None
+        if not set(call_kwargs).issubset(_FA_REPLAY_VARLEN_ALLOWED_KWARGS):
+            return None
+        raw_cu_q = call_kwargs.get("cu_seqlens_q")
+        raw_cu_k = call_kwargs.get("cu_seqlens_k")
+        if (
+            not isinstance(raw_cu_q, torch.Tensor)
+            or not isinstance(raw_cu_k, torch.Tensor)
+            or raw_cu_q.ndim != 1
+            or raw_cu_k.ndim != 1
+            or raw_cu_q.numel() < 2
+            or raw_cu_k.numel() < 2
+            or raw_cu_q.dtype != torch.int32
+            or raw_cu_k.dtype != torch.int32
+            or not raw_cu_q.is_cuda
+            or not raw_cu_k.is_cuda
+        ):
+            return None
+        raw_mq = call_kwargs.get("max_seqlen_q")
+        raw_mk = call_kwargs.get("max_seqlen_k")
+        max_q = (
+            _cached_int_scalar(raw_mq) if torch.is_tensor(raw_mq) else (int(raw_mq) if raw_mq is not None else None)
+        )
+        max_k = (
+            _cached_int_scalar(raw_mk) if torch.is_tensor(raw_mk) else (int(raw_mk) if raw_mk is not None else None)
+        )
+        if impl == "flash_attention_3" and (max_q is None or max_k is None):
+            return None
+        if (max_q is not None and max_q <= 0) or (max_k is not None and max_k <= 0):
+            return None
+        cu_q = raw_cu_q.contiguous()
+        cu_k = raw_cu_k.contiguous()
+    elif not set(call_kwargs).issubset(_FA_REPLAY_ALLOWED_KWARGS):
+        return None
+    lse_key = "return_attn_probs" if impl == "flash_attention_3" else "return_lse"
+    return lse_key, window[0], window[1], cu_q, cu_k, max_q, max_k
+
+
+class _ReplayFA3Func(torch.autograd.Function):
+    """Replay Pass-1 FA3 ``(out, softmax_lse)`` during Pass-2 recompute (dense 4D or varlen 3D)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        saved_out: torch.Tensor,
+        saved_lse: torch.Tensor,
+        softmax_scale: float,
+        causal: bool,
+        window_left: int,
+        window_right: int,
+        deterministic: bool,
+        cu_seqlens_q: torch.Tensor | None = None,
+        cu_seqlens_k: torch.Tensor | None = None,
+        max_seqlen_q: int | None = None,
+        max_seqlen_k: int | None = None,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(q, k, v, saved_out, saved_lse, cu_seqlens_q, cu_seqlens_k)
+        ctx.softmax_scale = softmax_scale
+        ctx.causal = causal
+        ctx.window_left = window_left
+        ctx.window_right = window_right
+        ctx.deterministic = deterministic
+        ctx.max_seqlen_q = max_seqlen_q
+        ctx.max_seqlen_k = max_seqlen_k
+        out = saved_out.detach()
+        return out.view_as(out)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dout: torch.Tensor):
+        q, k, v, out, softmax_lse, cu_seqlens_q, cu_seqlens_k = ctx.saved_tensors
+        dq, dk, dv = run_direct_flash_backward(
+            "flash_attention_3",
+            dout,
+            q,
+            k,
+            v,
+            out,
+            softmax_lse,
+            softmax_scale=ctx.softmax_scale,
+            causal=ctx.causal,
+            window_left=ctx.window_left,
+            window_right=ctx.window_right,
+            deterministic=ctx.deterministic,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=ctx.max_seqlen_q,
+            max_seqlen_k=ctx.max_seqlen_k,
+        )
+        return dq, dk, dv, None, None, None, None, None, None, None, None, None, None, None
+
+
+class _ReplayFA4Func(torch.autograd.Function):
+    """Replay Pass-1 FA4 ``(out, lse)`` during Pass-2 recompute (dense 4D or varlen 3D)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        saved_out: torch.Tensor,
+        saved_lse: torch.Tensor,
+        softmax_scale: float,
+        causal: bool,
+        window_left: int | None,
+        window_right: int | None,
+        deterministic: bool,
+        cu_seqlens_q: torch.Tensor | None = None,
+        cu_seqlens_k: torch.Tensor | None = None,
+        max_seqlen_q: int | None = None,
+        max_seqlen_k: int | None = None,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(q, k, v, saved_out, saved_lse, cu_seqlens_q, cu_seqlens_k)
+        ctx.softmax_scale = softmax_scale
+        ctx.causal = causal
+        ctx.window_left = window_left
+        ctx.window_right = window_right
+        ctx.deterministic = deterministic
+        ctx.max_seqlen_q = max_seqlen_q
+        ctx.max_seqlen_k = max_seqlen_k
+        out = saved_out.detach()
+        return out.view_as(out)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dout: torch.Tensor):
+        q, k, v, out, lse, cu_seqlens_q, cu_seqlens_k = ctx.saved_tensors
+        dq, dk, dv = run_direct_flash_backward(
+            "flash_attention_4",
+            dout,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            softmax_scale=ctx.softmax_scale,
+            causal=ctx.causal,
+            window_left=ctx.window_left,
+            window_right=ctx.window_right,
+            deterministic=ctx.deterministic,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=ctx.max_seqlen_q,
+            max_seqlen_k=ctx.max_seqlen_k,
+        )
+        return dq, dk, dv, None, None, None, None, None, None, None, None, None, None, None
+
+
+def _parse_replay_window(impl: str, window_size) -> tuple[int | None, int | None] | None:
+    if window_size is None:
+        return (-1, -1) if impl == "flash_attention_3" else (None, None)
+    if not isinstance(window_size, tuple) or len(window_size) != 2:
+        return None
+    wl, wr = window_size
+    if impl == "flash_attention_3":
+        return (-1 if wl is None else int(wl), -1 if wr is None else int(wr))
+    return (None if wl in (None, -1) else int(wl), None if wr in (None, -1) else int(wr))
+
+
+def _extract_replay_varlen(
+    impl: str,
+    query_states: torch.Tensor,
+    key_states: torch.Tensor,
+    value_states: torch.Tensor,
+    call_kwargs: dict,
+) -> tuple[bool, torch.Tensor | None, torch.Tensor | None, int | None, int | None] | None:
+    if query_states.ndim == 4:
+        if key_states.ndim != 4 or value_states.ndim != 4 or not set(call_kwargs).issubset(_FA_REPLAY_ALLOWED_KWARGS):
+            return None
+        return False, None, None, None, None
+    if impl == "flash_attention_4" and _replay_fa4_varlen_params() is None:
+        return None
+    if query_states.ndim != 3 or key_states.ndim != 3 or value_states.ndim != 3:
+        return None
+    if query_states.shape[0] <= 0 or key_states.shape[0] <= 0:
+        return None
+    if not set(call_kwargs).issubset(_FA_REPLAY_VARLEN_ALLOWED_KWARGS):
+        return None
+    cu_q = call_kwargs.get("cu_seqlens_q")
+    cu_k = call_kwargs.get("cu_seqlens_k")
+    if (
+        not isinstance(cu_q, torch.Tensor)
+        or not isinstance(cu_k, torch.Tensor)
+        or cu_q.ndim != 1
+        or cu_k.ndim != 1
+        or cu_q.numel() < 2
+        or cu_k.numel() < 2
+        or cu_q.dtype != torch.int32
+        or cu_k.dtype != torch.int32
+        or not cu_q.is_cuda
+        or not cu_k.is_cuda
+    ):
+        return None
+    raw_mq = call_kwargs.get("max_seqlen_q")
+    raw_mk = call_kwargs.get("max_seqlen_k")
+    max_q = _cached_int_scalar(raw_mq) if torch.is_tensor(raw_mq) else (int(raw_mq) if raw_mq is not None else None)
+    max_k = _cached_int_scalar(raw_mk) if torch.is_tensor(raw_mk) else (int(raw_mk) if raw_mk is not None else None)
+    if impl == "flash_attention_3" and (max_q is None or max_k is None):
+        return None
+    if (max_q is not None and max_q <= 0) or (max_k is not None and max_k <= 0):
+        return None
+    return True, cu_q.contiguous(), cu_k.contiguous(), max_q, max_k
+
+
+def _can_replay_direct_flash(
+    impl: str,
+    query_states: torch.Tensor,
+    key_states: torch.Tensor,
+    value_states: torch.Tensor,
+    call_kwargs: dict,
+    min_seq_len: int,
+) -> tuple[bool, torch.Tensor | None, torch.Tensor | None, int | None, int | None] | None:
+    if not (
+        uses_direct_flash_replay()
+        and impl in ("flash_attention_3", "flash_attention_4")
+        and _replay_flash_backward_fn(impl) is not None
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and query_states.is_cuda
+        and query_states.shape[-1] == key_states.shape[-1] == value_states.shape[-1]
+        and query_states.shape[-1] % 8 == 0
+        and call_kwargs.get("dropout_p", 0.0) == 0.0
+    ):
+        return None
+    if "s_aux" in call_kwargs:
+        s_aux = call_kwargs["s_aux"]
+        if impl != "flash_attention_3" or (
+            s_aux is not None
+            and (
+                type(s_aux) not in (torch.Tensor, nn.Parameter)
+                or hasattr(s_aux, "_local_tensor")
+                or type(s_aux.data) is not torch.Tensor
+                or s_aux.requires_grad
+            )
+        ):
+            return None
+    if "learnable_sink" in call_kwargs:
+        sink = call_kwargs["learnable_sink"]
+        if impl != "flash_attention_4" or (
+            sink is not None
+            and (
+                type(sink) not in (torch.Tensor, nn.Parameter)
+                or hasattr(sink, "_local_tensor")
+                or type(sink.data) is not torch.Tensor
+                or sink.requires_grad
+            )
+        ):
+            return None
+    varlen_info = _extract_replay_varlen(impl, query_states, key_states, value_states, call_kwargs)
+    if varlen_info is None:
+        return None
+    is_varlen, _, _, max_q, _ = varlen_info
+    seq_metric = (max_q if max_q is not None else query_states.shape[0]) if is_varlen else query_states.shape[1]
+    if seq_metric < min_seq_len:
+        return None
+    return varlen_info
+
+
+def run_replayed_direct_flash(
+    module: nn.Module,
+    impl: str,
+    flash_fn,
+    query_states: torch.Tensor,
+    key_states: torch.Tensor,
+    value_states: torch.Tensor,
+    call_kwargs: dict,
+    *,
+    min_seq_len: int = _FA_REPLAY_DEFAULT_MIN_SEQ_LEN,
+    reserve_margin_bytes: int | None = None,
+    max_cap_ratio: tuple[int, int] = (1, 4),
+    min_free_bytes: int | None = None,
+) -> torch.Tensor:
+    """Run direct dense 4D BSHD or varlen 3D FlashAttention, caching Pass-1 ``(out, lse)`` inside reentrant and
+    non-reentrant checkpoint scopes when ``seq >= min_seq_len`` and VRAM headroom permits so Pass-2 skips attention
+    forward."""
+    scope = active_recompute_scope()
+    varlen_info = (
+        _can_replay_direct_flash(impl, query_states, key_states, value_states, call_kwargs, min_seq_len)
+        if (scope is not None and scope.grad_enabled)
+        else None
+    )
+    if varlen_info is not None and scope is not None:
+        is_varlen, cu_q, cu_k, max_q, max_k = varlen_info
+        window = _parse_replay_window(impl, call_kwargs.get("window_size"))
+        if window is not None:
+            slot = scope.slot(module, "fa_replay")
+            lse_key = "return_attn_probs" if impl == "flash_attention_3" else "return_lse"
+            replay_cls = _ReplayFA3Func if impl == "flash_attention_3" else _ReplayFA4Func
+            sink_tensor = (
+                call_kwargs.get("s_aux") if impl == "flash_attention_3" else call_kwargs.get("learnable_sink")
+            )
+            sink_meta = None if sink_tensor is None else tuple(sink_tensor.shape)
+            if scope.is_reentrant:
+                if not scope.is_recompute:
+                    prev_entry = slot.pop("replay", None)
+                    if prev_entry is not None and len(prev_entry) >= 11 and prev_entry[10] is not None:
+                        prev_entry[10].release()
+                    lse_bytes = (
+                        query_states.shape[0] * query_states.shape[1] * 4
+                        if is_varlen
+                        else query_states.shape[0] * query_states.shape[1] * query_states.shape[2] * 4
+                    )
+                    extra_bytes = query_states.numel() * query_states.element_size() + lse_bytes
+                    fa_lease = None
+                    can_stash = False
+                    if not torch.is_grad_enabled():
+                        if reserve_margin_bytes is not None:
+                            fa_lease = reserve_recompute_replay_bytes(
+                                query_states.device,
+                                extra_bytes,
+                                reserve_margin_bytes=reserve_margin_bytes,
+                                max_cap_ratio=max_cap_ratio,
+                                min_free_bytes=min_free_bytes,
+                            )
+                            can_stash = fa_lease is not None
+                        else:
+                            can_stash = has_attention_replay_headroom(query_states.device, extra_bytes)
+                    if can_stash:
+                        lse_kwargs = dict(call_kwargs)
+                        lse_kwargs[lse_key] = True
+                        try:
+                            res = flash_fn(query_states, key_states, value_states, **lse_kwargs)
+                        except BaseException:
+                            if fa_lease is not None:
+                                fa_lease.release()
+                            raise
+                        if (
+                            isinstance(res, tuple)
+                            and len(res) >= 2
+                            and isinstance(res[0], torch.Tensor)
+                            and isinstance(res[1], torch.Tensor)
+                        ):
+                            attn_output, softmax_lse = res[0], res[1]
+                            slot["replay"] = (
+                                impl,
+                                attn_output.detach(),
+                                softmax_lse.detach(),
+                                window,
+                                is_varlen,
+                                cu_q.shape if cu_q is not None else None,
+                                cu_k.shape if cu_k is not None else None,
+                                max_q,
+                                max_k,
+                                sink_meta,
+                                fa_lease,
+                            )
+                            return attn_output
+                        if fa_lease is not None:
+                            fa_lease.release()
+                        return res[0] if isinstance(res, tuple) else res
+                else:
+                    entry = slot.pop("replay", None)
+                    if entry is not None and len(entry) >= 11 and entry[10] is not None:
+                        entry[10].release()
+                    if (
+                        entry is not None
+                        and torch.is_grad_enabled()
+                        and (query_states.requires_grad or key_states.requires_grad or value_states.requires_grad)
+                    ):
+                        (
+                            saved_impl,
+                            saved_out,
+                            saved_lse,
+                            saved_window,
+                            saved_varlen,
+                            saved_cuq_shape,
+                            saved_cuk_shape,
+                            saved_max_q,
+                            saved_max_k,
+                            saved_sink_meta,
+                            *_,
+                        ) = entry
+                        if (
+                            saved_impl == impl
+                            and saved_window == window
+                            and saved_varlen == is_varlen
+                            and saved_cuq_shape == (cu_q.shape if cu_q is not None else None)
+                            and saved_cuk_shape == (cu_k.shape if cu_k is not None else None)
+                            and saved_max_q == max_q
+                            and saved_max_k == max_k
+                            and saved_sink_meta == sink_meta
+                            and saved_out.shape == query_states.shape
+                            and saved_out.dtype == query_states.dtype
+                            and saved_out.device == query_states.device
+                        ):
+                            return replay_cls.apply(
+                                query_states,
+                                key_states,
+                                value_states,
+                                saved_out,
+                                saved_lse,
+                                float(call_kwargs["softmax_scale"]),
+                                bool(call_kwargs["causal"]),
+                                window[0],
+                                window[1],
+                                bool(call_kwargs.get("deterministic", False)),
+                                cu_q,
+                                cu_k,
+                                max_q,
+                                max_k,
+                            )
+            elif (
+                torch.is_grad_enabled()
+                and not is_cuda_stream_capturing()
+                and (query_states.requires_grad or key_states.requires_grad or value_states.requires_grad)
+            ):
+                # Non-reentrant checkpointing runs both passes with grad enabled and requires matching save_for_backward
+                # arity/metadata: run flash_fn under no_grad and attach _ReplayFA{3,4}Func (7 saved tensors).
+                cuq_shape = cu_q.shape if cu_q is not None else None
+                cuk_shape = cu_k.shape if cu_k is not None else None
+                if not scope.is_recompute:
+                    lse_kwargs = dict(call_kwargs)
+                    lse_kwargs[lse_key] = True
+                    with torch.no_grad():
+                        res = flash_fn(query_states, key_states, value_states, **lse_kwargs)
+                    if (
+                        isinstance(res, tuple)
+                        and len(res) >= 2
+                        and isinstance(res[0], torch.Tensor)
+                        and isinstance(res[1], torch.Tensor)
+                    ):
+                        attn_output, softmax_lse = res[0], res[1]
+                        prev_nr = slot.pop("nr_replay", None)
+                        if prev_nr is not None and prev_nr[-1] is not None:
+                            prev_nr[-1].release()
+                        lse_bytes = softmax_lse.numel() * softmax_lse.element_size()
+                        extra_bytes = attn_output.numel() * attn_output.element_size() + lse_bytes
+                        lease = reserve_recompute_replay_bytes(
+                            query_states.device,
+                            extra_bytes,
+                            reserve_margin_bytes=0 if reserve_margin_bytes is None else reserve_margin_bytes,
+                            max_cap_ratio=max_cap_ratio,
+                            min_free_bytes=min_free_bytes,
+                        )
+                        if lease is not None:
+                            slot["nr_replay"] = (
+                                impl,
+                                attn_output.detach(),
+                                softmax_lse.detach(),
+                                window,
+                                is_varlen,
+                                cuq_shape,
+                                cuk_shape,
+                                max_q,
+                                max_k,
+                                sink_meta,
+                                lease,
+                            )
+                        else:
+                            slot["nr_replay"] = None
+                        return replay_cls.apply(
+                            query_states,
+                            key_states,
+                            value_states,
+                            attn_output,
+                            softmax_lse,
+                            float(call_kwargs["softmax_scale"]),
+                            bool(call_kwargs["causal"]),
+                            window[0],
+                            window[1],
+                            bool(call_kwargs.get("deterministic", False)),
+                            cu_q,
+                            cu_k,
+                            max_q,
+                            max_k,
+                        )
+                elif "nr_replay" in slot:
+                    entry = slot["nr_replay"]
+                    slot["nr_replay"] = None
+                    saved_out: torch.Tensor | None = None
+                    saved_lse: torch.Tensor | None = None
+                    if entry is not None:
+                        (
+                            saved_impl,
+                            cand_out,
+                            cand_lse,
+                            saved_window,
+                            saved_varlen,
+                            saved_cuq_shape,
+                            saved_cuk_shape,
+                            saved_max_q,
+                            saved_max_k,
+                            saved_sink_meta,
+                            lease,
+                        ) = entry
+                        lease.release()
+                        if (
+                            saved_impl == impl
+                            and saved_window == window
+                            and saved_varlen == is_varlen
+                            and saved_cuq_shape == cuq_shape
+                            and saved_cuk_shape == cuk_shape
+                            and saved_max_q == max_q
+                            and saved_max_k == max_k
+                            and saved_sink_meta == sink_meta
+                            and cand_out.shape == query_states.shape
+                            and cand_out.dtype == query_states.dtype
+                            and cand_out.device == query_states.device
+                        ):
+                            saved_out, saved_lse = cand_out, cand_lse
+                    if saved_out is None or saved_lse is None:
+                        lse_kwargs = dict(call_kwargs)
+                        lse_kwargs[lse_key] = True
+                        with torch.no_grad():
+                            res = flash_fn(query_states, key_states, value_states, **lse_kwargs)
+                        saved_out, saved_lse = res[0], res[1]
+                    return replay_cls.apply(
+                        query_states,
+                        key_states,
+                        value_states,
+                        saved_out,
+                        saved_lse,
+                        float(call_kwargs["softmax_scale"]),
+                        bool(call_kwargs["causal"]),
+                        window[0],
+                        window[1],
+                        bool(call_kwargs.get("deterministic", False)),
+                        cu_q,
+                        cu_k,
+                        max_q,
+                        max_k,
+                    )
+    attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
+    return attn_output[0] if isinstance(attn_output, tuple) else attn_output
+
+
 def resolve_direct_flash_call(
     module,
     attn_impl: str,
@@ -963,7 +1897,7 @@ def resolve_direct_flash_call(
         return None
     has_varlen_keys = False
     if kwargs:
-        if kwargs.get("output_attentions") or kwargs.get("head_mask") is not None:
+        if kwargs.get("output_attentions") or kwargs.get("use_cache") or kwargs.get("head_mask") is not None:
             return None
         for key in kwargs:
             if key not in _ALLOWED_DIRECT_FLASH_KWARGS:
