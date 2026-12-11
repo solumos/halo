@@ -6,10 +6,11 @@ weight no gradient: a bank is the frozen base under LoRA."""
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import weakref
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -18,7 +19,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.autograd import Function
 
-from halo.env import env_flag
+from halo.env import env_flag, env_str, parse_flag
+from halo.hardware import is_cuda_memory_stats_monkeypatched, is_cuda_stream_capturing, read_cuda_memory_watermarks
 from halo.kernels.grouped_mm import grouped_mm_grads
 from halo.kernels.lowp.dequant_triton import (
     FUSED_DEQUANT_BLOCK,
@@ -64,7 +66,12 @@ _PERSISTENT_CACHE_MIN_SLACK_BYTES = 1 << 30
 _PERSISTENT_CACHE_MAX_SLACK_BYTES = 4 << 30
 _PERSISTENT_CACHE_EVICT_RATIO = 0.75
 _PERSISTENT_MEM_POLL_FAST_RATIO = 0.90
-_PERSISTENT_MEM_POLL_INTERVAL = 16
+_PERSISTENT_MEM_POLL_INTERVAL = 512
+# Carve out steady-state Pass-1 replay headroom (attention + attn projections + gate_up/down outputs, ~5-35 ms/GiB)
+# ahead of persistent dequantized bank pinning (~0.65 ms/GiB) only at >=160 MiB activations (2k+/4k+ batches where
+# Pass-2 replay beats bank pinning; small 1024x1 batches keep full persistent pinning with zero replay carve-out).
+_PERSISTENT_REPLAY_RESERVE_ACT_MULT = 2.75
+_PERSISTENT_REPLAY_MIN_ACT_BYTES = 160 << 20
 # Trust cached device usable total in recompute/prefetch headroom checks only with >=1 GiB cushion above required.
 _HEADROOM_CACHED_USABLE_MARGIN_BYTES = 1 << 30
 # Pre-allocated CUDA event ring per device to eliminate per-prefetch cudaEventCreate/Destroy churn (dual-bank uses 3).
@@ -81,6 +88,70 @@ _CHUNKED_RESCUE_DEFAULT_CHUNKS = 4
 _CHUNKED_RESCUE_ULTRA_CHUNKS = 8
 _CHUNKED_RESCUE_HEADROOM_FLOOR_BYTES = 512 * 1024 * 1024
 _CHUNKED_RESCUE_CHUNK_FLOOR_BYTES = 256 * 1024 * 1024
+# Minimum free VRAM reserved above Pass-1 stashed frozen-bank outputs (skipped cleanly when VRAM is tight).
+_OUTPUT_REPLAY_MIN_FREE_BYTES = 24 << 30
+# Extra cushion above the persistent bank headroom floor in auto post-budget replay so Pass-1 stashing never evicts.
+_OUTPUT_REPLAY_POST_PERSIST_CUSHION_BYTES = 2 << 30
+
+_output_replay_tls = threading.local()
+_auto_replay_warned: set[str] = set()
+_auto_replay_live_bytes: dict[int, int] = {}
+_auto_replay_high_water_bytes: dict[int, int] = {}
+_auto_replay_last_max_alloc: dict[int, int] = {}
+_persistent_evicted_devices: set[int] = set()
+_persistent_skip_replay_reserve: set[int] = set()
+_frozen_bank_cache_pause_count = 0
+
+
+@contextlib.contextmanager
+def pause_frozen_bank_caches():
+    """Temporarily pause persistent bank admission, backward prefetch, and output replay during memory probing."""
+    global _frozen_bank_cache_pause_count
+    with _persistent_cache_lock:
+        _frozen_bank_cache_pause_count += 1
+    clear_prefetched_frozen_bank()
+    with _recompute_cache_lock:
+        _recompute_cache.clear()
+    try:
+        yield
+    finally:
+        with _persistent_cache_lock:
+            _frozen_bank_cache_pause_count = max(0, _frozen_bank_cache_pause_count - 1)
+
+
+def clear_persistent_skip_replay_reserve() -> None:
+    """Restore default persistent-bank replay carve-out state after training ends."""
+    with _persistent_cache_lock:
+        _persistent_skip_replay_reserve.clear()
+
+
+class _AutoReplayLease:
+    """Tracks live post-budget auto-stashed frozen-bank bytes per device so stashes stay strictly inside spare budget."""
+
+    __slots__ = ("_dev", "_nbytes")
+
+    def __init__(self, dev: int, nbytes: int):
+        self._dev = dev
+        self._nbytes = nbytes
+
+    def release(self) -> None:
+        nbytes = self._nbytes
+        if nbytes <= 0:
+            return
+        self._nbytes = 0
+        lock = _persistent_cache_lock
+        if lock is None:
+            return
+        with lock:
+            cur = _auto_replay_live_bytes.get(self._dev, 0) - nbytes
+            if cur <= 0:
+                _auto_replay_live_bytes.pop(self._dev, None)
+            else:
+                _auto_replay_live_bytes[self._dev] = cur
+
+    def __del__(self) -> None:
+        self.release()
+
 
 # (format, K) of the CUDA banks already reported on the eager path.
 _eager_cuda_banks_warned: set[tuple[QuantFormat, int]] = set()
@@ -91,6 +162,7 @@ _recompute_cache: dict[
     tuple[int, int, int, QuantFormat, tuple[int, ...]], tuple[weakref.ReferenceType, torch.Tensor]
 ] = {}
 _recompute_callbacks_queued: set[int] = set()
+_recompute_prefetch_cleanup_devices: dict[int, set[torch.device]] = {}
 _recompute_fwd_depth: dict[int, int] = {}
 _recompute_fwd_task_id: dict[int, int] = {}
 # Pinned VRAM-budgeted cache of immutable dequantized banks across steps (suffix/late-layer admission, evicts lowest
@@ -103,6 +175,7 @@ _persistent_device_peak_reserved: dict[int, int] = {}
 _persistent_peak_stats_reset: set[int] = set()
 _persistent_peak_reset_inflight: set[int] = set()
 _persistent_device_max_act_bytes: dict[int, int] = {}
+_persistent_device_raw_budget: dict[int, int] = {}
 _persistent_device_budget: dict[int, int] = {}
 _persistent_device_usable_total: dict[int, int] = {}
 _persistent_device_headroom: dict[int, int] = {}
@@ -247,11 +320,17 @@ class FrozenExpertBank:
 
 
 def warm_fused_dequant_kernels(banks: Iterable[FrozenExpertBank]) -> None:
-    """Launch the fused dequant on one expert of each format, ``K``, and tile-evenness among ``banks``, as a kernel's
-    first launch compiles it. A bank on the eager path launches nothing."""
-    warmed: set[tuple[QuantFormat, int, bool]] = set()
+    """Launch the fused dequant on one expert of each format, ``K``, tile-evenness, and global-scale mode among
+    ``banks``, as a kernel's first launch compiles it. A bank on the eager path launches nothing."""
+    warmed: set[tuple[QuantFormat, int, bool, int]] = set()
     for bank in banks:
-        variant = (bank.quant_format, bank.in_features, is_even_dequant_bank(bank.out_features, bank.in_features))
+        g_groups = 1 if (bank.global_scale is None or bank.global_scale.dim() < 2) else int(bank.global_scale.shape[1])
+        variant = (
+            bank.quant_format,
+            bank.in_features,
+            is_even_dequant_bank(bank.out_features, bank.in_features),
+            g_groups,
+        )
         if variant not in warmed and supports_fused_dequant(bank.data, bank.in_features):
             warmed.add(variant)
             bank.dequantize_linear(0, 1)
@@ -292,9 +371,29 @@ def _recompute_cache_key(bank: FrozenExpertBank) -> tuple[int, int, int, QuantFo
 def _clear_recompute_cache_for_task(task_id: int) -> None:
     with _recompute_cache_lock:
         _recompute_callbacks_queued.discard(task_id)
+        cleanup_devices = _recompute_prefetch_cleanup_devices.pop(task_id, ())
         _recompute_cache.clear()
         _recompute_fwd_depth.clear()
         _recompute_fwd_task_id.clear()
+    for dev in cleanup_devices:
+        clear_prefetched_frozen_bank(dev)
+
+
+def register_backward_prefetch_cleanup(device: torch.device) -> None:
+    """Clear any Pass-2 backward-prefetched frozen banks when the current autograd backward task exits."""
+    task_id = _current_graph_task_id()
+    if task_id == -1:
+        return
+    need_callback = False
+    with _recompute_cache_lock:
+        _recompute_prefetch_cleanup_devices.setdefault(task_id, set()).add(device)
+        if task_id not in _recompute_callbacks_queued:
+            _recompute_callbacks_queued.add(task_id)
+            need_callback = True
+    if need_callback:
+        torch.autograd.Variable._execution_engine.queue_callback(
+            lambda tid=task_id: _clear_recompute_cache_for_task(tid)
+        )
 
 
 def _note_recompute_fwd_proj(device: torch.device) -> None:
@@ -357,8 +456,7 @@ def _pop_recompute_weight(bank: FrozenExpertBank) -> torch.Tensor | None:
 
 
 def _has_cuda_headroom(device: torch.device, required: int) -> bool:
-    allocated = torch.cuda.memory_allocated(device)
-    reserved = torch.cuda.memory_reserved(device)
+    allocated, reserved, _, _ = read_cuda_memory_watermarks(device, need_peak_alloc=False)
     cached_free = max(0, reserved - allocated)
     if cached_free >= required:
         return True
@@ -548,6 +646,7 @@ def _resolve_persistent_budget(device: torch.device) -> tuple[int, int]:
             max(_PERSISTENT_CACHE_MIN_HEADROOM_BYTES, int(usable_total * _PERSISTENT_CACHE_HEADROOM_FRACTION)),
         )
     steady_peak = _persistent_device_peak_allocated.get(dev, 0)
+    slack = 0
     if steady_peak > 0:
         max_slack = max(_PERSISTENT_CACHE_MAX_SLACK_BYTES, int(2.5 * max_act))
         slack = (
@@ -567,12 +666,27 @@ def _resolve_persistent_budget(device: torch.device) -> tuple[int, int]:
     else:
         peak = max(torch.cuda.max_memory_reserved(device), reserved)
     cached_bytes = _persistent_cache_bytes.get(dev, 0)
-    budget = max(0, usable_total - max(0, peak - cached_bytes) - headroom)
+    raw_budget = max(0, usable_total - max(0, peak - cached_bytes) - headroom)
+    n_layers = sum(1 for k in _bank_registered_bytes if k[0] == dev) // 2
+    if (
+        raw_budget > 0
+        and dev not in _persistent_skip_replay_reserve
+        and max_act >= _PERSISTENT_REPLAY_MIN_ACT_BYTES
+        and n_layers > 0
+        and _frozen_bank_replay_mode() == "auto"
+    ):
+        target_replay = int(_PERSISTENT_REPLAY_RESERVE_ACT_MULT * n_layers * max_act)
+        cushion_extra = max(0, _OUTPUT_REPLAY_POST_PERSIST_CUSHION_BYTES - slack)
+        replay_reserve = min(raw_budget, target_replay + cushion_extra)
+    else:
+        replay_reserve = 0
+    budget = max(0, raw_budget - replay_reserve)
     min_bank_bytes = _device_min_registered_bank_bytes_locked(dev)
     if min_bank_bytes > 0 and budget < min_bank_bytes:
         budget = 0
     _persistent_device_usable_total[dev] = usable_total
     _persistent_device_headroom[dev] = headroom
+    _persistent_device_raw_budget[dev] = raw_budget
     _persistent_device_budget[dev] = budget
     _persistent_allowed_keys[dev] = _select_suffix_allowed_keys_locked(dev, budget)
     return budget, headroom
@@ -606,6 +720,8 @@ def _evict_persistent_locked(dev: int, live_free: int, target_free: int, cuda_fr
                 allowed.discard(key)
     remaining_bytes = _persistent_cache_bytes.get(dev, 0)
     _persistent_device_budget[dev] = remaining_bytes
+    if evicted_any:
+        _persistent_evicted_devices.add(dev)
     return evicted_any and cuda_free < target_free
 
 
@@ -617,7 +733,7 @@ def evict_persistent_for_headroom(device: torch.device, required_bytes: int) -> 
     dev = _device_key(device)
     if (
         _persistent_cache_bytes.get(dev, 0) == 0
-        or torch.cuda.is_current_stream_capturing()
+        or is_cuda_stream_capturing()
         or torch.compiler.is_compiling()
         or (torch.cuda.is_initialized() and torch.cuda.get_sync_debug_mode() != 0)
     ):
@@ -627,8 +743,7 @@ def evict_persistent_for_headroom(device: torch.device, required_bytes: int) -> 
     with _persistent_cache_lock:
         if _persistent_cache_bytes.get(dev, 0) == 0:
             return False
-        allocated = torch.cuda.memory_allocated(device)
-        reserved = torch.cuda.memory_reserved(device)
+        allocated, reserved, _, _ = read_cuda_memory_watermarks(device, need_peak_alloc=False)
         cached_free = max(0, reserved - allocated)
         if cached_free >= required_bytes:
             return False
@@ -668,10 +783,7 @@ def _observe_and_evict_persistent(
     if (
         device.type != "cuda"
         or torch.compiler.is_compiling()
-        or (
-            torch.cuda.is_initialized()
-            and (torch.cuda.is_current_stream_capturing() or torch.cuda.get_sync_debug_mode() != 0)
-        )
+        or (torch.cuda.is_initialized() and (is_cuda_stream_capturing() or torch.cuda.get_sync_debug_mode() != 0))
     ):
         return
     dev = _device_key(device)
@@ -704,13 +816,12 @@ def _observe_and_evict_persistent(
     with _persistent_cache_lock:
         if _persistent_cache_bytes.get(dev, 0) == 0:
             if observe_peak and dev in _persistent_peak_stats_reset:
-                peak = max(
-                    torch.cuda.memory_allocated(device) + extra_alloc_bytes,
-                    torch.cuda.max_memory_allocated(device),
+                alloc_now, _, peak_alloc_now, peak_res = read_cuda_memory_watermarks(
+                    device, need_reserved=False, need_peak_reserved=True
                 )
+                peak = max(alloc_now + extra_alloc_bytes, peak_alloc_now)
                 if peak > _persistent_device_peak_allocated.get(dev, 0):
                     _persistent_device_peak_allocated[dev] = peak
-                peak_res = torch.cuda.max_memory_reserved(device)
                 if peak_res > _persistent_device_peak_reserved.get(dev, 0):
                     _persistent_device_peak_reserved[dev] = peak_res
                 if act_bytes > _persistent_device_max_act_bytes.get(dev, 0):
@@ -719,7 +830,10 @@ def _observe_and_evict_persistent(
         usable = _persistent_device_usable_total.get(dev, 0)
         headroom = _persistent_device_headroom.get(dev, _PERSISTENT_CACHE_MIN_HEADROOM_BYTES)
         eff_headroom = max(headroom, 3 * act_bytes, 3 * out_bytes)
-        allocated = torch.cuda.memory_allocated(device)
+        monkeypatched = is_cuda_memory_stats_monkeypatched()
+        allocated, reserved_snap, _, _ = read_cuda_memory_watermarks(
+            device, monkeypatched=monkeypatched, need_reserved=not monkeypatched, need_peak_alloc=False
+        )
         poll_count = _persistent_device_poll_count.get(dev, 0) + 1
         _persistent_device_poll_count[dev] = poll_count
         if (
@@ -728,7 +842,7 @@ def _observe_and_evict_persistent(
         ):
             return
         cuda_free, _ = torch.cuda.mem_get_info(device)
-        reserved = torch.cuda.memory_reserved(device)
+        reserved = torch.cuda.memory_reserved(device) if monkeypatched else reserved_snap
         _persistent_device_usable_total[dev] = cuda_free + reserved
         live_free = cuda_free + max(0, reserved - allocated)
         if live_free >= int(eff_headroom * _PERSISTENT_CACHE_EVICT_RATIO):
@@ -796,9 +910,9 @@ def _maybe_store_persistent_weight(
     allow_pin: bool = True,
 ) -> None:
     """Pin ``weight`` in the persistent bank cache once warmup transitions have completed and budget allows."""
-    if not _uses_persistent_bank_cache() or torch.compiler.is_compiling():
+    if _frozen_bank_cache_pause_count > 0 or not _uses_persistent_bank_cache() or torch.compiler.is_compiling():
         return
-    if bank.data.is_cuda and torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing():
+    if bank.data.is_cuda and torch.cuda.is_initialized() and is_cuda_stream_capturing():
         return
     if key is None:
         key = _persistent_cache_key(bank, out_dtype)
@@ -826,6 +940,7 @@ def _maybe_store_persistent_weight(
             _bank_registered_bytes[key] = nbytes
             _bank_step_finalizers[key] = weakref.finalize(bank.data, _finalize_bank_step_state, key, data_id)
             if dev in _persistent_device_budget:
+                _persistent_device_raw_budget.pop(dev, None)
                 _persistent_device_budget.pop(dev, None)
                 _persistent_allowed_keys.pop(dev, None)
         else:
@@ -872,9 +987,14 @@ def clear_persistent_bank_cache() -> None:
         _persistent_cache_bytes.clear()
         _persistent_device_peak_allocated.clear()
         _persistent_device_peak_reserved.clear()
+        _auto_replay_high_water_bytes.clear()
+        _auto_replay_last_max_alloc.clear()
+        _persistent_evicted_devices.clear()
+        _persistent_skip_replay_reserve.clear()
         _persistent_peak_stats_reset.clear()
         _persistent_peak_reset_inflight.clear()
         _persistent_device_max_act_bytes.clear()
+        _persistent_device_raw_budget.clear()
         _persistent_device_budget.clear()
         _persistent_device_usable_total.clear()
         _persistent_device_headroom.clear()
@@ -894,6 +1014,41 @@ def clear_persistent_bank_cache() -> None:
             _recompute_fwd_task_id.clear()
 
 
+def reset_persistent_bank_budget_for_replan(*, skip_replay_reserve: bool = False) -> None:
+    """Drop any currently pinned dequantized banks and re-arm budget calibration for the next completed step after
+    adaptive gradient-checkpointing relaxation changes the steady-state activation footprint."""
+    with _persistent_cache_lock:
+        if not _bank_registered_bytes and not _persistent_cache:
+            return
+        registered_devs = {key[0] for key in _bank_registered_bytes}
+        for entry in list(_persistent_cache.values()):
+            registered_devs.add(entry.device_index)
+            entry.finalizer.detach()
+        _persistent_cache.clear()
+        _persistent_cache_bytes.clear()
+        _persistent_device_peak_allocated.clear()
+        _persistent_device_peak_reserved.clear()
+        _auto_replay_high_water_bytes.clear()
+        _auto_replay_last_max_alloc.clear()
+        _persistent_evicted_devices.clear()
+        _persistent_peak_stats_reset.clear()
+        _persistent_peak_reset_inflight.clear()
+        _persistent_device_raw_budget.clear()
+        _persistent_device_budget.clear()
+        _persistent_device_usable_total.clear()
+        _persistent_device_headroom.clear()
+        _persistent_device_poll_count.clear()
+        _headroom_poll_count.clear()
+        _persistent_allowed_keys.clear()
+        if skip_replay_reserve:
+            _persistent_skip_replay_reserve.update(registered_devs)
+        else:
+            _persistent_skip_replay_reserve.difference_update(registered_devs)
+        rearm_step = max(0, _PERSISTENT_CACHE_MIN_COMPLETED_STEPS - 1)
+        for key, (data_id, count, seen_fwd) in list(_bank_step_state.items()):
+            _bank_step_state[key] = (data_id, min(count, rearm_step), seen_fwd)
+
+
 def _uses_frozen_bank_prefetch() -> bool:
     return env_flag("HALO_FROZEN_BANK_PREFETCH", default=True)
 
@@ -903,7 +1058,7 @@ def _get_prefetch_stream(device: torch.device) -> torch.cuda.Stream:
     with _prefetch_lock:
         stream = _prefetch_streams.get(dev)
         if stream is None:
-            stream = torch.cuda.Stream(device=device)
+            stream = torch.cuda.Stream(device=device, priority=-1)
             _prefetch_streams[dev] = stream
         return stream
 
@@ -996,9 +1151,15 @@ def _launch_prefetch_banks(
             for key, bank in banks:
                 _bank_was_prefetched[key] = id(bank.data)
         with _prefetch_lock:
+            slots = _prefetch_slots.setdefault(dev, {})
             if chained_next is not None:
                 _chained_prefetch_next[dev] = chained_next
-            slots = _prefetch_slots.setdefault(dev, {})
+            else:
+                existing_chain = _chained_prefetch_next.get(dev)
+                if existing_chain is not None:
+                    chained_key = _persistent_cache_key(existing_chain[2], out_dtype)
+                    if any(key == chained_key for key, _ in banks) or chained_key in slots:
+                        _chained_prefetch_next.pop(dev, None)
             for (key, bank), raw, done_event in zip(banks, raws, done_events, strict=True):
                 prev = slots.get(key)
                 if prev is not None:
@@ -1033,10 +1194,11 @@ def try_prefetch_frozen_bank(
     """Launch full-bank bf16 dequantization on a side CUDA stream into a compute-stream-allocated buffer.
     Returns ``1`` if prefetch started, ``0`` if already persistently cached (no retry needed), or ``-1`` if skipped."""
     if (
-        not _uses_frozen_bank_prefetch()
+        _frozen_bank_cache_pause_count > 0
+        or not _uses_frozen_bank_prefetch()
         or n_tokens < _PREFETCH_MIN_TOKENS
         or not _can_prefetch_bank(bank, out_dtype)
-        or torch.cuda.is_current_stream_capturing()
+        or is_cuda_stream_capturing()
     ):
         return -1
     device = bank.data.device
@@ -1080,23 +1242,37 @@ def try_prefetch_frozen_banks(
     headroom checks for ``first_proj`` can drop the sibling dequant reserve if ``sibling_proj`` is persistently cached.
     Returns ``(launched_count, retry_banks)`` where ``retry_banks`` holds uncached banks skipped for headroom."""
     if (
-        not banks
+        _frozen_bank_cache_pause_count > 0
+        or not banks
         or not _uses_frozen_bank_prefetch()
         or n_tokens < _PREFETCH_MIN_TOKENS
         or out_dtype != torch.bfloat16
-        or torch.cuda.is_current_stream_capturing()
+        or is_cuda_stream_capturing()
     ):
         return 0, ()
     device = banks[0].data.device
     if device.type != "cuda":
         return 0, ()
     dev = _device_key(device)
+    desired_keys: set[_PersistentKey] = set()
+    for bank in banks:
+        if bank.data.device == device and _can_prefetch_bank(bank, out_dtype):
+            desired_keys.add(_persistent_cache_key(bank, out_dtype))
     if clear_existing:
-        clear_prefetched_frozen_bank(device)
+        has_matching_slot = False
+        if desired_keys and _prefetch_slots:
+            with _prefetch_lock:
+                cur_slots = _prefetch_slots.get(dev)
+                has_matching_slot = bool(cur_slots and desired_keys.intersection(cur_slots))
+        if has_matching_slot:
+            _clear_prefetched_frozen_bank_except(device, desired_keys)
+        else:
+            clear_prefetched_frozen_bank(device)
     seen_keys: set[_PersistentKey] = set()
-    if not clear_existing and _prefetch_slots:
+    if _prefetch_slots:
         with _prefetch_lock:
             seen_keys = set(_prefetch_slots.get(dev, ()))
+    preserved_count = len(seen_keys.intersection(desired_keys))
     has_existing_slot = bool(seen_keys)
     if len(banks) == 2 and banks[0].data.device == device and banks[1].data.device == device:
         with _persistent_cache_lock:
@@ -1116,26 +1292,26 @@ def try_prefetch_frozen_banks(
         nbytes = bank.num_experts * bank.out_features * bank.in_features * out_dtype.itemsize
         pending.append((key, bank, nbytes))
     if not pending:
-        return 0, ()
+        return preserved_count, ()
     if len(pending) >= 2:
         (k0, b0, sz0), (k1, b1, sz1) = pending[0], pending[1]
         if _has_prefetch_headroom(device, sz0 + sz1, extra_headroom_bytes + dual_extra_headroom_bytes):
             _launch_prefetch_banks(device, ((k0, b0), (k1, b1)), out_dtype)
-            return 2, ()
+            return preserved_count + 2, ()
         if _has_prefetch_headroom(device, sz0, extra_headroom_bytes):
             chained = (k0, id(b0.data), b1) if fallback_smaller else None
             _launch_prefetch_banks(device, ((k0, b0),), out_dtype, chained_next=chained)
-            return 1, (() if fallback_smaller else (b1,))
+            return preserved_count + 1, (() if fallback_smaller else (b1,))
         if fallback_smaller:
             with _prefetch_lock:
                 _chained_prefetch_next[dev] = (k0, id(b0.data), b1)
-            return 0, ()
-        return 0, (b0, b1)
+            return preserved_count, ()
+        return preserved_count, (b0, b1)
     k0, b0, sz0 = pending[0]
     single_extra = extra_headroom_bytes + (dual_extra_headroom_bytes if has_existing_slot else 0)
     if _has_prefetch_headroom(device, sz0, single_extra):
         _launch_prefetch_banks(device, ((k0, b0),), out_dtype)
-        return 1, ()
+        return preserved_count + 1, ()
     if chain_from_bank is not None:
         with _prefetch_lock:
             _chained_prefetch_next[dev] = (
@@ -1143,8 +1319,8 @@ def try_prefetch_frozen_banks(
                 id(chain_from_bank.data),
                 b0,
             )
-        return 0, ()
-    return 0, (b0,)
+        return preserved_count, ()
+    return preserved_count, (b0,)
 
 
 def prefetch_frozen_bank(
@@ -1209,6 +1385,26 @@ def _pop_prefetched_weight(
     return raw.transpose(1, 2)
 
 
+def _clear_prefetched_frozen_bank_except(device: torch.device, keep_keys: set[_PersistentKey]) -> None:
+    """Drop unconsumed prefetched slots on ``device`` whose keys are not in ``keep_keys``."""
+    dev = _device_key(device)
+    evicted: list[_PrefetchEntry | None] = []
+    with _prefetch_lock:
+        slots = _prefetch_slots.get(dev)
+        if slots:
+            for key in list(slots):
+                if key not in keep_keys:
+                    evicted.append(slots.pop(key, None))
+            if not slots:
+                _prefetch_slots.pop(dev, None)
+        chained = _chained_prefetch_next.get(dev)
+        if chained is not None and chained[0] not in keep_keys:
+            _chained_prefetch_next.pop(dev, None)
+    for entry in evicted:
+        if entry is not None:
+            entry[6].wait_event(entry[5])
+
+
 def clear_prefetched_frozen_bank(device: torch.device | None = None) -> None:
     """Drop any unconsumed prefetched bank and paired next-bank on ``device`` (or all devices when ``None``)."""
     if not _prefetch_slots and not _chained_prefetch_next:
@@ -1237,7 +1433,7 @@ def _can_chunk_frozen_bank_mm(mat_a: torch.Tensor, offs: torch.Tensor | None, ba
         and mat_a.ndim == 2
         and bank.num_experts >= _CHUNKED_RESCUE_MIN_EXPERTS
         and bank.data.is_cuda
-        and not torch.cuda.is_current_stream_capturing()
+        and not is_cuda_stream_capturing()
         and not torch.compiler.is_compiling()
         and torch.cuda.get_sync_debug_mode() == 0
     )
@@ -1307,8 +1503,41 @@ def _chunked_frozen_bank_grouped_mm(
 
 
 def _choose_rescue_chunks(device: torch.device, bank_bytes: int, out_bytes: int) -> int:
-    need_4 = (bank_bytes // _CHUNKED_RESCUE_DEFAULT_CHUNKS) + out_bytes + _CHUNKED_RESCUE_CHUNK_FLOOR_BYTES
+    # Account for both the pre-allocated output and F.grouped_mm's per-chunk temporary output slice.
+    need_4 = (
+        (bank_bytes // _CHUNKED_RESCUE_DEFAULT_CHUNKS)
+        + out_bytes
+        + (out_bytes // _CHUNKED_RESCUE_DEFAULT_CHUNKS)
+        + _CHUNKED_RESCUE_CHUNK_FLOOR_BYTES
+    )
     return _CHUNKED_RESCUE_DEFAULT_CHUNKS if _has_cuda_headroom(device, need_4) else _CHUNKED_RESCUE_ULTRA_CHUNKS
+
+
+def _run_chunked_rescue_grouped_mm(
+    mat_a: torch.Tensor,
+    offs: torch.Tensor,
+    bank: FrozenExpertBank,
+    *,
+    transpose_weight: bool,
+    bank_bytes: int,
+    out_bytes: int,
+) -> torch.Tensor:
+    num_chunks = _choose_rescue_chunks(bank.data.device, bank_bytes, out_bytes)
+    try:
+        return _chunked_frozen_bank_grouped_mm(
+            mat_a, offs, bank, transpose_weight=transpose_weight, num_chunks=num_chunks
+        )
+    except torch.cuda.OutOfMemoryError:
+        if num_chunks >= _CHUNKED_RESCUE_ULTRA_CHUNKS:
+            raise
+        _release_caches_for_oom(bank.data.device)
+        return _chunked_frozen_bank_grouped_mm(
+            mat_a,
+            offs,
+            bank,
+            transpose_weight=transpose_weight,
+            num_chunks=_CHUNKED_RESCUE_ULTRA_CHUNKS,
+        )
 
 
 def _run_frozen_bank_grouped_mm_fwd(
@@ -1338,23 +1567,26 @@ def _run_frozen_bank_grouped_mm_fwd(
         act_bytes=mat_a.nbytes,
         out_bytes=out_bytes,
     )
+    can_chunk = _can_chunk_frozen_bank_mm(mat_a, offs, bank)
     dequant_offs: torch.Tensor | None = None
     if weight is None:
-        can_chunk = _can_chunk_frozen_bank_mm(mat_a, offs, bank)
         if can_chunk:
             need_full = bank_bytes + out_bytes + _CHUNKED_RESCUE_HEADROOM_FLOOR_BYTES
             if not _has_cuda_headroom(bank.data.device, need_full):
                 evict_persistent_for_headroom(bank.data.device, need_full)
                 if not _has_cuda_headroom(bank.data.device, need_full):
-                    if in_backward and need_input_grad:
+                    clear_prefetched_frozen_bank(bank.data.device)
+                if not _has_cuda_headroom(bank.data.device, need_full):
+                    if in_backward and need_input_grad and _frozen_bank_cache_pause_count == 0:
                         _note_recompute_fwd_proj(bank.data.device)
                     _pop_chained_prefetch_bank(bank, out_dtype, key=key)
-                    return _chunked_frozen_bank_grouped_mm(
+                    return _run_chunked_rescue_grouped_mm(
                         mat_a,
                         offs,
                         bank,
                         transpose_weight=True,
-                        num_chunks=_choose_rescue_chunks(bank.data.device, bank_bytes, out_bytes),
+                        bank_bytes=bank_bytes,
+                        out_bytes=out_bytes,
                     )
         can_persist = not in_backward and _may_persist_bank(bank, out_dtype, key=key)
         dequant_offs = None if (can_persist or offs is None or not bank.data.is_cuda) else offs
@@ -1362,26 +1594,28 @@ def _run_frozen_bank_grouped_mm_fwd(
         try:
             raw = bank.dequantize_linear(offs=dequant_offs) if dequant_offs is not None else bank.dequantize_linear()
             weight = raw.to(out_dtype).transpose(1, 2)
+            raw = None
         except torch.cuda.OutOfMemoryError:
             raw = None
             if not can_chunk:
                 raise
             _release_caches_for_oom(bank.data.device)
-            if in_backward and need_input_grad:
+            if in_backward and need_input_grad and _frozen_bank_cache_pause_count == 0:
                 _note_recompute_fwd_proj(bank.data.device)
             _pop_chained_prefetch_bank(bank, out_dtype, key=key)
-            return _chunked_frozen_bank_grouped_mm(
+            return _run_chunked_rescue_grouped_mm(
                 mat_a,
                 offs,
                 bank,
                 transpose_weight=True,
-                num_chunks=_choose_rescue_chunks(bank.data.device, bank_bytes, out_bytes),
+                bank_bytes=bank_bytes,
+                out_bytes=out_bytes,
             )
     if not from_persistent and not in_backward:
         _maybe_store_persistent_weight(bank, weight, out_dtype, key=key, allow_pin=dequant_offs is None)
     # During checkpoint recompute inside backward, this layer's backward runs next: hold the weight in a bounded
     # slot (covering both reentrant and non-reentrant checkpoints) so backward skips a 3rd dequantization.
-    if in_backward and need_input_grad:
+    if in_backward and need_input_grad and _frozen_bank_cache_pause_count == 0:
         if not from_persistent:
             sib_cached = False
             if key is not None:
@@ -1409,7 +1643,21 @@ def _run_frozen_bank_grouped_mm_fwd(
     if next_bank is not None and mat_a.shape[0] >= next_bank.num_experts * _CHAINED_PREFETCH_MIN_TOKENS_PER_EXPERT:
         out_bytes = mat_a.shape[0] * weight.shape[2] * mat_a.element_size()
         prefetch_frozen_bank(next_bank, out_dtype, n_tokens=mat_a.shape[0], extra_headroom_bytes=4 * out_bytes)
-    return F.grouped_mm(mat_a, weight, offs=offs)
+    try:
+        return F.grouped_mm(mat_a, weight, offs=offs)
+    except torch.cuda.OutOfMemoryError:
+        if not can_chunk:
+            raise
+        del weight
+        _release_caches_for_oom(bank.data.device)
+        return _run_chunked_rescue_grouped_mm(
+            mat_a,
+            offs,
+            bank,
+            transpose_weight=True,
+            bank_bytes=bank_bytes,
+            out_bytes=out_bytes,
+        )
 
 
 class _FrozenBankGroupedMM(Function):
@@ -1428,70 +1676,419 @@ class _FrozenBankGroupedMM(Function):
             return None, None, None
         completed_before = _record_bank_backward_step(ctx.bank, grad_output.dtype)
         observe_peak = completed_before == _PERSISTENT_CACHE_MIN_COMPLETED_STEPS - 1
-        extra_alloc = (
-            ctx.bank.num_experts * ctx.bank.out_features * ctx.bank.in_features * grad_output.element_size()
-            if (observe_peak and recompute_weight is None)
-            else 0
-        )
+        # Look up cached/prefetched weight BEFORE peak observation so an already-allocated prefetch buffer is never
+        # double-counted in extra_alloc_bytes, and drop any duplicate prefetch slot when recompute_weight hits.
+        if recompute_weight is not None:
+            weight: torch.Tensor | None = recompute_weight.to(grad_output.dtype)
+            _pop_prefetched_weight(ctx.bank, grad_output.dtype)
+        else:
+            weight = _lookup_persistent_weight(ctx.bank, grad_output.dtype)
+            if weight is None:
+                weight = _pop_prefetched_weight(ctx.bank, grad_output.dtype)
+        bank_bytes = ctx.bank.num_experts * ctx.bank.out_features * ctx.bank.in_features * grad_output.element_size()
+        bwd_out_bytes = grad_output.shape[0] * ctx.bank.in_features * grad_output.element_size()
+        extra_alloc = bank_bytes if (observe_peak and weight is None) else 0
         _observe_and_evict_persistent(
             ctx.bank.data.device,
             observe_peak=observe_peak,
             extra_alloc_bytes=extra_alloc,
             act_bytes=grad_output.nbytes,
-            out_bytes=grad_output.shape[0] * ctx.bank.in_features * grad_output.element_size(),
+            out_bytes=bwd_out_bytes,
         )
-        if recompute_weight is not None:
-            weight = recompute_weight.to(grad_output.dtype)
-        else:
-            weight = _lookup_persistent_weight(ctx.bank, grad_output.dtype)
-            if weight is None:
-                bank_bytes = (
-                    ctx.bank.num_experts * ctx.bank.out_features * ctx.bank.in_features * grad_output.element_size()
-                )
-                bwd_out_bytes = grad_output.shape[0] * ctx.bank.in_features * grad_output.element_size()
-                can_chunk = _can_chunk_frozen_bank_mm(grad_output, offs, ctx.bank)
-                if can_chunk:
-                    need_full = bank_bytes + bwd_out_bytes + _CHUNKED_RESCUE_HEADROOM_FLOOR_BYTES
+        can_chunk = _can_chunk_frozen_bank_mm(grad_output, offs, ctx.bank)
+        if weight is None:
+            if can_chunk:
+                need_full = bank_bytes + bwd_out_bytes + _CHUNKED_RESCUE_HEADROOM_FLOOR_BYTES
+                if not _has_cuda_headroom(ctx.bank.data.device, need_full):
+                    evict_persistent_for_headroom(ctx.bank.data.device, need_full)
                     if not _has_cuda_headroom(ctx.bank.data.device, need_full):
-                        evict_persistent_for_headroom(ctx.bank.data.device, need_full)
-                        if not _has_cuda_headroom(ctx.bank.data.device, need_full):
-                            grad_a = _chunked_frozen_bank_grouped_mm(
-                                grad_output,
-                                offs,
-                                ctx.bank,
-                                transpose_weight=False,
-                                num_chunks=_choose_rescue_chunks(ctx.bank.data.device, bank_bytes, bwd_out_bytes),
-                            )
-                            return grad_a, None, None
-                dequant_offs = offs if (offs is not None and ctx.bank.data.is_cuda) else None
-                raw_bwd: torch.Tensor | None = None
-                try:
-                    raw_bwd = (
-                        ctx.bank.dequantize_linear(offs=dequant_offs)
-                        if dequant_offs is not None
-                        else ctx.bank.dequantize_linear()
-                    )
-                    weight = raw_bwd.to(grad_output.dtype).transpose(1, 2)
-                except torch.cuda.OutOfMemoryError:
-                    raw_bwd = None
-                    if not can_chunk:
-                        raise
-                    _release_caches_for_oom(ctx.bank.data.device)
-                    grad_a = _chunked_frozen_bank_grouped_mm(
-                        grad_output,
-                        offs,
-                        ctx.bank,
-                        transpose_weight=False,
-                        num_chunks=_choose_rescue_chunks(ctx.bank.data.device, bank_bytes, bwd_out_bytes),
-                    )
-                    return grad_a, None, None
-        grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=True, needs_b=False)
+                        clear_prefetched_frozen_bank(ctx.bank.data.device)
+                    if not _has_cuda_headroom(ctx.bank.data.device, need_full):
+                        _pop_chained_prefetch_bank(ctx.bank, grad_output.dtype)
+                        grad_a = _run_chunked_rescue_grouped_mm(
+                            grad_output,
+                            offs,
+                            ctx.bank,
+                            transpose_weight=False,
+                            bank_bytes=bank_bytes,
+                            out_bytes=bwd_out_bytes,
+                        )
+                        return grad_a, None, None
+            dequant_offs = offs if (offs is not None and ctx.bank.data.is_cuda) else None
+            raw_bwd: torch.Tensor | None = None
+            try:
+                raw_bwd = (
+                    ctx.bank.dequantize_linear(offs=dequant_offs)
+                    if dequant_offs is not None
+                    else ctx.bank.dequantize_linear()
+                )
+                weight = raw_bwd.to(grad_output.dtype).transpose(1, 2)
+                raw_bwd = None
+            except torch.cuda.OutOfMemoryError:
+                raw_bwd = None
+                if not can_chunk:
+                    raise
+                _release_caches_for_oom(ctx.bank.data.device)
+                _pop_chained_prefetch_bank(ctx.bank, grad_output.dtype)
+                grad_a = _run_chunked_rescue_grouped_mm(
+                    grad_output,
+                    offs,
+                    ctx.bank,
+                    transpose_weight=False,
+                    bank_bytes=bank_bytes,
+                    out_bytes=bwd_out_bytes,
+                )
+                return grad_a, None, None
+        next_bank = _pop_chained_prefetch_bank(ctx.bank, grad_output.dtype)
+        if (
+            next_bank is not None
+            and grad_output.shape[0] >= next_bank.num_experts * _CHAINED_PREFETCH_MIN_TOKENS_PER_EXPERT
+            and not _has_recompute_weight(next_bank)
+        ):
+            prefetch_frozen_bank(
+                next_bank, grad_output.dtype, n_tokens=grad_output.shape[0], extra_headroom_bytes=4 * bwd_out_bytes
+            )
+        try:
+            grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=True, needs_b=False)
+        except torch.cuda.OutOfMemoryError:
+            if not can_chunk:
+                raise
+            del weight, recompute_weight
+            _release_caches_for_oom(ctx.bank.data.device)
+            grad_a = _run_chunked_rescue_grouped_mm(
+                grad_output,
+                offs,
+                ctx.bank,
+                transpose_weight=False,
+                bank_bytes=bank_bytes,
+                out_bytes=bwd_out_bytes,
+            )
         return grad_a, None, None
+
+
+class _ReplayFrozenBankGroupedMM(Function):
+    """Pass-2 recompute replay reusing Pass-1 frozen-bank output; backward reads only ``(grad_output, offs, bank)``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        mat_a: torch.Tensor,
+        offs: torch.Tensor | None,
+        bank: FrozenExpertBank,
+        saved_out: torch.Tensor,
+    ) -> torch.Tensor:
+        offs_i32 = None if offs is None else offs.to(torch.int32)
+        ctx.bank = bank
+        ctx.save_for_backward(offs_i32)
+        out = saved_out.detach()
+        return out.view_as(out)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        grad_a, _, _ = _FrozenBankGroupedMM.backward(ctx, grad_output)
+        return grad_a, None, None, None
+
+
+def _frozen_bank_replay_mode() -> str:
+    """Resolve ``HALO_FROZEN_BANK_REPLAY``: ``'on'`` (forced), ``'off'`` (disabled), or ``'auto'`` (unset: post-budget
+    CUDA replay using only leftover VRAM above the persistent bank cache headroom floor)."""
+    raw = env_str("HALO_FROZEN_BANK_REPLAY")
+    if raw is None or not raw.strip():
+        return "auto"
+    norm = raw.strip().lower()
+    if norm == "auto":
+        return "auto"
+    parsed = parse_flag(norm)
+    if parsed is True:
+        return "on"
+    if parsed is False:
+        return "off"
+    warn_once(
+        logger,
+        _auto_replay_warned,
+        norm,
+        "Ignoring invalid HALO_FROZEN_BANK_REPLAY=%r (expected 1/0/auto); using 'auto'.",
+        raw,
+    )
+    return "auto"
+
+
+def uses_frozen_bank_output_replay() -> bool:
+    """Whether Pass-1 frozen-bank GEMM outputs may be stashed and replayed during Pass-2 checkpoint recompute.
+    Unset activates post-budget CUDA auto-mode (zero persistent-bank shrinkage); ``0`` disables; ``1`` forces eager."""
+    return _frozen_bank_replay_mode() != "off"
+
+
+def is_persistent_bank_budget_pending(device: torch.device) -> bool:
+    """True on CUDA while frozen banks are registered on ``device`` and persistent-cache calibration or initial
+    allowed-bank pinning has not yet finished, so transient Pass-1 stashes wait instead of shrinking the bank cap."""
+    if device.type != "cuda" or not _uses_persistent_bank_cache():
+        return False
+    dev = _device_key(device)
+    with _persistent_cache_lock:
+        if dev not in _persistent_device_budget:
+            return any(key[0] == dev for key in _bank_registered_bytes)
+        allowed = _persistent_allowed_keys.get(dev)
+        return bool(allowed) and not all(key in _persistent_cache for key in allowed)
+
+
+def resolve_post_budget_replay_spare_bytes(device: torch.device) -> int | None:
+    """Post-Step-5 safe transient Pass-1 replay headroom in bytes when frozen banks are registered on ``device``,
+    computed against settled usable VRAM, calibrated post-pinning peak, persistent headroom floor, and a 2 GiB cushion.
+
+    Returns ``None`` when no frozen banks are registered (or persistent caching is disabled), ``0`` while calibration
+    or initial allowed-bank pinning is pending, once eviction has occurred, or when ``raw_budget <= 0``, and a
+    non-negative byte cap once settled."""
+    if device.type != "cuda" or not _uses_persistent_bank_cache():
+        return None
+    dev = _device_key(device)
+    with _persistent_cache_lock:
+        if dev not in _persistent_device_budget:
+            return 0 if any(key[0] == dev for key in _bank_registered_bytes) else None
+        raw_budget = _persistent_device_raw_budget.get(dev, _persistent_device_budget[dev])
+        allowed = _persistent_allowed_keys.get(dev)
+        if (
+            raw_budget <= 0
+            or dev in _persistent_evicted_devices
+            or (allowed and not all(key in _persistent_cache for key in allowed))
+        ):
+            return 0
+        usable_total = _persistent_device_usable_total.get(dev, 0)
+        headroom = _persistent_device_headroom.get(dev, _PERSISTENT_CACHE_MIN_HEADROOM_BYTES)
+        cached_bytes = _persistent_cache_bytes.get(dev, 0)
+        steady_peak = _persistent_device_peak_allocated.get(dev, 0) + cached_bytes
+    if usable_total <= 0:
+        return 0
+    try:
+        cur_alloc, _, cur_max_alloc, _ = read_cuda_memory_watermarks(dev, need_reserved=False)
+    except RuntimeError:
+        return 0
+    # Detect per-step reset_peak_memory_stats() (e.g. EfficiencyCallback) so stale high_water never blinds peak checks.
+    with _persistent_cache_lock:
+        live = _auto_replay_live_bytes.get(dev, 0)
+        cur_last_max = _auto_replay_last_max_alloc.get(dev, 0)
+        if cur_max_alloc < cur_last_max:
+            high_water = live
+            _auto_replay_high_water_bytes[dev] = live
+            _auto_replay_last_max_alloc[dev] = cur_max_alloc
+        else:
+            high_water = _auto_replay_high_water_bytes.get(dev, 0)
+            if cur_max_alloc > cur_last_max:
+                _auto_replay_last_max_alloc[dev] = cur_max_alloc
+    # Subtract high-water/live replay bytes already accounted for in PyTorch peak/allocated counters so active
+    # stashes never double-count or ratchet the budget down across steps, while still reacting to real spikes.
+    peak = max(
+        steady_peak,
+        max(0, cur_max_alloc - high_water),
+        max(0, cur_alloc - live),
+    )
+    return max(0, usable_total - peak - headroom - _OUTPUT_REPLAY_POST_PERSIST_CUSHION_BYTES)
+
+
+def reserve_post_budget_replay_bytes(
+    device: torch.device,
+    extra_bytes: int,
+    *,
+    reserve_margin_bytes: int = 0,
+    spare_bytes: int | None = None,
+) -> _AutoReplayLease | None:
+    """Reserve ``extra_bytes`` from the shared post-Step-5 persistent-bank spare VRAM pool on ``device``.
+
+    All post-pinning Pass-1 replay consumers (frozen-bank outputs, Inkling-2 factorized attention, Muse Spark NVFP4
+    attention) share this single pool so cumulative live stashes never exceed the settled cushion or evict banks."""
+    if device.type != "cuda" or extra_bytes <= 0:
+        return None
+    spare = resolve_post_budget_replay_spare_bytes(device) if spare_bytes is None else spare_bytes
+    if spare is None or spare < extra_bytes + reserve_margin_bytes:
+        return None
+    if not _has_output_replay_headroom(device, extra_bytes, post_persist=True):
+        return None
+    dev = _device_key(device)
+    with _persistent_cache_lock:
+        live = _auto_replay_live_bytes.get(dev, 0)
+        new_live = live + extra_bytes
+        if new_live + reserve_margin_bytes > spare:
+            return None
+        _auto_replay_live_bytes[dev] = new_live
+        if new_live > _auto_replay_high_water_bytes.get(dev, 0):
+            _auto_replay_high_water_bytes[dev] = new_live
+    return _AutoReplayLease(dev, extra_bytes)
+
+
+def _reserve_post_budget_auto_replay(
+    device: torch.device,
+    extra_bytes: int,
+    *,
+    key: _PersistentKey | None = None,
+    reserve_margin_bytes: int | None = None,
+) -> _AutoReplayLease | None:
+    """Reserve ``extra_bytes`` from the shared post-Step-5 persistent-bank spare pool for frozen-bank outputs (pinned
+    or uncached — replaying pinned banks still skips Pass-2 ``F.grouped_mm``), keeping ``reserve_margin_bytes``
+    reserved for higher-ROI attention and projection replay."""
+    del key
+    margin = _OUTPUT_REPLAY_POST_PERSIST_CUSHION_BYTES if reserve_margin_bytes is None else reserve_margin_bytes
+    return reserve_post_budget_replay_bytes(device, extra_bytes, reserve_margin_bytes=margin)
+
+
+def has_replayed_frozen_bank(slot: dict | None, bank: FrozenExpertBank, out_dtype: torch.dtype) -> bool:
+    """True when ``slot`` holds a Pass-1 stashed output for ``bank``."""
+    return bool(slot and slot.get(_persistent_cache_key(bank, out_dtype)))
+
+
+def has_all_replayed_frozen_banks(
+    slot: dict | None, banks: Sequence[FrozenExpertBank], out_dtype: torch.dtype
+) -> bool:
+    """True when ``slot`` holds a Pass-1 stashed output for every bank in ``banks``."""
+    if not slot or not banks:
+        return False
+    return all(has_replayed_frozen_bank(slot, bank, out_dtype) for bank in banks)
+
+
+def peek_replayed_frozen_bank_match(
+    slot: dict | None,
+    bank: FrozenExpertBank,
+    expected_rows: int,
+    out_dtype: torch.dtype,
+    device: torch.device,
+) -> bool:
+    """True when the next Pass-2 entry in ``slot`` for ``bank`` will take :class:`_ReplayFrozenBankGroupedMM`."""
+    if not slot or torch.compiler.is_compiling() or torch.is_inference_mode_enabled():
+        return False
+    entries = slot.get(_persistent_cache_key(bank, out_dtype))
+    if not entries:
+        return False
+    bank_id, data_ver, scales_ver, global_ver, saved_shape, saved_dtype, saved_device, _, _ = entries[0]
+    cur_global_ver = 0 if bank.global_scale is None else bank.global_scale._version
+    return (
+        bank_id == id(bank.data)
+        and data_ver == bank.data._version
+        and scales_ver == bank.scales._version
+        and global_ver == cur_global_ver
+        and saved_shape == (expected_rows, bank.out_features)
+        and saved_dtype == out_dtype
+        and saved_device == device
+    )
+
+
+@contextlib.contextmanager
+def frozen_bank_output_replay(
+    slot: dict,
+    *,
+    is_recompute: bool,
+    reserve_margin_fn: Callable[[FrozenExpertBank, int], int] | None = None,
+):
+    """Activate Pass-1 stash or Pass-2 replay for :func:`frozen_bank_grouped_mm` inside a reentrant checkpoint."""
+    prev = getattr(_output_replay_tls, "state", None)
+    _output_replay_tls.state = (slot, is_recompute, reserve_margin_fn)
+    try:
+        yield
+    finally:
+        _output_replay_tls.state = prev
+
+
+def _has_recompute_weight(bank: FrozenExpertBank) -> bool:
+    key = _recompute_cache_key(bank)
+    with _recompute_cache_lock:
+        entry = _recompute_cache.get(key)
+    return entry is not None and entry[0]() is bank.data
+
+
+def _has_output_replay_headroom(device: torch.device, extra_bytes: int, *, post_persist: bool = False) -> bool:
+    if extra_bytes <= 0:
+        return False
+    if device.type != "cuda":
+        return not post_persist
+    dev = _device_key(device)
+    if post_persist:
+        floor = _persistent_device_headroom.get(dev, _PERSISTENT_CACHE_MAX_HEADROOM_BYTES)
+        return _has_cuda_headroom(device, extra_bytes + floor + _OUTPUT_REPLAY_POST_PERSIST_CUSHION_BYTES)
+    if _persistent_cache_bytes.get(dev, 0) == 0:
+        return _has_cuda_headroom(device, extra_bytes + _OUTPUT_REPLAY_MIN_FREE_BYTES)
+    # Once the persistent bank cache has budgeted spare VRAM around steady-state Pass-1 replay peaks, check against
+    # its headroom floor so Pass-1 replay does not evict persistent banks down to the 24 GiB warmup floor.
+    floor = _persistent_device_headroom.get(dev, _PERSISTENT_CACHE_MAX_HEADROOM_BYTES)
+    return _has_cuda_headroom(device, extra_bytes + floor)
 
 
 def frozen_bank_grouped_mm(mat_a: torch.Tensor, bank: FrozenExpertBank, *, offs: torch.Tensor | None) -> torch.Tensor:
     """``[total_tokens, K]`` activations stacked by expert times the bank's ``[E, K, N]`` weights."""
+    replay_state = getattr(_output_replay_tls, "state", None)
     if not torch.is_grad_enabled():
         offs_i32 = None if offs is None else offs.to(torch.int32)
-        return _run_frozen_bank_grouped_mm_fwd(mat_a, offs_i32, bank, need_input_grad=False)
+        out = _run_frozen_bank_grouped_mm_fwd(mat_a, offs_i32, bank, need_input_grad=False)
+        if (
+            _frozen_bank_cache_pause_count == 0
+            and replay_state is not None
+            and not replay_state[1]
+            and not torch.compiler.is_compiling()
+            and not torch.is_inference_mode_enabled()
+            and (not bank.data.is_cuda or not is_cuda_stream_capturing())
+        ):
+            mode = _frozen_bank_replay_mode()
+            auto_lease: _AutoReplayLease | None = None
+            can_stash = False
+            if mode == "on":
+                can_stash = _has_output_replay_headroom(bank.data.device, out.nbytes)
+            elif mode == "auto":
+                margin_fn = replay_state[2]
+                margin = None if margin_fn is None else margin_fn(bank, out.nbytes)
+                auto_lease = _reserve_post_budget_auto_replay(
+                    bank.data.device,
+                    out.nbytes,
+                    key=_persistent_cache_key(bank, mat_a.dtype),
+                    reserve_margin_bytes=margin,
+                )
+                can_stash = auto_lease is not None
+            if can_stash:
+                key = _persistent_cache_key(bank, mat_a.dtype)
+                global_ver = 0 if bank.global_scale is None else bank.global_scale._version
+                replay_state[0].setdefault(key, []).append(
+                    (
+                        id(bank.data),
+                        bank.data._version,
+                        bank.scales._version,
+                        global_ver,
+                        out.shape,
+                        out.dtype,
+                        out.device,
+                        out.detach(),
+                        auto_lease,
+                    )
+                )
+        return out
+    if (
+        replay_state is not None
+        and replay_state[1]
+        and not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+    ):
+        key = _persistent_cache_key(bank, mat_a.dtype)
+        entries = replay_state[0].get(key)
+        if entries:
+            (
+                bank_id,
+                data_ver,
+                scales_ver,
+                global_ver,
+                saved_shape,
+                saved_dtype,
+                saved_device,
+                saved_out,
+                auto_lease,
+            ) = entries.pop(0)
+            if auto_lease is not None:
+                auto_lease.release()
+            cur_global_ver = 0 if bank.global_scale is None else bank.global_scale._version
+            if (
+                bank_id == id(bank.data)
+                and data_ver == bank.data._version
+                and scales_ver == bank.scales._version
+                and global_ver == cur_global_ver
+                and saved_shape == (mat_a.shape[0], bank.out_features)
+                and saved_dtype == mat_a.dtype
+                and saved_device == mat_a.device
+            ):
+                if mat_a.requires_grad:
+                    return _ReplayFrozenBankGroupedMM.apply(mat_a, offs, bank, saved_out)
+                return saved_out.detach()
     return _FrozenBankGroupedMM.apply(mat_a, offs, bank)

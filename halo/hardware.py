@@ -1,6 +1,7 @@
 """Host and accelerator facts. Kernel predicates read compute capability; the FLOPS table is keyed by SKU name, because
 peaks differ within one architecture."""
 
+import contextlib
 import functools
 import logging
 import math
@@ -8,9 +9,12 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass
 
 import torch
+
+from halo.env import uses_numa_affinity
 
 logger = logging.getLogger(__name__)
 
@@ -169,6 +173,12 @@ GPU_PEAK_FLOPS = {
     ),
 }
 PEAK_KEY_BY_DTYPE = {torch.bfloat16: "bf16", torch.float16: "fp16"}
+_ORIG_CUDA_MEMORY_ALLOCATED = torch.cuda.memory_allocated
+_ORIG_CUDA_MEMORY_RESERVED = torch.cuda.memory_reserved
+_ORIG_CUDA_MAX_MEMORY_ALLOCATED = torch.cuda.max_memory_allocated
+_ORIG_CUDA_MAX_MEMORY_RESERVED = torch.cuda.max_memory_reserved
+_ORIG_CUDA_IS_CAPTURING = torch.cuda.is_current_stream_capturing
+_capture_scope_tls = threading.local()
 
 
 def _name_tokens(name_upper: str) -> tuple[str, ...]:
@@ -306,3 +316,175 @@ def available_cpu_count() -> int:
     count = max(1, len(os.sched_getaffinity(0))) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
     quota = _cgroup_cpu_quota()
     return count if quota is None else min(count, quota)
+
+
+def _parse_cpu_list(spec: str) -> set[int]:
+    cpus: set[int] = set()
+    for part in spec.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            lo_str, hi_str = token.split("-", 1)
+            cpus.update(range(int(lo_str), int(hi_str) + 1))
+        else:
+            cpus.add(int(token))
+    return cpus
+
+
+def apply_numa_affinity(device_index: int) -> bool:
+    """Bind this process to the host CPUs on CUDA ``device_index``'s PCIe NUMA node (intersected with the inherited
+    affinity mask) when ``HALO_NUMA_AFFINITY=1`` and the inherited mask spans multiple nodes. Idempotent."""
+    if (
+        not uses_numa_affinity()
+        or not hasattr(os, "sched_getaffinity")
+        or not hasattr(os, "sched_setaffinity")
+        or not torch.cuda.is_available()
+    ):
+        return False
+    try:
+        props = torch.cuda.get_device_properties(device_index)
+    except Exception:
+        return False
+    domain = getattr(props, "pci_domain_id", None)
+    bus = getattr(props, "pci_bus_id", None)
+    device = getattr(props, "pci_device_id", None)
+    if (
+        not isinstance(domain, int)
+        or not isinstance(bus, int)
+        or not isinstance(device, int)
+        or domain < 0
+        or bus < 0
+        or device < 0
+    ):
+        return False
+    bdf = f"{domain:04x}:{bus:02x}:{device:02x}.0"
+    node_str = _read_cgroup_file(f"/sys/bus/pci/devices/{bdf}/numa_node")
+    if node_str is None:
+        return False
+    try:
+        node = int(node_str)
+    except ValueError:
+        return False
+    if node < 0:
+        return False
+    cpulist_str = _read_cgroup_file(f"/sys/devices/system/node/node{node}/cpulist")
+    if not cpulist_str:
+        return False
+    try:
+        node_cpus = _parse_cpu_list(cpulist_str)
+        inherited = os.sched_getaffinity(0)
+    except (OSError, ValueError):
+        return False
+    target = node_cpus & inherited
+    if len(target) < 2 or target == inherited:
+        return False
+    try:
+        os.sched_setaffinity(0, target)
+    except OSError:
+        return False
+    return True
+
+
+def is_cuda_memory_stats_monkeypatched() -> bool:
+    """True when a test replaced any of PyTorch's CUDA memory-watermark query functions."""
+    return (
+        torch.cuda.memory_allocated is not _ORIG_CUDA_MEMORY_ALLOCATED
+        or torch.cuda.memory_reserved is not _ORIG_CUDA_MEMORY_RESERVED
+        or torch.cuda.max_memory_allocated is not _ORIG_CUDA_MAX_MEMORY_ALLOCATED
+        or torch.cuda.max_memory_reserved is not _ORIG_CUDA_MAX_MEMORY_RESERVED
+    )
+
+
+def read_cuda_memory_watermarks(
+    device: torch.device | int,
+    *,
+    monkeypatched: bool | None = None,
+    need_reserved: bool = True,
+    need_peak_alloc: bool = True,
+    need_peak_reserved: bool = False,
+) -> tuple[int, int, int, int]:
+    """Read ``(allocated, reserved, peak_allocated, peak_reserved)`` in one C++ allocator query when unpatched."""
+    patched = is_cuda_memory_stats_monkeypatched() if monkeypatched is None else monkeypatched
+    if (
+        not patched
+        and torch.cuda.is_initialized()
+        and (isinstance(device, int) or getattr(device, "type", None) == "cuda")
+    ):
+        raw_stats_fn = getattr(torch._C, "_cuda_memoryStats", None)
+        if raw_stats_fn is not None:
+            dev_idx = (
+                device
+                if isinstance(device, int)
+                else (device.index if device.index is not None else torch.cuda.current_device())
+            )
+            try:
+                stats = raw_stats_fn(dev_idx)
+                alloc_all = stats["allocated_bytes"]["all"]
+                res_all = stats["reserved_bytes"]["all"]
+                return (
+                    int(alloc_all["current"]),
+                    int(res_all["current"]),
+                    int(alloc_all["peak"]),
+                    int(res_all["peak"]),
+                )
+            except (KeyError, TypeError):
+                pass
+    return (
+        torch.cuda.memory_allocated(device),
+        torch.cuda.memory_reserved(device) if need_reserved else 0,
+        torch.cuda.max_memory_allocated(device) if need_peak_alloc else 0,
+        torch.cuda.max_memory_reserved(device) if need_peak_reserved else 0,
+    )
+
+
+def is_cuda_stream_capturing() -> bool:
+    """True when the current CUDA stream is capturing, reusing the active per-layer thread-local snapshot when
+    ``torch.cuda.is_current_stream_capturing`` is unpatched."""
+    cur_fn = torch.cuda.is_current_stream_capturing
+    if cur_fn is _ORIG_CUDA_IS_CAPTURING and not torch.compiler.is_compiling():
+        cached = getattr(_capture_scope_tls, "capturing", None)
+        if cached is not None:
+            return cached
+    return cur_fn()
+
+
+def begin_cuda_capture_scope(is_cuda: bool) -> bool:
+    """Snapshot ``torch.cuda.is_current_stream_capturing()`` once per decoder layer pass. Returns True iff this call
+    owns the snapshot and must pass True to :func:`end_cuda_capture_scope`."""
+    if not is_cuda or torch.compiler.is_compiling():
+        return False
+    if torch.cuda.is_current_stream_capturing is not _ORIG_CUDA_IS_CAPTURING:
+        return False
+    if getattr(_capture_scope_tls, "capturing", None) is not None:
+        return False
+    _capture_scope_tls.capturing = _ORIG_CUDA_IS_CAPTURING()
+    return True
+
+
+def end_cuda_capture_scope(owned: bool) -> None:
+    """Release the thread-local capture snapshot owned by :func:`begin_cuda_capture_scope`."""
+    if owned:
+        _capture_scope_tls.capturing = None
+
+
+_replay_pause_lock = threading.Lock()
+_replay_pause_count = 0
+
+
+@contextlib.contextmanager
+def pause_recompute_replay():
+    """Temporarily suppress Pass-1 recompute-replay allocations during memory-probe or re-baselining steps."""
+    global _replay_pause_count
+    with _replay_pause_lock:
+        _replay_pause_count += 1
+    try:
+        yield
+    finally:
+        with _replay_pause_lock:
+            _replay_pause_count = max(0, _replay_pause_count - 1)
+
+
+def is_recompute_replay_paused() -> bool:
+    """Whether Pass-1 recompute-replay allocations are temporarily suppressed."""
+    return _replay_pause_count > 0

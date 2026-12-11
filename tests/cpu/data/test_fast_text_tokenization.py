@@ -10,7 +10,7 @@ import pytest
 import torch
 from datasets import Dataset, DatasetDict, load_from_disk
 from datasets.table import InMemoryTable
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.arrow_ipc import save_dataset_dict_fast, write_arrow_ipc_split
@@ -18,8 +18,12 @@ from halo.data.completion_spans import PADDED_SPAN_POLICY, mask_batch_to_complet
 from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset_maps
 from halo.data.pipeline.rejected_rows import is_valid_example
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor
-from halo.data.preprocessed.metadata import PreprocessingConfig, _PackingStrategy
+from halo.data.preprocessed import preparation as preparation_module
+from halo.data.preprocessed import text_tokenization as text_tokenization_module
+from halo.data.preprocessed.bpe_encoder import _SUPPORTED_REGEX_MODES, build_native_bpe_encoder
+from halo.data.preprocessed.metadata import PreprocessingConfig, _PackingStrategy, load_preprocessed_metadata
 from halo.data.preprocessed.preparation import (
+    direct_ipc_bake_context,
     preprocess_dataset,
     shard_dataset,
 )
@@ -330,6 +334,155 @@ def test_fused_batched_chat_tokenization_matches_single_row_and_tensor_mask(bpe_
     assert got["input_ids"] == expected_ids
     assert got["labels"] == expected_labels
     assert got.features["labels"] == got.features["input_ids"]
+
+
+@pytest.fixture(scope="module")
+def native_bpe_tokenizer() -> PreTrainedTokenizerFast:
+    """Real Rust ByteLevel-BPE tokenizer matching the Qwen3 Split+ByteLevel+NFC spec for C99 native BPE."""
+    qwen3_pattern = next(iter(_SUPPORTED_REGEX_MODES.keys()))
+    backend = Tokenizer(models.BPE())
+    backend.normalizer = normalizers.NFC()
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(qwen3_pattern), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    backend.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=300, special_tokens=[EOS, "<pad>"], initial_alphabet=pre_tokenizers.ByteLevel.alphabet()
+    )
+    backend.train_from_iterator(_make_texts(128, seed=3), trainer)
+    return PreTrainedTokenizerFast(tokenizer_object=backend, eos_token=EOS, pad_token="<pad>")
+
+
+@pytest.mark.parametrize("strategy", ["bfd", "bfd_split"])
+@pytest.mark.parametrize("num_proc", [1, 4])
+def test_direct_c99_arrow_ipc_streaming_matches_pyarrow_path(
+    native_bpe_tokenizer, tmp_path, monkeypatch, strategy: str, num_proc: int
+) -> None:
+    """C99 direct-to-Arrow-IPC writev() streaming matches PyArrow path bit-for-bit across bfd/bfd_split,
+    multi-shard output, tail-splitting, dual splits, empty rows, and fallback spans, and emits valid Arrow IPC V5."""
+    probe = build_native_bpe_encoder(native_bpe_tokenizer.backend_tokenizer, num_threads=1)
+    assert probe is not None, "native_bpe_tokenizer fixture must be C99-native eligible"
+    probe.close()
+
+    # 448 rows with PACK_BATCH_ROWS=64 produces 7 batches (>= 64 rows/batch -> tail-splitting runs on num_proc=4).
+    train_texts = _make_texts(448, seed=17)
+    train_texts[0] = ""
+    train_texts[17] = "alpha " + EOS + " beta"
+    train_texts[43] = "caf\u0065\u0301 gamma delta"
+    train_texts[88] = ""
+    train_texts[211] = "omega " + EOS + " sigma"
+    test_texts = _make_texts(96, seed=29)
+    test_texts[5] = "caf\u0065\u0301 alpha"
+    ds = DatasetDict(
+        {"train": Dataset.from_dict({"text": train_texts}), "test": Dataset.from_dict({"text": test_texts})}
+    )
+
+    monkeypatch.setattr(text_tokenization_module, "PACK_BATCH_ROWS", 64)
+    monkeypatch.setattr(text_tokenization_module, "FAST_IPC_MIN_SHARD_BYTES", 0)
+
+    cfg = PreprocessingConfig(
+        model_name_or_path="synthetic",
+        mode="text",
+        text_field="text",
+        max_length=MAX_LENGTH,
+        append_eos=True,
+        pack_sequences=True,
+        packing_strategy=strategy,
+        num_proc=num_proc,
+        num_shards=1,
+    )
+
+    direct_dir = tmp_path / f"direct_{strategy}_{num_proc}"
+    bake_dir = tmp_path / f"bake_{strategy}_{num_proc}"
+    ref_dir = tmp_path / f"ref_{strategy}_{num_proc}"
+
+    # Verify backend padding/truncation settings are neutralized during direct IPC fallback encoding and restored after.
+    backend = native_bpe_tokenizer.backend_tokenizer
+    backend.enable_padding(pad_id=native_bpe_tokenizer.pad_token_id, length=12)
+    backend.enable_truncation(max_length=8)
+    ipc_hits: list[tuple[str, int]] = []
+    orig_ipc = preparation_module.tokenize_and_pack_text_to_ipc
+
+    def _spy_ipc(*args, **kwargs):
+        out = orig_ipc(*args, **kwargs)
+        assert out is not None, "C99 direct IPC path unexpectedly fell back"
+        ipc_hits.append((args[3], out[0]))
+        return out
+
+    try:
+        monkeypatch.setattr(preparation_module, "tokenize_and_pack_text_to_ipc", _spy_ipc)
+        direct_out = preprocess_dataset(ds, native_bpe_tokenizer, cfg, output_dir=str(direct_dir))
+        assert backend.padding is not None and backend.padding["length"] == 12
+        assert backend.truncation is not None and backend.truncation["max_length"] == 8
+
+        with direct_ipc_bake_context():
+            bake_out = preprocess_dataset(ds, native_bpe_tokenizer, cfg, output_dir=str(bake_dir))
+        assert "train" not in bake_out and "test" not in bake_out and "metadata" in bake_out
+        assert len(ipc_hits) == 4  # train + test for direct_out and bake_out
+
+        monkeypatch.setattr(preparation_module, "tokenize_and_pack_text_to_ipc", lambda *a, **kw: None)
+        ref_out = preprocess_dataset(ds, native_bpe_tokenizer, cfg, output_dir=str(ref_dir))
+    finally:
+        backend.no_padding()
+        backend.no_truncation()
+
+    ref_meta = load_preprocessed_metadata(str(ref_dir))
+    direct_meta = load_preprocessed_metadata(str(direct_dir))
+    assert direct_meta.total_train_examples == ref_meta.total_train_examples
+    assert direct_meta.total_test_examples == ref_meta.total_test_examples
+    assert direct_meta.packed is True and direct_meta.packing_strategy == strategy
+    assert bake_out["metadata"].total_train_examples == ref_meta.total_train_examples
+    assert bake_out["metadata"].total_test_examples == ref_meta.total_test_examples
+
+    for split_name in ("train", "test"):
+        ref_loaded = load_from_disk(str(ref_dir))[split_name]
+        direct_loaded = load_from_disk(str(direct_dir))[split_name]
+        bake_loaded = load_from_disk(str(bake_dir))[split_name]
+        assert direct_out[split_name]["input_ids"] == ref_out[split_name]["input_ids"]
+        for loaded in (direct_loaded, bake_loaded):
+            assert loaded.features == ref_loaded.features
+            assert loaded["input_ids"] == ref_loaded["input_ids"]
+            assert loaded["seq_lengths"] == ref_loaded["seq_lengths"]
+            assert loaded._fingerprint == ref_loaded._fingerprint
+
+    arrow_files = sorted((direct_dir / "train").glob("data-*.arrow"))
+    assert len(arrow_files) >= (2 if num_proc > 1 else 1)
+    stream_rows = 0
+    for arrow_path in arrow_files:
+        with pa.memory_map(str(arrow_path), "r") as src, pa.ipc.open_stream(src) as reader:
+            for batch in reader:
+                assert batch.schema.names == ["input_ids", "seq_lengths"]
+                assert batch.column(0).null_count == 0
+                assert batch.column(1).null_count == 0
+                stream_rows += batch.num_rows
+    assert stream_rows == direct_meta.total_train_examples
+
+
+def test_direct_c99_arrow_ipc_falls_back_cleanly_without_native_encoder(
+    native_bpe_tokenizer, tmp_path, monkeypatch
+) -> None:
+    """When native BPE encoder is unavailable, preprocess_dataset transparently uses the PyArrow path."""
+    ds = Dataset.from_dict({"text": _make_texts(64, seed=9)})
+    cfg = PreprocessingConfig(
+        model_name_or_path="synthetic",
+        mode="text",
+        text_field="text",
+        max_length=MAX_LENGTH,
+        append_eos=True,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_proc=1,
+        num_shards=1,
+    )
+    ref_dir = tmp_path / "ref"
+    fb_dir = tmp_path / "fb"
+    preprocess_dataset(ds, native_bpe_tokenizer, cfg, output_dir=str(ref_dir))
+    monkeypatch.setattr(text_tokenization_module, "build_native_bpe_encoder", lambda *a, **kw: None)
+    preprocess_dataset(ds, native_bpe_tokenizer, cfg, output_dir=str(fb_dir))
+    assert load_from_disk(str(fb_dir))["train"]["input_ids"] == load_from_disk(str(ref_dir))["train"]["input_ids"]
 
 
 if __name__ == "__main__":

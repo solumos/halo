@@ -8,8 +8,10 @@ import json
 import random
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
-from datasets import Dataset
+from datasets import Dataset, load_from_disk
+from datasets.table import InMemoryTable
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, processors
 from transformers import PreTrainedTokenizerFast
 from trl.data_utils import _pack_bfd
@@ -28,7 +30,13 @@ from halo.data.preprocessed.bpe_encoder import (
     pack_bfd_list_array,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.text_tokenization import tokenize_and_pack_text_dataset, tokenize_text_dataset
+from halo.data.preprocessed.text_tokenization import (
+    is_fork_worker_safe,
+    tokenize_and_pack_text_dataset,
+    tokenize_and_pack_text_to_ipc,
+    tokenize_text_dataset,
+)
+from halo.data.sources.loading import load_dataset_from_source
 
 _REGEX_BY_NAME = dict(zip(("qwen3", "llama3", "o200k", "tekken"), _SUPPORTED_REGEX_MODES.keys(), strict=True))
 
@@ -938,6 +946,52 @@ def test_native_fallback_defers_complex_added_tokens_and_unhandled_codepoints_to
             ).to_pylist()
         assert got_hard == [rust_tok.encode(d, add_special_tokens=False).ids for d in hard_docs]
         assert lazy._backend is not None
+    finally:
+        enc.close()
+
+
+def test_fallback_plan_skips_compiling_added_token_regex_without_start_char() -> None:
+    """Cn fallback spans without any added-token start char must not compile the added-token union regexes."""
+    rust_tok = _build_real_bpe_backend(_REGEX_BY_NAME["o200k"], nfc=False)
+    rust_tok.add_tokens(
+        [
+            AddedToken("<|special_a|>", special=True),
+            AddedToken("<ls>", lstrip=True, special=True),
+        ]
+    )
+    raw_json = rust_tok.to_str().encode("utf-8")
+    built = build_native_bpe_encoder_from_json(raw_json, num_threads=2)
+    assert built is not None
+    enc, _ = built
+    lazy = _LazyRustBackend(raw_json)
+    try:
+        cn_only = ["unassigned \u0378 without start chars"]
+        with enc.worker_cache() as cache:
+            got_cn = enc.encode_arrow_array(
+                pa.array(cn_only, type=pa.string()),
+                lazy,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=128,
+            ).to_pylist()
+        assert got_cn == [rust_tok.encode(cn_only[0], add_special_tokens=False).ids]
+        plan = enc._get_fallback_plan()
+        assert plan._non_norm_re is bpe_encoder_mod._UNSET
+        assert plan._complex_re is bpe_encoder_mod._UNSET
+
+        # Once a fallback span contains a start char, the regex compiles lazily and still resolves without Rust.
+        with_added = ["prefix <|special_a|> suffix"]
+        lazy2 = _LazyRustBackend(raw_json)
+        with enc.worker_cache() as cache:
+            fb_ids, fb_offs = enc._resolve_fallbacks(lazy2, with_added, cache_ptr=cache)
+        assert (
+            fb_ids[int(fb_offs[0]) : int(fb_offs[1])].tolist()
+            == rust_tok.encode(with_added[0], add_special_tokens=False).ids
+        )
+        assert plan._non_norm_re is not bpe_encoder_mod._UNSET
+        assert lazy2._backend is None
     finally:
         enc.close()
 
@@ -2492,6 +2546,502 @@ def test_o200k_ascii_whitespace_and_tab_word_attachment_matches_rust() -> None:
         assert got == [tok.encode(d, add_special_tokens=False).ids for d in docs]
     finally:
         enc.close()
+
+
+def test_bfd_early_stop_matches_full_encode_then_bfd_pack():
+    """Non-split BFD early-stop (``c_cap=max_length``) produces bit-identical packed rows for docs below, at, and
+    above ``max_length``, while ``bfd_split`` keeps full overflow fragments."""
+    tok = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=True)
+    enc = build_native_bpe_encoder(tok, num_threads=2)
+    assert enc is not None
+    try:
+        eos_id = tok.token_to_id("a")
+        max_length = 8
+        docs = [
+            "a b c",
+            "hello world hello world hello world hello world hello world",
+            "12345678901234567890",
+            "x y z " * 12,
+            "a",
+        ]
+        col = pa.chunked_array([pa.array(docs, type=pa.string())])
+        full_ids = [tok.encode(doc, add_special_tokens=False).ids + [eos_id] for doc in docs]
+        ref_bfd = pack_bfd_list_array(pa.array(full_ids, type=pa.list_(pa.int32())), max_length, split_overflow=False)
+        ref_split = pack_bfd_list_array(pa.array(full_ids, type=pa.list_(pa.int32())), max_length, split_overflow=True)
+
+        got_bfd, kept_bfd = enc.encode_column_batches_mt(
+            col,
+            tok,
+            batch_size=16,
+            eos_id=eos_id,
+            append_eos=True,
+            truncate=False,
+            max_length=max_length,
+            packing_strategy="bfd",
+            include_attention_mask=False,
+            num_threads=2,
+            ones_array_fn=lambda n: pa.array([1] * n, type=pa.int8()),
+        )
+        got_split, kept_split = enc.encode_column_batches_mt(
+            col,
+            tok,
+            batch_size=16,
+            eos_id=eos_id,
+            append_eos=True,
+            truncate=False,
+            max_length=max_length,
+            packing_strategy="bfd_split",
+            include_attention_mask=False,
+            num_threads=2,
+            ones_array_fn=lambda n: pa.array([1] * n, type=pa.int8()),
+        )
+        assert kept_bfd == len(docs) and kept_split == len(docs)
+        assert got_bfd["input_ids"].to_pylist() == ref_bfd["input_ids"].to_pylist()
+        assert got_bfd["seq_lengths"].to_pylist() == ref_bfd["seq_lengths"].to_pylist()
+        assert got_split["input_ids"].to_pylist() == ref_split["input_ids"].to_pylist()
+        assert got_split["seq_lengths"].to_pylist() == ref_split["seq_lengths"].to_pylist()
+    finally:
+        enc.close()
+
+
+def test_split_builder_runtime_so_cold_warm_and_partial_cache(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two-stage builder/runtime .so split must handle cold, warm, and partial-cache states without leaking temp files."""
+    tok = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=True)
+    raw_json = tok.to_str().encode("utf-8")
+    docs = ["hello world 123", "caf\u0065\u0301 test", "split builder runtime parity"]
+    expected = [tok.encode(d, add_special_tokens=False).ids for d in docs]
+
+    def _run_case(case_dir, *, pre_delete: str | None = None) -> None:
+        case_dir.mkdir(exist_ok=True)
+        with monkeypatch.context() as mp:
+            mp.setattr(bpe_encoder_mod.tempfile, "gettempdir", lambda: str(case_dir))
+            mp.setattr(bpe_encoder_mod, "_native_lib", None)
+            mp.setattr(bpe_encoder_mod, "_native_libs", {})
+            if pre_delete is not None:
+                for p in list(case_dir.glob(f"*-{pre_delete}-*.so")):
+                    p.unlink()
+            built = build_native_bpe_encoder_from_json(raw_json, num_threads=2)
+            assert built is not None
+            enc, _meta = built
+            try:
+                table, kept = enc.encode_column_batches_mt(
+                    pa.array(docs, type=pa.string()),
+                    tok,
+                    batch_size=2,
+                    eos_id=None,
+                    append_eos=False,
+                    truncate=False,
+                    max_length=128,
+                    packing_strategy=None,
+                    include_attention_mask=False,
+                    num_threads=2,
+                )
+                assert kept == len(docs)
+                assert table["input_ids"].to_pylist() == expected
+            finally:
+                enc.close()
+        leftovers = [p.name for p in case_dir.iterdir() if p.name.endswith((".o", ".tmp.so"))]
+        assert leftovers == [], f"Leaked temporary build files: {leftovers}"
+        builder_sos = list(case_dir.glob("*-b-*.so"))
+        runtime_sos = list(case_dir.glob("*-r-*.so"))
+        assert len(builder_sos) == 1 and len(runtime_sos) == 1
+
+    shared_dir = tmp_path / "split_cache"
+    _run_case(shared_dir)  # Cold: both missing
+    _run_case(shared_dir)  # Warm: both present
+    _run_case(shared_dir, pre_delete="r")  # Partial: builder present, runtime missing
+    _run_case(shared_dir, pre_delete="b")  # Partial: runtime present, builder missing
+
+
+def test_split_builder_runtime_so_specialized_families_and_failure_eviction(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Specialized family splits (0, qwen3 no-NFC, o200k, tekken, sp) must match Rust; runtime failure must not poison cache."""
+    cases = [
+        ("family0", _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=True), True),
+        ("qwen3_no_nfc", _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=False), False),
+        ("o200k", _build_real_bpe_backend(_REGEX_BY_NAME["o200k"], nfc=False), False),
+        ("tekken", _build_real_bpe_backend(_REGEX_BY_NAME["tekken"], nfc=False), False),
+        ("sp", _build_sentencepiece_bpe_backend(), False),
+    ]
+    docs = ["hello world 123", "Test, punctuation! 42", "split family check"]
+
+    for name, tok, use_full_family0 in cases:
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        raw_json = tok.to_str().encode("utf-8")
+        expected = [tok.encode(d, add_special_tokens=False).ids for d in docs]
+        with monkeypatch.context() as mp:
+            mp.setattr(bpe_encoder_mod.tempfile, "gettempdir", lambda d=case_dir: str(d))
+            mp.setattr(bpe_encoder_mod, "_native_lib", None)
+            mp.setattr(bpe_encoder_mod, "_native_libs", {})
+            if use_full_family0:
+                enc = build_native_bpe_encoder(tok, num_threads=2)
+                assert enc is not None, f"Failed split build for {name}"
+            else:
+                built = build_native_bpe_encoder_from_json(raw_json, num_threads=2)
+                assert built is not None, f"Failed split build for {name}"
+                enc, _meta = built
+            try:
+                table, kept = enc.encode_column_batches_mt(
+                    pa.array(docs, type=pa.string()),
+                    tok,
+                    batch_size=2,
+                    eos_id=None,
+                    append_eos=False,
+                    truncate=False,
+                    max_length=128,
+                    packing_strategy=None,
+                    include_attention_mask=False,
+                    num_threads=2,
+                )
+                assert kept == len(docs)
+                assert table["input_ids"].to_pylist() == expected
+            finally:
+                enc.close()
+        assert [p.name for p in case_dir.iterdir() if p.name.endswith((".o", ".tmp.so"))] == []
+
+    # Runtime link failure must evict the failed handle so subsequent builds cleanly return None instead of poisoning.
+    fail_dir = tmp_path / "runtime_fail"
+    fail_dir.mkdir()
+    tok = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=False)
+    raw_json = tok.to_str().encode("utf-8")
+    real_link = bpe_encoder_mod._link_and_load_so
+
+    def _fail_runtime_link(compiler, obj_paths, so_path, tmp_so, configure_fn, label):
+        if "runtime" in label:
+            return None, False, "simulated runtime link failure"
+        return real_link(compiler, obj_paths, so_path, tmp_so, configure_fn, label)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bpe_encoder_mod.tempfile, "gettempdir", lambda: str(fail_dir))
+        mp.setattr(bpe_encoder_mod, "_native_lib", None)
+        mp.setattr(bpe_encoder_mod, "_native_libs", {})
+        mp.setattr(bpe_encoder_mod, "_link_and_load_so", _fail_runtime_link)
+        built = build_native_bpe_encoder_from_json(raw_json, num_threads=2)
+        assert built is not None
+        enc, _meta = built
+        try:
+            with pytest.raises(RuntimeError, match="simulated runtime link failure"):
+                with enc.worker_cache():
+                    pass
+        finally:
+            enc.close()
+        # Failed handle was evicted to False -> subsequent call cleanly falls back (returns None) without raising.
+        assert build_native_bpe_encoder_from_json(raw_json, num_threads=2) is None
+        assert bpe_encoder_mod._active_split_handles == set()
+
+    # is_fork_worker_safe() must drain a live background runtime build started by warm_native_bpe_encoder().
+    fork_dir = tmp_path / "fork_drain"
+    fork_dir.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setattr(bpe_encoder_mod.tempfile, "gettempdir", lambda: str(fork_dir))
+        mp.setattr(bpe_encoder_mod, "_native_lib", None)
+        mp.setattr(bpe_encoder_mod, "_native_libs", {})
+        mp.setenv("TOKENIZERS_PARALLELISM", "false")
+        bpe_encoder_mod.warm_native_bpe_encoder(family_key=1, has_nfc=False, wait_runtime=False)
+        is_fork_worker_safe(2, 4096, 2048, tok)
+        assert bpe_encoder_mod._active_split_handles == set()
+
+
+@pytest.mark.parametrize("family", ["o200k", "tekken"])
+@pytest.mark.parametrize("ignore_merges", [False, True])
+def test_o200k_and_tekken_inline_chunks_and_block64_boundaries(family: str, ignore_merges: bool) -> None:
+    """Exercise every inline chunk branch (digits, punct+word/punct/nl, space+punct/upper, bare upper, indent)
+    across 64-byte block boundaries and UTF-8 transitions against the Rust backend."""
+    tok = _build_real_bpe_backend(_REGEX_BY_NAME[family], ignore_merges=ignore_merges, nfc=False)
+    enc = build_native_bpe_encoder(tok, num_threads=2)
+    assert enc is not None
+    atoms = [
+        # O200K 1..3 ASCII digits vs Tekken 1-digit + multi-digit runs
+        "1",
+        "12",
+        "123",
+        "1234",
+        "1234567",
+        " 123",
+        "+123",
+        "007\n",
+        # punct + lower+, punct + upper+ + lower*
+        ".foo",
+        ",bar",
+        "(baz",
+        '"hello',
+        "$var",
+        "/path",
+        ".Foo",
+        '"Hello',
+        "(ABCdef",
+        "!WORLD",
+        "'s",
+        "'re",
+        "'T",
+        # punct + punct+ + [\r\n/]* and punct + [\r\n]+
+        "...\n",
+        ":::\r\n",
+        "---///",
+        "!?\r",
+        ");\n",
+        ".\n",
+        ",\r\n",
+        ":\n\n",
+        ";\r",
+        "!/\n",
+        # ' ' + punct+ + [\r\n]* and ' ' + upper+ + lower*
+        " ...\n",
+        " == ",
+        " ->\r\n",
+        " (\n",
+        " ///",
+        " Hello",
+        " ABC",
+        " PyTorch",
+        " A",
+        # bare upper+ + lower*
+        "Hello",
+        "ABC",
+        "HTMLParser",
+        "X",
+        # multi-space indent \s+(?!\S) including >64B runs crossing BLOCK64 boundaries
+        "  ",
+        "    x",
+        "        \n",
+        "   \t  y",
+        " " * 20 + "the",
+        " " * 70 + "the",
+        " " * 64 + "\n",
+        " " * 65 + "ABCdef",
+        # UTF-8 neighbors right after inline branches
+        ".fooé",
+        " ABC€",
+        "123é",
+        "   \u00a0x",
+        "...\u00a0",
+        "Hello🚀",
+    ]
+    # Place every atom at varying offsets around the 64-byte and 128-byte block boundaries.
+    docs = list(atoms)
+    for pad_len in (0, 1, 58, 59, 60, 61, 62, 63, 64, 65, 126, 127, 128):
+        prefix = "a" * pad_len
+        docs.extend(prefix + atom + " tail" for atom in atoms[:24])
+    docs.append(" ".join(atoms) * 3)
+    try:
+        table, kept = enc.encode_column_batches_mt(
+            pa.array(docs, type=pa.string()),
+            tok,
+            batch_size=32,
+            eos_id=None,
+            append_eos=False,
+            truncate=False,
+            max_length=4096,
+            packing_strategy=None,
+            include_attention_mask=False,
+            num_threads=2,
+        )
+        assert kept == len(docs)
+        got = table["input_ids"].to_pylist()
+        for doc, actual in zip(docs, got, strict=True):
+            expected = tok.encode(doc, add_special_tokens=False).ids
+            assert actual == expected, f"Mismatch on family={family} ignore_merges={ignore_merges} doc={doc!r}"
+    finally:
+        enc.close()
+
+
+@pytest.mark.parametrize("seq_length", [1, 64, 65, 512, 4096, 4097])
+@pytest.mark.parametrize("split_overflow", [True, False])
+def test_c_bfd_bitset_matches_trl_segment_tree_boundaries(seq_length: int, split_overflow: bool) -> None:
+    """Verify the 520-byte 2-level bitset BFD (seq_length <= 4096) and segment tree (> 4096) match TRL bit-for-bit."""
+    rng = random.Random(1000 + seq_length + (1 if split_overflow else 0))
+    # Mix boundary lengths (1, 63, 64, 65, seq_length-1, seq_length, >seq_length) to exercise word-0 and word-63 masks.
+    special = [1, 2, 63, 64, 65, max(1, seq_length - 64), max(1, seq_length - 1), seq_length, seq_length + 7]
+    lengths = [length for length in special if length > 0]
+    lengths.extend(rng.randint(1, min(seq_length + 32, seq_length * 2)) for _ in range(96))
+    rows = [list(range(i * 1000, i * 1000 + length)) for i, length in enumerate(lengths)]
+
+    arr = pa.array(rows, type=pa.list_(pa.int32()))
+    overflow = "split" if split_overflow else "truncate"
+    expected = _pack_bfd(pa.Table.from_arrays([arr], names=["input_ids"]), seq_length, overflow)
+    got = pack_bfd_list_array(arr, seq_length, split_overflow=split_overflow)
+    assert got is not None
+    assert got["input_ids"].to_pylist() == expected["input_ids"].to_pylist(), (
+        f"BFD mismatch at seq_length={seq_length} split_overflow={split_overflow}"
+    )
+
+
+@pytest.mark.parametrize("family", ["qwen3", "llama3", "o200k", "tekken"])
+def test_c_bpe_shared_fast_multithread_parity_without_direct_vocab(family: str) -> None:
+    """Verify ignore_merges=False (direct_vocab skipped, lock-free L3 shared_fast enabled) matches HF under MT."""
+    tok = _build_real_bpe_backend(_REGEX_BY_NAME[family], ignore_merges=False, nfc=(family == "qwen3"))
+    enc = build_native_bpe_encoder(tok, num_threads=8)
+    assert enc is not None
+    words = [
+        "the",
+        "and",
+        "function",
+        "return",
+        "hello",
+        "world",
+        "import",
+        "class",
+        "123",
+        "4567",
+        "2026",
+        "  ",
+        "\n\n",
+        "foo_bar",
+        "café",
+        "naïve",
+        "🚀",
+        "a",
+        "ab",
+        "abc",
+        "abcd",
+        "abcde",
+        "abcdef",
+        "abcdefg",
+        "abcdefgh",
+        "abcdefghi",
+    ]
+    rng = random.Random(2026)
+    docs = [" ".join(rng.choices(words, k=rng.randint(8, 32))) for _ in range(128)]
+    try:
+        table, kept = enc.encode_column_batches_mt(
+            pa.array(docs, type=pa.string()),
+            tok,
+            batch_size=16,
+            eos_id=None,
+            append_eos=False,
+            truncate=False,
+            max_length=4096,
+            packing_strategy=None,
+            include_attention_mask=False,
+            num_threads=8,
+        )
+        assert kept == len(docs)
+        got = table["input_ids"].to_pylist()
+        for doc, actual in zip(docs, got, strict=True):
+            assert actual == tok.encode(doc, add_special_tokens=False).ids
+    finally:
+        enc.close()
+
+
+@pytest.mark.parametrize("compression", ["SNAPPY", "NONE"])
+@pytest.mark.parametrize("use_dict", [False, True])
+def test_parquet_unpacked_and_packed_ipc_parity(tmp_path, compression: str, use_dict: bool) -> None:
+    """Parquet tokenization & packed IPC match materialized PyArrow bit-for-bit."""
+    backend = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], ignore_merges=False, nfc=True)
+    tok = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<|endoftext|>")
+    rng = random.Random(1337)
+    vocab_words = ["the", "quick", "brown", "fox", "testing", "cafe\u0301", "a", "abc", "12345", "🚀", "<|im_start|>"]
+    docs = [f"doc {i}: " + " ".join(rng.choices(vocab_words, k=rng.randint(4, 24))) for i in range(250)]
+
+    pq_path = tmp_path / f"sample_{compression}_{int(use_dict)}.parquet"
+    pq.write_table(
+        pa.table({"id": [str(i) for i in range(len(docs))], "text": docs}),
+        pq_path,
+        compression=compression,
+        use_dictionary=use_dict,
+        data_page_size=2048,
+        row_group_size=100,
+    )
+
+    # 1. Unpacked tokenization from Parquet matches PyArrow reference bit-for-bit.
+    ds_pq = load_dataset_from_source(str(pq_path))["train"]
+    cfg_unpacked = PreprocessingConfig(
+        model_name_or_path="dummy",
+        mode="text",
+        text_field="text",
+        max_length=128,
+        append_eos=True,
+        pack_sequences=False,
+        num_proc=4,
+    )
+    got_unpacked = tokenize_text_dataset(ds_pq, tok, cfg_unpacked, "train")
+
+    ds_mat = Dataset(InMemoryTable(pq.read_table(str(pq_path))))
+    ref_unpacked = tokenize_text_dataset(ds_mat, tok, cfg_unpacked, "train")
+    assert got_unpacked["input_ids"] == ref_unpacked["input_ids"]
+    assert got_unpacked["attention_mask"] == ref_unpacked["attention_mask"]
+
+    # 2. Packed IPC from Parquet matches PyArrow reference bit-for-bit.
+    ds_pq_pack = load_dataset_from_source(str(pq_path), columns=["text"])["train"]
+    cfg_packed = PreprocessingConfig(
+        model_name_or_path="dummy",
+        mode="text",
+        text_field="text",
+        max_length=64,
+        append_eos=True,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_proc=4,
+    )
+    ipc_dir = tmp_path / f"ipc_{compression}_{int(use_dict)}"
+    ipc_res = tokenize_and_pack_text_to_ipc(ds_pq_pack, tok, cfg_packed, "train", str(ipc_dir))
+    assert ipc_res is not None
+    got_packed = load_from_disk(str(ipc_dir))
+    ref_packed = tokenize_and_pack_text_dataset(ds_mat, tok, cfg_packed, "train")
+    assert got_packed["input_ids"] == ref_packed["input_ids"]
+    assert got_packed["seq_lengths"] == ref_packed["seq_lengths"]
+
+
+def test_parquet_handles_nulls_and_empty_strings(tmp_path) -> None:
+    """Parquet tokenization & packed IPC handle nulls and empty strings identically to PyArrow reference."""
+    backend = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], ignore_merges=False, nfc=False)
+    tok = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<|endoftext|>")
+    docs: list[str | None] = [
+        None if i % 17 == 0 else ("" if i % 11 == 0 else f"row {i}: the quick brown fox {i * 3}") for i in range(180)
+    ]
+    pq_path = tmp_path / "nulls_empty.parquet"
+    pq.write_table(
+        pa.table({"text": pa.array(docs, type=pa.string())}),
+        pq_path,
+        compression="SNAPPY",
+        data_page_size=1024,
+        row_group_size=60,
+    )
+    ds_mat = Dataset(InMemoryTable(pq.read_table(str(pq_path))))
+
+    ds_pq = load_dataset_from_source(str(pq_path))["train"]
+    cfg_unpacked = PreprocessingConfig(
+        model_name_or_path="dummy",
+        mode="text",
+        text_field="text",
+        max_length=64,
+        append_eos=True,
+        pack_sequences=False,
+        num_proc=4,
+    )
+    got_unpacked = tokenize_text_dataset(ds_pq, tok, cfg_unpacked, "train")
+    ref_unpacked = tokenize_text_dataset(ds_mat, tok, cfg_unpacked, "train")
+    assert got_unpacked["input_ids"] == ref_unpacked["input_ids"]
+
+    docs_empty_only = ["" if i % 13 == 0 else f"row {i}: the quick brown fox" for i in range(180)]
+    pq_empty_path = tmp_path / "empty_only.parquet"
+    pq.write_table(
+        pa.table({"text": pa.array(docs_empty_only, type=pa.string())}),
+        pq_empty_path,
+        compression="SNAPPY",
+        data_page_size=1024,
+    )
+    ds_lazy_empty = load_dataset_from_source(str(pq_empty_path))["train"]
+    cfg_packed = PreprocessingConfig(
+        model_name_or_path="dummy",
+        mode="text",
+        text_field="text",
+        max_length=64,
+        append_eos=True,
+        pack_sequences=True,
+        packing_strategy="bfd",
+        num_proc=4,
+    )
+    ipc_dir = tmp_path / "ipc_empty_fallback"
+    ipc_res = tokenize_and_pack_text_to_ipc(ds_lazy_empty, tok, cfg_packed, "train", str(ipc_dir))
+    assert ipc_res is not None
+    got_packed = load_from_disk(str(ipc_dir))
+    ds_mat_empty = Dataset(InMemoryTable(pq.read_table(str(pq_empty_path))))
+    ref_packed = tokenize_and_pack_text_dataset(ds_mat_empty, tok, cfg_packed, "train")
+    assert got_packed["input_ids"] == ref_packed["input_ids"]
+    assert got_packed["seq_lengths"] == ref_packed["seq_lengths"]
 
 
 if __name__ == "__main__":

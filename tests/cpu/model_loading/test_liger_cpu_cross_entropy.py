@@ -730,7 +730,7 @@ def test_flce_chunk_size_strictly_obeys_low_vram_budgets():
 
 
 def test_flce_b300_trained_head_8gib_tier_and_frozen_head_8gib_preserved(monkeypatch):
-    """B300 (>=220 GiB) trained-head FLCE promotes to 8 GiB at >=24 GiB free and steps down to 5 GiB at 20..24 GiB,
+    """B300 (>=220 GiB) trained-head FLCE promotes to 8 GiB at >=20 GiB free and steps down to 5 GiB at 12..20 GiB,
     while H200 (141 GiB) caps trained-head at 5 GiB and frozen-head retains 8 GiB on both."""
 
     class _FakeCudaTensor(torch.Tensor):
@@ -764,6 +764,7 @@ def test_flce_b300_trained_head_8gib_tier_and_frozen_head_8gib_preserved(monkeyp
         reduction: str = "mean",
     ) -> int:
         seen_budgets.clear()
+        cross_entropy._flce_budget_cache.clear()
         monkeypatch.setattr(cross_entropy, "_device_total_memory", lambda _dev: total_gib * 1024**3)
         monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev=0: (total_gib - 20) * 1024**3)
         monkeypatch.setattr(
@@ -796,8 +797,9 @@ def test_flce_b300_trained_head_8gib_tier_and_frozen_head_8gib_preserved(monkeyp
         return seen_budgets[0]
 
     assert _probe(268, 30, weight_requires_grad=True) == cross_entropy._FLCE_MAX_VRAM_LOGITS_BUDGET_BYTES
-    assert _probe(268, 22, weight_requires_grad=True) == cross_entropy._FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES
-    assert _probe(141, 30, weight_requires_grad=True) == cross_entropy._FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES
+    assert _probe(268, 22, weight_requires_grad=True) == cross_entropy._FLCE_MAX_VRAM_LOGITS_BUDGET_BYTES
+    assert _probe(268, 16, weight_requires_grad=True) == cross_entropy._FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES
+    assert _probe(141, 16, weight_requires_grad=True) == cross_entropy._FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES
     assert _probe(141, 30, weight_requires_grad=False) == cross_entropy._FLCE_FROZEN_HEAD_XXL_BUDGET_BYTES
     assert _probe(268, 30, weight_requires_grad=False) == cross_entropy._FLCE_FROZEN_HEAD_XXL_BUDGET_BYTES
     # Upstream int32 Liger CE (use_custom_ce=False: softcap=None, sum reduction) stays capped at 2 GiB even on B300.

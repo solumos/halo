@@ -1,49 +1,11 @@
 /*
- * Multi-threaded C99 Arrow Meta Muse chat template renderer (compiled in parallel with bpe_pack_chat.c).
+ * Multi-threaded C99 Arrow Meta Muse chat template renderer.
  */
 #define _DEFAULT_SOURCE
 #include <pthread.h>
-#include "bpe_types.h"
+#include "bpe_chat_internal.h"
 
-/* ---------------------- Multi-Threaded Arrow Meta Muse Chat Renderer ------ */
-
-static inline int arrow_bit_is_valid(const uint8_t *bitmap, int64_t idx) {
-    if (!bitmap) return 1;
-    return (bitmap[idx >> 3] >> (idx & 7)) & 1;
-}
-
-static inline int64_t arrow_read_offset(const void *offs, int32_t is_large, int64_t idx) {
-    return is_large ? ((const int64_t *)offs)[idx] : (int64_t)((const int32_t *)offs)[idx];
-}
-
-static inline int chat_buf_reserve(uint8_t **buf, size_t *cap, size_t len, size_t extra) {
-    if (extra <= *cap - len) return 0;
-    size_t need = len + extra;
-    if (need < len) return -1;
-    size_t new_cap = *cap ? *cap : 4096u;
-    while (new_cap < need) {
-        if (new_cap > (SIZE_MAX >> 1)) {
-            new_cap = need;
-            break;
-        }
-        new_cap <<= 1;
-    }
-    uint8_t *p = (uint8_t *)realloc(*buf, new_cap);
-    if (!p) return -1;
-    *buf = p;
-    *cap = new_cap;
-    return 0;
-}
-
-static inline int chat_buf_append(uint8_t **buf, size_t *cap, size_t *len, const void *src, size_t n) {
-    if (n == 0) return 0;
-    if (chat_buf_reserve(buf, cap, *len, n) != 0) return -1;
-    memcpy(*buf + *len, src, n);
-    *len += n;
-    return 0;
-}
-
-static int chat_buf_append_spark_esc(uint8_t **buf, size_t *cap, size_t *len, const uint8_t *src, size_t n) {
+int bpe_chat_buf_append_spark_esc(uint8_t **buf, size_t *cap, size_t *len, const uint8_t *src, size_t n) {
     if (n == 0) return 0;
     const uint8_t *lt = (const uint8_t *)memchr(src, '<', n);
     if (!lt) return chat_buf_append(buf, cap, len, src, n);
@@ -148,12 +110,275 @@ static int chat_normalize_effort_words(uint8_t **buf, size_t *cap, size_t *len, 
     return 0;
 }
 
-static inline int role_code(const uint8_t *p, size_t n) {
-    if (!p) return 0;
-    if (n == 4u && memcmp(p, "user", 4u) == 0) return 1;
-    if (n == 9u && memcmp(p, "assistant", 9u) == 0) return 2;
-    if (n == 6u && memcmp(p, "system", 6u) == 0) return 3;
-    if (n == 9u && memcmp(p, "developer", 9u) == 0) return 4;
+int32_t bpe_chat_render_one_row(
+    const ChatArrowChunkDesc *ch,
+    int64_t local,
+    const ChatRenderTemplateParams *P,
+    uint8_t **buf_p,
+    size_t *cap_p,
+    size_t *w_p,
+    uint8_t **tmp_buf_p,
+    size_t *tmp_cap_p,
+    uint8_t **tmp_buf2_p,
+    size_t *tmp_cap2_p,
+    uint8_t *out_flag
+) {
+    static const char K_START_SYS[] = "<|start|>system<|message|>";
+    static const char K_START_DEV[] = "<|start|>developer<|message|>";
+    static const char K_START_USR[] = "<|start|>user<|message|>";
+    static const char K_START_AST[] = "<|start|>assistant to=user<|message|>";
+    static const char K_EOT[] = "<|eot|>";
+    static const char K_ADD_GEN[] = "<|start|>assistant";
+    static const char K_DBL_NL[] = "\n\n";
+
+    int64_t list_idx = ch->list_arr_offset + local;
+    int64_t m0 = arrow_read_offset(ch->list_offsets, ch->list_is_large, list_idx);
+    int64_t m1 = arrow_read_offset(ch->list_offsets, ch->list_is_large, list_idx + 1);
+    int64_t n_msgs = m1 - m0;
+    size_t row_start = *w_p;
+    *out_flag = 0u;
+
+    /* Compute turn flag before system_prompt folding (matches _render_chat_worker_slice). */
+    if (n_msgs > 0) {
+        int64_t last_i = m1 - 1;
+        int64_t r_idx = ch->role_arr_offset + last_i;
+        if (arrow_bit_is_valid(ch->role_validity, r_idx)) {
+            int64_t rs0 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx);
+            int64_t rs1 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx + 1);
+            if (rs1 - rs0 == 9 && ch->role_data && memcmp(ch->role_data + rs0, "assistant", 9u) == 0) {
+                *out_flag = 1u;
+            }
+        }
+    }
+
+    /* Virtual prepend of system_prompt if set and first message is not role=="system". */
+    int prepend_sys = 0;
+    if (P->system_prompt_len > 0) {
+        if (n_msgs == 0) {
+            prepend_sys = 1;
+        } else {
+            int64_t r_idx0 = ch->role_arr_offset + m0;
+            if (!arrow_bit_is_valid(ch->role_validity, r_idx0)) return -2;
+            int64_t rs0 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx0);
+            int64_t rs1 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx0 + 1);
+            if (!(rs1 - rs0 == 6 && ch->role_data && memcmp(ch->role_data + rs0, "system", 6u) == 0)) {
+                prepend_sys = 1;
+            }
+        }
+    }
+
+    if (P->mode == 1) {
+        /* Muse Spark */
+        int64_t rest_start = m0;
+        int first_is_sys_dev = 0;
+        const uint8_t *first_c = NULL;
+        size_t first_c_len = 0;
+        if (prepend_sys) {
+            first_is_sys_dev = 1;
+            first_c = P->system_prompt;
+            first_c_len = P->system_prompt_len;
+        } else if (n_msgs > 0) {
+            int64_t r_idx0 = ch->role_arr_offset + m0;
+            if (!arrow_bit_is_valid(ch->role_validity, r_idx0)) return -2;
+            int64_t rs0 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx0);
+            int64_t rs1 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx0 + 1);
+            int rc0 = (rs1 > rs0 && ch->role_data) ? role_code(ch->role_data + rs0, (size_t)(rs1 - rs0)) : 0;
+            if (rc0 == 3 || rc0 == 4) {
+                first_is_sys_dev = 1;
+                int64_t c_idx0 = ch->content_arr_offset + m0;
+                if (arrow_bit_is_valid(ch->content_validity, c_idx0)) {
+                    int64_t cs0 = arrow_read_offset(ch->content_offsets, ch->content_is_large, c_idx0);
+                    int64_t cs1 = arrow_read_offset(ch->content_offsets, ch->content_is_large, c_idx0 + 1);
+                    if (cs1 > cs0 && ch->content_data) {
+                        first_c = ch->content_data + cs0;
+                        first_c_len = (size_t)(cs1 - cs0);
+                    }
+                }
+                rest_start = m0 + 1;
+            }
+        }
+
+        if (first_is_sys_dev) {
+            if (first_c_len > 0 && chat_has_non_ascii(first_c, first_c_len)) return -2;
+            size_t tmp_len = 0;
+            size_t norm_len = 0;
+            if (first_c_len > 0) {
+                if (bpe_chat_buf_append_spark_esc(tmp_buf_p, tmp_cap_p, &tmp_len, first_c, first_c_len) != 0) return -1;
+                if (chat_normalize_effort_words(tmp_buf2_p, tmp_cap2_p, &norm_len, *tmp_buf_p, tmp_len) != 0) return -1;
+                const uint8_t *inst = *tmp_buf2_p;
+                size_t inst_len = norm_len;
+                if (chat_buf_append(buf_p, cap_p, w_p, P->bos, P->bos_len) != 0 ||
+                    chat_buf_append(buf_p, cap_p, w_p, K_START_SYS, sizeof(K_START_SYS) - 1u) != 0 ||
+                    chat_buf_append(buf_p, cap_p, w_p, P->prefix_joined, P->prefix_joined_len) != 0) {
+                    return -1;
+                }
+                if (inst_len > 0) {
+                    if (chat_buf_append(buf_p, cap_p, w_p, K_DBL_NL, 2u) != 0 ||
+                        chat_buf_append(buf_p, cap_p, w_p, inst, inst_len) != 0) {
+                        return -1;
+                    }
+                }
+                if (!chat_contains_ci_ascii(inst, inst_len, "reasoning strength:", 19u)) {
+                    if (chat_buf_append(buf_p, cap_p, w_p, K_DBL_NL, 2u) != 0 ||
+                        chat_buf_append(buf_p, cap_p, w_p, P->rs_line, P->rs_line_len) != 0) {
+                        return -1;
+                    }
+                }
+                if (chat_buf_append(buf_p, cap_p, w_p, K_DBL_NL, 2u) != 0 ||
+                    chat_buf_append(buf_p, cap_p, w_p, P->sys_meta, P->sys_meta_len) != 0 ||
+                    chat_buf_append(buf_p, cap_p, w_p, K_EOT, sizeof(K_EOT) - 1u) != 0) {
+                    return -1;
+                }
+            } else {
+                if (chat_buf_append(buf_p, cap_p, w_p, P->default_sys_block, P->default_sys_block_len) != 0) return -1;
+            }
+        } else {
+            if (chat_buf_append(buf_p, cap_p, w_p, P->default_sys_block, P->default_sys_block_len) != 0) return -1;
+        }
+
+        for (int64_t m = rest_start; m < m1; m++) {
+            int64_t r_idx = ch->role_arr_offset + m;
+            if (!arrow_bit_is_valid(ch->role_validity, r_idx)) return -2;
+            int64_t rs0 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx);
+            int64_t rs1 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx + 1);
+            int rc = (rs1 > rs0 && ch->role_data) ? role_code(ch->role_data + rs0, (size_t)(rs1 - rs0)) : 0;
+            if (rc == 0) return -2;
+            const char *hdr;
+            size_t hdr_len;
+            if (rc == 1) {
+                hdr = K_START_USR;
+                hdr_len = sizeof(K_START_USR) - 1u;
+            } else if (rc == 2) {
+                hdr = K_START_AST;
+                hdr_len = sizeof(K_START_AST) - 1u;
+            } else if (rc == 3) {
+                hdr = K_START_SYS;
+                hdr_len = sizeof(K_START_SYS) - 1u;
+            } else {
+                hdr = K_START_DEV;
+                hdr_len = sizeof(K_START_DEV) - 1u;
+            }
+            if (chat_buf_append(buf_p, cap_p, w_p, hdr, hdr_len) != 0) return -1;
+            int64_t c_idx = ch->content_arr_offset + m;
+            if (arrow_bit_is_valid(ch->content_validity, c_idx)) {
+                int64_t cs0 = arrow_read_offset(ch->content_offsets, ch->content_is_large, c_idx);
+                int64_t cs1 = arrow_read_offset(ch->content_offsets, ch->content_is_large, c_idx + 1);
+                if (cs1 > cs0 && ch->content_data &&
+                    bpe_chat_buf_append_spark_esc(buf_p, cap_p, w_p, ch->content_data + cs0, (size_t)(cs1 - cs0)) != 0) {
+                    return -1;
+                }
+            }
+            if (chat_buf_append(buf_p, cap_p, w_p, K_EOT, sizeof(K_EOT) - 1u) != 0) return -1;
+        }
+    } else {
+        /* Muse Glimmer (mode == 2) */
+        int has_system = prepend_sys;
+        if (!has_system) {
+            for (int64_t m = m0; m < m1; m++) {
+                int64_t r_idx = ch->role_arr_offset + m;
+                if (!arrow_bit_is_valid(ch->role_validity, r_idx)) return -2;
+                int64_t rs0 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx);
+                int64_t rs1 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx + 1);
+                if (rs1 - rs0 == 6 && ch->role_data && memcmp(ch->role_data + rs0, "system", 6u) == 0) {
+                    has_system = 1;
+                    break;
+                }
+            }
+        }
+        if (has_system) {
+            if (chat_buf_append(buf_p, cap_p, w_p, P->bos, P->bos_len) != 0) return -1;
+        } else {
+            if (chat_buf_append(buf_p, cap_p, w_p, P->default_sys_block, P->default_sys_block_len) != 0) return -1;
+        }
+        if (prepend_sys) {
+            if (chat_has_non_ascii(P->system_prompt, P->system_prompt_len)) return -2;
+            size_t tmp_len = 0;
+            if (chat_normalize_effort_words(tmp_buf_p, tmp_cap_p, &tmp_len, P->system_prompt, P->system_prompt_len) != 0) {
+                return -1;
+            }
+            if (chat_buf_append(buf_p, cap_p, w_p, K_START_SYS, sizeof(K_START_SYS) - 1u) != 0 ||
+                chat_buf_append(buf_p, cap_p, w_p, *tmp_buf_p, tmp_len) != 0) {
+                return -1;
+            }
+            if (!chat_contains_ci_ascii(*tmp_buf_p, tmp_len, "reasoning strength", 18u)) {
+                if (chat_buf_append(buf_p, cap_p, w_p, K_DBL_NL, 2u) != 0 ||
+                    chat_buf_append(buf_p, cap_p, w_p, P->rs_line, P->rs_line_len) != 0) {
+                    return -1;
+                }
+            }
+            if (chat_buf_append(buf_p, cap_p, w_p, K_DBL_NL, 2u) != 0 ||
+                chat_buf_append(buf_p, cap_p, w_p, P->sys_meta, P->sys_meta_len) != 0 ||
+                chat_buf_append(buf_p, cap_p, w_p, K_EOT, sizeof(K_EOT) - 1u) != 0) {
+                return -1;
+            }
+        }
+
+        for (int64_t m = m0; m < m1; m++) {
+            int64_t r_idx = ch->role_arr_offset + m;
+            if (!arrow_bit_is_valid(ch->role_validity, r_idx)) return -2;
+            int64_t rs0 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx);
+            int64_t rs1 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx + 1);
+            int rc = (rs1 > rs0 && ch->role_data) ? role_code(ch->role_data + rs0, (size_t)(rs1 - rs0)) : 0;
+            if (rc == 1 || rc == 2) {
+                const char *hdr = (rc == 1) ? K_START_USR : K_START_AST;
+                size_t hdr_len = (rc == 1) ? (sizeof(K_START_USR) - 1u) : (sizeof(K_START_AST) - 1u);
+                if (chat_buf_append(buf_p, cap_p, w_p, hdr, hdr_len) != 0) return -1;
+                int64_t c_idx = ch->content_arr_offset + m;
+                if (arrow_bit_is_valid(ch->content_validity, c_idx)) {
+                    int64_t cs0 = arrow_read_offset(ch->content_offsets, ch->content_is_large, c_idx);
+                    int64_t cs1 = arrow_read_offset(ch->content_offsets, ch->content_is_large, c_idx + 1);
+                    if (cs1 > cs0 && ch->content_data &&
+                        chat_buf_append(buf_p, cap_p, w_p, ch->content_data + cs0, (size_t)(cs1 - cs0)) != 0) {
+                        return -1;
+                    }
+                }
+                if (chat_buf_append(buf_p, cap_p, w_p, K_EOT, sizeof(K_EOT) - 1u) != 0) return -1;
+            } else if (rc == 3) {
+                int64_t c_idx = ch->content_arr_offset + m;
+                const uint8_t *cp = NULL;
+                size_t clen = 0;
+                if (arrow_bit_is_valid(ch->content_validity, c_idx)) {
+                    int64_t cs0 = arrow_read_offset(ch->content_offsets, ch->content_is_large, c_idx);
+                    int64_t cs1 = arrow_read_offset(ch->content_offsets, ch->content_is_large, c_idx + 1);
+                    if (cs1 > cs0 && ch->content_data) {
+                        cp = ch->content_data + cs0;
+                        clen = (size_t)(cs1 - cs0);
+                    }
+                }
+                if (clen > 0 && chat_has_non_ascii(cp, clen)) return -2;
+                size_t tmp_len = 0;
+                if (clen > 0 && chat_normalize_effort_words(tmp_buf_p, tmp_cap_p, &tmp_len, cp, clen) != 0) return -1;
+                if (chat_buf_append(buf_p, cap_p, w_p, K_START_SYS, sizeof(K_START_SYS) - 1u) != 0 ||
+                    chat_buf_append(buf_p, cap_p, w_p, *tmp_buf_p, tmp_len) != 0) {
+                    return -1;
+                }
+                if (!chat_contains_ci_ascii(*tmp_buf_p, tmp_len, "reasoning strength", 18u)) {
+                    if (chat_buf_append(buf_p, cap_p, w_p, K_DBL_NL, 2u) != 0 ||
+                        chat_buf_append(buf_p, cap_p, w_p, P->rs_line, P->rs_line_len) != 0) {
+                        return -1;
+                    }
+                }
+                if (chat_buf_append(buf_p, cap_p, w_p, K_DBL_NL, 2u) != 0 ||
+                    chat_buf_append(buf_p, cap_p, w_p, P->sys_meta, P->sys_meta_len) != 0 ||
+                    chat_buf_append(buf_p, cap_p, w_p, K_EOT, sizeof(K_EOT) - 1u) != 0) {
+                    return -1;
+                }
+            } else {
+                return -2;
+            }
+        }
+    }
+
+    if (P->add_generation_prompt) {
+        if (chat_buf_append(buf_p, cap_p, w_p, K_ADD_GEN, sizeof(K_ADD_GEN) - 1u) != 0) return -1;
+    }
+
+    if (P->strip_bos_len > 0 && (*w_p - row_start) >= P->strip_bos_len &&
+        memcmp(*buf_p + row_start, P->strip_bos, P->strip_bos_len) == 0) {
+        size_t rem_row = (*w_p - row_start) - P->strip_bos_len;
+        if (rem_row > 0) memmove(*buf_p + row_start, *buf_p + row_start + P->strip_bos_len, rem_row);
+        *w_p -= P->strip_bos_len;
+    }
     return 0;
 }
 
@@ -201,14 +426,6 @@ static void *chat_render_worker(void *arg) {
     int64_t out_r = 0;
     int32_t status = 0;
 
-    static const char K_START_SYS[] = "<|start|>system<|message|>";
-    static const char K_START_DEV[] = "<|start|>developer<|message|>";
-    static const char K_START_USR[] = "<|start|>user<|message|>";
-    static const char K_START_AST[] = "<|start|>assistant to=user<|message|>";
-    static const char K_EOT[] = "<|eot|>";
-    static const char K_ADD_GEN[] = "<|start|>assistant";
-    static const char K_DBL_NL[] = "\n\n";
-
     while (out_r < n_rows && c < t->num_in_chunks) {
         const ChatArrowChunkDesc *ch = &t->in_chunks[c];
         int64_t avail = ch->num_rows - local;
@@ -221,333 +438,12 @@ static void *chat_render_worker(void *arg) {
         if (avail < take) take = avail;
 
         for (int64_t k = 0; k < take; k++, local++, out_r++) {
-            int64_t list_idx = ch->list_arr_offset + local;
-            int64_t m0 = arrow_read_offset(ch->list_offsets, ch->list_is_large, list_idx);
-            int64_t m1 = arrow_read_offset(ch->list_offsets, ch->list_is_large, list_idx + 1);
-            int64_t n_msgs = m1 - m0;
-            size_t row_start = w;
-
-            /* Compute turn flag before system_prompt folding (matches _render_chat_worker_slice). */
-            if (n_msgs > 0) {
-                int64_t last_i = m1 - 1;
-                int64_t r_idx = ch->role_arr_offset + last_i;
-                if (arrow_bit_is_valid(ch->role_validity, r_idx)) {
-                    int64_t rs0 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx);
-                    int64_t rs1 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx + 1);
-                    if (rs1 - rs0 == 9 && ch->role_data && memcmp(ch->role_data + rs0, "assistant", 9u) == 0) {
-                        flags[out_r] = 1u;
-                    }
-                }
-            }
-
-            /* Virtual prepend of system_prompt if set and first message is not role=="system". */
-            int prepend_sys = 0;
-            if (P->system_prompt_len > 0) {
-                if (n_msgs == 0) {
-                    prepend_sys = 1;
-                } else {
-                    int64_t r_idx0 = ch->role_arr_offset + m0;
-                    if (!arrow_bit_is_valid(ch->role_validity, r_idx0)) {
-                        status = -2;
-                        goto done;
-                    }
-                    int64_t rs0 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx0);
-                    int64_t rs1 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx0 + 1);
-                    if (!(rs1 - rs0 == 6 && ch->role_data && memcmp(ch->role_data + rs0, "system", 6u) == 0)) {
-                        prepend_sys = 1;
-                    }
-                }
-            }
-
-            if (P->mode == 1) {
-                /* Muse Spark */
-                int64_t rest_start = m0;
-                int first_is_sys_dev = 0;
-                const uint8_t *first_c = NULL;
-                size_t first_c_len = 0;
-                if (prepend_sys) {
-                    first_is_sys_dev = 1;
-                    first_c = P->system_prompt;
-                    first_c_len = P->system_prompt_len;
-                } else if (n_msgs > 0) {
-                    int64_t r_idx0 = ch->role_arr_offset + m0;
-                    if (!arrow_bit_is_valid(ch->role_validity, r_idx0)) {
-                        status = -2;
-                        goto done;
-                    }
-                    int64_t rs0 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx0);
-                    int64_t rs1 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx0 + 1);
-                    int rc0 = (rs1 > rs0 && ch->role_data) ? role_code(ch->role_data + rs0, (size_t)(rs1 - rs0)) : 0;
-                    if (rc0 == 3 || rc0 == 4) {
-                        first_is_sys_dev = 1;
-                        int64_t c_idx0 = ch->content_arr_offset + m0;
-                        if (arrow_bit_is_valid(ch->content_validity, c_idx0)) {
-                            int64_t cs0 = arrow_read_offset(ch->content_offsets, ch->content_is_large, c_idx0);
-                            int64_t cs1 = arrow_read_offset(ch->content_offsets, ch->content_is_large, c_idx0 + 1);
-                            if (cs1 > cs0 && ch->content_data) {
-                                first_c = ch->content_data + cs0;
-                                first_c_len = (size_t)(cs1 - cs0);
-                            }
-                        }
-                        rest_start = m0 + 1;
-                    }
-                }
-
-                if (first_is_sys_dev) {
-                    if (first_c_len > 0 && chat_has_non_ascii(first_c, first_c_len)) {
-                        status = -2;
-                        goto done;
-                    }
-                    size_t tmp_len = 0;
-                    size_t norm_len = 0;
-                    if (first_c_len > 0) {
-                        if (chat_buf_append_spark_esc(&tmp_buf, &tmp_cap, &tmp_len, first_c, first_c_len) != 0) {
-                            status = -1;
-                            goto done;
-                        }
-                        if (chat_normalize_effort_words(&tmp_buf2, &tmp_cap2, &norm_len, tmp_buf, tmp_len) != 0) {
-                            status = -1;
-                            goto done;
-                        }
-                        const uint8_t *inst = tmp_buf2;
-                        size_t inst_len = norm_len;
-                        if (chat_buf_append(&buf, &cap, &w, P->bos, P->bos_len) != 0 ||
-                            chat_buf_append(&buf, &cap, &w, K_START_SYS, sizeof(K_START_SYS) - 1u) != 0 ||
-                            chat_buf_append(&buf, &cap, &w, P->prefix_joined, P->prefix_joined_len) != 0) {
-                            status = -1;
-                            goto done;
-                        }
-                        if (inst_len > 0) {
-                            if (chat_buf_append(&buf, &cap, &w, K_DBL_NL, 2u) != 0 ||
-                                chat_buf_append(&buf, &cap, &w, inst, inst_len) != 0) {
-                                status = -1;
-                                goto done;
-                            }
-                        }
-                        if (!chat_contains_ci_ascii(inst, inst_len, "reasoning strength:", 19u)) {
-                            if (chat_buf_append(&buf, &cap, &w, K_DBL_NL, 2u) != 0 ||
-                                chat_buf_append(&buf, &cap, &w, P->rs_line, P->rs_line_len) != 0) {
-                                status = -1;
-                                goto done;
-                            }
-                        }
-                        if (chat_buf_append(&buf, &cap, &w, K_DBL_NL, 2u) != 0 ||
-                            chat_buf_append(&buf, &cap, &w, P->sys_meta, P->sys_meta_len) != 0 ||
-                            chat_buf_append(&buf, &cap, &w, K_EOT, sizeof(K_EOT) - 1u) != 0) {
-                            status = -1;
-                            goto done;
-                        }
-                    } else {
-                        if (chat_buf_append(&buf, &cap, &w, P->default_sys_block, P->default_sys_block_len) != 0) {
-                            status = -1;
-                            goto done;
-                        }
-                    }
-                } else {
-                    if (chat_buf_append(&buf, &cap, &w, P->default_sys_block, P->default_sys_block_len) != 0) {
-                        status = -1;
-                        goto done;
-                    }
-                }
-
-                for (int64_t m = rest_start; m < m1; m++) {
-                    int64_t r_idx = ch->role_arr_offset + m;
-                    if (!arrow_bit_is_valid(ch->role_validity, r_idx)) {
-                        status = -2;
-                        goto done;
-                    }
-                    int64_t rs0 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx);
-                    int64_t rs1 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx + 1);
-                    int rc = (rs1 > rs0 && ch->role_data) ? role_code(ch->role_data + rs0, (size_t)(rs1 - rs0)) : 0;
-                    if (rc == 0) {
-                        status = -2;
-                        goto done;
-                    }
-                    const char *hdr;
-                    size_t hdr_len;
-                    if (rc == 1) {
-                        hdr = K_START_USR;
-                        hdr_len = sizeof(K_START_USR) - 1u;
-                    } else if (rc == 2) {
-                        hdr = K_START_AST;
-                        hdr_len = sizeof(K_START_AST) - 1u;
-                    } else if (rc == 3) {
-                        hdr = K_START_SYS;
-                        hdr_len = sizeof(K_START_SYS) - 1u;
-                    } else {
-                        hdr = K_START_DEV;
-                        hdr_len = sizeof(K_START_DEV) - 1u;
-                    }
-                    if (chat_buf_append(&buf, &cap, &w, hdr, hdr_len) != 0) {
-                        status = -1;
-                        goto done;
-                    }
-                    int64_t c_idx = ch->content_arr_offset + m;
-                    if (arrow_bit_is_valid(ch->content_validity, c_idx)) {
-                        int64_t cs0 = arrow_read_offset(ch->content_offsets, ch->content_is_large, c_idx);
-                        int64_t cs1 = arrow_read_offset(ch->content_offsets, ch->content_is_large, c_idx + 1);
-                        if (cs1 > cs0 && ch->content_data &&
-                            chat_buf_append_spark_esc(&buf, &cap, &w, ch->content_data + cs0, (size_t)(cs1 - cs0)) != 0) {
-                            status = -1;
-                            goto done;
-                        }
-                    }
-                    if (chat_buf_append(&buf, &cap, &w, K_EOT, sizeof(K_EOT) - 1u) != 0) {
-                        status = -1;
-                        goto done;
-                    }
-                }
-            } else {
-                /* Muse Glimmer (mode == 2) */
-                int has_system = prepend_sys;
-                if (!has_system) {
-                    for (int64_t m = m0; m < m1; m++) {
-                        int64_t r_idx = ch->role_arr_offset + m;
-                        if (!arrow_bit_is_valid(ch->role_validity, r_idx)) {
-                            status = -2;
-                            goto done;
-                        }
-                        int64_t rs0 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx);
-                        int64_t rs1 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx + 1);
-                        if (rs1 - rs0 == 6 && ch->role_data && memcmp(ch->role_data + rs0, "system", 6u) == 0) {
-                            has_system = 1;
-                            break;
-                        }
-                    }
-                }
-                if (has_system) {
-                    if (chat_buf_append(&buf, &cap, &w, P->bos, P->bos_len) != 0) {
-                        status = -1;
-                        goto done;
-                    }
-                } else {
-                    if (chat_buf_append(&buf, &cap, &w, P->default_sys_block, P->default_sys_block_len) != 0) {
-                        status = -1;
-                        goto done;
-                    }
-                }
-                if (prepend_sys) {
-                    if (chat_has_non_ascii(P->system_prompt, P->system_prompt_len)) {
-                        status = -2;
-                        goto done;
-                    }
-                    size_t tmp_len = 0;
-                    if (chat_normalize_effort_words(
-                            &tmp_buf, &tmp_cap, &tmp_len, P->system_prompt, P->system_prompt_len
-                        ) != 0) {
-                        status = -1;
-                        goto done;
-                    }
-                    if (chat_buf_append(&buf, &cap, &w, K_START_SYS, sizeof(K_START_SYS) - 1u) != 0 ||
-                        chat_buf_append(&buf, &cap, &w, tmp_buf, tmp_len) != 0) {
-                        status = -1;
-                        goto done;
-                    }
-                    if (!chat_contains_ci_ascii(tmp_buf, tmp_len, "reasoning strength", 18u)) {
-                        if (chat_buf_append(&buf, &cap, &w, K_DBL_NL, 2u) != 0 ||
-                            chat_buf_append(&buf, &cap, &w, P->rs_line, P->rs_line_len) != 0) {
-                            status = -1;
-                            goto done;
-                        }
-                    }
-                    if (chat_buf_append(&buf, &cap, &w, K_DBL_NL, 2u) != 0 ||
-                        chat_buf_append(&buf, &cap, &w, P->sys_meta, P->sys_meta_len) != 0 ||
-                        chat_buf_append(&buf, &cap, &w, K_EOT, sizeof(K_EOT) - 1u) != 0) {
-                        status = -1;
-                        goto done;
-                    }
-                }
-
-                for (int64_t m = m0; m < m1; m++) {
-                    int64_t r_idx = ch->role_arr_offset + m;
-                    if (!arrow_bit_is_valid(ch->role_validity, r_idx)) {
-                        status = -2;
-                        goto done;
-                    }
-                    int64_t rs0 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx);
-                    int64_t rs1 = arrow_read_offset(ch->role_offsets, ch->role_is_large, r_idx + 1);
-                    int rc = (rs1 > rs0 && ch->role_data) ? role_code(ch->role_data + rs0, (size_t)(rs1 - rs0)) : 0;
-                    if (rc == 1 || rc == 2) {
-                        const char *hdr = (rc == 1) ? K_START_USR : K_START_AST;
-                        size_t hdr_len = (rc == 1) ? (sizeof(K_START_USR) - 1u) : (sizeof(K_START_AST) - 1u);
-                        if (chat_buf_append(&buf, &cap, &w, hdr, hdr_len) != 0) {
-                            status = -1;
-                            goto done;
-                        }
-                        int64_t c_idx = ch->content_arr_offset + m;
-                        if (arrow_bit_is_valid(ch->content_validity, c_idx)) {
-                            int64_t cs0 = arrow_read_offset(ch->content_offsets, ch->content_is_large, c_idx);
-                            int64_t cs1 = arrow_read_offset(ch->content_offsets, ch->content_is_large, c_idx + 1);
-                            if (cs1 > cs0 && ch->content_data &&
-                                chat_buf_append(&buf, &cap, &w, ch->content_data + cs0, (size_t)(cs1 - cs0)) != 0) {
-                                status = -1;
-                                goto done;
-                            }
-                        }
-                        if (chat_buf_append(&buf, &cap, &w, K_EOT, sizeof(K_EOT) - 1u) != 0) {
-                            status = -1;
-                            goto done;
-                        }
-                    } else if (rc == 3) {
-                        int64_t c_idx = ch->content_arr_offset + m;
-                        const uint8_t *cp = NULL;
-                        size_t clen = 0;
-                        if (arrow_bit_is_valid(ch->content_validity, c_idx)) {
-                            int64_t cs0 = arrow_read_offset(ch->content_offsets, ch->content_is_large, c_idx);
-                            int64_t cs1 = arrow_read_offset(ch->content_offsets, ch->content_is_large, c_idx + 1);
-                            if (cs1 > cs0 && ch->content_data) {
-                                cp = ch->content_data + cs0;
-                                clen = (size_t)(cs1 - cs0);
-                            }
-                        }
-                        if (clen > 0 && chat_has_non_ascii(cp, clen)) {
-                            status = -2;
-                            goto done;
-                        }
-                        size_t tmp_len = 0;
-                        if (clen > 0 && chat_normalize_effort_words(&tmp_buf, &tmp_cap, &tmp_len, cp, clen) != 0) {
-                            status = -1;
-                            goto done;
-                        }
-                        if (chat_buf_append(&buf, &cap, &w, K_START_SYS, sizeof(K_START_SYS) - 1u) != 0 ||
-                            chat_buf_append(&buf, &cap, &w, tmp_buf, tmp_len) != 0) {
-                            status = -1;
-                            goto done;
-                        }
-                        if (!chat_contains_ci_ascii(tmp_buf, tmp_len, "reasoning strength", 18u)) {
-                            if (chat_buf_append(&buf, &cap, &w, K_DBL_NL, 2u) != 0 ||
-                                chat_buf_append(&buf, &cap, &w, P->rs_line, P->rs_line_len) != 0) {
-                                status = -1;
-                                goto done;
-                            }
-                        }
-                        if (chat_buf_append(&buf, &cap, &w, K_DBL_NL, 2u) != 0 ||
-                            chat_buf_append(&buf, &cap, &w, P->sys_meta, P->sys_meta_len) != 0 ||
-                            chat_buf_append(&buf, &cap, &w, K_EOT, sizeof(K_EOT) - 1u) != 0) {
-                            status = -1;
-                            goto done;
-                        }
-                    } else {
-                        status = -2;
-                        goto done;
-                    }
-                }
-            }
-
-            if (P->add_generation_prompt) {
-                if (chat_buf_append(&buf, &cap, &w, K_ADD_GEN, sizeof(K_ADD_GEN) - 1u) != 0) {
-                    status = -1;
-                    goto done;
-                }
-            }
-
-            if (P->strip_bos_len > 0 && (w - row_start) >= P->strip_bos_len &&
-                memcmp(buf + row_start, P->strip_bos, P->strip_bos_len) == 0) {
-                size_t rem_row = (w - row_start) - P->strip_bos_len;
-                if (rem_row > 0) memmove(buf + row_start, buf + row_start + P->strip_bos_len, rem_row);
-                w -= P->strip_bos_len;
-            }
-
+            uint8_t flag_val = 0u;
+            status = bpe_chat_render_one_row(
+                ch, local, P, &buf, &cap, &w, &tmp_buf, &tmp_cap, &tmp_buf2, &tmp_cap2, &flag_val
+            );
+            if (status != 0) goto done;
+            flags[out_r] = flag_val;
             offs[out_r + 1] = (int64_t)w;
         }
         if (local >= ch->num_rows) {
@@ -689,3 +585,4 @@ ChatRenderResult *bpe_render_muse_chat_arrow(
     res->status = 0;
     return res;
 }
+
