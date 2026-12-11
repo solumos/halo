@@ -19,6 +19,7 @@ from halo.distributed.expert_parallel.deepep.backends import (
     free_all_ep_buffers,
 )
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+from halo.env import uses_ep_skip_combine_replay_cache
 from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.runtime.collectives import barrier
 from halo.runtime.ranks import is_global_main_process
@@ -51,7 +52,7 @@ def _release_uninitialized_memory_fill() -> None:
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
     """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``."""
     grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
-        grad_recv_x.contiguous(), grad_recv_topk_weights, ctx.handle
+        grad_recv_x, grad_recv_topk_weights, ctx.handle
     )
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
@@ -94,9 +95,7 @@ class DeepEPCombineFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
-        x = x.contiguous()
-        topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
-        combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
+        combined_x = dispatcher.backend.combine_forward(x, None, handle)
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
@@ -175,6 +174,11 @@ class DeepEPDispatcher:
             )
         self.backend = build_ep_backend(self, ep_config.ep_buffer_backend)
 
+    @property
+    def wire_hidden_dim(self) -> int:
+        """Feature width carried on the transport wire (padded on the elastic backend, else ``hidden_dim``)."""
+        return self.backend.wire_hidden_dim if self.backend is not None else self.hidden_dim
+
     def dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, *, owner: nn.Module):
         """Dispatch tokens to their experts' ranks →
         ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts)``; the identity in no-op mode. In a recompute
@@ -210,9 +214,14 @@ class DeepEPDispatcher:
         if slot is not None:
             # Detached aliases, not clones: DeepEP's copy epilogue lands every result in an allocator-owned
             # tensor (never a view of the shared arena) and nothing downstream writes into them in place.
+            # On the grouped-MM path at ep_size > 1 with grad enabled, Pass-2 recompute reuses Pass-1's route_sort
+            # tables and never reads recv_topk_idx.
+            skip_recv_idx = (
+                scope.grad_enabled and getattr(owner, "ep_size", 0) > 1 and getattr(owner, "_use_grouped_mm", False)
+            )
             slot.update(
                 recv_x=recv_x.detach(),
-                recv_topk_idx=recv_topk_idx.detach() if recv_topk_idx is not None else None,
+                recv_topk_idx=None if (skip_recv_idx or recv_topk_idx is None) else recv_topk_idx.detach(),
                 recv_topk_weights=recv_topk_weights.detach() if recv_topk_weights is not None else None,
                 handle=handle,
                 recv_counts=recv_counts,
@@ -239,9 +248,23 @@ class DeepEPDispatcher:
             return DeepEPCombineFunction.apply(x, topk_weights, handle, self)
         slot = scope.slot(owner, "combine")
         if scope.is_recompute:
-            return ReplayCombineFunction.apply(x, topk_weights, handle, self, slot["combined"])
+            cached = slot.get("combined")
+            if cached is None:
+                shape, dtype, device = slot["combined_meta"]
+                cached = torch.zeros(shape, dtype=dtype, device=device)
+            return ReplayCombineFunction.apply(x, topk_weights, handle, self, cached)
         combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
-        slot["combined"] = combined.detach()
+        skip_cache = (
+            uses_ep_skip_combine_replay_cache()
+            and scope.is_reentrant
+            and scope.grad_enabled
+            and getattr(owner, "_SUPPORTS_COMBINE_REPLAY_SKIP", False)
+            and getattr(owner, "expert_tp_size", 1) == 1
+        )
+        if skip_cache:
+            slot["combined_meta"] = (combined.shape, combined.dtype, combined.device)
+        else:
+            slot["combined"] = combined.detach()
         return combined
 
     def destroy(self, *, free_buffer: bool = True) -> None:

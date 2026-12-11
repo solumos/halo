@@ -248,12 +248,20 @@ def render_offline_grpo_split_from_spec(
             num_workers=max(1, sub_workers),
             scratch_dir=scratch_dir,
         )
-    prompt_col: pa.ChunkedArray = pa.chunked_array(
-        [c for tbl in worker_tables for c in tbl.column("prompt").chunks], type=pa.large_string()
-    )
-    comp_col: pa.ChunkedArray = pa.chunked_array(
-        [c for tbl in worker_tables for c in tbl.column("completions").chunks], type=pa.list_(pa.large_string())
-    )
+    if len(worker_tables) == 1:
+        prompt_col = worker_tables[0].column("prompt")
+        comp_col = worker_tables[0].column("completions")
+        if prompt_col.type != pa.large_string():
+            prompt_col = prompt_col.cast(pa.large_string())
+        if comp_col.type != pa.list_(pa.large_string()):
+            comp_col = comp_col.cast(pa.list_(pa.large_string()))
+    else:
+        prompt_col = pa.chunked_array(
+            [c for tbl in worker_tables for c in tbl.column("prompt").chunks], type=pa.large_string()
+        )
+        comp_col = pa.chunked_array(
+            [c for tbl in worker_tables for c in tbl.column("completions").chunks], type=pa.list_(pa.large_string())
+        )
     if prompt_col.nbytes < _STRING_32BIT_SAFE_BYTES:
         prompt_col = prompt_col.cast(pa.string())
     if comp_col.nbytes < _STRING_32BIT_SAFE_BYTES:
@@ -599,64 +607,56 @@ def tokenize_prompt_completions(
     post-processor would emit one, before the prompt is cut by ``truncation_mode``."""
     if joint_boundary:
         prompt_ids, _, completion_ids = _split_jointly(prompt, completions, tokenizer)
-        completion_ids = _close_completions(completion_ids, tokenizer, eos_token_ids, max_completion_length)
     else:
+        # Tokenizer-side, so truncation_side holds, and only under a real cap: HF cuts `max_length=None` at its max.
         completion_cap = max_completion_length if is_bounded_length(max_completion_length) else None
         right_trunc = getattr(tokenizer, "truncation_side", "right") == "right"
         backend = find_fast_backend_tokenizer(tokenizer) if (completion_cap is None or right_trunc) else None
         if backend is not None and completions:
             encode_batch = getattr(backend, "encode_batch_fast", backend.encode_batch)
-            with unpadded_untruncated(backend):
+            if (
+                backend.padding is None
+                and backend.truncation is None
+                and not getattr(backend, "encode_special_tokens", False)
+            ):
                 encoded = encode_batch([prompt, *completions], add_special_tokens=False)
+            else:
+                with unpadded_untruncated(backend):
+                    encoded = encode_batch([prompt, *completions], add_special_tokens=False)
             prompt_ids = encoded[0].ids
             if completion_cap is None:
                 completion_ids = [enc.ids for enc in encoded[1:]]
             else:
                 completion_ids = [enc.ids[:completion_cap] for enc in encoded[1:]]
-            completion_ids = _close_completions(completion_ids, tokenizer, eos_token_ids, max_completion_length)
         elif completion_cap is None and completions and getattr(tokenizer, "is_fast", False):
             encoded = tokenizer([prompt, *completions], add_special_tokens=False)["input_ids"]
-            prompt_ids = encoded[0]
-            completion_ids = _close_completions(encoded[1:], tokenizer, eos_token_ids, max_completion_length)
+            prompt_ids, completion_ids = encoded[0], encoded[1:]
         else:
             prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
-            completion_ids = tokenize_completions_alone(
-                completions, tokenizer, max_completion_length=max_completion_length, eos_token_ids=eos_token_ids
-            )
+            if len(completions) > 1 and getattr(tokenizer, "is_fast", False):
+                completion_ids = tokenizer(
+                    list(completions),
+                    truncation=completion_cap is not None,
+                    max_length=completion_cap,
+                    add_special_tokens=False,
+                )["input_ids"]
+            else:
+                completion_ids = [
+                    tokenizer(
+                        text,
+                        truncation=completion_cap is not None,
+                        max_length=completion_cap,
+                        add_special_tokens=False,
+                    )["input_ids"]
+                    for text in completions
+                ]
 
     if lacks_emitted_bos(prompt_ids, tokenizer):
         prompt_ids = [tokenizer.bos_token_id] + prompt_ids
     if is_bounded_length(max_prompt_length):
         keep_start = truncation_mode == "keep_start"
         prompt_ids = prompt_ids[:max_prompt_length] if keep_start else prompt_ids[-max_prompt_length:]
-    return prompt_ids, completion_ids
-
-
-def tokenize_completions_alone(
-    completions: Sequence[str],
-    tokenizer: PreTrainedTokenizerBase,
-    *,
-    max_completion_length: int | None,
-    eos_token_ids: frozenset[int],
-) -> list[list[int]]:
-    """Each completion tokenized on its own, as a stored rollout was sampled, then closed and cut to the budget."""
-    # Tokenizer-side, so truncation_side holds, and only under a real cap: HF cuts `max_length=None` at its max.
-    completion_cap = max_completion_length if is_bounded_length(max_completion_length) else None
-    if len(completions) > 1 and getattr(tokenizer, "is_fast", False):
-        completion_ids = tokenizer(
-            list(completions),
-            truncation=completion_cap is not None,
-            max_length=completion_cap,
-            add_special_tokens=False,
-        )["input_ids"]
-    else:
-        completion_ids = [
-            tokenizer(
-                text, truncation=completion_cap is not None, max_length=completion_cap, add_special_tokens=False
-            )["input_ids"]
-            for text in completions
-        ]
-    return _close_completions(completion_ids, tokenizer, eos_token_ids, max_completion_length)
+    return prompt_ids, _close_completions(completion_ids, tokenizer, eos_token_ids, max_completion_length)
 
 
 def tokenize_completions_jointly(

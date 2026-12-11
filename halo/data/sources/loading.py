@@ -75,7 +75,7 @@ _LOCAL_JSONL_BLOCK_BYTES = 16 * 1024 * 1024
 def _load_local_parquet(key: str, *, columns: list[str] | None = None) -> DatasetDict | None:
     """Read a local Parquet file directly into an in-memory ``DatasetDict`` when it fits safely in host RAM, else
     ``None`` so the caller falls back to disk-backed ``load_dataset``."""
-    if load_dataset is not _DEFAULT_LOAD_DATASET or not os.path.isfile(key):
+    if not os.path.isfile(key):
         return None
     available_ram = available_host_ram_bytes()
     if available_ram is None:
@@ -97,7 +97,7 @@ def _load_local_parquet(key: str, *, columns: list[str] | None = None) -> Datase
 
 def _load_local_arrow(key: str, *, columns: list[str] | None = None) -> DatasetDict | None:
     """Zero-copy mmap a local Arrow IPC stream file directly without copying it into ``HF_DATASETS_CACHE``."""
-    if load_dataset is not _DEFAULT_LOAD_DATASET or not os.path.isfile(key):
+    if not os.path.isfile(key):
         return None
     abs_key = os.path.abspath(key)
     try:
@@ -126,20 +126,22 @@ def _has_temporal_type(dt: pa.DataType) -> bool:
     return False
 
 
-def _has_nullable_struct_field(arr: pa.Array | pa.ChunkedArray) -> bool:
-    """True when any struct field holds nulls, which may reflect omitted keys that HF JSON loads as ``Json``."""
-    if isinstance(arr, pa.ChunkedArray):
-        return any(_has_nullable_struct_field(chunk) for chunk in arr.chunks)
-    dt = arr.type
-    if pa.types.is_list(dt) or pa.types.is_large_list(dt) or pa.types.is_fixed_size_list(dt):
-        return _has_nullable_struct_field(arr.values)
-    if pa.types.is_struct(dt):
-        for i in range(dt.num_fields):
-            field_arr = arr.field(i)
-            if pa.types.is_null(field_arr.type) or field_arr.null_count > 0:
-                return True
-            if _has_nullable_struct_field(field_arr):
-                return True
+def _has_nullable_struct_child(array: pa.Array | pa.ChunkedArray) -> bool:
+    """Whether any nested Arrow struct holds a null child value (absent JSON keys across rows, which HF's JSON
+    builder types as ``Json()`` to preserve per-row keys rather than padding absent keys with ``None``)."""
+    chunks = array.chunks if isinstance(array, pa.ChunkedArray) else (array,)
+    for chunk in chunks:
+        if pa.types.is_struct(chunk.type):
+            for idx in range(chunk.type.num_fields):
+                child = chunk.field(idx)
+                if pa.types.is_null(child.type) or child.null_count > 0 or _has_nullable_struct_child(child):
+                    return True
+        elif (
+            pa.types.is_list(chunk.type)
+            or pa.types.is_large_list(chunk.type)
+            or pa.types.is_fixed_size_list(chunk.type)
+        ) and _has_nullable_struct_child(chunk.values):
+            return True
     return False
 
 
@@ -158,11 +160,9 @@ def _load_local_jsonl(key: str, *, columns: list[str] | None = None) -> DatasetD
         block_size = min(_LOCAL_JSONL_BLOCK_BYTES, max(65536, stat.st_size + 1))
         read_opts = pa_json.ReadOptions(use_threads=True, block_size=block_size)
         table = pa_json.read_json(key, read_options=read_opts)
-        if (
-            table.num_rows == 0
-            or any(_has_temporal_type(field.type) for field in table.schema)
-            or any(_has_nullable_struct_field(table.column(i)) for i in range(table.num_columns))
-        ):
+        if table.num_rows == 0 or any(_has_temporal_type(field.type) for field in table.schema):
+            return None
+        if any(_has_nullable_struct_child(table.column(i)) for i in range(table.num_columns)):
             return None
         projected = columns if (columns and all(col in table.column_names for col in columns)) else None
         if projected is not None:

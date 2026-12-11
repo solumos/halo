@@ -1,17 +1,14 @@
 #!/usr/bin/env python
-"""Distributed offline GRPO: group-relative policy optimization over pre-computed completions and rewards.
+"""Distributed offline GRPO: group-relative policy optimization over pre-computed completions and rewards."""
 
-An image run (a multimodal checkpoint whose prompts carry images) passes raw rows through: the trainer renders and
-tokenizes them with the processor. It supports neither CP nor PP."""
-
+from contextlib import nullcontext
 from functools import partial
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
-from halo.config_validation import reject_unsupported_args
 from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArguments
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
-from halo.data.chat_render import render_chat_template, warn_if_reply_misses_generation_prompt
+from halo.data.chat_render import render_chat_template
 from halo.data.conversation import chat_template_kwargs, reject_image_content, template_column_kwargs
 from halo.data.jinja_render_worker import worker_source_digest
 from halo.data.pipeline.coordinated_map import (
@@ -28,21 +25,14 @@ from halo.data.pipeline.prompt_completion import (
     resolve_offline_grpo_subprocess_spec,
 )
 from halo.data.pipeline.text_rows import prepare_generative_batch
-from halo.data.render_columns import alias_images_column, render_column_checks_across_ranks
-from halo.data.vlm_detection import reject_image_columns, reject_preprocessed_pixel_columns
-from halo.entrypoints.data_setup import (
-    apply_vision_options,
-    load_script_datasets,
-    log_script_dataset_examples,
-    resolve_preference_vlm_run,
-)
+from halo.data.render_columns import render_column_checks_across_ranks
+from halo.data.vlm_detection import reject_image_columns
+from halo.entrypoints.data_setup import load_script_datasets, log_script_dataset_examples
 from halo.entrypoints.model_setup import (
     apply_prompt_completion_window,
     default_padded_attn_implementation,
-    install_resolved_tokenizer,
     load_export_processor,
     load_model_and_tokenizer,
-    load_policy_model,
     log_model_info,
 )
 from halo.entrypoints.script import (
@@ -54,20 +44,15 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
-from halo.model_loading.dtype import resolve_training_dtype
+from halo.env import is_accelerate_fsdp_launch, is_accelerate_launch
+from halo.kernels.selective_log_softmax import scoped_compact_full_logits, scoped_fused_selective_log_softmax
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
-from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
-from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
-from halo.models.attention.gpt_oss_sinks import SinksPolicy
+from halo.models.kernel_warmups import KernelWarmupScope, kernel_warmup_scope, warmup_hints_scope
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import rank_consensus
-from halo.trainers.grpo.offline.offline_rules import (
-    forwards_rows_alone,
-    reject_image_batches_cut_per_row,
-    reject_offline_vlm_parallelism,
-    reject_unsupported_reference_input,
-)
+from halo.trainers.construction.training_args_overrides import uses_evaluation
+from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 
 
@@ -125,7 +110,6 @@ def _load_kl_reference(
     tokenizer,
     peft_config,
     attn_default: str | None,
-    is_vlm: bool,
 ):
     """The frozen KL reference the trainer cannot derive from ``policy``, or ``None``. Full fine-tuning sweeps raw
     run-start scores once; only native expert LoRA needs a live, unadapted base, loaded from the configured model, not
@@ -138,35 +122,10 @@ def _load_kl_reference(
         offline_grpo_config,
         tokenizer,
         model_config.model_name_or_path,
-        is_vlm=is_vlm,
+        is_vlm=False,
         reset_sinks=args.reset_sinks,
         attn_default=attn_default,
     )
-
-
-def _reject_image_batches_cut_per_row(
-    args, offline_grpo_config, model_config, dist_args, parallelism_config, requested_attn
-) -> None:
-    """COLLECTIVE. The trainer's refusal of an image batch its chunked path would cut per row, read off the checkpoint
-    config and the backend the load will resolve, so it raises before any weight is read."""
-    checkpoint_config, _ = probe_checkpoint(
-        model_config.model_name_or_path,
-        revision=model_config.model_revision,
-        trust_remote_code=model_config.trust_remote_code,
-    )
-    if checkpoint_config is None or not (
-        offline_grpo_config.use_chunked_grpo_logprobs
-        or forwards_rows_alone(offline_grpo_config, parallelism_config, checkpoint_config)
-    ):
-        return
-    planned_attn = resolve_policy_attn_implementation(
-        checkpoint_config,
-        requested_attn,
-        resolve_training_dtype(offline_grpo_config),
-        sinks_policy=SinksPolicy.from_flags(reset_sinks=args.reset_sinks, train_sinks=args.train_sinks),
-        sinks_drawn=dist_args.init_from_scratch,
-    )
-    reject_image_batches_cut_per_row(offline_grpo_config, checkpoint_config, planned_attn)
 
 
 def main():
@@ -187,28 +146,10 @@ def main():
     ds, dataset_presharded = load_script_datasets(
         args,
         parallelism_config,
-        conversation_field=args.conversation_field,
+        conversation_field="prompt",
     )
-    ds = alias_images_column(ds, args.images_field, str(args.dataset))
-    # Decided before the model load, which needs the processor for an image run, so its refusals below raise before
-    # any weight is read.
-    is_vlm = resolve_preference_vlm_run(
-        args, model_config, ds, text_only_model=args.text_only_model, method="Offline GRPO"
-    )
-    if is_vlm:
-        with render_column_checks_across_ranks(str(args.dataset), sharded=dataset_presharded):
-            reject_preprocessed_pixel_columns(ds, "Offline GRPO")
-        reject_offline_vlm_parallelism(parallelism_config)
-        # The trainer's image row map templates the prompt with no template column, and the generation prompts are
-        # rendered as text.
-        reject_unsupported_args(
-            "Offline GRPO on image data",
-            generate_eval_examples=args.generate_eval_examples,
-            **template_column_kwargs(args),
-        )
-    else:
-        with render_column_checks_across_ranks(str(args.dataset), sharded=dataset_presharded):
-            reject_image_columns(ds, "Offline GRPO")
+    with render_column_checks_across_ranks(str(args.dataset), sharded=dataset_presharded):
+        reject_image_columns(ds, "Offline GRPO")
     # The trainer refuses the same splits at construction; checked here, before the model load.
     reject_unsupported_reference_input(
         ds["train"],
@@ -226,15 +167,72 @@ def main():
     requested_attn = default_padded_attn_implementation(
         model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
     )
-    if is_vlm:
-        _reject_image_batches_cut_per_row(
-            args, offline_grpo_config, model_config, dist_args, parallelism_config, requested_attn
-        )
-        policy = load_policy_model(
-            context, offline_grpo_config, model_config, args, vlm_run=is_vlm, attn_default=requested_attn
-        )
-        model, tokenizer = policy.model, policy.tokenizer
-    else:
+    grpo_eval_enabled = uses_evaluation(offline_grpo_config)
+    grpo_needs_varlen = bool(
+        offline_grpo_config.per_device_train_batch_size > 1
+        or parallelism_config.is_cp_mode
+        or parallelism_config.is_pp_mode
+        or (grpo_eval_enabled and getattr(offline_grpo_config, "per_device_eval_batch_size", 1) > 1)
+    )
+    has_modules_to_save = bool(getattr(model_config, "lora_modules_to_save", None))
+    grpo_max_seq = (
+        int(offline_grpo_config.max_prompt_length) + int(offline_grpo_config.max_completion_length)
+        if (offline_grpo_config.max_prompt_length and offline_grpo_config.max_completion_length)
+        else None
+    )
+    grpo_max_bsz = max(
+        offline_grpo_config.per_device_train_batch_size,
+        getattr(offline_grpo_config, "per_device_eval_batch_size", 1) if grpo_eval_enabled else 1,
+    )
+    grpo_full_logits = (
+        not bool(offline_grpo_config.use_chunked_grpo_logprobs)
+        and not parallelism_config.is_cp_mode
+        and not parallelism_config.is_pp_mode
+    )
+    grpo_use_reentrant = bool(
+        (offline_grpo_config.gradient_checkpointing_kwargs or {}).get("use_reentrant", True)
+    ) or (not parallelism_config.is_pp_mode and (parallelism_config.has_ep_group or parallelism_config.is_cp_mode))
+    grpo_needs_no_grad = bool(
+        grpo_eval_enabled
+        or offline_grpo_config.kl_beta != 0.0
+        or (offline_grpo_config.gradient_checkpointing and grpo_use_reentrant)
+    )
+    # Plain DDP traverses outputs by isinstance(..., torch.Tensor) rather than pytree; keep dense logits on DDP.
+    is_ddp_launch = (
+        is_accelerate_launch() and not is_accelerate_fsdp_launch() and not parallelism_config.has_custom_parallelism
+    )
+    grpo_compact_logits = bool(grpo_full_logits and not is_ddp_launch)
+    with (
+        kernel_warmup_scope(
+            KernelWarmupScope(warm_non_causal=False, warm_short_rows=True, warm_varlen=grpo_needs_varlen)
+        ),
+        warmup_hints_scope(
+            use_peft=None if (model_config.use_peft and has_modules_to_save) else bool(model_config.use_peft),
+            lora_rank=int(model_config.lora_r) if model_config.use_peft else None,
+            has_images=False,
+            needs_varlen=grpo_needs_varlen,
+            uses_head_ce=False,
+            needs_full_logits=grpo_full_logits,
+            max_seq_len=grpo_max_seq,
+            max_batch_size=grpo_max_bsz,
+            needs_no_grad=grpo_needs_no_grad,
+            is_cp_mode=bool(parallelism_config.is_cp_mode),
+            compact_full_logits=grpo_compact_logits,
+            input_requires_grad=True if offline_grpo_config.gradient_checkpointing else None,
+            reentrant_lora_no_eval=(
+                True
+                if (
+                    offline_grpo_config.gradient_checkpointing
+                    and grpo_use_reentrant
+                    and model_config.use_peft
+                    and not has_modules_to_save
+                    and not grpo_eval_enabled
+                    and offline_grpo_config.kl_beta == 0.0
+                )
+                else None
+            ),
+        ),
+    ):
         model, tokenizer = load_model_and_tokenizer(
             context, offline_grpo_config, model_config, args, attn_default=requested_attn
         )
@@ -249,11 +247,7 @@ def main():
         max_completion_length=offline_grpo_config.max_completion_length,
     )
 
-    # A chat_template override reaches the processor that renders an image run's prompts.
-    processing_class = install_resolved_tokenizer(policy.processing_class, tokenizer) if is_vlm else tokenizer
-
     peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
-    apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm)
 
     ref_model = _load_kl_reference(
         args,
@@ -264,15 +258,12 @@ def main():
         tokenizer=tokenizer,
         peft_config=peft_config,
         attn_default=requested_attn,
-        is_vlm=is_vlm,
     )
 
     log_model_info(model, tokenizer)
 
     map_kwargs = {"num_proc": resolve_map_num_proc(offline_grpo_config.dataset_num_proc)}
     tpl_kwargs = template_column_kwargs(args)
-
-    warn_if_reply_misses_generation_prompt(processing_class)
 
     def _render_split(split_name: str, split_ds, spec):
         if split_ds is None:
@@ -303,41 +294,37 @@ def main():
             **map_kwargs,
         )
 
-    # An image run's rows reach the trainer untemplated: its map renders them through the processor.
-    if is_vlm:
-        ds_processed = ds
-    else:
-        sub_specs = (
-            {
-                split_name: (
-                    resolve_offline_grpo_subprocess_spec(
-                        split_ds, tokenizer, num_workers=map_kwargs["num_proc"], **tpl_kwargs
-                    )
-                    if split_ds is not None
-                    else None
+    sub_specs = (
+        {
+            split_name: (
+                resolve_offline_grpo_subprocess_spec(
+                    split_ds, tokenizer, num_workers=map_kwargs["num_proc"], **tpl_kwargs
                 )
-                for split_name, split_ds in ds.items()
-            }
-            if not dataset_presharded
-            else {}
-        )
-        agreed_specs = {
-            split_name: (sub_specs[split_name] if rank_consensus(sub_specs[split_name] is not None).all_ok else None)
-            for split_name in sorted(sub_specs)
-        }
-        if any(spec is not None for spec in agreed_specs.values()):
-            ds_processed = {
-                split_name: _render_split(split_name, ds[split_name], agreed_specs.get(split_name))
-                for split_name in sorted(ds)
-            }
-        else:
-            ds_processed = coordinated_map(
-                ds,
-                partial(render_offline_grpo_batch, tokenizer=tokenizer, **tpl_kwargs),
-                desc="Applying chat templates",
-                batched=True,
-                **map_kwargs,
+                if split_ds is not None
+                else None
             )
+            for split_name, split_ds in ds.items()
+        }
+        if not dataset_presharded
+        else {}
+    )
+    agreed_specs = {
+        split_name: (sub_specs[split_name] if rank_consensus(sub_specs[split_name] is not None).all_ok else None)
+        for split_name in sorted(sub_specs)
+    }
+    if any(spec is not None for spec in agreed_specs.values()):
+        ds_processed = {
+            split_name: _render_split(split_name, split_ds, agreed_specs.get(split_name))
+            for split_name, split_ds in ds.items()
+        }
+    else:
+        ds_processed = coordinated_map(
+            ds,
+            partial(render_offline_grpo_batch, tokenizer=tokenizer, **tpl_kwargs),
+            desc="Applying chat templates",
+            batched=True,
+            **map_kwargs,
+        )
 
     # Only when the callback will consume it: the prep tokenizes the whole test split.
     generate_dataset = (
@@ -373,37 +360,31 @@ def main():
         model,
         context,
         generate_callback=GenerateExamplesCallback.from_config(args, offline_grpo_config, generate_dataset, tokenizer),
-        multimodal_rows=is_vlm,
     )
 
     barrier()
 
-    # An image run's processing_class is the processor already, which the export saves.
     will_save = str(getattr(offline_grpo_config, "save_strategy", "no")).lower() not in (
         "no",
         "savestrategy.no",
     ) or bool(getattr(offline_grpo_config, "push_to_hub", False))
-    export_processor = None if (is_vlm or not will_save) else load_export_processor(model_config, args, tokenizer)
-    trainer = OfflineGRPOTrainer(
-        model=model,
-        args=offline_grpo_config,
-        train_dataset=train_dataset,
-        eval_dataset=eval_dataset,
-        processing_class=processing_class,
-        peft_config=peft_config,
-        ref_model=ref_model,
-        callbacks=callbacks,
-        resume_checkpoint=context.resume_checkpoint,
-        **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
-        is_vlm=is_vlm,
-    )
-    trainer.export_processing_class = export_processor
-    run_trainer(
-        trainer,
-        context,
-        method_name="Offline GRPO",
-        extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"],
-    )
+    export_processor = load_export_processor(model_config, args, tokenizer) if will_save else None
+    compact_ctx = nullcontext() if is_ddp_launch else scoped_compact_full_logits()
+    with scoped_fused_selective_log_softmax(OfflineGRPOTrainer._get_per_token_logps), compact_ctx:
+        trainer = OfflineGRPOTrainer(
+            model=model,
+            args=offline_grpo_config,
+            train_dataset=train_dataset,
+            eval_dataset=eval_dataset,
+            processing_class=tokenizer,
+            peft_config=peft_config,
+            ref_model=ref_model,
+            callbacks=callbacks,
+            resume_checkpoint=context.resume_checkpoint,
+            **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
+        )
+        trainer.export_processing_class = export_processor
+        run_trainer(trainer, context, method_name="Offline GRPO")
 
 
 if __name__ == "__main__":

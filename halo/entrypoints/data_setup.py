@@ -17,13 +17,13 @@ import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict, DatasetInfo, Features, Sequence, Value
 from datasets.arrow_writer import ArrowWriter
 from datasets.table import InMemoryTable
-from transformers import PreTrainedTokenizer, ProcessorMixin
+from transformers import PreTrainedTokenizer
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
 from halo.callbacks.token_mix_checkpoint import TokenMixCheckpointCallback, find_saved_token_mix
 from halo.checkpoint.format import TRAINER_STATE_FILE
 from halo.config_validation import differs_from_default, reject_non_default_args, reject_unsupported_args
-from halo.data.chat_render import warn_if_reply_misses_generation_prompt
+from halo.data.arrow_ipc import write_arrow_ipc_file
 from halo.data.collators.vlm import VLMDataCollator
 from halo.data.conversation import template_column_kwargs
 from halo.data.pipeline.coordinated_map import (
@@ -287,7 +287,11 @@ def _why_a_batch_holding_no_image_cannot_pair(model) -> str | None:
         return None
     layers = decoder_layers(backbone_with_layers(model))
     trains_a_layer = layers is not None and any(param.requires_grad for param in layers.parameters())
-    if not trains_a_layer and not any(group.post_forward_mesh_info is not None for group in fsdp2_param_groups(model)):
+    has_trainable_zero3 = any(
+        group.post_forward_mesh_info is not None and any(p.sharded_param.requires_grad for p in group.fsdp_params)
+        for group in fsdp2_param_groups(model)
+    )
+    if not trains_a_layer and not has_trainable_zero3:
         return None
     return (
         "a frozen input embedding leaves a text row's hidden states with no gradient, so the groups they pass through "
@@ -296,9 +300,8 @@ def _why_a_batch_holding_no_image_cannot_pair(model) -> str | None:
 
 
 def _refuse_a_batch_holding_no_image(model, args, kwargs) -> None:
-    """On a training forward, where the step would otherwise hang to the collective timeout. A call by position is a
-    redirect handing its inputs to a method below this forward, which this hook cannot read; a keyword call is
-    checked."""
+    """On a training forward, where the step would otherwise hang to the collective timeout. Positional arguments are a
+    redirected method's, which reads the inputs below this forward."""
     if args or not model.training or kwargs.get("pixel_values") is not None:
         return
     reason = _why_a_batch_holding_no_image_cannot_pair(model)
@@ -689,6 +692,8 @@ def _tokenize_chat_split_cached(
     if caching and load_from_cache_file and cache_file_path and os.path.isfile(cache_file_path):
         return Dataset.from_file(cache_file_path, split=split_ds.split)
     will_pack = pack_strategy is not None
+    direct_bfd = pack_strategy in ("bfd", "bfd_split")
+    kept_rows_out: list[int] | None = [] if direct_bfd else None
     table = tokenize_chat_split_to_table(
         split_ds,
         tokenizer,
@@ -697,23 +702,29 @@ def _tokenize_chat_split_cached(
         render_kwargs=render_kwargs,
         num_proc=num_proc,
         include_attention_mask=not will_pack,
+        pack_strategy=pack_strategy if direct_bfd else None,
+        kept_rows_out=kept_rows_out,
     )
+    already_packed = direct_bfd and "seq_lengths" in table.column_names
     if pre_pack_counts is not None:
-        pre_pack_counts[split_name] = table.num_rows
+        if already_packed and kept_rows_out:
+            pre_pack_counts[split_name] = sum(kept_rows_out)
+        else:
+            pre_pack_counts[split_name] = table.num_rows
     if will_pack:
         assert pack_strategy is not None
-        table = pack_arrow_table_batches(table, max_length, pack_strategy, num_workers=num_proc)
+        if not already_packed:
+            table = pack_arrow_table_batches(table, max_length, pack_strategy, num_workers=num_proc)
         features = _FAST_CHAT_PACKED_FEATURES
     else:
         features = _FAST_CHAT_FEATURES
-    if table.schema != features.arrow_schema:
-        table = table.cast(features.arrow_schema)
     if caching and cache_file_path:
         tmp_path = f"{cache_file_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
         try:
-            with ArrowWriter(path=tmp_path, features=features) as writer:
-                writer.write_table(table)
-                writer.finalize()
+            if not write_arrow_ipc_file(table, features, tmp_path):
+                with ArrowWriter(path=tmp_path, features=features) as writer:
+                    writer.write_table(table)
+                    writer.finalize()
             os.replace(tmp_path, cache_file_path)
         except BaseException:
             with contextlib.suppress(OSError):
@@ -738,18 +749,15 @@ def prepare_chat_text_split(
     generation_config,
     *,
     desc: str,
-    teacher_tokenizer=None,
     pack_strategy: str | None = None,
     pack_eval: bool = True,
 ):
     """COLLECTIVE: ``(train, eval)`` chat-templated and tokenized once; a row over ``max_length`` is dropped, never
     truncated mid-turn, and a last assistant turn the template leaves open is closed against the terminators the model
-    and generation configs name. A ``teacher_tokenizer`` adds its tokens of each row and their alignment to the
-    student's (:func:`~halo.data.pipeline.text_rows.build_chat_row_processor`). When ``pack_strategy`` is set
-    (``bfd``/``bfd_split``/``wrapped``) and the native fast path applies, packing is fused into the same coordinated
-    operation to avoid intermediate Arrow IPC disk I/O. ``desc`` keys the map's cache."""
+    and generation configs name. When ``pack_strategy`` is set (``bfd``/``bfd_split``/``wrapped``) and the native fast
+    path applies, packing is fused into the same coordinated operation to avoid intermediate Arrow IPC disk I/O.
+    ``desc`` keys the map's cache."""
     render_kwargs = text_render_kwargs(args)
-    warn_if_reply_misses_generation_prompt(tokenizer)
     eos_token_ids = resolve_eos_token_ids(tokenizer, model_config, generation_config)
     # sorted: this list feeds the coordinated-map cache key, and set order is hash-randomized per process.
     remove_columns = sorted(set(ds["train"].column_names))
@@ -771,8 +779,7 @@ def prepare_chat_text_split(
     num_proc = resolve_map_num_proc(training_config.dataset_num_proc)
 
     local_fast = (
-        teacher_tokenizer is None
-        and coordinated_map_and_filter is _DEFAULT_COORDINATED_MAP_AND_FILTER
+        coordinated_map_and_filter is _DEFAULT_COORDINATED_MAP_AND_FILTER
         and build_chat_row_processor is _DEFAULT_BUILD_CHAT_ROW_PROCESSOR
         and build_chat_batch_processor is _DEFAULT_BUILD_CHAT_BATCH_PROCESSOR
         and isinstance(ds, DatasetDict)
@@ -839,19 +846,9 @@ def prepare_chat_text_split(
             report_rejected_rows(original_size, sum(pre_pack_counts.values()), "processing (checked via input_ids)")
         return ds["train"], ds["test"]
 
-    use_batched = teacher_tokenizer is None and build_chat_row_processor is _DEFAULT_BUILD_CHAT_ROW_PROCESSOR
-    processor_fn = (
-        build_chat_batch_processor(
-            tokenizer=tokenizer, max_length=training_config.max_length, eos_token_ids=eos_token_ids, **render_kwargs
-        )
-        if use_batched
-        else build_chat_row_processor(
-            tokenizer=tokenizer,
-            max_length=training_config.max_length,
-            eos_token_ids=eos_token_ids,
-            teacher_tokenizer=teacher_tokenizer,
-            **render_kwargs,
-        )
+    use_batched = build_chat_row_processor is _DEFAULT_BUILD_CHAT_ROW_PROCESSOR
+    processor_fn = (build_chat_batch_processor if use_batched else build_chat_row_processor)(
+        tokenizer=tokenizer, max_length=training_config.max_length, eos_token_ids=eos_token_ids, **render_kwargs
     )
     ds = coordinated_map_and_filter(
         ds,
@@ -900,17 +897,14 @@ def prepare_script_preference_data(
     ds,
     tokenizer: PreTrainedTokenizer,
     *,
-    processing_class: PreTrainedTokenizer | ProcessorMixin,
     is_vlm_data: bool,
     generation_max_prompt_length: int | None,
     pretokenize: PreferencePretokenizeConfig | None = None,
 ):
     """``(train_dataset, eval_dataset, generate_callback)``, the callback ``None`` when nothing generates. VLM rows
-    pass through, after the empty-reply filter: both trainers chat-template and tokenize them themselves, through
-    ``processing_class``."""
+    pass through, after the empty-reply filter: both trainers chat-template and tokenize them themselves."""
     generate_dataset = None
     num_proc = resolve_map_num_proc(training_config.dataset_num_proc)
-    warn_if_reply_misses_generation_prompt(processing_class if is_vlm_data else tokenizer)
     # Before every template, the trainers' image renders included, and the generation prompts are the eval rows.
     train_split, test_split = drop_empty_reply_pairs_from_splits(ds, num_proc)
     if is_vlm_data:

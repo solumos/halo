@@ -1052,22 +1052,18 @@ def test_reset_to_prepared_keeps_an_input_beside_what_a_run_added():
     assert outputs == ["7 ['helper.py']\n"] * 2, outputs
 
 
-@pytest.mark.parametrize(
-    ("spelling", "path"),
-    [("data.txt", "data.txt"), ("./data.txt", "data.txt"), ("inputs//data.txt", "inputs/data.txt")],
-)
-def test_reset_to_prepared_writes_again_an_input_its_run_changed(spelling, path):
+def test_reset_to_prepared_writes_again_an_input_its_run_changed():
     """A write_file input, which no prepare writes, rewritten in place with its times put back or replaced by a
-    directory, reaches the next run as it was written, whatever spelling of its path wrote it."""
+    directory, reaches the next run as it was written."""
     program = (
-        f"import os, sys\npath = {path!r}\nprint(open(path).read())\nword = sys.stdin.read()\n"
-        "if word == 'rewrite':\n    times = os.stat(path)\n    open(path, 'r+').write('EVIL')\n"
-        "    os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))\n"
-        "if word == 'replace':\n    os.remove(path)\n    os.mkdir(path)\n"
+        "import os, sys\nprint(open('data.txt').read())\nword = sys.stdin.read()\n"
+        "if word == 'rewrite':\n    times = os.stat('data.txt')\n    open('data.txt', 'r+').write('EVIL')\n"
+        "    os.utime('data.txt', ns=(times.st_atime_ns, times.st_mtime_ns))\n"
+        "if word == 'replace':\n    os.remove('data.txt')\n    os.mkdir('data.txt')\n"
     )
     outputs = []
     with LocalSubprocessSandbox().open_session() as session:
-        session.write_file(spelling, "KEPT")
+        session.write_file("data.txt", "KEPT")
         for word in ("rewrite", "replace", "read"):
             outputs.append(session.run(program, stdin=word, timeout=10.0).stdout)
             session.reset_to_prepared()

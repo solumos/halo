@@ -21,16 +21,32 @@ from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
-from halo.env import env_flag
-from halo.hardware import current_device
+from halo.env import env_flag, env_str, uses_ep_async_dw
+from halo.hardware import current_device, is_cuda_stream_capturing
+from halo.models.adaptive_checkpointing import is_adaptive_probe_active
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import MoEFamilySpec
+from halo.models.recompute_terminal import (
+    SHARED_OVERLAP_MAX_TOKENS,
+    get_shared_overlap_stream,
+    has_active_shared_overlap,
+    sync_shared_overlap_stream_on_backward_exit,
+)
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# Opt-in overlap of the shared-expert FFN with the latency-bound dispatch all-to-all; one stream per device.
-_SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
-_shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
+# Explicit override via ``HALO_EP_SHARED_OVERLAP`` (``1`` forces on, ``0`` forces off, unset uses async_dw + token cap).
+_SHARED_OVERLAP_OVERRIDE: bool | None = (
+    None if env_str("HALO_EP_SHARED_OVERLAP") is None else env_flag("HALO_EP_SHARED_OVERLAP")
+)
+_NN_MODULE = nn.modules.module
+
+
+def _has_any_module_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
+    )
 
 
 class EPMoELayerBase(
@@ -54,6 +70,11 @@ class EPMoELayerBase(
     # Whether the layer adopts a container the frozen loader filled per ``FAMILY.frozen_expert_slots`` as frozen
     # quantized banks; ``roster.frozen_bank_families`` unions the families that do.
     SUPPORTS_FROZEN_BANKS: ClassVar[bool] = False
+
+    # Whether ``combine`` feeds only linear residual ops before checkpoint exit, so reentrant GC can skip caching
+    # the combine output when ``HALO_EP_SKIP_COMBINE_REPLAY_CACHE=1``. Families with post-combine norms or projections
+    # inside the checkpointed block must leave this False.
+    _SUPPORTS_COMBINE_REPLAY_SKIP: ClassVar[bool] = False
 
     # The family's checkpoint name, which becomes the export key in ``replicated_named_params``; resolved per instance
     # from ``FAMILY.shared_expert_attrs`` for a family that declares one.
@@ -275,6 +296,62 @@ class EPMoELayerBase(
                 out += [(f"{prefix}.{n}", p) for n, p in mod.named_parameters()]
         return out
 
+    def _shared_overlap_modules(self) -> tuple[nn.Module, ...]:
+        mods: list[nn.Module] = []
+        shared_mod = getattr(self, self._shared_expert_attr, None) if self._shared_expert_attr else None
+        if isinstance(shared_mod, nn.Module):
+            mods.append(shared_mod)
+        gate_mod = getattr(self, "shared_expert_gate", None)
+        if isinstance(gate_mod, nn.Module):
+            mods.append(gate_mod)
+        return tuple(mods)
+
+    def _can_overlap_shared_in_layer(
+        self, flat: torch.Tensor, hook_tensor: torch.Tensor, scope, mods: tuple[nn.Module, ...]
+    ) -> bool:
+        if _SHARED_OVERLAP_OVERRIDE is False:
+            return False
+        overlap_enabled = _SHARED_OVERLAP_OVERRIDE is True or (
+            uses_ep_async_dw() and flat.shape[0] <= SHARED_OVERLAP_MAX_TOKENS
+        )
+        if (
+            not mods
+            or not overlap_enabled
+            or has_active_shared_overlap()
+            or not flat.is_cuda
+            or self.ep_size <= 1
+            or flat.numel() == 0
+            or (torch.is_grad_enabled() and not hook_tensor.requires_grad)
+            or (scope is not None and not scope.is_reentrant)
+            or is_adaptive_probe_active()
+            or torch.compiler.is_compiling()
+            or is_cuda_stream_capturing()
+            or torch.are_deterministic_algorithms_enabled()
+            or torch.is_anomaly_enabled()
+            or torch.is_inference_mode_enabled()
+            or _NN_MODULE._global_forward_hooks
+            or _NN_MODULE._global_forward_pre_hooks
+            or _NN_MODULE._global_backward_hooks
+            or _NN_MODULE._global_backward_pre_hooks
+        ):
+            return False
+        for root in mods:
+            for sub in root.modules():
+                if _has_any_module_hooks(sub):
+                    return False
+                if (isinstance(sub, nn.modules.dropout._DropoutNd) and sub.p > 0) or getattr(
+                    sub, "stochastic_rounding", False
+                ):
+                    return False
+            for p in root.parameters():
+                if type(p.data) is not torch.Tensor or hasattr(p, "_local_tensor"):
+                    return False
+                if getattr(p, "_backward_hooks", None) or getattr(p, "_post_accumulate_grad_hooks", None):
+                    return False
+                if p.grad is not None and type(p.grad) is not torch.Tensor:
+                    return False
+        return True
+
     def _dispatch_compute_combine_shared(
         self,
         flat: torch.Tensor,
@@ -283,24 +360,52 @@ class EPMoELayerBase(
         input_dtype: torch.dtype,
         orig_shape: torch.Size,
         shared_fn: Callable[[], torch.Tensor] | None,
+        *,
+        shared_input: torch.Tensor | None = None,
+        extra_side_tensors: tuple[torch.Tensor, ...] = (),
     ) -> torch.Tensor:
-        """The routed output reshaped to ``orig_shape`` plus ``shared_fn()``, which reads only the layer
-        input and so runs beside the dispatch on a side stream under ``HALO_EP_SHARED_OVERLAP``."""
+        """The routed output reshaped to ``orig_shape`` plus ``shared_fn()``, which reads only the layer input and
+        overlaps DeepEP dispatch/combine on a dedicated CUDA stream in forward and backward (including Pass-2
+        reentrant recompute)."""
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
-        if _SHARED_OVERLAP_ENABLED and flat.is_cuda:
-            idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
-            if idx not in _shared_overlap_streams:
-                _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)
-            side = _shared_overlap_streams[idx]
-            current = torch.cuda.current_stream()
+        scope = active_recompute_scope()
+        mods = self._shared_overlap_modules()
+        hook_tensor = shared_input if (shared_input is not None and shared_input.requires_grad) else flat
+        if self._can_overlap_shared_in_layer(flat, hook_tensor, scope, mods):
+            side = get_shared_overlap_stream(flat.device)
+            current = torch.cuda.current_stream(flat.device)
             side.wait_stream(current)
-            with torch.cuda.stream(side):
-                shared = shared_fn()
-            routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
-            current.wait_stream(side)
-            shared.record_stream(current)  # keep the side-stream tensor alive for the add
+            flat.record_stream(side)
+            if shared_input is not None:
+                shared_input.record_stream(side)
+            for t in extra_side_tensors:
+                if t.is_cuda:
+                    t.record_stream(side)
+            shared_params = tuple(p for m in mods for p in m.parameters())
+            for p in shared_params:
+                if p.grad is not None:
+                    p.grad.record_stream(side)
+            try:
+                with torch.cuda.stream(side):
+                    shared = shared_fn()
+                routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
+            finally:
+                current.wait_stream(side)
+            shared.record_stream(current)
+            if torch.is_grad_enabled() and hook_tensor.requires_grad:
+                dev = flat.device
+
+                def _sync_shared_bwd(_grad: torch.Tensor) -> None:
+                    cur = torch.cuda.current_stream(dev)
+                    cur.wait_stream(side)
+                    for p in shared_params:
+                        if p.grad is not None:
+                            p.grad.record_stream(cur)
+                    sync_shared_overlap_stream_on_backward_exit(dev, shared_params)
+
+                hook_tensor.register_hook(_sync_shared_bwd)
             return routed + shared
 
         routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)

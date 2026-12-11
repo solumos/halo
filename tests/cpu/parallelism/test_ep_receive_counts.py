@@ -257,29 +257,55 @@ class _ElasticHandle:
 
 
 def test_the_elastic_backend_hands_on_the_handles_counts():
-    """V2 reports the counts on its ``EPHandle``."""
+    """V2 reports the counts on its ``EPHandle``, skips defensive handle copying, and drops unused combine weights."""
     backend = _ElasticBackend(SimpleNamespace(hidden_dim=256, num_experts=8))
     handle = _ElasticHandle([3, 0, 2, 5])
     recv = (torch.zeros(4, 256), torch.zeros(4, 2, dtype=torch.long), torch.zeros(4, 2))
-    buffer = SimpleNamespace(dispatch=lambda x, **kwargs: (*recv, handle, None))
+    dispatch_kwargs = {}
+    combine_calls = []
+
+    def _dispatch(x, **kwargs):
+        dispatch_kwargs.update(kwargs)
+        return (*recv, handle, None)
+
+    def _combine(x, **kwargs):
+        combine_calls.append(kwargs)
+        return x, kwargs.get("topk_weights"), None
+
+    buffer = SimpleNamespace(dispatch=_dispatch, combine=_combine)
     backend._arena = SimpleNamespace(buffer=buffer, capacity=256)
     *_, got_handle, counts = backend.dispatch_forward(torch.zeros(4, 256), recv[1], recv[2])
     assert got_handle is handle
     assert counts == (3, 0, 2, 5) and isinstance(counts, tuple)
+    assert dispatch_kwargs.get("do_handle_copy") is False
+
+    backend.combine_forward(torch.zeros(4, 256), recv[2], handle)
+    backend.dispatch_backward(torch.zeros(4, 256), recv[2], handle)
+    assert combine_calls[0]["topk_weights"] is None
+    assert combine_calls[1]["topk_weights"] is recv[2]
 
 
 def test_the_legacy_backend_hands_on_its_fourth_dispatch_output():
     """V1 returns ``(recv_x, recv_topk_idx, recv_topk_weights, num_recv_tokens_per_expert_list, handle, event)``."""
     backend = _LegacyBackend(SimpleNamespace(hidden_dim=64, num_experts=8))
     recv = (torch.zeros(4, 64), torch.zeros(4, 2, dtype=torch.long), torch.zeros(4, 2))
+    combine_calls = []
+
+    def _combine(x, **kwargs):
+        combine_calls.append(kwargs)
+        return x, kwargs.get("topk_weights"), None
+
     buffer = SimpleNamespace(
         get_dispatch_layout=lambda topk_idx, num_experts: (None, None, None, None, None),
         dispatch=lambda x, **kwargs: (*recv, [1, 4, 0, 2], "v1-handle", None),
+        combine=_combine,
     )
     backend._arena = SimpleNamespace(buffer=buffer)
     *_, handle, counts = backend.dispatch_forward(torch.zeros(4, 64), recv[1], recv[2])
     assert handle == "v1-handle"
     assert counts == (1, 4, 0, 2) and isinstance(counts, tuple)
+    backend.combine_forward(torch.zeros(4, 64), recv[2], handle)
+    assert combine_calls[0]["topk_weights"] is None
 
 
 if __name__ == "__main__":

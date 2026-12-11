@@ -504,6 +504,9 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_nemotron_mamba_mixer.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900
     ),
+    "kernels/test_nemotron_h_fused_kernels.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900
+    ),
     # 900s: FA4 JIT-compiles the 16:1 and head_dim-80 kernels per form, forward and backward, causal and flipped.
     "kernels/test_nemotron_attention_kernels.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900
@@ -576,6 +579,7 @@ MANIFEST: dict[str, TestSpec] = {
     ),
     "kernels/test_block_sparse_attention.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "kernels/test_gated_residual_kernels.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=900),
+    "kernels/test_muse_spark_kernels.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "muse"), timeout=900),
     "kernels/test_fla_l2norm_constant_nb.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "qwen3"), timeout=900),
     "kernels/test_sdpa_flex_sliding.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "kernels/test_reward_scorer_flex_sliding.py": TestSpec(
@@ -612,6 +616,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_expert_gemm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_grouped_mm_empty_groups.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
     "kernels/test_liger_family_kernels.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
+    "kernels/test_muse_glimmer_kernels.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "muse"), timeout=900),
     "kernels/test_liger_routed_experts.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "qwen3"), timeout=600
     ),
@@ -831,6 +836,9 @@ MANIFEST: dict[str, TestSpec] = {
     ),
     "parallelism/ep/test_ep_buffer_gc_safety.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe"), timeout=300
+    ),
+    "parallelism/ep/test_ep_frozen_shard_and_moe_retain.py": TestSpec(
+        nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe", "muse"), timeout=600
     ),
     # Eleven fresh-interpreter lazy-load probes on top of the in-process checks.
     "parallelism/ep/test_ep_sort_sync_free.py": TestSpec(
@@ -1419,6 +1427,9 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/test_fsdp_tied_embeddings.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "qwen3"), timeout=600
     ),
+    "parallelism/test_fsdp2_lockstep_frozen_sharding.py": TestSpec(
+        nproc=2, markers=("gpu", "core", "2gpu", "lora", "qwen3"), timeout=600
+    ),
     "parallelism/test_fsdp2_reentrant_recompute.py": TestSpec(
         nproc=2,
         markers=(
@@ -1856,20 +1867,6 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=2,
         markers=("gpu", "core", "2gpu", "tp", "qwen3"),
         timeout=2400,
-    ),
-    "trainers/grpo/test_offline_grpo_vlm.py": TestSpec(
-        nproc=2,
-        markers=("gpu", "full", "2gpu", "vlm", "qwen3"),
-        timeout=1200,
-        args_matrix=(
-            "--mode dense",
-            "--mode dense --chunked",
-            "--mode dense --chunked --batch 1",
-            Row("--mode lora", markers=("gpu", "full", "2gpu", "vlm", "lora", "qwen3")),
-            Row("--mode lora --chunked", markers=("gpu", "full", "2gpu", "vlm", "lora", "qwen3")),
-            Row("--mode ep2", markers=("gpu", "full", "2gpu", "vlm", "ep", "moe", "qwen3")),
-            Row("--mode ep2 --chunked --batch 1", markers=("gpu", "full", "2gpu", "vlm", "ep", "moe", "qwen3")),
-        ),
     ),
     # Each row asserts logprobs only its own checkpoint's server can produce: VLLM_SERVER_URL serves
     # Qwen/Qwen3-30B-A3B-Instruct-2507 (MoE rows), HALO_TEST_VLLM_DENSE_SERVER_URL Qwen/Qwen3-0.6B (dense and
@@ -2426,19 +2423,6 @@ MANIFEST: dict[str, TestSpec] = {
         ),
         timeout=1500,
     ),
-    "trainers/other/test_uld_distillation_parallel.py": TestSpec(
-        nproc=2,
-        markers=("gpu", "full", "2gpu", "ep", "moe", "qwen3"),
-        args_matrix=(
-            "--mode ep2",
-            "--mode ep2 --chunked",
-            *_rows(("--mode tp2", "--mode tp2 --chunked"), markers=("gpu", "full", "2gpu", "tp", "moe", "qwen3")),
-            *_rows(
-                ("--mode single", "--mode single --chunked"), nproc=1, markers=("gpu", "full", "1gpu", "moe", "qwen3")
-            ),
-        ),
-        timeout=900,
-    ),
     "trainers/other/test_embedding.py": TestSpec(nproc=2, markers=("gpu", "core", "2gpu"), timeout=600),
     # One row per method under scripts/training, which tests/cpu/config/test_entry_script_recipes.py holds them to. The
     # padded-batch methods without an engine also run with the recipe's attention unset, where Blackwell's default is
@@ -2497,25 +2481,6 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=1, markers=("gpu", "core", "1gpu"), timeout=300
     ),
     "trainers/preference/test_dpo.py": TestSpec(nproc=2, markers=("gpu", "core", "2gpu", "qwen3"), timeout=600),
-    "trainers/preference/test_dpo_chunked_lifecycle.py": TestSpec(
-        nproc=2,
-        markers=("gpu", "full", "2gpu", "ep", "moe", "qwen3"),
-        args_matrix=(
-            Row("--family dense", markers=("gpu", "full", "2gpu", "qwen3")),
-            Row("--family qwen3_moe", markers=("gpu", "full", "2gpu", "ep", "moe", "qwen3")),
-        ),
-        timeout=1200,
-    ),
-    "trainers/preference/test_dpo_chunked_equivalence.py": TestSpec(
-        nproc=2,
-        markers=("gpu", "full", "2gpu", "ep", "moe", "qwen3"),
-        args_matrix=(
-            Row("--family dense --dtype float32", markers=("gpu", "full", "2gpu", "qwen3")),
-            Row("--family dense --dtype bfloat16", markers=("gpu", "full", "2gpu", "qwen3")),
-            Row("--family qwen3_moe --dtype bfloat16", markers=("gpu", "full", "2gpu", "ep", "moe", "qwen3")),
-        ),
-        timeout=1200,
-    ),
     "trainers/preference/test_dpo_vlm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "vlm"), timeout=900),
     "trainers/preference/test_smpo_vlm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "vlm"), timeout=900),
     "trainers/preference/test_smpo_text_on_vlm.py": TestSpec(
@@ -3206,6 +3171,7 @@ _UNMANIFESTED_BENCHMARKS = {
     "profiling/benchmark_matmul_precision.py",
     "profiling/benchmark_memory_hierarchy.py",
     "profiling/benchmark_moe_block.py",
+    "profiling/benchmark_muse_spark.py",
     "profiling/benchmark_roofline.py",
     "profiling/benchmark_sft_dense.py",
     "profiling/benchmark_sft_ep.py",

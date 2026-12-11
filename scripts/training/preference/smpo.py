@@ -106,7 +106,6 @@ def main():
         smpo_config,
         ds,
         tokenizer,
-        processing_class=processing_class,
         is_vlm_data=is_vlm,
         generation_max_prompt_length=smpo_config.max_prompt_length,
         pretokenize=pretokenize,

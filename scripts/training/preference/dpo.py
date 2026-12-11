@@ -93,7 +93,6 @@ def main():
         dpo_config,
         ds,
         tokenizer,
-        processing_class=models.processing_class,
         is_vlm_data=is_vlm_data,
         generation_max_prompt_length=args.generation_max_prompt_length,
         pretokenize=pretokenize,
@@ -135,7 +134,6 @@ def main():
         callbacks=callbacks,
         resume_checkpoint=context.resume_checkpoint,
         policy_from_checkpoint=context.policy_from_checkpoint,
-        use_chunked_dpo_logprobs=args.use_chunked_dpo_logprobs,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
     run_trainer(

@@ -14,9 +14,9 @@ from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm
 from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteRMSNorm
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextRMSNormGated
 from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRMSNorm
-from transformers.models.laguna.modeling_laguna import LagunaRMSNorm
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeMLP
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeRMSNorm
+from transformers.models.step3p7.modeling_step3p7 import Step3p7RMSNorm
 
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import (
@@ -115,12 +115,17 @@ def test_the_casting_mode_is_observable_in_bf16():
 
 
 @pytest.mark.parametrize(
-    "spec", [s for s in LIGER_FAMILY_SPECS if s.rms_norm_kernel == "native"], ids=lambda s: s.model_types[0]
+    "spec",
+    [s for s in LIGER_FAMILY_SPECS if s.modeling_module and s.rms_norm_kernel == "native"],
+    ids=lambda s: s.model_types[0],
 )
 def test_the_applier_installs_each_familys_casting_mode(spec):
     """Runs on a stand-in for the modeling module, leaving transformers' classes untouched."""
     module = importlib.import_module(spec.modeling_module)
-    staged = SimpleNamespace(__name__=module.__name__, **{name: getattr(module, name) for name in spec.rms_norm})
+    staged = SimpleNamespace(
+        __name__=module.__name__,
+        **{name: getattr(module, name) for name in spec.rms_norm + spec.gated_rms_norm},
+    )
     apply_fused_modules(staged, spec, {"rms_norm": True})
     other_mode = "llama" if spec.rms_norm_casting_mode == "gemma" else "gemma"
     torch.manual_seed(0)
@@ -156,7 +161,7 @@ def _plain_state(module: torch.nn.Module) -> dict:
     ("model_type", "flags", "build", "forward", "hidden"),
     [
         ("qwen3_moe", {"rms_norm": True}, lambda: Qwen3MoeRMSNorm(96, eps=1e-6), native_rms_norm_forward, 96),
-        ("laguna", {"rms_norm": True}, lambda: LagunaRMSNorm(96, eps=1e-6), LigerRMSNorm.forward, None),
+        ("step3p7", {"rms_norm": True}, lambda: Step3p7RMSNorm(96, eps=1e-6), LigerRMSNorm.forward, None),
         (
             "glm5_next",
             {"rms_norm": True},

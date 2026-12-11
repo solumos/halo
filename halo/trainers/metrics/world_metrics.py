@@ -23,6 +23,13 @@ Records = dict[str, tuple[str, list[tuple[Count, ...]]]]
 # The state-column folds one MAX all-reduce carries, each at its sign: a min crosses the ranks as the max of its
 # negation. Every other column is summed.
 _MAX_SIGNS: dict[Callable, float] = {max: 1.0, min: -1.0}
+# Reusable pinned CPU staging ring per CUDA device: avoids per-step cudaHostAlloc/cudaFreeHost, while 4 slots keep
+# back-to-back calls inside one flush from overwriting an in-flight async H2D copy before .tolist() drains it.
+_STAGING_SLOTS = 4
+_STAGING_MIN_LEN = 32
+
+_staging_rings: dict[int, list[torch.Tensor | None]] = {}
+_staging_cursors: dict[int, int] = {}
 
 
 def _ratio(numerator: float, denominator: float) -> float:
@@ -80,9 +87,24 @@ def _home_device(values: Iterable[Count]) -> torch.device | None:
 
 
 def _staged(numbers: list[float], device: torch.device) -> torch.Tensor:
-    """To a GPU through pinned memory, asynchronously, since a pageable host-to-device copy synchronizes the stream."""
-    pinned = device.type == "cuda"
-    return torch.tensor(numbers, dtype=torch.float64, pin_memory=pinned).to(device, non_blocking=pinned)
+    """To a GPU through a reusable pinned staging ring, asynchronously, since a pageable host-to-device copy
+    synchronizes the stream and fresh pinned buffers hit ``cudaHostAlloc`` every step."""
+    if device.type != "cuda":
+        return torch.tensor(numbers, dtype=torch.float64, device=device)
+    count = len(numbers)
+    if count == 0:
+        return torch.empty(0, dtype=torch.float64, device=device)
+    dev_index = 0 if device.index is None else device.index
+    ring = _staging_rings.setdefault(dev_index, [None] * _STAGING_SLOTS)
+    slot = _staging_cursors.get(dev_index, 0)
+    _staging_cursors[dev_index] = (slot + 1) % _STAGING_SLOTS
+    buf = ring[slot]
+    if buf is None or buf.numel() < count:
+        buf = torch.empty(max(count, _STAGING_MIN_LEN), dtype=torch.float64, pin_memory=True)
+        ring[slot] = buf
+    view = buf[:count]
+    view.copy_(torch.tensor(numbers, dtype=torch.float64))
+    return view.to(device, non_blocking=True)
 
 
 def _column(values: Sequence[Count], device: torch.device) -> torch.Tensor:
@@ -305,14 +327,25 @@ def _world_states(
     return world, tuple(sorted({**dict(layout), **dict(union)}.items()))
 
 
+def world_sums_with_local(reduced: Sequence[Count], local: Sequence[Count]) -> tuple[list[float], list[float]]:
+    """COLLECTIVE over ``reduced``. Sums ``reduced`` across ranks and reads ``local`` back in the same host sync."""
+    all_values = [*reduced, *local]
+    if not all_values:
+        return [], []
+    device = _home_device(all_values) or (collective_device() if reduced else torch.device("cpu"))
+    vector = _column(all_values, device)
+    split = len(reduced)
+    if split and is_multi_rank_run():
+        vector = vector.to(collective_device())
+        dist.all_reduce(vector[:split])
+    values = vector.tolist()
+    return values[:split], values[split:]
+
+
 def world_sums(values: Sequence[Count]) -> list[float]:
     """COLLECTIVE. One all-reduce read back once; every rank sends the same count, zeros with nothing to report. For a
     counter kept across steps, read where TRL's ``log`` would report one rank's."""
-    local = _column(values, _home_device(values) or collective_device())
-    if is_multi_rank_run():
-        local = local.to(collective_device())
-        dist.all_reduce(local)
-    return local.tolist()
+    return world_sums_with_local(values, ())[0]
 
 
 class WorldMetrics:

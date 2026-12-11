@@ -1,6 +1,6 @@
 /*
- * Stack-allocated BPE pair merger for short words (<=64 initial symbols),
- * L2-resident 128x128 ASCII initial-pair fast path, and SentencePiece initial-symbol mapping.
+ * Stack-allocated short-word BPE pair merger, L2-resident 128x128 ASCII initial-pair fast path,
+ * and SentencePiece initial-symbol mapping (shared .o between builder and runtime .so).
  */
 #include "bpe_types.h"
 
@@ -192,6 +192,19 @@ int bpe_merge_stack_ascii(const BpeModel *m, const uint8_t *word, int n, int32_t
         syms[0] = s0;
         syms[1] = ap1.merged;
         return 2;
+    }
+    if (n == 4) {
+        AsciiPairMerge ap0 = tbl[((uint32_t)word[0] << 7) | (uint32_t)word[1]];
+        AsciiPairMerge ap1 = tbl[((uint32_t)word[1] << 7) | (uint32_t)word[2]];
+        AsciiPairMerge ap2 = tbl[((uint32_t)word[2] << 7) | (uint32_t)word[3]];
+        syms[0] = a2id[word[0]];
+        syms[1] = a2id[word[1]];
+        syms[2] = a2id[word[2]];
+        syms[3] = a2id[word[3]];
+        if (ap0.rank == UINT32_MAX && ap1.rank == UINT32_MAX && ap2.rank == UINT32_MAX) return 4;
+        uint32_t pair_rank[4] = {ap0.rank, ap1.rank, ap2.rank, UINT32_MAX};
+        int32_t pair_merged[4] = {ap0.merged, ap1.merged, ap2.merged, 0};
+        return bpe_merge_stack_loop(m, syms, pair_rank, pair_merged, 4);
     }
     uint32_t pair_rank[STACK_BPE_LIMIT];
     int32_t pair_merged[STACK_BPE_LIMIT];

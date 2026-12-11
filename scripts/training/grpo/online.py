@@ -53,13 +53,18 @@ from halo.entrypoints.script import (
 )
 from halo.environments.episodes.reasoning_effort import resolve_reasoning_effort
 from halo.environments.rollout_config import RANDOM_REASONING_EFFORT, VLLM_BACKEND
+from halo.kernels.selective_log_softmax import scoped_fused_selective_log_softmax
+from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.frozen_models import (
     load_reference_model_for_on_policy_grpo,
     reject_unfit_on_policy_reference,
 )
 from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
+from halo.models.attention.gpt_oss_sinks import SinksPolicy
+from halo.models.attention.selection import resolve_attn_implementation
 from halo.models.introspection.config_access import config_model_types
+from halo.models.kernel_warmups import KernelWarmupScope, kernel_warmup_scope, warmup_hints_scope
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import llama_4_query_scale_start
 from halo.rewards.graders.verifiable import RLVR_GRADERS
@@ -75,6 +80,7 @@ from halo.trainers.grpo.rollout.engine_preflight import (
     verify_server_flags,
 )
 from halo.trainers.grpo.rollout.weight_push import reject_unsyncable_config
+from halo.weight_sync.parity_probe import resolve_parity_probe_mode
 
 
 def build_rlvr_row_fn(args: OnlineGRPOScriptArguments, tokenizer):
@@ -342,7 +348,87 @@ def main():
         checkpoint_config=checkpoint_config,
     )
     reject_unfit_on_policy_reference(model_config, grpo_config, parallelism_config)
-    model, tokenizer = load_model_and_tokenizer(context, grpo_config, model_config, args, attn_default=requested_attn)
+    prompt_plus_comp = (
+        int(args.max_prompt_length) + int(grpo_config.max_completion_length)
+        if args.max_prompt_length is not None and grpo_config.max_completion_length is not None
+        else None
+    )
+    online_max_seq_len = (
+        None
+        if args.use_sdpg
+        else (
+            max(int(args.packed_microbatch_tokens), prompt_plus_comp)
+            if args.packed_microbatch_tokens is not None and prompt_plus_comp is not None
+            else prompt_plus_comp
+        )
+    )
+    online_eval_enabled = getattr(grpo_config, "eval_strategy", "no") != "no"
+    online_max_bsz = max(
+        int(grpo_config.per_device_train_batch_size),
+        int(getattr(grpo_config, "per_device_eval_batch_size", 1)) if online_eval_enabled else 1,
+        2 if args.packed_microbatch_tokens is not None else 1,
+    )
+    # Chunked GRPO logprobs with FA4 and no packed microbatches trims each row to dense B=1 (attention_mask=None).
+    effective_attn = resolve_attn_implementation(
+        checkpoint_config,
+        requested_attn,
+        resolve_training_dtype(grpo_config),
+        sinks_policy=SinksPolicy.from_flags(reset_sinks=args.reset_sinks),
+    )
+    rows_forward_densely = bool(
+        args.use_chunked_grpo_logprobs
+        and args.packed_microbatch_tokens is None
+        and not args.use_sdpg
+        and effective_attn == "flash_attention_4"
+    )
+    has_modules_to_save = bool(getattr(model_config, "lora_modules_to_save", None))
+    gc_use_reentrant = bool((grpo_config.gradient_checkpointing_kwargs or {}).get("use_reentrant", True)) or (
+        not parallelism_config.is_pp_mode and (parallelism_config.has_ep_group or parallelism_config.is_cp_mode)
+    )
+    steps_per_gen = getattr(grpo_config, "steps_per_generation", None)
+    grad_accum = getattr(grpo_config, "gradient_accumulation_steps", 1)
+    misaligned_accum = steps_per_gen is not None and steps_per_gen != grad_accum
+    unfused_vllm_is = bool(getattr(grpo_config, "vllm_importance_sampling_correction", True)) and (
+        not bool(getattr(args, "loss_forward_importance_weights", False))
+        or bool(getattr(args, "balance_token_mass", False))
+    )
+    parity_probe_active = resolve_parity_probe_mode() != "off" and not parallelism_config.is_cp_mode
+    needs_no_grad = bool(
+        online_eval_enabled
+        or float(getattr(grpo_config, "beta", 0.0) or 0.0) > 0.0
+        or int(getattr(grpo_config, "num_iterations", 1) or 1) > 1
+        or (bool(getattr(grpo_config, "gradient_checkpointing", False)) and gc_use_reentrant)
+        or misaligned_accum
+        or unfused_vllm_is
+        or parity_probe_active
+        or bool(args.use_sdpg)
+        or getattr(grpo_config, "routing_replay", None) is not None
+    )
+    with (
+        kernel_warmup_scope(
+            KernelWarmupScope(
+                warm_non_causal=False,
+                warm_short_rows=True,
+                warm_varlen=not rows_forward_densely,
+                batch_size=1 if rows_forward_densely else None,
+            )
+        ),
+        warmup_hints_scope(
+            use_peft=None if (model_config.use_peft and has_modules_to_save) else bool(model_config.use_peft),
+            lora_rank=int(model_config.lora_r) if model_config.use_peft else None,
+            has_images=False,
+            needs_varlen=not rows_forward_densely,
+            uses_head_ce=False,
+            needs_full_logits=not bool(args.use_chunked_grpo_logprobs),
+            max_seq_len=online_max_seq_len,
+            max_batch_size=1 if rows_forward_densely else online_max_bsz,
+            needs_no_grad=needs_no_grad,
+            input_requires_grad=True if grpo_config.gradient_checkpointing else None,
+        ),
+    ):
+        model, tokenizer = load_model_and_tokenizer(
+            context, grpo_config, model_config, args, attn_default=requested_attn
+        )
 
     # max_completion_length is the generation budget here (TRL passes it to vLLM), so it is an explicit
     # hyperparameter; max_prompt_length is a dataset filter (rows over it are dropped, not truncated).
@@ -463,15 +549,16 @@ def main():
         **args.build_sdpg_kwargs(),
     )
     trainer.export_processing_class = export_processor
-    run_trainer(
-        trainer,
-        context,
-        method_name="RLVR Online GRPO",
-        extra_start_log=[
-            f"Reward functions: {[f.__name__ for f in reward_funcs]}",
-            f"Reward weights: {reward_weights}",
-        ],
-    )
+    with scoped_fused_selective_log_softmax(trainer_cls):
+        run_trainer(
+            trainer,
+            context,
+            method_name="RLVR Online GRPO",
+            extra_start_log=[
+                f"Reward functions: {[f.__name__ for f in reward_funcs]}",
+                f"Reward weights: {reward_weights}",
+            ],
+        )
 
 
 if __name__ == "__main__":

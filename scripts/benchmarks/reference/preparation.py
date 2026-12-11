@@ -6,7 +6,6 @@ text sample. Run from the measured tree: ``preparation.py <mode> <config.yaml> [
 """
 
 import argparse
-import contextlib
 import hashlib
 import json
 import logging
@@ -253,8 +252,7 @@ def apply_cpu_pin(count: int) -> list[int]:
         )
     chosen = allowed[:count]
     for thread in os.listdir("/proc/self/task"):
-        with contextlib.suppress(ProcessLookupError):  # a thread that exited needs no pin
-            os.sched_setaffinity(int(thread), chosen)
+        os.sched_setaffinity(int(thread), chosen)
     return chosen
 
 

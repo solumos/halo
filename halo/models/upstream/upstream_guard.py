@@ -1,10 +1,14 @@
 """The guard on a toolkit replacement written against one upstream release (transformers, PEFT), so a release that
 moved what it replaces fails at load."""
 
+import contextlib
 import functools
 import inspect
+import types
+import weakref
 
 _LEGACY_CACHE_NAMES = ("past_key_values", "cache_params")
+_cache_name_by_func: weakref.WeakKeyDictionary[object, str] = weakref.WeakKeyDictionary()
 
 
 def takes_legacy_cache_names(forward):
@@ -27,8 +31,18 @@ def takes_legacy_cache_names(forward):
 def resolve_cache_name(forward) -> str:
     """The keyword ``forward`` takes a cache under, and returns it under: ``cache`` on a forward transformers ships, else
     the legacy name a remote-code forward declares. A forward declaring none takes ``cache`` through ``**kwargs``."""
-    parameters = inspect.signature(forward).parameters
-    return next((name for name in ("cache", *_LEGACY_CACHE_NAMES) if name in parameters), "cache")
+    func = forward.__func__ if isinstance(forward, types.MethodType) else forward
+    try:
+        cached = _cache_name_by_func.get(func)
+    except TypeError:
+        cached = None
+    if cached is not None:
+        return cached
+    parameters = inspect.signature(func).parameters
+    name = next((n for n in ("cache", *_LEGACY_CACHE_NAMES) if n in parameters), "cache")
+    with contextlib.suppress(TypeError):
+        _cache_name_by_func[func] = name
+    return name
 
 
 def verify_upstream_parameters(function, expected: tuple[str, ...], patch: str) -> None:

@@ -148,15 +148,14 @@ routes them to native grouped-LoRA built inside each EP layer (`_init_expert_lor
 | `lora_target_modules` entry | Requests |
 |---|---|
 | `gate_proj` / `up_proj` / `down_proj` | that logical projection |
-| `gate_proj_gmm` / `up_proj_gmm` | the same, in the grouped-GEMM storage spelling |
+| `gate_proj_gmm` / `up_proj_gmm` | legacy grouped-GEMM storage spelling (retained for offline merge compatibility) |
 | `gate_up_proj` | the fused gate+up projection |
 | `experts` / `mlp.experts` | all three expert projections |
 
 Requests are logical; what gets built follows the family's storage. One adapter is created per stored
 3-D expert tensor that any requested projection touches.
 
-On a family that stores the fused `gate_up_proj` — every family except Qwen3, Bailing, Nemotron-H and
-grouped-GEMM GptOss (below) — asking for `gate_proj` alone adapts the whole `[E, H, 2M]` tensor: gate and up
+On a family that stores the fused `gate_up_proj` — every family except Qwen3, Bailing, and Nemotron-H (and ETP-sharded GptOss) — asking for `gate_proj` alone adapts the whole `[E, H, 2M]` tensor: gate and up
 share one rank-`r` subspace. On the separate-storage layouts it adapts gate alone, with its own rank `r`.
 Nemotron-H's experts store `up_proj` and `down_proj` only, so a gate-only request builds no adapter and raises
 (`reject_unrealized_expert_lora`).
@@ -167,9 +166,7 @@ activation dtype, bf16 at the narrowest, whatever the experts are stored in; the
 other rank as it builds the adapters, where the first expert matmul would otherwise fail with
 `strides should be multiple of 16 bytes`.
 
-GptOss picks its layout at runtime: with grouped-GEMM (SM90+, the default) it stores
-`gate_proj_gmm`/`up_proj_gmm` separately, without it a fused interleaved tensor. The same YAML therefore
-yields a different adapter, and resume across that switch is refused.
+GptOss stores fused interleaved `gate_up_proj` on both grouped-GEMM and loop paths outside ETP (splitting into `gate_proj`/`up_proj` only when `expert_tp_size > 1`), so switching `use_grouped_gemm` keeps the same adapter layout. Pre-existing `gate_proj_gmm`/`up_proj_gmm` checkpoints are still supported by offline merge (`merge_peft_adapters.py`).
 
 The peel is name-based, not module-based. `gate_proj`/`up_proj`/`down_proj` also spell the plain
 `nn.Linear` MLPs of a hybrid MoE, its dense prefix layers (`first_k_dense_replace`) and shared experts, and

@@ -8,7 +8,9 @@ not be the stock module. Cohere's ``logit_scale`` fold is exact only because ``(
 
 import importlib
 import inspect
+import os
 import time
+from unittest.mock import patch
 
 import torch
 from liger_kernel.transformers.swiglu import LigerExperts
@@ -17,9 +19,17 @@ from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
+from halo.kernels.rms_norm import fused_rms_norm
+from halo.model_loading.liger import cross_entropy as ce_mod
+from halo.model_loading.liger.cross_entropy import (
+    _SyncFreeFusedLinearCrossEntropy,
+    liger_fused_linear_cross_entropy,
+)
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.ep_reference import compare_grad, ep_layers
 from tests.common.harness import gpu_test_main, record_check
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, TINY_INKLING2_TEXT
 from tests.common.liger_appliers import liger_applier
 from tests.common.models import (
     TINY_COHERE2_MOE_CONFIG,
@@ -29,6 +39,9 @@ from tests.common.models import (
 )
 from tests.common.numerics import cos_sim, max_abs_rel_err, max_or_nan
 from tests.common.rank_log import log
+
+# Required before any cuBLAS call when _check_flce_single_pass_trained_head enables deterministic algorithms.
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 SEED = 42
 BATCH, SEQ, HIDDEN, INTERMEDIATE, HEAD_DIM = 2, 64, 256, 512, 128
@@ -64,6 +77,8 @@ FUSED_HEAD_FAMILIES = {
     "cohere2_moe": TINY_COHERE2_MOE_CONFIG,
     "glm4_moe_lite": TINY_GLM4_MOE_LITE_CONFIG,
     "nemotron_h": TINY_NEMOTRON_H_CONFIG,
+    "inkling2_text": TINY_INKLING2_TEXT,
+    "inkling2_loop_text": TINY_INKLING2_LOOP_TEXT,
 }
 
 # Keyed by the text model_type: the composite config ignores flat decoder kwargs, so only the text one builds tiny.
@@ -375,12 +390,15 @@ def _check_rope(spec, device) -> None:
 
 
 def _check_fused_head(model_type, tiny_config, device) -> None:
+    if model_type.startswith("inkling2"):
+        apply_inkling2_patches()
     config = CONFIG_MAPPING[model_type](**{**tiny_config, "attn_implementation": "eager"})
     torch.manual_seed(SEED)
     reference = AutoModelForCausalLM.from_config(config).to(device=device, dtype=torch.bfloat16)
     reference.train()
 
-    input_ids = torch.randint(0, config.vocab_size, (BATCH, SEQ), device=device)
+    vocab_limit = getattr(config, "unpadded_vocab_size", config.vocab_size)
+    input_ids = torch.randint(0, vocab_limit, (BATCH, SEQ), device=device)
     labels = input_ids.clone()
     reference_output = reference(input_ids=input_ids, labels=labels)
     reference_output.loss.backward()
@@ -415,6 +433,360 @@ def _check_fused_head(model_type, tiny_config, device) -> None:
     assert worst_cos > GRAD_COS_MIN, f"{model_type} gradient {worst_name} diverged (cos={worst_cos:.5f})"
 
 
+def _check_flce_ignored_row_compaction(device) -> None:
+    """Large-vocab ``ignore_index`` row compaction in ``liger_fused_linear_cross_entropy`` matches the uncompacted path
+    across 50%-ignored, 100%-ignored, ``mean``/``sum``, frozen/trainable ``weight`` + ``bias``, token accuracy,
+    predicted tokens, and ``NaN`` upstream gradients."""
+    torch.manual_seed(SEED)
+    n_rows, hidden, vocab = 512, 256, 65536
+    x0 = torch.randn(n_rows, hidden, device=device, dtype=torch.bfloat16)
+    w0 = torch.randn(vocab, hidden, device=device, dtype=torch.bfloat16) * 0.02
+    b0 = torch.randn(vocab, device=device, dtype=torch.bfloat16) * 0.02
+    target_half = torch.randint(0, vocab, (n_rows,), device=device, dtype=torch.int64)
+    target_half[::2] = -100
+    target_all_ign = torch.full((n_rows,), -100, device=device, dtype=torch.int64)
+
+    def _run_pair(target, reduction, req_w, use_bias, grad_val, softcap):
+        results = {}
+        for mode_name, debug_mode in (("uncompacted", "warn"), ("compacted", "default")):
+            x = x0.clone().requires_grad_(True)
+            w = w0.clone().requires_grad_(req_w)
+            b = b0.clone().requires_grad_(req_w) if use_bias else None
+            prev = torch.cuda.get_sync_debug_mode()
+            torch.cuda.set_sync_debug_mode(debug_mode)
+            try:
+                out = liger_fused_linear_cross_entropy(
+                    x,
+                    w,
+                    target,
+                    bias=b,
+                    ignore_index=-100,
+                    reduction=reduction,
+                    softcap=softcap,
+                    return_token_accuracy=True,
+                    return_predicted_tokens=True,
+                )
+                g_out = torch.tensor(grad_val, device=device, dtype=out.loss.dtype)
+                out.loss.backward(g_out)
+            finally:
+                torch.cuda.set_sync_debug_mode(prev)
+            results[mode_name] = (
+                out.loss.detach(),
+                out.token_accuracy.detach(),
+                out.predicted_tokens.detach(),
+                x.grad.detach(),
+                None if w.grad is None else w.grad.detach(),
+                None if (b is None or b.grad is None) else b.grad.detach(),
+            )
+        ref = results["uncompacted"]
+        got = results["compacted"]
+        torch.testing.assert_close(got[0], ref[0], rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(got[1], ref[1], rtol=1e-5, atol=1e-5)
+        assert torch.equal(got[2], ref[2]), "predicted_tokens mismatch"
+        if torch.isnan(torch.tensor(grad_val)):
+            assert torch.isnan(got[3]).all(), "NaN grad_output must propagate NaN to all rows including ignored"
+            if req_w:
+                assert torch.isnan(got[4]).all()
+        else:
+            torch.testing.assert_close(got[3], ref[3], rtol=2e-2, atol=2e-2)
+            if req_w:
+                torch.testing.assert_close(got[4], ref[4], rtol=2e-2, atol=2e-2)
+                if use_bias:
+                    torch.testing.assert_close(got[5], ref[5], rtol=2e-2, atol=2e-2)
+
+    _run_pair(target_half, "mean", False, False, 1.0, 30.0)
+    _run_pair(target_half, "sum", True, True, 0.5, 30.0)
+    _run_pair(target_half, "mean", True, False, 1.0, None)
+    _run_pair(target_half, "mean", False, False, float("nan"), 30.0)
+    _run_pair(target_all_ign, "mean", True, True, 1.0, 30.0)
+    _run_pair(target_all_ign, "sum", False, False, float("nan"), 30.0)
+
+    # Argmax-free y_beaten token_accuracy parity (return_token_accuracy=True, return_predicted_tokens=False) across
+    # exact left/right ties within and across 8192-column blocks and in the partial tail block.
+    v_tie = 20000  # 2 full 8192 blocks (0..16383) + tail block (16384..19999)
+    h_tie = torch.eye(8, device=device, dtype=torch.float32)
+    w_tie = torch.full((v_tie, 8), -2.0, device=device, dtype=torch.float32)
+    y_tie = torch.tensor([10000, 10000, 10000, 10000, 10000, 18000, 18000, 18000], device=device, dtype=torch.int64)
+    # Row 0: unique winner at y=10000 -> 1
+    w_tie[10000, 0] = 5.0
+    # Row 1: exact tie in earlier full block (c=100 < 8192 <= y=10000) -> 0
+    w_tie[10000, 1] = 5.0
+    w_tie[100, 1] = 5.0
+    # Row 2: exact tie in same full block to the left (c=9000 < y=10000) -> 0
+    w_tie[10000, 2] = 5.0
+    w_tie[9000, 2] = 5.0
+    # Row 3: exact tie in same full block to the right (y=10000 < c=11000) -> 1
+    w_tie[10000, 3] = 5.0
+    w_tie[11000, 3] = 5.0
+    # Row 4: exact tie in later tail block (y=10000 < c=17000) -> 1
+    w_tie[10000, 4] = 5.0
+    w_tie[17000, 4] = 5.0
+    # Row 5: unique winner in tail block (y=18000) -> 1
+    w_tie[18000, 5] = 5.0
+    # Row 6: exact tie in tail block to the left (c=17500 < y=18000) -> 0
+    w_tie[18000, 6] = 5.0
+    w_tie[17500, 6] = 5.0
+    # Row 7: exact tie in tail block to the right (y=18000 < c=19500) -> 1
+    w_tie[18000, 7] = 5.0
+    w_tie[19500, 7] = 5.0
+    expected_acc = 5.0 / 8.0
+    for sc in (30.0, None):
+        out_fast = liger_fused_linear_cross_entropy(
+            h_tie, w_tie, y_tie, softcap=sc, return_token_accuracy=True, return_predicted_tokens=False
+        )
+        out_pred = liger_fused_linear_cross_entropy(
+            h_tie, w_tie, y_tie, softcap=sc, return_token_accuracy=True, return_predicted_tokens=True
+        )
+        torch.testing.assert_close(
+            out_fast.token_accuracy, torch.tensor(expected_acc, device=device), rtol=0, atol=1e-6
+        )
+        torch.testing.assert_close(out_fast.token_accuracy, out_pred.token_accuracy, rtol=0, atol=1e-6)
+    # Also exercise HAS_SOFTCAP=False in _softcap_scale_ce_kernel via valid_vocab truncation + boundary y (0, 8192,
+    # 18999) + decoy logit in padded tail + NaN target logit (must report 0.0 accuracy).
+    h_b = torch.eye(4, device=device, dtype=torch.float32)
+    w_b = torch.full((v_tie, 4), -2.0, device=device, dtype=torch.float32)
+    y_b = torch.tensor([0, 8192, 18999, 100], device=device, dtype=torch.int64)
+    w_b[0, 0] = 5.0
+    w_b[19500, 0] = 9.0  # padded tail beyond valid_vocab=19000 must be ignored -> row 0 wins (1)
+    w_b[8192, 1] = 5.0
+    w_b[8191, 1] = 5.0  # tie in preceding block right at boundary -> row 1 beaten (0)
+    w_b[18999, 2] = 5.0
+    w_b[19100, 2] = 9.0  # padded tail ignored -> row 2 wins (1)
+    w_b[100, 3] = float("nan")  # NaN target logit -> must report 0 (beaten)
+    _, acc_trunc, _ = _SyncFreeFusedLinearCrossEntropy.apply(
+        h_b, w_b, y_b, None, -100, "mean", None, torch.float32, True, False, 1.0, 19000, None
+    )
+    torch.testing.assert_close(acc_trunc, torch.tensor(0.5, device=device), rtol=0, atol=1e-6)
+    log("  flce_ignored_row_compaction (50%/100% ignored, mean/sum, softcap/plain, NaN grad, y_beaten ties): PASS")
+
+
+def _check_flce_single_pass_trained_head(device) -> None:
+    """Single-pass trained-head softcap FLCE matches the 2-pass softcap path across Zipfian/correlated hot-token
+    targets, padded ``valid_vocab``, uncompacted NaN-on-ignored rows, multi-chunk accumulation, pre-scale folding
+    (``loss_divisor`` / ``WORLD_SIZE > 1`` / non-unit & zero ``grad_output`` / ``logit_scale``), CUDA autocast with
+    fp32 master weights, ``int32`` targets, weight-only grad, bf16 non-swamping fallback, and deterministic mode."""
+    torch.manual_seed(SEED + 17)
+    # 1024 * 32768 = 33.55M >= _COMPACT_MIN_LOGITS (32M) so compaction genuinely runs on every compacted case.
+    n_rows, hidden, vocab = 1024, 256, 32768
+    x0 = torch.randn(n_rows, hidden, device=device, dtype=torch.bfloat16)
+    w0 = torch.randn(vocab, hidden, device=device, dtype=torch.bfloat16) * 0.02
+    # Zipfian hot-token targets (~20% token 0) + ~33% ignored rows to stress both index_add_ and compaction.
+    y0 = torch.randint(0, vocab, (n_rows,), device=device, dtype=torch.int64)
+    y0[::5] = 0
+    y0[::3] = -100
+
+    def _run_compare(
+        x_in,
+        w_in,
+        target,
+        *,
+        req_x=True,
+        reduction="mean",
+        accum_dtype=torch.float32,
+        logit_scale=1.0,
+        valid_vocab=None,
+        loss_divisor=None,
+        grad_val=1.0,
+        force_uncompacted=False,
+        budget_bytes=None,
+        use_autocast=False,
+        rtol=2e-2,
+        atol=2e-2,
+    ):
+        results = {}
+        orig_budget = ce_mod._FLCE_LOGITS_BUDGET_BYTES
+        orig_compact_min = ce_mod._TRAINED_SOFTCAP_COMPACT_MIN_ROWS
+        prev_debug = torch.cuda.get_sync_debug_mode()
+        try:
+            if budget_bytes is not None:
+                ce_mod._FLCE_LOGITS_BUDGET_BYTES = budget_bytes
+            if force_uncompacted:
+                torch.cuda.set_sync_debug_mode("warn")
+            else:
+                ce_mod._TRAINED_SOFTCAP_COMPACT_MIN_ROWS = 256
+            # return_predicted_tokens=True forces the 2-pass _softcap_scale_ce_kernel reference.
+            for mode_name, ret_pred in (("two_pass", True), ("single_pass", False)):
+                x = x_in.clone().requires_grad_(req_x)
+                w = w_in.clone().requires_grad_(True)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_autocast):
+                    loss, acc, _ = _SyncFreeFusedLinearCrossEntropy.apply(
+                        x,
+                        w,
+                        target,
+                        None,
+                        -100,
+                        reduction,
+                        30.0,
+                        accum_dtype,
+                        True,
+                        ret_pred,
+                        logit_scale,
+                        valid_vocab,
+                        None,
+                        loss_divisor,
+                    )
+                loss.backward(torch.tensor(grad_val, device=device, dtype=loss.dtype))
+                results[mode_name] = (
+                    loss.detach(),
+                    acc.detach(),
+                    None if x.grad is None else x.grad.detach(),
+                    w.grad.detach(),
+                )
+        finally:
+            ce_mod._FLCE_LOGITS_BUDGET_BYTES = orig_budget
+            ce_mod._TRAINED_SOFTCAP_COMPACT_MIN_ROWS = orig_compact_min
+            torch.cuda.set_sync_debug_mode(prev_debug)
+        ref, got = results["two_pass"], results["single_pass"]
+        torch.testing.assert_close(got[0], ref[0], rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(got[1], ref[1], rtol=1e-5, atol=1e-5)
+        if torch.isnan(torch.tensor(grad_val)):
+            if req_x:
+                assert torch.isnan(got[2]).all()
+            assert torch.isnan(got[3]).all()
+        else:
+            if req_x:
+                torch.testing.assert_close(got[2], ref[2], rtol=rtol, atol=atol)
+            torch.testing.assert_close(got[3], ref[3], rtol=rtol, atol=atol)
+
+    # Compacted fp32 accum + loss_divisor + WORLD_SIZE > 1 + non-unit/zero/NaN grad_output + logit_scale.
+    _run_compare(x0, w0, y0, reduction="mean", grad_val=1.0)
+    _run_compare(x0, w0, y0, reduction="mean", grad_val=0.0)
+    with patch.dict(os.environ, {"WORLD_SIZE": "8"}):
+        _run_compare(x0, w0, y0, reduction="sum", loss_divisor=torch.tensor(400.0, device=device), grad_val=8.0)
+        _run_compare(x0, w0, y0, reduction="sum", loss_divisor=torch.tensor(400.0, device=device), grad_val=2.5)
+    _run_compare(x0, w0, y0, reduction="mean", logit_scale=0.5, grad_val=1.0)
+    _run_compare(x0, w0, y0, reduction="mean", grad_val=float("nan"))
+    # Padded-tail valid_vocab truncation (e.g. Inkling 2).
+    y_trunc = y0.clone()
+    y_trunc = torch.where(y_trunc >= 30000, y_trunc % 30000, y_trunc)
+    _run_compare(x0, w0, y_trunc, valid_vocab=30000)
+    # Correlated non-zero-mean hidden states with 420 active hits on token 0: catches bf16 index_add_ swamping.
+    x_hot = torch.randn(n_rows, hidden, device=device, dtype=torch.bfloat16) * 0.2 + 1.0
+    y_hot = torch.zeros((n_rows,), device=device, dtype=torch.int64)
+    y_hot[420:] = torch.randint(1, vocab, (n_rows - 420,), device=device, dtype=torch.int64)
+    seg_calls: list[torch.dtype] = []
+    orig_seg = ce_mod._segmented_target_add_grad_weight
+
+    def _spy_seg(gw, *args, **kwargs):
+        seg_calls.append(gw.dtype)
+        return orig_seg(gw, *args, **kwargs)
+
+    with patch.object(ce_mod, "_segmented_target_add_grad_weight", _spy_seg):
+        # Single-chunk bf16 weights (both accum_dtype=fp32 and None) take the deterministic FP32 segmented BF16 dW path.
+        _run_compare(x_hot, w0, y_hot, accum_dtype=torch.float32, rtol=1e-2, atol=1e-2)
+        _run_compare(x_hot, w0, y_hot, accum_dtype=None, rtol=1e-2, atol=1e-2)
+        # Non-power-of-two hidden > 1024 (H=1536, gy=2, EVEN_COLS=False, mirroring Gemma 4 H=2816) with hot + ignored.
+        x_wide = torch.randn(n_rows, 1536, device=device, dtype=torch.bfloat16) * 0.2 + 1.0
+        w_wide = torch.randn(4096, 1536, device=device, dtype=torch.bfloat16) * 0.05
+        y_wide = y_hot.clamp(max=4095).clone()
+        y_wide[::5] = -100
+        _run_compare(x_wide, w_wide, y_wide, accum_dtype=torch.float32, force_uncompacted=True, rtol=1e-2, atol=1e-2)
+    assert seg_calls == [torch.bfloat16, torch.bfloat16, torch.bfloat16], (
+        f"expected single-chunk BF16 segmented dW, got {seg_calls}"
+    )
+    # Multi-chunk accum_dtype=None with bf16 weights stays on 2-pass and also matches without swamping.
+    _run_compare(x_hot, w0, y_hot, accum_dtype=None, budget_bytes=256 * vocab * 2, rtol=1e-2, atol=1e-2)
+    # CUDA autocast with fp32 master weights (weight.dtype=fp32, hidden.dtype=bf16, accum_dtype=None -> fp32).
+    _run_compare(x0, w0.float(), y0, accum_dtype=None, use_autocast=True, rtol=1e-2, atol=1e-2)
+    # Multi-chunk accumulation (forces 3 chunks over 640 rows).
+    _run_compare(x0, w0, y0, reduction="mean", budget_bytes=256 * vocab * 2)
+    # Weight-only grad + int32 targets.
+    _run_compare(x0, w0, y0.to(torch.int32), req_x=False, reduction="mean")
+    # Uncompacted parity against 2-pass.
+    _run_compare(x0, w0, y0, force_uncompacted=True)
+    # Uncompacted with NaN in hidden on an ignored row: single-pass must zero ignored hidden rows so neither
+    # U.T @ H_scaled nor index_add_ pollutes grad_weight[0] or active grad_input rows with 0 * NaN.
+    x_zero = x0.clone()
+    x_zero[0].zero_()
+    x_nan = x0.clone()
+    x_nan[0].fill_(float("nan"))
+    y_nan = y0.clone()
+    y_nan[0] = -100
+    prev_debug = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("warn")
+    try:
+        xz = x_zero.clone().requires_grad_(True)
+        wz = w0.clone().requires_grad_(True)
+        loss_z = liger_fused_linear_cross_entropy(
+            xz, wz, y_nan, ignore_index=-100, reduction="mean", softcap=30.0, accum_dtype=torch.float32
+        )
+        loss_z.backward()
+        xn = x_nan.clone().requires_grad_(True)
+        wn = w0.clone().requires_grad_(True)
+        loss_n = liger_fused_linear_cross_entropy(
+            xn, wn, y_nan, ignore_index=-100, reduction="mean", softcap=30.0, accum_dtype=torch.float32
+        )
+        loss_n.backward()
+    finally:
+        torch.cuda.set_sync_debug_mode(prev_debug)
+    assert torch.isfinite(wn.grad).all(), "NaN on ignored hidden row polluted grad_weight"
+    assert torch.isfinite(xn.grad).all(), "NaN on ignored hidden row polluted grad_input"
+    torch.testing.assert_close(xn.grad, xz.grad, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(wn.grad, wz.grad, rtol=1e-2, atol=1e-2)
+    # FP32 inputs (high-precision check).
+    _run_compare(x0.float(), w0.float(), y0, accum_dtype=None, rtol=1e-4, atol=1e-4)
+    # Deterministic mode must fall back cleanly to 2-pass without index_add_ RuntimeError.
+    prev_det = torch.are_deterministic_algorithms_enabled()
+    prev_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        x_det = x0[:64].clone().requires_grad_(True)
+        w_det = w0.clone().requires_grad_(True)
+        loss_det = liger_fused_linear_cross_entropy(
+            x_det, w_det, y0[:64], ignore_index=-100, reduction="mean", softcap=30.0, accum_dtype=torch.float32
+        )
+        loss_det.backward()
+        assert torch.isfinite(x_det.grad).all() and torch.isfinite(w_det.grad).all()
+    finally:
+        torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn_only)
+    # Verify H=2816 (11*256) uses 4-warp 1024-wide row-scale tile rather than 1-warp 256.
+    assert ce_mod._resolve_row_scale_tile(2816) == (ce_mod._SCALE_COLS_PER_CTA, 1024, 4, False)
+    log("  flce_single_pass_trained_head (segmented-bf16, hot-token, valid_vocab, autocast, NaN-ignored, det): PASS")
+
+
+def _check_hybrid_gemma_rms_norm_zero_ulp(device: torch.device) -> None:
+    """Contiguous same-dtype CUDA ``fused_rms_norm(..., casting_mode='gemma', offset=0.0)`` must match ``F.rms_norm``
+    bit-identically in forward (0-ULP) while matching backward gradients via Triton."""
+    torch.manual_seed(SEED)
+    for shape in ((1, 8, 256, 256), (1, 16, 256, 512), (2, 128, 2816)):
+        hidden = shape[-1]
+        x0 = (torch.randn(shape, device=device) * 3.0).to(torch.bfloat16)
+        w0 = torch.empty(hidden, device=device, dtype=torch.bfloat16).normal_(1.0, 0.2)
+        dy = torch.randn(shape, device=device, dtype=torch.bfloat16)
+
+        x_ref = x0.clone().requires_grad_(True)
+        w_ref = w0.clone().requires_grad_(True)
+        y_ref = torch.nn.functional.rms_norm(x_ref, (hidden,), w_ref, 1e-6)
+        y_ref.backward(dy)
+
+        x_got = x0.clone().requires_grad_(True)
+        w_got = w0.clone().requires_grad_(True)
+        y_got = fused_rms_norm(x_got, w_got, 1e-6, casting_mode="gemma", offset=0.0)
+        y_got.backward(dy)
+
+        assert torch.equal(y_got, y_ref), f"shape={shape}: forward drifted from 0-ULP F.rms_norm"
+        assert max_abs_rel_err(x_got.grad, x_ref.grad) < TOL_BF16, f"shape={shape}: dx exceeded tolerance"
+        assert max_abs_rel_err(w_got.grad, w_ref.grad) < TOL_BF16, f"shape={shape}: dw exceeded tolerance"
+
+    # no_grad and fp16 must also match F.rms_norm bit-identically in forward.
+    with torch.no_grad():
+        for dtype in (torch.bfloat16, torch.float16):
+            x_ng = (torch.randn(1, 8, 128, 256, device=device) * 2.0).to(dtype)
+            w_ng = torch.ones(256, device=device, dtype=dtype)
+            assert torch.equal(
+                fused_rms_norm(x_ng, w_ng, 1e-6, casting_mode="gemma", offset=0.0),
+                torch.nn.functional.rms_norm(x_ng, (256,), w_ng, 1e-6),
+            )
+    # Non-contiguous slice must fall back to Triton cleanly without crashing.
+    base = (torch.randn(2, 64, 320, device=device) * 2.0).to(torch.bfloat16)
+    x_nc = base[..., :256].detach().requires_grad_(True)
+    w_nc = torch.ones(256, device=device, dtype=torch.bfloat16, requires_grad=True)
+    y_nc = fused_rms_norm(x_nc, w_nc, 1e-6, casting_mode="gemma", offset=0.0)
+    y_nc.sum().backward()
+    assert torch.isfinite(y_nc).all() and torch.isfinite(x_nc.grad).all() and torch.isfinite(w_nc.grad).all()
+    log("  hybrid_gemma_rms_norm_zero_ulp (256/512/2816 0-ULP fwd + fp16/no_grad + Triton bwd + strided): PASS")
+
+
 @gpu_test_main(min_world_size=1, prefix="test_liger_family_kernels")
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -424,6 +796,8 @@ def run(ctx) -> dict:
     stock = {spec.model_types[0]: _snapshot_stock_classes(spec) for spec in NATIVE_SPECS}
 
     log("\n--- fused head (whole model) ---")
+    record_check(checks, "flce_ignored_row_compaction", lambda: _check_flce_ignored_row_compaction(ctx.device))
+    record_check(checks, "flce_single_pass_trained_head", lambda: _check_flce_single_pass_trained_head(ctx.device))
     for model_type, tiny_config in FUSED_HEAD_FAMILIES.items():
         record_check(
             checks,
@@ -434,6 +808,7 @@ def run(ctx) -> dict:
         )
 
     log("\n--- RMSNorm ---")
+    record_check(checks, "hybrid_gemma_rms_norm_zero_ulp", lambda: _check_hybrid_gemma_rms_norm_zero_ulp(ctx.device))
     for spec in NATIVE_SPECS:
         if spec.rms_norm:
             record_check(

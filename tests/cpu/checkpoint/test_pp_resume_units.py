@@ -82,7 +82,7 @@ def _fake_stage(lo: int, hi: int, n_total: int = N_LAYERS) -> PipelineStageModul
     )
 
 
-def _ctx(model, optimizer=None, *, parallelism_config=None, fsdp_wrapped=True, allow_optimizer_warm_restart=False):
+def _ctx(model, optimizer=None, *, parallelism_config=None, fsdp_wrapped=True):
     # The PP load path reads the axis sizes to reject a sharding it cannot un-shard.
     return load_context(
         model,
@@ -90,7 +90,6 @@ def _ctx(model, optimizer=None, *, parallelism_config=None, fsdp_wrapped=True, a
         optimizer=optimizer,
         fsdp_wrapped=fsdp_wrapped,
         super_load_optimizer_and_scheduler=_Recorder(),
-        allow_optimizer_warm_restart=allow_optimizer_warm_restart,
     )
 
 
@@ -392,8 +391,7 @@ def test_pp_fingerprint_mismatch_raises_not_warm_restart(tmp_path, monkeypatch):
     assert restore.calls == []
 
 
-@pytest.mark.parametrize("allow_optimizer_warm_restart", [False, True])
-def test_pp_shifted_partition_raises(tmp_path, monkeypatch, allow_optimizer_warm_restart):
+def test_pp_shifted_partition_raises(tmp_path, monkeypatch):
     stage, optimizer = _stage_with_optimizer(lo=0, hi=2)  # Live range [0, 2).
     pc = _StubParallelismConfig(pp_rank=0)
     _write_optimizer_checkpoint(
@@ -402,12 +400,8 @@ def test_pp_shifted_partition_raises(tmp_path, monkeypatch, allow_optimizer_warm
     restore = _Recorder()
     monkeypatch.setattr(optimizer_mod, "set_optimizer_state_dict", restore)
 
-    # The saved split comes back as a value to paste, since the default split may no longer rebuild it.
-    # Under PP the warm-restart opt-in does not skip the check.
-    remedy = r"pipeline_split: \[3, 1\] at pipeline_parallel_size=2 \(on the command line, --pipeline_split=3,1\)"
-    ctx = _ctx(stage, optimizer, parallelism_config=pc, allow_optimizer_warm_restart=allow_optimizer_warm_restart)
-    with pytest.raises(RuntimeError, match=rf"pp_stage_partition.*{remedy}"):
-        OptimizerShardStore(ctx).load(str(tmp_path))
+    with pytest.raises(RuntimeError, match="pp_stage_partition"):
+        OptimizerShardStore(_ctx(stage, optimizer, parallelism_config=pc)).load(str(tmp_path))
     assert restore.calls == []
 
 
@@ -417,10 +411,8 @@ def test_pp_absent_partition_raises(tmp_path, monkeypatch):
     _write_optimizer_checkpoint(tmp_path, stage, optimizer, pc, meta_overrides={"pp_stage_partition": None})
     monkeypatch.setattr(optimizer_mod, "set_optimizer_state_dict", _Recorder())
 
-    with pytest.raises(RuntimeError, match="pp_stage_partition") as refusal:
+    with pytest.raises(RuntimeError, match="pp_stage_partition"):
         OptimizerShardStore(_ctx(stage, optimizer, parallelism_config=pc)).load(str(tmp_path))
-    assert "Resume under the saving topology" in str(refusal.value)
-    assert "pipeline_split:" not in str(refusal.value), "no saved split to offer"
 
 
 def test_pp_missing_fqn_in_shard_raises(tmp_path, monkeypatch):

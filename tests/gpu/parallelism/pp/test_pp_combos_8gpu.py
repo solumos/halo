@@ -298,7 +298,10 @@ def run_ep1_dp4(ctx):
         isinstance(p, DTensor) and p.device_mesh.size() == config.stage_world_size for p in expert_params
     )
     checks["no_grad_sync_hooks"] = all(not m._grad_sync_hooks for _, m in ep_modules)
-    checks["clip_is_pp_clip"] = trainer.accelerator.clip_grad_norm_ is pp_clip_grad_norm
+    checks["clip_is_pp_clip"] = (
+        getattr(trainer.accelerator.clip_grad_norm_, "__wrapped__", trainer.accelerator.clip_grad_norm_)
+        is pp_clip_grad_norm
+    )
     checks["no_deferred_sync"] = not trainer._ep_config.sweep_reduces_across_replicas
 
     dp_rank = config.get_data_parallel_rank()

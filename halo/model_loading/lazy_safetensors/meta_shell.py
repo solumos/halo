@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import inspect
 import logging
 import os
 import traceback
@@ -12,10 +14,13 @@ from accelerate import init_empty_weights
 from transformers import PreTrainedModel
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
+from halo.checkpoint.reading import resolve_cached_sharded_dir
 from halo.model_loading.buffer_repair import repair_meta_nonpersistent_buffers
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.model_preparation import find_generation_config
 from halo.models.attention.selection import resolve_build_attn_implementation
+from halo.models.introspection.config_access import has_quantization_config
+from halo.models.introspection.model_classes import mapped_model_class
 from halo.models.introspection.param_roles import fp32_pin_matches
 
 logger = logging.getLogger(__name__)
@@ -84,7 +89,7 @@ def _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_co
         factory = model_class._from_config
     try:
         with init_empty_weights(include_buffers=False):
-            model = factory(config, **kwargs)
+            model = factory(copy.deepcopy(config), **kwargs)
     except Exception as e:
         if isinstance(e, ValueError) and any(
             frame.name == _ATTN_IMPLEMENTATION_CHECK for frame in traceback.extract_tb(e.__traceback__)
@@ -98,6 +103,10 @@ def _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_co
         raise MetaShellBuildError(
             f"Could not build a config-only meta-device shell for {model_class.__name__} ({type(e).__name__}: {e})."
         ) from e
+    # init_empty_weights intercepts register_parameter and breaks weight tying performed inside __init__/post_init;
+    # re-tie outside the context so tied shells share one meta Parameter just like from_pretrained(device_map="meta").
+    if hasattr(model, "tie_weights"):
+        model.tie_weights()
     _apply_fp32_dtype_plan(model, dtype)
     return model
 
@@ -129,36 +138,209 @@ def config_only_parameter_bytes(
     return sum(p.numel() * p.element_size() for p in shell.parameters())
 
 
+def _is_config_only_leaf_ctor(cls: type[nn.Module]) -> bool:
+    """True when ``cls.__init__`` takes only ``(self, config)`` plus an optional ``device`` kwarg."""
+    try:
+        params = list(inspect.signature(cls.__init__).parameters.values())[1:]
+    except (TypeError, ValueError):
+        return False
+    if not params:
+        return False
+    allowed_extra = {"device"}
+    for i, param in enumerate(params):
+        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            return False
+        if i == 0:
+            if param.name != "config":
+                return False
+        elif param.name not in allowed_extra or param.default is inspect.Parameter.empty:
+            return False
+    return True
+
+
+def _scalar_attrs_match(existing: nn.Module, rebuilt: nn.Module) -> bool:
+    """Verify non-tensor scalar attributes on ``existing`` match ``rebuilt`` so defaulted ctor args cannot drift."""
+    for key, val in existing.__dict__.items():
+        if key.startswith("_") or not isinstance(val, (int, float, bool, str, type(None))):
+            continue
+        if key not in rebuilt.__dict__ or rebuilt.__dict__[key] != val:
+            return False
+    return True
+
+
+def _try_graft_from_leaf_module(model: nn.Module, module_name: str, attrs: list[str]) -> list[str]:
+    """Rebuild a parameterless config-backed leaf module (e.g. a rotary embedding) on CPU to materialize its
+    non-persistent buffers without constructing a second model shell; returns any ``attrs`` still stranded."""
+    module = model.get_submodule(module_name)
+    if (
+        isinstance(module, PreTrainedModel)
+        or next(module.parameters(), None) is not None
+        or next(module.children(), None) is not None
+        or getattr(module, "layer_idx", None) is not None
+    ):
+        return attrs
+    sub_config = getattr(module, "config", None)
+    used_parent_config = False
+    if sub_config is None and module_name and "." in module_name and _is_config_only_leaf_ctor(type(module)):
+        # Some leaf rotary modules (e.g. PixtralRotaryEmbedding) take their immediate owning PreTrainedModel's
+        # config in __init__(self, config) without storing self.config.
+        parent = model.get_submodule(module_name.rsplit(".", 1)[0])
+        if isinstance(parent, PreTrainedModel) and getattr(parent, "config", None) is not None:
+            sub_config = parent.config
+            used_parent_config = True
+    if sub_config is None:
+        return attrs
+    try:
+        rebuilt = type(module)(sub_config)
+    except Exception:
+        return attrs
+    if used_parent_config and not _scalar_attrs_match(module, rebuilt):
+        return attrs
+    remaining: list[str] = []
+    for attr in attrs:
+        expected = module._buffers.get(attr)
+        source = rebuilt._buffers.get(attr)
+        if (
+            source is None
+            or source.is_meta
+            or (expected is not None and (source.shape != expected.shape or source.dtype != expected.dtype))
+        ):
+            remaining.append(attr)
+        else:
+            module._buffers[attr] = source.detach().clone()
+    return remaining
+
+
 def _materialize_nonpersistent_buffers_from_config_twin(
     model: nn.Module, model_class, config, dtype, trust_remote_code: bool, **model_kwargs
 ) -> None:
-    """Materialize non-persistent meta buffers locally first, building a config-only twin only if any remain stranded."""
+    """Materialize non-persistent meta buffers without a full model twin whenever possible:
+    (1) local rotary buffer repair, (2) parameterless config-backed leaf rebuild, (3) sub-``PreTrainedModel`` tower
+    twin (e.g. VLM ``vision_tower``), and only as a last resort (4) a full config-only root twin."""
     repaired_locally = repair_meta_nonpersistent_buffers(model, device="cpu")
-    stranded = [
-        (module_name, attr)
-        for module_name, module in model.named_modules()
-        for attr, buf in module._buffers.items()
-        if buf is not None and buf.is_meta and attr in module._non_persistent_buffers_set
-    ]
-    if not stranded:
+    stranded_by_module: dict[str, list[str]] = {}
+    for module_name, module in model.named_modules():
+        for attr, buf in module._buffers.items():
+            if buf is not None and buf.is_meta and attr in module._non_persistent_buffers_set:
+                stranded_by_module.setdefault(module_name, []).append(attr)
+    if not stranded_by_module:
         if repaired_locally:
             logger.info(
                 f"Materialized {repaired_locally} non-persistent buffer(s) locally on {type(model).__name__} "
                 f"(skipped full config twin)"
             )
         return
-    twin = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **model_kwargs)
+    total_stranded = sum(len(attrs) for attrs in stranded_by_module.values())
     grafted = 0
-    for module_name, attr in stranded:
-        source = twin.get_submodule(module_name)._buffers.get(attr)
-        if source is None or source.is_meta:
-            continue
-        model.get_submodule(module_name)._buffers[attr] = source.detach().clone()
-        grafted += 1
+    remaining: list[tuple[str, str]] = []
+    for module_name, attrs in stranded_by_module.items():
+        still = _try_graft_from_leaf_module(model, module_name, attrs)
+        grafted += len(attrs) - len(still)
+        remaining.extend((module_name, attr) for attr in still)
+    # Try rebuilding a small sub-PreTrainedModel (e.g. vision_tower) before constructing a full 100B+ root twin.
+    if remaining:
+        still_remaining: list[tuple[str, str]] = []
+        sub_twins: dict[str, nn.Module | None] = {}
+        for module_name, attr in remaining:
+            parts = module_name.split(".") if module_name else []
+            tower_name: str | None = None
+            for depth in range(len(parts), 0, -1):
+                cand_name = ".".join(parts[:depth])
+                cand = model.get_submodule(cand_name)
+                if isinstance(cand, PreTrainedModel) and getattr(cand, "config", None) is not None:
+                    tower_name = cand_name
+                    break
+            if tower_name is None:
+                still_remaining.append((module_name, attr))
+                continue
+            if tower_name not in sub_twins:
+                tower = model.get_submodule(tower_name)
+                try:
+                    sub_twins[tower_name] = _instantiate_from_config_on_meta(
+                        type(tower), tower.config, dtype, trust_remote_code
+                    )
+                except Exception:
+                    sub_twins[tower_name] = None
+            sub_twin = sub_twins[tower_name]
+            rel_name = module_name[len(tower_name) + 1 :] if module_name != tower_name else ""
+            source = None
+            if sub_twin is not None:
+                try:
+                    source = sub_twin.get_submodule(rel_name)._buffers.get(attr)
+                except AttributeError:
+                    source = None
+            target_mod = model.get_submodule(module_name)
+            expected = target_mod._buffers.get(attr)
+            if (
+                source is None
+                or source.is_meta
+                or (expected is not None and (source.shape != expected.shape or source.dtype != expected.dtype))
+            ):
+                still_remaining.append((module_name, attr))
+            else:
+                target_mod._buffers[attr] = source.detach().clone()
+                grafted += 1
+        remaining = still_remaining
+    if remaining:
+        twin = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **model_kwargs)
+        for module_name, attr in remaining:
+            source = twin.get_submodule(module_name)._buffers.get(attr)
+            if source is None or source.is_meta:
+                continue
+            model.get_submodule(module_name)._buffers[attr] = source.detach().clone()
+            grafted += 1
     logger.info(
-        f"Materialized {grafted}/{len(stranded)} non-persistent buffer(s) the meta dispatch stranded, "
-        f"from a config-only twin of {type(model).__name__}"
+        f"Materialized {grafted}/{total_stranded} remaining non-persistent buffer(s) the meta dispatch stranded "
+        f"for {type(model).__name__}"
     )
+
+
+def _supports_config_only_meta_shell(
+    model_name_or_path: str,
+    model_class,
+    config,
+    trust_remote_code: bool,
+    model_kwargs: dict,
+) -> bool:
+    """True for a local or cached sharded unquantized safetensors checkpoint whose concrete class uses standard HF
+    loading, so building the meta shell from ``config`` skips opening every shard and stranding non-persistent
+    buffers."""
+    if (
+        (trust_remote_code and bool(getattr(config, "auto_map", None)))
+        or has_quantization_config(config)
+        or not isinstance(model_name_or_path, str)
+        or resolve_cached_sharded_dir(
+            model_name_or_path,
+            revision=model_kwargs.get("revision"),
+            local_files_only=bool(model_kwargs.get("local_files_only", False)),
+        )
+        is None
+        or (set(model_kwargs) - {"attn_implementation", "revision", "local_files_only"})
+    ):
+        return False
+    if getattr(model_class, "from_config", None) is not None:
+        if not getattr(model_class, "__module__", "").startswith("transformers."):
+            return False
+        concrete = mapped_model_class(config, model_class)
+    else:
+        concrete = model_class
+    return (
+        isinstance(concrete, type)
+        and issubclass(concrete, PreTrainedModel)
+        and getattr(concrete.from_pretrained, "__func__", None) is PreTrainedModel.from_pretrained.__func__
+        and not getattr(concrete, "_checkpoint_conversion_mapping", None)
+    )
+
+
+def _apply_shell_path_metadata(model: nn.Module, model_name_or_path: str, *, allow_repo_id: bool = False) -> None:
+    """Match ``from_pretrained``'s ``name_or_path`` attributes on a config-built shell."""
+    if os.path.isdir(model_name_or_path) or (
+        allow_repo_id and isinstance(model_name_or_path, str) and model_name_or_path
+    ):
+        model.name_or_path = model_name_or_path
+        cfg = getattr(model, "config", None)
+        if cfg is not None and not getattr(cfg, "_name_or_path", ""):
+            cfg._name_or_path = model_name_or_path
 
 
 def instantiate_on_meta(
@@ -171,15 +353,40 @@ def instantiate_on_meta(
     config_only: bool = False,
     **model_kwargs,
 ) -> nn.Module:
-    """Instantiate on meta at the run's ``dtype``. ``from_pretrained(device_map="meta")`` first (weight tying, custom
-    init); a config-only build when that fails (GLM4's non-Parameter attrs) or under ``config_only``, for an index
-    naming shards this filesystem lacks (a per-node pipeline save)."""
-    model_class = _resolve_remote_code_class(model_class, config, trust_remote_code, model_kwargs.get("revision"))
+    """Instantiate on meta at the run's ``dtype``. Local or cached sharded unquantized checkpoints with standard HF
+    classes build directly from ``config`` (skipping shard opens and buffer grafting); other checkpoints try
+    ``from_pretrained(device_map="meta")`` first and fall back to ``config`` on failure."""
+    revision = model_kwargs.get("revision")
+    model_class = _resolve_remote_code_class(model_class, config, trust_remote_code, revision)
     dtype = resolve_load_dtype(dtype, config)
     if "attn_implementation" in model_kwargs:
         model_kwargs["attn_implementation"] = resolve_build_attn_implementation(
             config, model_kwargs["attn_implementation"]
         )
+    if not config_only and _supports_config_only_meta_shell(
+        model_name_or_path, model_class, config, trust_remote_code, model_kwargs
+    ):
+        config_kwargs = {k: v for k, v in model_kwargs.items() if k not in ("revision", "local_files_only")}
+        try:
+            model = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **config_kwargs)
+        except MetaShellBuildError as e:
+            logger.warning(
+                f"Config-only meta shell fast path failed for {model_class.__name__} ({e}); "
+                f"falling back to from_pretrained(device_map='meta')."
+            )
+        else:
+            # Persistent buffers come from the checkpoint; move them to meta only on this checkpoint-loading fast path
+            # (never on random-init build_config_meta_shell / config_only=True) so stranded_on_meta catches a missed
+            # buffer while non-persistent buffers stay real.
+            for module in model.modules():
+                non_persistent = module._non_persistent_buffers_set
+                for attr, buf in list(module._buffers.items()):
+                    if buf is not None and not buf.is_meta and attr not in non_persistent:
+                        module._buffers[attr] = buf.to("meta")
+            model.eval()
+            _apply_shell_path_metadata(model, model_name_or_path, allow_repo_id=True)
+            _restore_checkpoint_generation_config(model, model_name_or_path, revision)
+            return model
     if not config_only:
         try:
             model = model_class.from_pretrained(
@@ -200,6 +407,8 @@ def instantiate_on_meta(
                 model, model_class, config, dtype, trust_remote_code, **model_kwargs
             )
             return model
-    model = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **model_kwargs)
-    _restore_checkpoint_generation_config(model, model_name_or_path, model_kwargs.get("revision"))
+    config_kwargs = {k: v for k, v in model_kwargs.items() if k not in ("revision", "local_files_only")}
+    model = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **config_kwargs)
+    _apply_shell_path_metadata(model, model_name_or_path)
+    _restore_checkpoint_generation_config(model, model_name_or_path, revision)
     return model

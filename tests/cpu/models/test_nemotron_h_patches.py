@@ -21,20 +21,33 @@ from transformers.models.radio.configuration_radio import RadioConfig
 from halo.checkpoint.tools import adapter_merge
 from halo.data.collators.collator_rules import reject_multi_document_rows
 from halo.data.collators.factory import select_data_collator
+from halo.kernels.causal_conv1d import is_causal_conv1d_supported, uses_fused_causal_conv1d_kernel
+from halo.kernels.grouped_gated_rmsnorm import is_grouped_gated_rmsnorm_supported
+from halo.kernels.mamba2_ssd import is_mamba2_ssd_supported
+from halo.kernels.relu2 import fused_relu2, is_relu2_activation
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.lazy_safetensors.materialization import init_checkpoint_absent_modules
 from halo.model_loading.model_preparation import apply_family_patches, auto_load_model
+from halo.models import kernel_warmups, recompute_terminal
+from halo.models.attention.backend_setup import ensure_flash_mask_memo, is_memoized_all_ones_mask, mark_all_ones_mask
 from halo.models.attention.tree import resolve_tree_plan_options
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import (
+    UPSTREAM_ATTENTION_FORWARD,
+    UPSTREAM_BLOCK_FORWARD,
+    UPSTREAM_CREATE_RECURRENT_ATTENTION_MASK,
     UPSTREAM_MAMBA2_CHUNK_SCAN,
     UPSTREAM_MAMBA2_MIXER_FORWARD,
     UPSTREAM_MAMBA2_MIXER_INIT,
     UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED,
+    UPSTREAM_MLP_FORWARD,
+    UPSTREAM_MODEL_FORWARD,
     UPSTREAM_PEFT_MAMBA_TARGET_CHECK,
     UPSTREAM_RADIO_LAYER_SCALE_INIT,
+    UPSTREAM_RMS_NORM_GATED_FORWARD,
     apply_nemotron_h_patches,
 )
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.segment_markers import reject_pipeline_packed_rows, segment_markers_for
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 from tests.common.nemotron_h import write_tiny_hub_checkpoint
@@ -44,13 +57,24 @@ from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model, w
 _SEED = 1234
 _COMPOSITE = TINY_MOE_VLM_FAMILIES["nemotron_h_omni"]
 _MIXER = nemotron_modeling.NemotronHMamba2Mixer
+_NORM_GATED = nemotron_modeling.NemotronHRMSNormGated
+_MLP = nemotron_modeling.NemotronHMLP
+_ATTN = nemotron_modeling.NemotronHAttention
+_BLOCK = nemotron_modeling.NemotronHBlock
+_MODEL = nemotron_modeling.NemotronHModel
 _SCALE = radio_modeling.RadioLayerScale
 # Not read off the modules here: a test module collected earlier may have built a tiny Nemotron-H, which patches them.
 _STOCK_ATTRIBUTES = {
     (nemotron_modeling, "mamba2_chunk_scan"): UPSTREAM_MAMBA2_CHUNK_SCAN,
     (nemotron_modeling, "mamba2_split_conv1d_scan_combined"): UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED,
+    (nemotron_modeling, "create_recurrent_attention_mask"): UPSTREAM_CREATE_RECURRENT_ATTENTION_MASK,
     (_MIXER, "__init__"): UPSTREAM_MAMBA2_MIXER_INIT,
     (_MIXER, "forward"): UPSTREAM_MAMBA2_MIXER_FORWARD,
+    (_NORM_GATED, "forward"): UPSTREAM_RMS_NORM_GATED_FORWARD,
+    (_MLP, "forward"): UPSTREAM_MLP_FORWARD,
+    (_ATTN, "forward"): UPSTREAM_ATTENTION_FORWARD,
+    (_BLOCK, "forward"): UPSTREAM_BLOCK_FORWARD,
+    (_MODEL, "forward"): UPSTREAM_MODEL_FORWARD,
     (_SCALE, "__init__"): UPSTREAM_RADIO_LAYER_SCALE_INIT,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): UPSTREAM_PEFT_MAMBA_TARGET_CHECK,
 }
@@ -585,12 +609,26 @@ def test_a_training_step_leaves_the_layer_scale_alone(patched):
     "owner_name",
     [
         (nemotron_modeling, "mamba2_chunk_scan"),
+        (nemotron_modeling, "create_recurrent_attention_mask"),
         (_MIXER, "__init__"),
         (_MIXER, "forward"),
+        (_NORM_GATED, "forward"),
+        (_MLP, "forward"),
+        (_ATTN, "forward"),
         (_SCALE, "__init__"),
         (peft_tuners_utils, "_check_lora_target_modules_mamba"),
     ],
-    ids=["chunk_scan", "mixer_init", "mixer_forward", "layer_scale_init", "peft_mamba_check"],
+    ids=[
+        "chunk_scan",
+        "recurrent_attention_mask",
+        "mixer_init",
+        "mixer_forward",
+        "norm_gated_forward",
+        "mlp_forward",
+        "attn_forward",
+        "layer_scale_init",
+        "peft_mamba_check",
+    ],
 )
 def test_a_moved_upstream_signature_refuses_every_patch(stock, monkeypatch, owner_name):
     owner, name = owner_name
@@ -616,14 +654,48 @@ def test_a_peft_release_without_the_mamba_target_check_refuses_every_patch(stock
 
 def test_the_patches_apply_once(stock):
     apply_nemotron_h_patches()
-    patched = (_MIXER.forward, _MIXER.__init__, _SCALE.__init__, peft_tuners_utils._check_lora_target_modules_mamba)
+    patched = (
+        _MIXER.forward,
+        _MIXER.__init__,
+        _NORM_GATED.forward,
+        _MLP.forward,
+        _ATTN.forward,
+        nemotron_modeling.create_recurrent_attention_mask,
+        _SCALE.__init__,
+        peft_tuners_utils._check_lora_target_modules_mamba,
+    )
     apply_nemotron_h_patches()
     assert (
         _MIXER.forward,
         _MIXER.__init__,
+        _NORM_GATED.forward,
+        _MLP.forward,
+        _ATTN.forward,
+        nemotron_modeling.create_recurrent_attention_mask,
         _SCALE.__init__,
         peft_tuners_utils._check_lora_target_modules_mamba,
     ) == patched
+
+
+def test_fused_kernel_gates_and_warmup_registration(patched, monkeypatch):
+    assert nemotron_h._warm_nemotron_h_kernels in kernel_warmups._warmups
+    inputs = _scan_inputs(1, 16)
+    args = _scan_arguments()
+    assert not is_mamba2_ssd_supported(inputs["hidden_states"], inputs["dt"], args["A"], inputs["B"], inputs["C"], 8)
+    x = torch.randn(2, 16, requires_grad=True)
+    w = torch.ones(16)
+    assert not is_grouped_gated_rmsnorm_supported(x, x, w, 8)
+    assert is_relu2_activation(nemotron_modeling.ACT2FN["relu2"])
+    assert not is_relu2_activation(nemotron_modeling.ACT2FN["silu"])
+    assert not is_relu2_activation(torch.nn.functional.relu)
+    out = fused_relu2(x)
+    expected = torch.nn.functional.relu(x).pow(2)
+    assert torch.equal(out, expected)
+    (grad_fused,) = torch.autograd.grad(out.sum(), x, retain_graph=True)
+    (grad_expected,) = torch.autograd.grad(expected.sum(), x)
+    assert torch.equal(grad_fused, grad_expected)
+    monkeypatch.setenv("HALO_FUSED_RELU2", "0")
+    assert torch.equal(fused_relu2(x), expected)
 
 
 @pytest.mark.parametrize(
@@ -753,6 +825,376 @@ def test_the_accessors_tie_nothing_and_change_no_saved_key(tmp_path, monkeypatch
     stock_keys = load_file(tmp_path / "stock" / "model.safetensors")
     assert patched.keys() == stock_keys.keys()
     assert "language_model.lm_head.weight" in patched
+
+
+def test_mamba_mixer_forwards_legacy_cache_params_without_shadowing(patched):
+    """Passing deprecated ``cache_params=`` must not be shadowed by ``cache=None`` when falling back to upstream."""
+
+    class _SpyCache:
+        def __init__(self):
+            self.updated_conv = False
+            self.updated_ssm = False
+
+        def get_conv_state(self, layer_idx, state_idx=0):
+            return None
+
+        def get_recurrent_state(self, layer_idx, state_idx=0):
+            return None
+
+        def is_recording_past(self, layer_idx):
+            return True
+
+        def update_conv_state(self, states, layer_idx, conv_kernel_size=4):
+            self.updated_conv = True
+            return states
+
+        def update_recurrent_state(self, states, layer_idx):
+            self.updated_ssm = True
+
+    config = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    mixer = _MIXER(config, layer_idx=0)
+    hidden = torch.randn(1, 2, config.hidden_size)
+    cache = _SpyCache()
+    with torch.no_grad():
+        out_new = mixer(hidden, cache=cache)
+    cache_legacy = _SpyCache()
+    with torch.no_grad():
+        out_legacy = mixer(hidden, cache_params=cache_legacy)
+    assert cache.updated_conv and cache.updated_ssm
+    assert cache_legacy.updated_conv and cache_legacy.updated_ssm
+    assert torch.equal(out_new, out_legacy)
+
+
+def test_causal_conv1d_cpu_and_env_gates(monkeypatch):
+    x = torch.randn(1, 8, 16)
+    w = torch.randn(16, 4)
+    b = torch.randn(16)
+    assert uses_fused_causal_conv1d_kernel()
+    assert not is_causal_conv1d_supported(x, w, b)
+    monkeypatch.setenv("HALO_FUSED_CAUSAL_CONV1D", "0")
+    assert not uses_fused_causal_conv1d_kernel()
+    assert not is_causal_conv1d_supported(x, w, b)
+
+
+def test_recurrent_attention_mask_memo_avoids_repeat_upstream_calls_and_tracks_version(stock, monkeypatch):
+    calls = 0
+    stock_fn = _STOCK_ATTRIBUTES[(nemotron_modeling, "create_recurrent_attention_mask")]
+
+    def spy(config, inputs_embeds, attention_mask, cache=None, past_key_values=None, **kwargs):
+        nonlocal calls
+        calls += 1
+        if cache is None and past_key_values is not None:
+            return stock_fn(config, inputs_embeds, attention_mask, past_key_values=past_key_values, **kwargs)
+        return stock_fn(config, inputs_embeds, attention_mask, cache=cache, **kwargs)
+
+    monkeypatch.setattr(nemotron_modeling, "create_recurrent_attention_mask", spy)
+    apply_nemotron_h_patches()
+    config = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    embeds = torch.zeros(2, 8)
+    mask = torch.ones(2, 8, dtype=torch.long)
+
+    # Pre-marked all-ones mask bypasses upstream completely (0 syncs).
+    mark_all_ones_mask(mask)
+    assert is_memoized_all_ones_mask(mask)
+    assert nemotron_modeling.create_recurrent_attention_mask(config, embeds, mask) is None
+    assert calls == 0
+
+    # In-place mutation bumps _version and invalidates the memo so padded tokens are never dropped.
+    mask[0, 0] = 0
+    assert not is_memoized_all_ones_mask(mask)
+    out = nemotron_modeling.create_recurrent_attention_mask(config, embeds, mask)
+    assert out is not None and torch.equal(out, mask)
+    assert calls == 1
+
+    # Unmarked all-ones mask syncs once via upstream, then memoizes subsequent calls.
+    fresh_mask = torch.ones(2, 8, dtype=torch.long)
+    assert nemotron_modeling.create_recurrent_attention_mask(config, embeds, fresh_mask) is None
+    assert calls == 2
+    assert nemotron_modeling.create_recurrent_attention_mask(config, embeds, fresh_mask) is None
+    assert calls == 2
+
+    # ensure_flash_mask_memo also populates the all-ones memo on bool masks.
+    bool_mask = torch.ones(2, 8, dtype=torch.bool)
+    ensure_flash_mask_memo(bool_mask, torch.tensor(True))
+    assert is_memoized_all_ones_mask(bool_mask)
+    assert nemotron_modeling.create_recurrent_attention_mask(config, embeds, bool_mask) is None
+    assert calls == 2
+
+
+def test_direct_flash_resolution_gates_dense_and_varlen_and_falls_back_on_masked(patched, monkeypatch):
+    config = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    config._attn_implementation = "flash_attention_3"
+    attn = _ATTN(config, layer_idx=0)
+    dense_fn = object()
+    varlen_fn = object()
+    monkeypatch.setattr(nemotron_h, "_direct_flash_backend", lambda impl: (dense_fn, varlen_fn, True, True, True))
+    monkeypatch.setattr(
+        nemotron_modeling.ALL_ATTENTION_FUNCTIONS,
+        "get_interface",
+        lambda impl, default=None: nemotron_h.flash_attention_forward if impl == "flash_attention_3" else default,
+    )
+
+    class _FakeCudaHidden:
+        is_cuda = True
+        dtype = torch.bfloat16
+
+    class _FakeCudaInt32(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data):
+            return torch.Tensor._make_subclass(cls, data)
+
+        @property
+        def is_cuda(self):
+            return True
+
+    hidden = _FakeCudaHidden()
+    # Unmasked unpacked row -> direct BSHD flash_attn_func.
+    resolved = nemotron_h._resolve_direct_flash(attn, "flash_attention_3", None, 2, 16, hidden, {"use_cache": False})
+    assert resolved is not None and resolved[0] is dense_fn and resolved[1]["causal"] is True and resolved[2] is False
+
+    # Single-document B=1 varlen [0, S] -> upgrades to dense BSHD flash_attn_func.
+    single_varlen = {
+        "cu_seq_lens_q": _FakeCudaInt32(torch.tensor([0, 16], dtype=torch.int32)),
+        "cu_seq_lens_k": _FakeCudaInt32(torch.tensor([0, 16], dtype=torch.int32)),
+        "max_length_q": 16,
+        "max_length_k": 16,
+        "seq_idx": torch.zeros(1, 16, dtype=torch.int32),
+    }
+    res_single = nemotron_h._resolve_direct_flash(attn, "flash_attention_3", None, 1, 16, hidden, single_varlen)
+    assert res_single is not None and res_single[0] is dense_fn and res_single[2] is False
+
+    # Multi-document packed varlen -> direct BSHD flash_attn_varlen_func.
+    multi_varlen = {
+        **single_varlen,
+        "cu_seq_lens_q": _FakeCudaInt32(torch.tensor([0, 8, 16], dtype=torch.int32)),
+        "cu_seq_lens_k": _FakeCudaInt32(torch.tensor([0, 8, 16], dtype=torch.int32)),
+        "max_length_q": 8,
+        "max_length_k": 8,
+    }
+    res_multi = nemotron_h._resolve_direct_flash(attn, "flash_attention_3", None, 1, 16, hidden, multi_varlen)
+    assert (
+        res_multi is not None
+        and res_multi[0] is varlen_fn
+        and res_multi[2] is True
+        and res_multi[1]["max_seqlen_q"] == 8
+        and res_multi[1]["max_seqlen_k"] == 8
+    )
+
+    # seq_idx without varlen markers -> falls back.
+    assert (
+        nemotron_h._resolve_direct_flash(
+            attn, "flash_attention_3", None, 1, 16, hidden, {"seq_idx": torch.zeros(1, 16, dtype=torch.int32)}
+        )
+        is None
+    )
+    # Non-None attention_mask, output_attentions=True, or unknown kwarg -> falls back.
+    assert nemotron_h._resolve_direct_flash(attn, "flash_attention_3", torch.ones(2, 16), 2, 16, hidden, {}) is None
+    assert (
+        nemotron_h._resolve_direct_flash(attn, "flash_attention_3", None, 2, 16, hidden, {"output_attentions": True})
+        is None
+    )
+    assert nemotron_h._resolve_direct_flash(attn, "flash_attention_3", None, 2, 16, hidden, {"custom_arg": 1}) is None
+
+
+def test_rng_free_ckpt_wraps_clean_blocks_and_skips_hooks_or_dropout(patched):
+    model = NemotronHForCausalLM(NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)).train()
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    clean_block = model.model.layers[0]
+    clean_block._gradient_checkpointing_func._ep_scoped = True
+    nemotron_h._install_rng_free_ckpt(clean_block)
+    assert getattr(clean_block._gradient_checkpointing_func, nemotron_h._NO_RNG_CKPT_ATTR, False)
+    assert getattr(clean_block._gradient_checkpointing_func, "_ep_scoped", False)
+
+    hooked_block = model.model.layers[1]
+    handle = hooked_block.register_forward_hook(lambda mod, inp, out: out)
+    try:
+        nemotron_h._install_rng_free_ckpt(hooked_block)
+        assert not getattr(hooked_block._gradient_checkpointing_func, nemotron_h._NO_RNG_CKPT_ATTR, False)
+    finally:
+        handle.remove()
+
+    dropout_block = model.model.layers[2]
+    dropout_block.extra_drop = torch.nn.Dropout(p=0.1)
+    nemotron_h._install_rng_free_ckpt(dropout_block)
+    assert not getattr(dropout_block._gradient_checkpointing_func, nemotron_h._NO_RNG_CKPT_ATTR, False)
+
+
+def test_block_chaining_pair_roundtrip_matches_unfused_under_reentrant_gc(patched):
+    """Chained ``(residual, mixer_out)`` positional handoff across reentrant GC blocks matches unfused fwd+bwd."""
+    cfg = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    torch.manual_seed(_SEED)
+    ref = NemotronHForCausalLM(cfg).train()
+    ref.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    chained = NemotronHForCausalLM(cfg).train()
+    chained.load_state_dict(ref.state_dict())
+    chained.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+
+    ids = _row_ids(16)
+    out_ref = ref.model(input_ids=ids, use_cache=False).last_hidden_state
+    out_ref.sum().backward()
+
+    h = chained.model.embeddings(ids)
+    pos = torch.arange(h.shape[1]).unsqueeze(0)
+    prev = None
+    for idx, blk in enumerate(chained.model.layers):
+        ret_pair = idx < len(chained.model.layers) - 1
+        if prev is not None:
+            res = blk(h, None, None, pos, False, prev, _return_residual_pair=ret_pair)
+        else:
+            res = blk(
+                h, attention_mask=None, position_ids=pos, cache=None, use_cache=False, _return_residual_pair=True
+            )
+        if ret_pair:
+            h, prev = res
+        else:
+            h, prev = res, None
+    out_chained = chained.model.norm_f(h)
+    out_chained.sum().backward()
+
+    assert _rel(out_chained, out_ref) < _EXACT
+    for (name, p_ref), (_, p_ch) in zip(ref.named_parameters(), chained.named_parameters(), strict=True):
+        if p_ref.grad is None:
+            assert p_ch.grad is None, name
+        else:
+            assert p_ch.grad is not None, name
+            assert _rel(p_ch.grad, p_ref.grad) < _EXACT * 10, name
+
+
+def test_recompute_skip_terminal_linear_and_add_match_exact_grads_and_guard_unsafe_paths(patched, monkeypatch):
+    """Scoped reentrant GC skips terminal ``down_proj`` and residual add in Pass-2 recompute with exact grads, while
+    refusing non-reentrant GC, unscoped calls, anomaly detection, hooks, subclassed linears, and routed experts."""
+    cfg = NemotronHConfig(
+        **{
+            **TINY_NEMOTRON_H_CONFIG,
+            "num_hidden_layers": 3,
+            "layers_block_type": ["mamba", "mlp", "moe"],
+        }
+    )
+    torch.manual_seed(_SEED)
+    ref = NemotronHForCausalLM(cfg).train()
+    gc_model = NemotronHForCausalLM(cfg).train()
+    gc_model.load_state_dict(ref.state_dict())
+    enable_scoped_gradient_checkpointing(gc_model, gradient_checkpointing_kwargs={"use_reentrant": True})
+
+    skipped_linear_ids: list[int] = []
+    skipped_adds = 0
+    orig_skip_lin = recompute_terminal.SkipFwdLinear.apply
+    orig_skip_add = recompute_terminal.SkipFwdAdd.apply
+
+    def spy_lin(x, w):
+        skipped_linear_ids.append(id(w))
+        return orig_skip_lin(x, w)
+
+    def spy_add(a, b):
+        nonlocal skipped_adds
+        skipped_adds += 1
+        return orig_skip_add(a, b)
+
+    monkeypatch.setattr(recompute_terminal.SkipFwdLinear, "apply", staticmethod(spy_lin))
+    monkeypatch.setattr(recompute_terminal.SkipFwdAdd, "apply", staticmethod(spy_add))
+
+    ids = _row_ids(12)
+    out_ref = ref.model(input_ids=ids, use_cache=False).last_hidden_state
+    out_ref.sum().backward()
+
+    out_gc = gc_model.model(input_ids=ids, use_cache=False).last_hidden_state
+    assert skipped_linear_ids == [] and skipped_adds == 0, "Pass 1 must never skip forward ops"
+    out_gc.sum().backward()
+
+    mlp_block = gc_model.model.layers[1]
+    moe_block = gc_model.model.layers[2]
+    expected_w_ids = {id(mlp_block.mixer.down_proj.weight), id(moe_block.mixer.shared_experts.down_proj.weight)}
+    assert set(skipped_linear_ids) == expected_w_ids, "only dense MLP and MoE shared_experts down_proj should skip"
+    assert skipped_adds == len(gc_model.model.layers)
+    assert torch.allclose(out_gc, out_ref, atol=1e-6, rtol=1e-5)
+    for (name, p_ref), (_, p_gc) in zip(ref.named_parameters(), gc_model.named_parameters(), strict=True):
+        if p_ref.grad is None:
+            assert p_gc.grad is None, name
+        else:
+            assert p_gc.grad is not None, name
+            assert _rel(p_gc.grad, p_ref.grad) < _EXACT * 10, name
+
+    # Non-reentrant GC must refuse skipping.
+    nr_model = NemotronHForCausalLM(cfg).train()
+    nr_model.load_state_dict(ref.state_dict())
+    enable_scoped_gradient_checkpointing(nr_model, gradient_checkpointing_kwargs={"use_reentrant": False})
+    skipped_linear_ids.clear()
+    skipped_adds = 0
+    nr_model.model(input_ids=ids, use_cache=False).last_hidden_state.sum().backward()
+    assert skipped_linear_ids == [] and skipped_adds == 0
+
+    # Anomaly detection and user forward hooks must refuse skipping.
+    skipped_linear_ids.clear()
+    skipped_adds = 0
+    with torch.autograd.detect_anomaly():
+        gc_model.model(input_ids=ids, use_cache=False).last_hidden_state.sum().backward()
+    assert skipped_linear_ids == [] and skipped_adds == 0
+
+    handle = mlp_block.mixer.down_proj.register_forward_hook(lambda mod, inp, out: out)
+    try:
+        skipped_linear_ids.clear()
+        gc_model.model(input_ids=ids, use_cache=False).last_hidden_state.sum().backward()
+        assert id(mlp_block.mixer.down_proj.weight) not in skipped_linear_ids
+    finally:
+        handle.remove()
+
+    # Unscoped block calls (no active RecomputeScope) and subclassed nn.Linear must refuse skipping.
+    skipped_linear_ids.clear()
+    skipped_adds = 0
+    x_standalone = torch.randn(1, 12, cfg.hidden_size, requires_grad=True)
+    ref.model.layers[1](x_standalone).sum().backward()
+    assert skipped_linear_ids == [] and skipped_adds == 0
+
+    class _SubLinear(torch.nn.Linear):
+        pass
+
+    orig_down = mlp_block.mixer.down_proj
+    sub_down = _SubLinear(orig_down.in_features, orig_down.out_features, bias=False)
+    sub_down.weight.data.copy_(orig_down.weight.data)
+    mlp_block.mixer.down_proj = sub_down
+    try:
+        skipped_linear_ids.clear()
+        gc_model.model(input_ids=ids, use_cache=False).last_hidden_state.sum().backward()
+        assert id(sub_down.weight) not in skipped_linear_ids
+    finally:
+        mlp_block.mixer.down_proj = orig_down
+
+
+def test_fused_nope_qkv_linear_uses_contiguous_weight_alias_in_grad_mode(patched):
+    """``_FusedNoPEQKVLinear`` uses the zero-copy contiguous QKV alias in forward and produces exact gradients."""
+    torch.manual_seed(_SEED)
+    hidden = 16
+    dq, dk, dv = 16, 8, 8
+    backing = torch.randn(dq + dk + dv, hidden)
+    w_q = backing[:dq].clone().detach().requires_grad_(True)
+    w_k = backing[dq : dq + dk].clone().detach().requires_grad_(True)
+    w_v = backing[dq + dk :].clone().detach().requires_grad_(True)
+    # Build contiguous back-to-back views sharing one storage (as FSDP2 unsharded params do).
+    shared_buf = backing.clone().requires_grad_(True)
+    w_q_v = shared_buf[:dq]
+    w_k_v = shared_buf[dq : dq + dk]
+    w_v_v = shared_buf[dq + dk :]
+    with torch.no_grad():
+        assert nemotron_h._try_alias_cat3_dim0_no_grad(w_q_v, w_k_v, w_v_v) is not None
+
+    x_ref = torch.randn(2, 6, hidden, requires_grad=True)
+    x_fused = x_ref.detach().clone().requires_grad_(True)
+    q_r = torch.nn.functional.linear(x_ref, w_q)
+    k_r = torch.nn.functional.linear(x_ref, w_k)
+    v_r = torch.nn.functional.linear(x_ref, w_v)
+    q_f, k_f, v_f = nemotron_h._FusedNoPEQKVLinear.apply(x_fused, w_q_v, w_k_v, w_v_v)
+    assert q_f.untyped_storage().data_ptr() == k_f.untyped_storage().data_ptr() == v_f.untyped_storage().data_ptr()
+    assert torch.allclose(q_f, q_r, atol=1e-6)
+    assert torch.allclose(k_f, k_r, atol=1e-6)
+    assert torch.allclose(v_f, v_r, atol=1e-6)
+
+    gq, gk, gv = torch.randn_like(q_r), torch.randn_like(k_r), torch.randn_like(v_r)
+    (q_r * gq).sum().add((k_r * gk).sum()).add((v_r * gv).sum()).backward()
+    (q_f * gq).sum().add((k_f * gk).sum()).add((v_f * gv).sum()).backward()
+    assert torch.allclose(x_fused.grad, x_ref.grad, atol=1e-5)
+    assert torch.allclose(shared_buf.grad[:dq], w_q.grad, atol=1e-5)
+    assert torch.allclose(shared_buf.grad[dq : dq + dk], w_k.grad, atol=1e-5)
+    assert torch.allclose(shared_buf.grad[dq + dk :], w_v.grad, atol=1e-5)
 
 
 if __name__ == "__main__":

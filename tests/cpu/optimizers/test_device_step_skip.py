@@ -125,5 +125,23 @@ def test_a_settled_step_keeps_no_state_alive(skipped):
     assert old() is None, "the settled step's record keeps the replaced optimizer state alive"
 
 
+def test_steady_state_skip_records_no_per_param_state_dicts_and_rolls_back_step():
+    """Once every param has initialized state, a flagged step skips per-param dict copies yet still rolls back step."""
+    params, optimizer = adamw_bf16_builder("cpu")()
+    for p in params:
+        p.grad = torch.ones_like(p)
+    optimizer.step()
+    steps_before = [optimizer.state[p]["step"] for p in params]
+
+    optimizer.skip_next_step_if(torch.tensor(True))
+    optimizer.step()
+    assert optimizer._state_before_step is None
+    assert optimizer._step_only_groups is not None
+
+    optimizer.settle_step(skipped=True)
+    assert [optimizer.state[p]["step"] for p in params] == steps_before
+    assert optimizer._step_only_groups is None
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -19,11 +19,13 @@ from halo.checkpoint.parallel.ep import _reject_unmergeable_hub_keys
 from halo.distributed.context_parallel.config import CPConfigError
 from halo.distributed.context_parallel.model_rules import reject_unsupported_ulysses_model
 from halo.distributed.expert_parallel.deepep.capacity import padded_wire_hidden
+from halo.distributed.expert_parallel.families import nemotron_h as ep_nemotron_h
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers, ep_claimed_blocks
 from halo.distributed.tensor_parallel.parallelize_attention import reject_unshardable_tp_model
+from halo.kernels.relu2 import is_relu2_activation, uses_fused_relu2_kernel
 from halo.models.moe.balancing import accepts_native_balancing_bias, resolve_balancing_mode, severs_aux_loss
 from halo.models.moe.expert_layout import ExpertLayout, ExpertLayoutKind, to_hub_expert_tensors
 from halo.models.moe.family_specs import (
@@ -365,6 +367,40 @@ def test_the_activation_warm_up_runs_with_autocast_off(cuda_autocast_available):
     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
         assert torch.is_autocast_enabled("cuda"), "premise: autocast is on around the warm-up"
         assert layer._warm_expert_activation(tokens).dtype == torch.bfloat16
+
+
+def test_expert_activation_dispatches_latched_relu2_to_fused_kernel(monkeypatch):
+    """Latched ``relu2`` routes through ``fused_relu2``; a swapped ``act_fn`` bypasses it and ``_glu_combine_name``
+    stays ``'none (gateless)'``."""
+    block, layer = _wrapped_block()
+    assert layer._use_fused_relu2 is True
+    assert layer._glu_combine_name() == "none (gateless)"
+    assert layer.act_fn is not None and type(layer.act_fn) is type(block.experts.act_fn)
+    assert is_relu2_activation(block.experts.act_fn)
+    assert not is_relu2_activation(nn.SiLU())
+
+    fused_calls = []
+
+    def spy(x):
+        fused_calls.append(x.shape)
+        return F.relu(x).pow(2)
+
+    monkeypatch.setattr(ep_nemotron_h, "fused_relu2", spy)
+    tokens = torch.randn(4, M)
+    out = layer._expert_activation(tokens)
+    assert fused_calls == [tokens.shape]
+    assert torch.equal(out, F.relu(tokens).pow(2))
+
+    # Swapping act_fn invalidates the latch and calls the replacement eagerly.
+    layer.act_fn = nn.SiLU()
+    out_swapped = layer._expert_activation(tokens)
+    assert len(fused_calls) == 1
+    assert torch.equal(out_swapped, F.silu(tokens))
+
+    monkeypatch.setenv("HALO_FUSED_RELU2", "0")
+    assert not uses_fused_relu2_kernel()
+    monkeypatch.setenv("HALO_FUSED_RELU2", "1")
+    assert uses_fused_relu2_kernel()
 
 
 def test_the_export_writes_every_expert_in_the_release_shape():

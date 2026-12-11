@@ -250,13 +250,22 @@ def segment_marker_kwargs(position_ids: torch.Tensor, markers: SegmentMarkers) -
 def single_row_varlen_kwargs(batch: Mapping[str, Any]) -> dict[str, torch.Tensor | int]:
     """Of a batch that is one ``[1, S]`` document without padding. Without it, transformers' flash path tests the row
     for packing in every attention layer (``_is_packed_sequence``, a device sync) before running its dense kernel."""
+    if "cu_seq_lens_q" in batch:
+        return {}
     input_ids, attention_mask = batch["input_ids"], batch.get("attention_mask")
     position_ids = batch.get("position_ids")
     if input_ids.shape[0] != 1 or (attention_mask is not None and not bool(attention_mask.all())):
         return {}
     if position_ids is not None and positions_restart(position_ids):
         return {}
-    return segment_marker_kwargs(torch.arange(input_ids.shape[1]).unsqueeze(0), SegmentMarkers(cu_seq_lens=True))
+    seq_len = input_ids.shape[1]
+    cu_seq_lens = torch.tensor([0, seq_len], dtype=torch.int32)
+    return {
+        "cu_seq_lens_q": cu_seq_lens,
+        "cu_seq_lens_k": cu_seq_lens,
+        "max_length_q": seq_len,
+        "max_length_k": seq_len,
+    }
 
 
 def packed_row_segment_kwargs(position_ids: torch.Tensor, markers: SegmentMarkers) -> dict[str, torch.Tensor | int]:

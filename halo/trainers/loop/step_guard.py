@@ -37,6 +37,8 @@ class NonFiniteStepGuardMixin:
     # That step's norm in host memory (pinned on CUDA), and the event its copy completes at.
     _verdict_norm: torch.Tensor | None = None
     _verdict_copied: torch.cuda.Event | None = None
+    # ``(step, float norm)`` already read on the host, forwarded to HF's log pass so it skips ``grad_norm.item()``.
+    _settled_verdict_norm: tuple[int, float] | None = None
     _nonfinite_streak = 0
     _nonfinite_steps_skipped = 0
     # Skipped steps of the training run and of its logging window: transformers divides the run's and a window's
@@ -145,6 +147,7 @@ class NonFiniteStepGuardMixin:
     def _record_verdict(self, step: int, norm: float) -> bool:
         """COLLECTIVE on a non-finite ``norm``. Whether ``step`` may be applied; counts, warns or raises on one that
         may not."""
+        self._settled_verdict_norm = (step, norm)
         if math.isfinite(norm):
             self._nonfinite_streak = 0
             return True
@@ -192,6 +195,7 @@ class NonFiniteStepGuardMixin:
         """Settle a verdict an earlier run left when it raised, ahead of any optimizer-state load, and count skipped
         steps from zero, as transformers restarts its accumulators."""
         self._settle_device_verdict()
+        self._settled_verdict_norm = None
         self._run_steps_skipped = self._window_steps_skipped = 0
         return super()._init_training_state(*args, **kwargs)
 
@@ -208,6 +212,12 @@ class NonFiniteStepGuardMixin:
         control = self.control
         if control.should_log or control.should_evaluate or control.should_save:
             self._settle_device_verdict()
+        settled = self._settled_verdict_norm
+        if settled is not None and settled[0] == self.state.global_step:
+            if args and isinstance(args[0], torch.Tensor):
+                args = (settled[1], *args[1:])
+            elif isinstance(kwargs.get("grad_norm"), torch.Tensor):
+                kwargs = {**kwargs, "grad_norm": settled[1]}
         window = self.state.global_step - self._globalstep_last_logged
         applied = window - self._window_steps_skipped
         self._window_loss_scale = window / applied if applied else math.nan

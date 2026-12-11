@@ -132,7 +132,6 @@ def _offline_grpo_reference(*, reset_sinks):
         tokenizer=_tokenizer(),
         peft_config=None,
         attn_default=None,
-        is_vlm=False,
     )
 
 

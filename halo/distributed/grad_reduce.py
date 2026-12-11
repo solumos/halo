@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
 import torch
@@ -87,7 +88,7 @@ class SumGradAcrossGroup(torch.autograd.Function):
 
 
 def agree_grad_presence(
-    params: list[torch.nn.Parameter], group: dist.ProcessGroup | None = None
+    params: Sequence[torch.nn.Parameter], group: dist.ProcessGroup | None = None
 ) -> list[torch.nn.Parameter]:
     """COLLECTIVE over ``group``: the ``params`` some rank has a gradient for, zero-filled where absent; the rest keep
     ``grad is None``. Grad presence is rank-local (a router tie-break, a text-only batch), so a sweep reducing only its
@@ -133,11 +134,33 @@ def _finish_flat_chunk(pending: _PendingChunk, *, divisor: float | None) -> None
     _scale_and_write_back(pending.buf, pending.flat, divisor)
     if not pending.scatter:
         return
+    bucket = pending.bucket
+    if len(bucket) == 1:
+        bucket[0].copy_(pending.flat.view_as(bucket[0]))
+        return
     offset = 0
-    for g in pending.bucket:
+    first_key = (bucket[0].device, bucket[0].dtype)
+    by_bucket: dict[tuple[torch.device, torch.dtype], tuple[list[torch.Tensor], list[torch.Tensor]]] = {
+        first_key: ([], [])
+    }
+    for g in bucket:
         n = g.numel()
-        g.copy_(pending.flat[offset : offset + n].view_as(g))
+        src = pending.flat[offset : offset + n].view_as(g)
         offset += n
+        if n == 0:
+            continue
+        key = (g.device, g.dtype)
+        pair = by_bucket.get(key)
+        if pair is None:
+            pair = ([], [])
+            by_bucket[key] = pair
+        pair[0].append(g)
+        pair[1].append(src)
+    for dsts, srcs in by_bucket.values():
+        if len(dsts) == 1:
+            dsts[0].copy_(srcs[0])
+        elif dsts:
+            torch._foreach_copy_(dsts, srcs)
 
 
 def reduce_grads_bucketed(
@@ -147,11 +170,14 @@ def reduce_grads_bucketed(
     divisor: float | None = None,
     group: dist.ProcessGroup | None = None,
     fp32: bool = False,
-) -> None:
+    async_op: bool = False,
+) -> Callable[[], None] | None:
     """Reduce many gradients in few collectives per dtype, numerically identical to :func:`reduce_grad` per tensor.
-    Every rank of ``group`` must pass matching shapes in the same order so chunk boundaries line up."""
+    Every rank of ``group`` must pass matching shapes in the same order so chunk boundaries line up. With
+    ``async_op=True``, launches up to :data:`BUCKET_MAX_INFLIGHT` chunks and returns a callable that waits, scales,
+    and scatters the remaining in-flight chunks back into ``grads`` (or ``None`` when ``grads`` is empty)."""
     if not grads:
-        return
+        return None
     by_dtype: dict[torch.dtype, list[torch.Tensor]] = defaultdict(list)
     for grad in grads:
         by_dtype[grad.dtype].append(grad)
@@ -171,11 +197,28 @@ def reduce_grads_bucketed(
         if chunk:
             chunks.append(chunk)
 
-    with torch.profiler.record_function("grad_sync.reduce_bucketed"):
+    if async_op:
         inflight: list[_PendingChunk] = []
+        with torch.profiler.record_function("grad_sync.reduce_bucketed.launch"):
+            for chunk in chunks:
+                # Drain before appending so a 2-dtype launch leaves all BUCKET_MAX_INFLIGHT chunks overlapped.
+                if len(inflight) >= BUCKET_MAX_INFLIGHT:
+                    _finish_flat_chunk(inflight.pop(0), divisor=divisor)
+                inflight.append(_launch_flat_chunk(chunk, op=op, group=group, fp32=fp32))
+
+        def _finish() -> None:
+            with torch.profiler.record_function("grad_sync.reduce_bucketed.finish"):
+                while inflight:
+                    _finish_flat_chunk(inflight.pop(0), divisor=divisor)
+
+        return _finish
+
+    with torch.profiler.record_function("grad_sync.reduce_bucketed"):
+        inflight = []
         for chunk in chunks:
-            inflight.append(_launch_flat_chunk(chunk, op=op, group=group, fp32=fp32))
             if len(inflight) >= BUCKET_MAX_INFLIGHT:
                 _finish_flat_chunk(inflight.pop(0), divisor=divisor)
+            inflight.append(_launch_flat_chunk(chunk, op=op, group=group, fp32=fp32))
         for pending in inflight:
             _finish_flat_chunk(pending, divisor=divisor)
+    return None

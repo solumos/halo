@@ -7,15 +7,75 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pyarrow as pa
-from datasets import Dataset
+from datasets import Dataset, DatasetInfo
 from datasets.fingerprint import generate_fingerprint
 from datasets.splits import SplitDict, SplitInfo
+from datasets.table import InMemoryTable
 
 from halo.hardware import available_cpu_count
 
 # Minimum Arrow table size before splitting a single split's IPC output across parallel writer threads.
 FAST_IPC_MIN_SHARD_BYTES = 8 * 1024 * 1024
 FAST_IPC_MAX_SHARDS = 16
+_IPC_EOS_MARKER = b"\xff\xff\xff\xff\x00\x00\x00\x00"
+
+_packed_text_schema_cache: tuple[bytes, DatasetInfo] | None = None
+
+
+def resolve_packed_text_ipc_schema() -> tuple[bytes, DatasetInfo]:
+    """Capture the exact Arrow IPC Schema message bytes (without trailing EOS) and HF ``DatasetInfo`` for
+    packed raw-text ``(input_ids: list<int32>, seq_lengths: list<int32>)`` tables."""
+    global _packed_text_schema_cache
+    if _packed_text_schema_cache is not None:
+        return _packed_text_schema_cache
+    empty_ids = pa.array([], type=pa.list_(pa.int32()))
+    empty_tbl = pa.Table.from_arrays([empty_ids, empty_ids], names=["input_ids", "seq_lengths"])
+    empty_ds = Dataset(InMemoryTable(empty_tbl))
+    hf_meta = json.dumps({"info": {"features": empty_ds.info.features.to_dict()}}).encode("utf-8")
+    schema = empty_tbl.schema.with_metadata({b"huggingface": hf_meta})
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, schema):
+        pass
+    raw = sink.getvalue().to_pybytes()
+    if not raw.endswith(_IPC_EOS_MARKER):
+        raise RuntimeError("Unexpected PyArrow IPC stream EOS marker.")
+    schema_bytes = raw[: -len(_IPC_EOS_MARKER)]
+    if len(schema_bytes) % 8 != 0:
+        raise RuntimeError(f"Expected 8-byte aligned Arrow IPC schema header, got {len(schema_bytes)} bytes.")
+    _packed_text_schema_cache = (schema_bytes, empty_ds.info)
+    return _packed_text_schema_cache
+
+
+def write_ipc_split_sidecars(
+    split_dir: str,
+    *,
+    filenames: list[str],
+    total_arrow_bytes: int,
+    fingerprint: str,
+    info_template: DatasetInfo,
+) -> int:
+    """Write HF ``datasets`` ``state.json`` and ``dataset_info.json`` beside pre-written Arrow IPC stream files."""
+    state = {
+        "_data_files": [{"filename": name} for name in filenames],
+        "_fingerprint": fingerprint,
+        "_format_columns": None,
+        "_format_kwargs": {},
+        "_format_type": None,
+        "_output_all_columns": False,
+        "_split": None,
+    }
+    state_path = os.path.join(split_dir, "state.json")
+    with open(state_path, "w", encoding="utf-8") as handle:
+        json.dump(state, handle, indent=2, sort_keys=True)
+
+    info = info_template.copy()
+    info.dataset_size = total_arrow_bytes
+    info.size_in_bytes = total_arrow_bytes
+    info.splits = None
+    info.write_to_directory(split_dir)
+
+    info_path = os.path.join(split_dir, "dataset_info.json")
+    return total_arrow_bytes + os.path.getsize(info_path) + os.path.getsize(state_path)
 
 
 def _is_simple_scalar_arrow_type(dt: pa.DataType) -> bool:
@@ -92,6 +152,27 @@ def extract_fast_ipc_table(dataset: Dataset) -> pa.Table | None:
     if table.num_rows != len(dataset):
         return None
     return table
+
+
+def write_arrow_ipc_file(table: pa.Table, features: Any, path: str) -> bool:
+    """Write ``table`` directly to a single HF ``datasets``-compatible Arrow IPC stream file when ``table.schema``
+    already matches ``features.arrow_schema`` with simple Arrow types; returns ``False`` to fall back to
+    ``ArrowWriter``."""
+    target_schema = features.arrow_schema
+    if table.schema != target_schema:
+        return False
+    if not all(_is_simple_arrow_type(field.type) for field in table.schema):
+        return False
+    feat_dict = features.to_dict()
+    if not all(_is_simple_feature_dict(f) for f in feat_dict.values()):
+        return False
+    hf_meta = json.dumps({"info": {"features": feat_dict}}).encode("utf-8")
+    merged_meta = {**(table.schema.metadata or {}), b"huggingface": hf_meta}
+    schema = table.schema.with_metadata(merged_meta)
+    with pa.OSFile(path, "wb") as sink, pa.ipc.new_stream(sink, schema) as writer:
+        for batch in table.to_batches():
+            writer.write_batch(batch)
+    return True
 
 
 def write_arrow_ipc_split(

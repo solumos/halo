@@ -32,7 +32,10 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.env import env_flag
+from halo.kernels.moe_permute import unwrap_padded_wire_tensor
 from halo.log import warn_once
+from halo.runtime.collectives import collective_side_stream
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
 
@@ -46,6 +49,9 @@ _warned_env: set = set()
 # Keys apart the private per-layer arenas built when sharing is off.
 _arena_serial = itertools.count()
 _deepep_env_configured = False
+# Per-device (pinned host, CUDA) 1-element int64 scratch pair for side-stream capacity MAX without stalling the
+# default compute stream.
+_capacity_scratch: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 @lru_cache(maxsize=1)
@@ -131,13 +137,23 @@ class _ElasticArena(_Arena):
     """A DeepEP V2 ``ElasticBuffer``: receive-side and grow-only, ``ep_size × tokens/rank × (2·hidden + 4·top_k)``;
     shared only under the capacity dedup, which fixes one capacity for the whole forward."""
 
-    def __init__(self, group, key: tuple, padded_hidden: int, num_topk: int, num_qps: int, deterministic: bool):
+    def __init__(
+        self,
+        group,
+        key: tuple,
+        padded_hidden: int,
+        num_topk: int,
+        num_qps: int,
+        deterministic: bool,
+        prefer_overlap_with_compute: bool = False,
+    ):
         super().__init__(group, key)
         self.padded_hidden = padded_hidden
         self.num_topk = num_topk
         self.num_qps = num_qps
         # DeepEP's deterministic mode places each received token by prefix sums, not an atomic claim.
         self.deterministic = deterministic
+        self.prefer_overlap_with_compute = prefer_overlap_with_compute
         self.capacity = 0
         # A grow retires the old buffer rather than freeing it: an in-flight microbatch's backward may still name
         # it until the optimizer step's backwards are done, where the trainer frees it (free_retired_ep_buffers).
@@ -170,6 +186,9 @@ class _ElasticArena(_Arena):
             # Dispatch asserts `num_qps <= num_allocated_qps`; 0 keeps DeepEP's automatic sizing.
             num_allocated_qps=self.num_qps,
             num_gpu_timeout_secs=DEEPEP_GPU_TIMEOUT_S,
+            # Intra-node synchronous dispatch/combine starves when SMs are reserved for compute overlap; keep
+            # overlap enabled across NVLink domains (RDMA/Gin) or when the shared-expert side stream is on.
+            prefer_overlap_with_compute=self.prefer_overlap_with_compute,
         )
         self.capacity = needed
         return True
@@ -236,6 +255,11 @@ class DeepEPBackend(ABC):
     def buffer(self):
         return self._arena.buffer if self._arena is not None else None
 
+    @property
+    def wire_hidden_dim(self) -> int:
+        """Feature width carried on the transport wire (``hidden_dim`` unless the backend pads it)."""
+        return self._d.hidden_dim
+
     @abstractmethod
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         """COLLECTIVE over the EP group. Build or grow the buffer to serve ``num_tokens`` per rank."""
@@ -276,6 +300,10 @@ class _ElasticBackend(DeepEPBackend):
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
         self._needs_pad = self._padded_hidden != dispatcher.hidden_dim
 
+    @property
+    def wire_hidden_dim(self) -> int:
+        return self._padded_hidden
+
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         d = self._d
         needed = self._resolve_capacity(num_tokens, num_topk)
@@ -283,7 +311,10 @@ class _ElasticBackend(DeepEPBackend):
 
         # A changed top-k reshapes the wire and a changed mode (a forward ahead of Trainer.__init__)
         # rebuilds the buffer, so this layer moves to the arena for the new kind.
-        mode_changed = self._arena is not None and self._arena.deterministic != deterministic
+        prefer_overlap = d.spans_domains or env_flag("HALO_EP_SHARED_OVERLAP")
+        mode_changed = self._arena is not None and (
+            self._arena.deterministic != deterministic or self._arena.prefer_overlap_with_compute != prefer_overlap
+        )
         new_kind = num_topk != self._num_topk or mode_changed
         if self.buffer is not None and needed <= self._arena.capacity and not new_kind:
             return
@@ -294,7 +325,7 @@ class _ElasticBackend(DeepEPBackend):
             self._arena = None
         if self._arena is None:
             self._arena = _ElasticArena.acquire(
-                d.dispatch_group, self._padded_hidden, num_topk, DEEPEP_NUM_QPS, deterministic
+                d.dispatch_group, self._padded_hidden, num_topk, DEEPEP_NUM_QPS, deterministic, prefer_overlap
             )
         # A shared arena already holding `needed` is reused as it is; only a build or grow takes headroom.
         target = needed
@@ -323,9 +354,34 @@ class _ElasticBackend(DeepEPBackend):
                     f"HALO_EP_CAPACITY_DEDUP=0 to size every layer with its own all-reduce."
                 )
             return cached
-        cap = torch.tensor([num_tokens], device="cuda", dtype=torch.int64)
-        dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
-        needed = ep_dispatch_capacity(int(cap.item()))
+        side = (
+            collective_side_stream()
+            if isinstance(d.dispatch_group, dist.ProcessGroup)
+            and dist.get_backend(d.dispatch_group).lower() == dist.Backend.NCCL
+            else None
+        )
+        if side is not None:
+            dev = side.device.index
+            pair = _capacity_scratch.get(dev)
+            if pair is None:
+                pair = (
+                    torch.empty(1, dtype=torch.int64, pin_memory=True),
+                    torch.empty(1, device=side.device, dtype=torch.int64),
+                )
+                _capacity_scratch[dev] = pair
+            host_buf, dev_buf = pair
+            host_buf[0] = num_tokens
+            with torch.cuda.stream(side):
+                dev_buf.copy_(host_buf, non_blocking=True)
+                dist.all_reduce(dev_buf, op=dist.ReduceOp.MAX, group=d.dispatch_group)
+                host_buf.copy_(dev_buf, non_blocking=True)
+            side.synchronize()
+            max_tokens = int(host_buf[0].item())
+        else:
+            cap = torch.tensor([num_tokens], device="cuda", dtype=torch.int64)
+            dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
+            max_tokens = int(cap.item())
+        needed = ep_dispatch_capacity(max_tokens)
         if EP_CAPACITY_DEDUP:
             capacity_scope.store(d.dispatch_group, gid, num_topk, needed)
         return needed
@@ -366,6 +422,8 @@ class _ElasticBackend(DeepEPBackend):
             num_max_tokens_per_rank=self._arena.capacity,
             num_sms=self._resolved_num_sms,
             num_qps=DEEPEP_NUM_QPS,
+            # Routing emits a fresh topk_idx per call and nothing mutates it after dispatch.
+            do_handle_copy=False,
         )
         recv_counts = tuple(handle.num_recv_tokens_per_expert_list)
         return self._slice(recv_x), recv_topk_idx, recv_topk_weights, handle, recv_counts
@@ -380,9 +438,9 @@ class _ElasticBackend(DeepEPBackend):
         return self._slice(grad_x), grad_w
 
     def combine_forward(self, x, topk_weights, handle):
-        combined_x, _, _ = self.buffer.combine(
-            self._pad(x), handle=handle, topk_weights=topk_weights, num_qps=DEEPEP_NUM_QPS
-        )
+        # MoEWeightedUnpermute already applied routing weights and combine_forward discards the returned
+        # combined_topk_weights; passing None skips reducing and writing an unused [T, top_k] fp32 tensor.
+        combined_x, _, _ = self.buffer.combine(self._pad(x), handle=handle, topk_weights=None, num_qps=DEEPEP_NUM_QPS)
         return self._slice(combined_x)
 
     def combine_backward(self, grad_combined_x, handle):
@@ -393,10 +451,14 @@ class _ElasticBackend(DeepEPBackend):
         return self._slice(grad_x)
 
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
-        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
+        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two), reusing a pre-padded
+        ``gather_reduce_rows`` buffer zero-copy when ``t`` carries its verified tail."""
         if not self._needs_pad:
-            return t
+            return t.contiguous()
         hidden = self._d.hidden_dim
+        unwrapped = unwrap_padded_wire_tensor(t, hidden, self._padded_hidden)
+        if unwrapped is not None:
+            return unwrapped
         out = t.new_empty((*t.shape[:-1], self._padded_hidden))
         out[..., :hidden].copy_(t)
         out[..., hidden:].zero_()
@@ -470,6 +532,7 @@ class _LegacyBackend(DeepEPBackend):
             )
 
     def dispatch_forward(self, x, topk_idx, topk_weights):
+        x = x.contiguous()
         n_per_rank, n_per_rdma, n_per_expert, is_in_rank, _ = self.buffer.get_dispatch_layout(
             topk_idx, self._d.num_experts
         )
@@ -485,15 +548,17 @@ class _LegacyBackend(DeepEPBackend):
         return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts)
 
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
-        grad_x, grad_w, _ = self.buffer.combine(grad_recv_x, handle=handle, topk_weights=grad_recv_topk_weights)
+        grad_x, grad_w, _ = self.buffer.combine(
+            grad_recv_x.contiguous(), handle=handle, topk_weights=grad_recv_topk_weights
+        )
         return grad_x, grad_w
 
     def combine_forward(self, x, topk_weights, handle):
-        combined_x, _, _ = self.buffer.combine(x, handle=handle, topk_weights=topk_weights)
+        combined_x, _, _ = self.buffer.combine(x.contiguous(), handle=handle, topk_weights=None)
         return combined_x
 
     def combine_backward(self, grad_combined_x, handle):
-        grad_x, _, _, _, _, _ = self.buffer.dispatch(grad_combined_x, handle=handle)
+        grad_x, _, _, _, _, _ = self.buffer.dispatch(grad_combined_x.contiguous(), handle=handle)
         return grad_x
 
 

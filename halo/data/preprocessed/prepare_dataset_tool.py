@@ -1,6 +1,7 @@
 """The offline preparation tool's run around the bake, behind ``scripts/before_training/prepare_dataset.py``:
 arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
+import atexit
 import contextlib
 import hashlib
 import json
@@ -25,21 +26,17 @@ from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTok
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
-from halo.data.pipeline.coordinated_map import (
-    dataset_num_proc_override,
-    datasets_cache_dir,
-    get_scratch_cache_dir,
-    scratch_dataset_maps,
-)
+from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
 from halo.data.preprocessed.bpe_encoder import (
     DirectTextTokenizer,
     load_direct_text_tokenizer,
     pause_cyclic_gc,
-    peek_bpe_family_from_path,
+    peek_bpe_hints_from_path,
     warm_native_bpe_encoder,
+    warm_native_chat_pack,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.preparation import preprocess_dataset
+from halo.data.preprocessed.preparation import direct_ipc_bake_context, preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
 from halo.data.sources.parquet_reader import (
@@ -67,13 +64,12 @@ _DEFAULT_AUTO_CONFIG_LOAD = AutoConfig.from_pretrained
 _DEFAULT_PARTIAL_STATE = PartialState
 # Env vars set by multi-process launchers; when all are absent and PartialState is unpatched,
 # PartialState().num_processes is 1 without probing accelerator devices.
-_DIST_LAUNCHER_ENV_VARS: tuple[str, ...] = (
+_MULTIPROC_ENV_KEYS: tuple[str, ...] = (
     "WORLD_SIZE",
-    "RANK",
     "LOCAL_RANK",
+    "RANK",
     "GROUP_RANK",
     "SLURM_NTASKS",
-    "SLURM_STEP_NUM_TASKS",
     "SLURM_PROCID",
     "PMI_SIZE",
     "PMIX_SIZE",
@@ -215,9 +211,13 @@ def _load_hf_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     return tokenizer
 
 
+def _warm_parquet_reader_quiet() -> None:
+    with contextlib.suppress(Exception):
+        warm_parallel_parquet_reader()
+
+
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
-    pq_pool: ThreadPoolExecutor | None = None
-    pq_future = None
+    pq_thread: threading.Thread | None = None
     is_default_auto_tok = (
         AutoTokenizer is _DEFAULT_AUTO_TOKENIZER and AutoTokenizer.from_pretrained == _DEFAULT_AUTO_TOKENIZER_LOAD
     )
@@ -228,10 +228,15 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
             and not is_native_parquet_library_loaded()
             and available_cpu_count() >= 4
         ):
-            # Standalone callers (e.g. load_tokenizer followed by load_input_dataset) overlap Parquet's 3 C99 TUs with
-            # BPE's 12-13 TUs on the same 16-core compile wave instead of paying ~60 ms serially during dataset load.
-            pq_pool = ThreadPoolExecutor(max_workers=1)
-            pq_future = pq_pool.submit(warm_parallel_parquet_reader)
+            # Standalone callers (e.g. load_tokenizer followed by load_input_dataset) overlap Parquet's 4 C99 TUs with
+            # BPE's 13-14 TUs on the same 16-core compile wave; wait on exit if still running so temp files clean up.
+            pq_thread = threading.Thread(
+                target=_warm_parquet_reader_quiet,
+                name="halo-parquet-warm",
+                daemon=True,
+            )
+            pq_thread.start()
+            atexit.register(pq_thread.join, 5.0)
         if (
             is_default_auto_tok
             and getattr(config, "mode", None) == "text"
@@ -251,7 +256,8 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
             )
             if direct is not None:
                 logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-                logger.info(f"Tokenizer vocab size: {len(direct)}")
+                if not direct.is_native_encoder_pending:
+                    logger.info(f"Tokenizer vocab size: {len(direct)}")
                 logger.info(f"Pad token: {direct.pad_token}")
                 logger.info(f"EOS token: {direct.eos_token}")
                 return direct
@@ -263,12 +269,10 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
         logger.info(f"EOS token: {tokenizer.eos_token}")
 
         return tokenizer
-    finally:
-        if pq_future is not None:
-            with contextlib.suppress(Exception):
-                pq_future.result()
-        if pq_pool is not None:
-            pq_pool.shutdown(wait=True)
+    except BaseException:
+        if pq_thread is not None:
+            pq_thread.join(timeout=5.0)
+        raise
 
 
 def load_vlm_processor(config: PreprocessingConfig):
@@ -443,19 +447,9 @@ def publish_remote_output(staged: str, output_type: str, output_key: str, args: 
     shutil.rmtree(staged)
 
 
-def _has_distributed_launcher_env() -> bool:
-    """True when multi-process launcher markers, accelerate env, or active ``torch.distributed`` is present."""
-    if has_accelerate_env() or any(var in os.environ for var in _DIST_LAUNCHER_ENV_VARS):
-        return True
-    dist_mod = sys.modules.get("torch.distributed")
-    return dist_mod is not None and bool(dist_mod.is_available() and dist_mod.is_initialized())
-
-
 def bake_scratch_path(destination: str) -> str:
     """The directory a bake holds intermediate maps in, named after the destination so a rerun reaps a killed one's."""
-    cache_dir = get_scratch_cache_dir() or datasets_cache_dir()
-    os.makedirs(cache_dir, exist_ok=True)
-    return os.path.join(cache_dir, f"prepare-dataset-{hashlib.md5(destination.encode()).hexdigest()}")
+    return os.path.join(ensure_cache_dir(), f"prepare-dataset-{hashlib.md5(destination.encode()).hexdigest()}")
 
 
 def bake(
@@ -465,7 +459,7 @@ def bake(
     later run re-reads them."""
     logger.info(f"Processing dataset into {output_dir}")
     shutil.rmtree(scratch, ignore_errors=True)
-    with scratch_dataset_maps(scratch):
+    with scratch_dataset_maps(scratch), direct_ipc_bake_context():
         metadata = preprocess_dataset(
             dataset=dataset, tokenizer_or_processor=tokenizer_or_processor, config=config, output_dir=output_dir
         )["metadata"]
@@ -487,18 +481,20 @@ def bake(
 def run_dataset_preparation(args: PrepareDatasetArguments, config: PreprocessingConfig) -> None:
     """Refused under a multi-process launch and while another run bakes the same output; a dry run stops after the
     summary. The destination is checked before the input loads; a local output is baked beside it and swapped in."""
-    if (
-        PartialState is not _DEFAULT_PARTIAL_STATE
+    num_processes = (
+        PartialState().num_processes
+        if PartialState is not _DEFAULT_PARTIAL_STATE
         or bool(getattr(PartialState, "_shared_state", None))
-        or _has_distributed_launcher_env()
-    ):
-        state = PartialState()
-        if state.num_processes > 1:
-            # The publish does not coordinate: every rank would push one artifact to one S3 key, directory or Hub repo.
-            sys.exit(
-                f"prepare_dataset.py is a single-process tool but was launched with {state.num_processes} "
-                "processes. Launch it with plain python, not torchrun/accelerate."
-            )
+        or has_accelerate_env()
+        or any(key in os.environ for key in _MULTIPROC_ENV_KEYS)
+        else 1
+    )
+    if num_processes > 1:
+        # The publish does not coordinate: every rank would push one artifact to one S3 key, directory or Hub repo.
+        sys.exit(
+            f"prepare_dataset.py is a single-process tool but was launched with {num_processes} "
+            "processes. Launch it with plain python, not torchrun/accelerate."
+        )
 
     # Output-side classification: a bare "org/name" stays local; only an explicit hf:// uploads.
     output_type, output_bucket, output_key = parse_dataset_destination(args.output)
@@ -516,28 +512,32 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
         and os.path.isfile(args.input)
     )
 
-    # Raw-text bakes operate on acyclic C99/Arrow buffers; pause cyclic GC before AutoConfig and precompilation
-    # so large pre-existing Gen-2 graphs (e.g. MistralCommonBackend) do not trigger stop-the-world sweeps.
-    with pause_cyclic_gc() if (is_raw_text and not args.dry_run) else contextlib.nullcontext():
+    # Raw-text and chat bakes operate on acyclic C99/Arrow buffers; pause cyclic GC before AutoConfig and
+    # precompilation so large pre-existing Gen-2 graphs (e.g. MistralCommonBackend) do not trigger STW sweeps.
+    warm_chat_pack = not args.dry_run and is_raw_chat
+    with pause_cyclic_gc() if ((is_raw_text or is_raw_chat) and not args.dry_run) else contextlib.nullcontext():
         # Precompile C99 libraries concurrently while AutoConfig / lock / staging run on the main thread.
         warm_pool: ThreadPoolExecutor | None = None
         warm_futures = []
         try:
-            if warm_bpe or warm_pq:
-                n_warm = (1 if warm_bpe else 0) + (1 if warm_pq else 0)
+            if warm_bpe or warm_pq or warm_chat_pack:
+                n_warm = (1 if warm_bpe else 0) + (1 if warm_pq else 0) + (1 if warm_chat_pack else 0)
                 warm_pool = ThreadPoolExecutor(max_workers=n_warm)
                 if warm_pq:
                     warm_futures.append(warm_pool.submit(warm_parallel_parquet_reader, args.input))
                 if warm_bpe:
-                    fam_key, fam_nfc = peek_bpe_family_from_path(config.model_name_or_path)
+                    fam_key, fam_nfc, fam_direct = peek_bpe_hints_from_path(config.model_name_or_path)
                     warm_futures.append(
                         warm_pool.submit(
                             warm_native_bpe_encoder,
                             family_key=fam_key,
                             has_nfc=fam_nfc,
+                            needs_direct=fam_direct,
                             wait_runtime=is_raw_chat,
                         )
                     )
+                if warm_chat_pack:
+                    warm_futures.append(warm_pool.submit(warm_native_chat_pack))
 
             if config.pack_sequences:
                 hf_config = _load_packing_check_config(config)

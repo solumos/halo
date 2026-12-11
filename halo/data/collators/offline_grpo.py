@@ -1,16 +1,11 @@
 """Offline GRPO batch collation to the layout ``OfflineGRPOTrainer.compute_loss`` expects."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import torch
-import torch.nn.functional as F
-from transformers import ProcessorMixin
-from trl.trainer.utils import pad
 
-from halo.data.chat_render import lacks_emitted_bos
-from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
-from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS, run_vlm_processor
+from halo.data.collators.tensor_padding import copy_flat_into_2d, try_flatten_int_sequences
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.log import info_logger
 from halo.runtime.ranks import is_global_main_process
@@ -19,11 +14,6 @@ logger = info_logger(__name__)
 
 # Raw reference scores align with completion tokens, independent of the scoring parallelism.
 REF_PER_TOKEN_LOGPS_COLUMN = "ref_per_token_logps"
-# An image run's rows: the rendered prompt the collator expands again, and a hash of the group's images.
-PROMPT_TEXT_COLUMN = "prompt_text"
-IMAGE_DIGEST_COLUMN = "image_digest"
-# The batch key holding an image run's processor tensors, which the forward passes to the model as they are.
-VISION_INPUTS_KEY = "vision_inputs"
 
 
 def _group_tensors(features: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
@@ -91,22 +81,44 @@ class OfflineGRPODataCollatorWithPadding:
         completion_attention_mask = torch.zeros((batch_size, max_comp_len), dtype=torch.long)
         ref_logps = torch.zeros((batch_size, max_comp_len), dtype=torch.float32) if has_ref_logps else None
 
-        for i in range(batch_size):
-            prompt = prompts[i]
-            p_len = len(prompt)
-            if p_len:
-                p_start = max_prompt_len - p_len
-                prompt_input_ids[i, p_start:] = torch.as_tensor(prompt, dtype=torch.long)
-                prompt_attention_mask[i, p_start:] = 1
+        flat_prompts = try_flatten_int_sequences(prompts)
+        if flat_prompts is not None:
+            copy_flat_into_2d(flat_prompts, prompts, prompt_input_ids, prompt_attention_mask, left=True)
+        else:
+            for i in range(batch_size):
+                prompt = prompts[i]
+                p_len = len(prompt)
+                if p_len:
+                    p_start = max_prompt_len - p_len
+                    prompt_input_ids[i, p_start:] = torch.as_tensor(prompt, dtype=torch.long)
+                    prompt_attention_mask[i, p_start:] = 1
 
-            comp = completions[i]
-            c_len = len(comp)
-            completion_input_ids[i, :c_len] = torch.as_tensor(comp, dtype=torch.long)
-            # A substituted row is masked out: the pad token stands in for a completion the policy never
-            # produced, so training it would reinforce that token at this row's advantage.
-            if not substituted[i]:
-                completion_attention_mask[i, :c_len] = 1
-            if ref_logps is not None:
+        flat_completions = try_flatten_int_sequences(completions)
+        if flat_completions is not None:
+            any_substituted = any(substituted)
+            copy_flat_into_2d(
+                flat_completions,
+                completions,
+                completion_input_ids,
+                None if any_substituted else completion_attention_mask,
+                left=False,
+            )
+            if any_substituted:
+                for i in range(batch_size):
+                    # A substituted row is masked out: the pad token stands in for a completion the policy never
+                    # produced, so training it would reinforce that token at this row's advantage.
+                    if not substituted[i]:
+                        completion_attention_mask[i, : len(completions[i])] = 1
+        else:
+            for i in range(batch_size):
+                comp = completions[i]
+                c_len = len(comp)
+                completion_input_ids[i, :c_len] = torch.as_tensor(comp, dtype=torch.long)
+                if not substituted[i]:
+                    completion_attention_mask[i, :c_len] = 1
+
+        if ref_logps is not None:
+            for i in range(batch_size):
                 values = features[i][REF_PER_TOKEN_LOGPS_COLUMN]
                 if len(values):
                     ref_logps[i, : len(values)] = torch.as_tensor(values, dtype=torch.float32)
@@ -121,56 +133,6 @@ class OfflineGRPODataCollatorWithPadding:
         if ref_logps is not None:
             output[REF_PER_TOKEN_LOGPS_COLUMN] = ref_logps
 
-        return output
-
-
-@dataclass
-class OfflineGRPOVLMDataCollatorWithPadding(OfflineGRPODataCollatorWithPadding):
-    """An image run's rows, their prompts expanded again by the processor beside their pixels. The ids must match the
-    ones the tokenize map stored, which its length budget and reference identity were read off. The processor's tensors
-    go under :data:`VISION_INPUTS_KEY`, the per-token ones left-padded with the prompt and zero over the completion."""
-
-    processor: ProcessorMixin = field(kw_only=True)
-
-    def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
-        tokenizer = self.processor.tokenizer
-        images = VLM_RAW_IMAGE_COLUMNS[0]
-        # One call for the batch: a processor padding images to the batch's largest (Pixtral) cannot be concatenated
-        # from per-row calls.
-        encoded = run_vlm_processor(
-            self.processor,
-            [example[PROMPT_TEXT_COLUMN] for example in features],
-            [example.get(images) or [] for example in features],
-            padding=True,
-        )
-        real_tokens = encoded["attention_mask"].bool()
-        aligned: dict[str, list[torch.Tensor]] = {}
-        for row, example in enumerate(features):
-            prompt_ids = encoded["input_ids"][row][real_tokens[row]].tolist()
-            bos_prepended = lacks_emitted_bos(prompt_ids, tokenizer)
-            if bos_prepended:
-                prompt_ids = [tokenizer.bos_token_id, *prompt_ids]
-            if prompt_ids != list(example["prompt_input_ids"]):
-                raise ValueError(
-                    f"Group {example['group_id']}'s prompt expands to {len(prompt_ids)} tokens at collation but was "
-                    f"stored as {len(example['prompt_input_ids'])} at tokenization, so the stored ids no longer match "
-                    "the processor's: its image geometry or template changed since the map ran. Clear the dataset "
-                    "cache, or load the processor the map used."
-                )
-            for key in SEQUENCE_ALIGNED_VISION_KEYS & encoded.keys():
-                values = encoded[key][row][real_tokens[row]]
-                aligned.setdefault(key, []).append(F.pad(values, (1, 0)) if bos_prepended else values)
-
-        output = super().__call__(features)
-        completion_width = output["completion_input_ids"].size(1)
-        vision_inputs = {
-            key: value
-            for key, value in encoded.items()
-            if key not in ("input_ids", "attention_mask") and key not in SEQUENCE_ALIGNED_VISION_KEYS
-        }
-        for key, values in aligned.items():
-            vision_inputs[key] = F.pad(pad(values, padding_value=0, padding_side="left"), (0, completion_width))
-        output[VISION_INPUTS_KEY] = vision_inputs
         return output
 
 

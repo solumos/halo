@@ -21,9 +21,12 @@ from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
 from torch.distributed.fsdp._fully_shard._fsdp_state import disable_if_config_true
 from torch.distributed.tensor import DTensor
 from torch.distributed.utils import _apply_to_tensors
+from torch.utils._pytree import tree_leaves
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.env import uses_fsdp_forward_prefetch, uses_fsdp_shard_frozen
+from halo.models.gradient_checkpointing import active_recompute_scope, current_graph_task, ensure_recompute_scopes
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -45,6 +48,79 @@ logger = logging.getLogger(__name__)
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
+# Minimum frozen parameter elements (~32 MiB in bf16) before splitting a frozen non-EP submodule into its own
+# lockstep reshard-after-forward group, keeping small norm/gate/test modules in their parent group.
+_FROZEN_SHARD_MIN_NUMEL = 16_000_000
+_LOCKSTEP_TRACKER_ATTR = "_lockstep_frozen_tracker"
+
+
+class _LockstepFrozenTracker:
+    """Tracks lockstep-unsharded frozen FSDP2 groups on one model so at most one checkpointed layer's frozen base
+    weights stay gathered during reentrant recompute, pinned non-reentrant/no-GC groups survive interleaved
+    ``no_grad()``/``disable_adapter()`` reference passes, and every group reshards at backward exit."""
+
+    def __init__(self) -> None:
+        self._recompute_groups: dict[int, list[FSDPParamGroup]] = {}
+        self._backward_groups: list[FSDPParamGroup] = []
+        self._callback_graph_task: int = -1
+
+    def is_pinned_for_backward(self, group: FSDPParamGroup) -> bool:
+        return group in self._backward_groups
+
+    def reshard_other_scopes(self, scope_id: int) -> None:
+        for other_id in list(self._recompute_groups):
+            if other_id == scope_id:
+                continue
+            for group in self._recompute_groups.pop(other_id):
+                if not self.is_pinned_for_backward(group):
+                    group.reshard()
+
+    def track_recompute(self, scope_id: int, group: FSDPParamGroup) -> None:
+        groups = self._recompute_groups.setdefault(scope_id, [])
+        if group not in groups:
+            groups.append(group)
+        self.ensure_backward_callback()
+
+    def track_backward(self, group: FSDPParamGroup) -> None:
+        if group not in self._backward_groups:
+            self._backward_groups.append(group)
+        self.ensure_backward_callback()
+
+    def ensure_backward_callback(self) -> None:
+        task_id = current_graph_task()
+        if task_id != -1 and task_id != self._callback_graph_task:
+            self._callback_graph_task = task_id
+            torch.autograd.Variable._execution_engine.queue_callback(self.reshard_all)
+
+    def reshard_all(self) -> None:
+        for groups in self._recompute_groups.values():
+            for group in groups:
+                group.reshard()
+        self._recompute_groups.clear()
+        for group in self._backward_groups:
+            group.reshard()
+        self._backward_groups.clear()
+        self._callback_graph_task = -1
+
+
+def _attach_backward_cleanup(output, tracker: _LockstepFrozenTracker) -> bool:
+    """Attach a shared one-shot hook to every grad-requiring output tensor so ``tracker.ensure_backward_callback()``
+    runs once backward begins (when ``current_graph_task() != -1``) even without reentrant checkpointing. Returns
+    whether any output tensor required grad."""
+    grad_leaves = [leaf for leaf in tree_leaves(output) if isinstance(leaf, torch.Tensor) and leaf.requires_grad]
+    if not grad_leaves:
+        return False
+    fired = False
+
+    def _on_grad(_grad):
+        nonlocal fired
+        if not fired:
+            fired = True
+            tracker.ensure_backward_callback()
+
+    for leaf in grad_leaves:
+        leaf.register_hook(_on_grad)
+    return True
 
 
 class IdentityParamSet:
@@ -59,6 +135,11 @@ class IdentityParamSet:
 
     def __bool__(self):
         return bool(self._ids)
+
+    def __or__(self, other: "IdentityParamSet") -> "IdentityParamSet":
+        merged = IdentityParamSet()
+        merged._ids = self._ids | other._ids
+        return merged
 
 
 def mixed_precision_policy(
@@ -323,6 +404,160 @@ def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
     group.post_backward = agreeing_post_backward
 
 
+def _install_lockstep_frozen_hooks(
+    owner: nn.Module,
+    modules: Sequence[nn.Module],
+    tracker: _LockstepFrozenTracker,
+    *,
+    reshard_on_grad_exit: bool = False,
+) -> None:
+    """Replace FSDP2's default hooks on a 100%-frozen shard group with lockstep default-stream unshard/reshard on
+    ``owner``. Strictly synchronized before ``owner`` runs so no async backward all-gather ever races DeepEP."""
+    state = modules[0]._get_fsdp_state()
+    group = state._fsdp_param_group
+    if group is None:
+        return
+    state._pre_forward_hook_handle.remove()
+
+    @disable_if_config_true
+    def pre_forward(_module: nn.Module, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+        state._lazy_init()
+        if reshard_on_grad_exit:
+            group.unshard()
+            group.wait_for_unshard()
+            return args, kwargs
+        scope = active_recompute_scope()
+        if scope is not None and scope.is_recompute and scope.is_reentrant:
+            tracker.reshard_other_scopes(id(scope))
+            group.unshard()
+            group.wait_for_unshard()
+            tracker.track_recompute(id(scope), group)
+        else:
+            group.unshard()
+            group.wait_for_unshard()
+        return args, kwargs
+
+    @disable_if_config_true
+    def post_forward(_module: nn.Module, _args: tuple, output):
+        if reshard_on_grad_exit:
+            group.reshard()
+            return output
+        scope = active_recompute_scope()
+        if scope is not None and scope.is_recompute and scope.is_reentrant:
+            return output
+        if torch.is_grad_enabled() and _attach_backward_cleanup(output, tracker):
+            tracker.track_backward(group)
+        elif not tracker.is_pinned_for_backward(group):
+            group.reshard()
+        return output
+
+    owner.register_forward_pre_hook(pre_forward, prepend=True, with_kwargs=True)
+    owner.register_forward_hook(post_forward)
+
+
+def _frozen_owned_params(
+    modules: Sequence[nn.Module], ignored_params: "IdentityParamSet", reserved: "IdentityParamSet"
+) -> list[nn.Parameter] | None:
+    """Return all non-ignored floating-point parameters of ``modules`` when every one is frozen and untied, else None."""
+    owned: list[nn.Parameter] = []
+    seen: set[int] = set()
+    for module in modules:
+        if isinstance(module, FSDPModule):
+            return None
+        for param in module.parameters():
+            if id(param) in seen or param in ignored_params:
+                continue
+            seen.add(id(param))
+            if param.requires_grad or param in reserved or not param.is_floating_point():
+                return None
+            owned.append(param)
+    if not owned or len({p.dtype for p in owned}) != 1:
+        return None
+    return owned
+
+
+def _shard_frozen_submodules(
+    model: nn.Module,
+    embed_backbone: nn.Module,
+    trunk: Sequence[nn.Module],
+    dp_mesh: DeviceMesh,
+    mp_policy: MixedPrecisionPolicy,
+    ignored_params: "IdentityParamSet",
+    root_reserved: "IdentityParamSet",
+    *,
+    min_frozen_numel: int,
+) -> tuple[int, int]:
+    """Shard large frozen non-EP modules (non-tied ``embed_tokens`` and per-layer LoRA ``base_layer`` groups) with
+    ``reshard_after_forward=True`` and lockstep hooks. ``lm_head`` and multimodal towers stay in their parent group so
+    upstream Liger, ``HeadProjector``, MTP, and mixed image+text batches never break or deadlock. Returns
+    ``(groups, params_numel)``."""
+    tracker = _LockstepFrozenTracker()
+    setattr(model, _LOCKSTEP_TRACKER_ATTR, tracker)
+    # Exclude tied parameters unconditionally (even when model is embed_backbone) so tied embeddings are never split.
+    excluded = root_reserved | _tied_parameters(model)
+    groups = 0
+    total_numel = 0
+
+    def _left_out(modules: Sequence[nn.Module]) -> "IdentityParamSet":
+        return IdentityParamSet(p for mod in modules for p in mod.parameters() if p in ignored_params or p in excluded)
+
+    def _shard_one(modules: Sequence[nn.Module]) -> None:
+        scoped = _left_out(modules)
+        fully_shard(
+            modules[0] if len(modules) == 1 else list(modules),
+            mesh=dp_mesh,
+            mp_policy=mp_policy,
+            reshard_after_forward=True,
+            **({"ignored_params": scoped} if scoped else {}),
+        )
+
+    # 1. Frozen non-tied input embedding.
+    inner = base_transformers_model(model)
+    embed = inner.get_input_embeddings() if hasattr(inner, "get_input_embeddings") else None
+    if isinstance(embed, nn.Embedding) and embed is not embed_backbone and embed is not model:
+        owned = _frozen_owned_params((embed,), ignored_params, excluded)
+        if owned is not None and sum(p.numel() for p in owned) >= min_frozen_numel:
+            _shard_one((embed,))
+            _install_lockstep_frozen_hooks(embed, (embed,), tracker, reshard_on_grad_exit=True)
+            groups += 1
+            total_numel += sum(p.numel() for p in owned)
+
+    # 2. Per-layer frozen LoRA ``base_layer`` groups (e.g. ``self_attn`` q/k/v/o/gate base weights).
+    sharded_base_layers = False
+    for layer in trunk:
+        for child in layer.children():
+            base_layers: list[nn.Module] = []
+            seen_ids: set[int] = set()
+            for sub in child.modules():
+                base = getattr(sub, "base_layer", None)
+                if type(base) is nn.Linear and id(base) not in seen_ids:
+                    seen_ids.add(id(base))
+                    base_layers.append(base)
+            if not base_layers:
+                continue
+            owned = _frozen_owned_params(base_layers, ignored_params, excluded)
+            if owned is None or sum(p.numel() for p in owned) < min_frozen_numel:
+                continue
+            _shard_one(base_layers)
+            _install_lockstep_frozen_hooks(child, base_layers, tracker)
+            groups += 1
+            total_numel += sum(p.numel() for p in owned)
+            sharded_base_layers = True
+
+    if sharded_base_layers:
+        ensure_recompute_scopes(model)
+
+    return groups, total_numel
+
+
+def _configure_forward_prefetch(unit_roots: Sequence[nn.Module]) -> None:
+    """Chain consecutive non-looped trunk shard units with depth-1 forward prefetch so the next unit's all-gather
+    overlaps the current unit's forward compute. Backward prefetch stays off (recompute interleaves unit order)."""
+    for current, nxt in zip(unit_roots, unit_roots[1:], strict=False):
+        if isinstance(current, FSDPModule) and isinstance(nxt, FSDPModule):
+            current.set_modules_to_forward_prefetch([nxt])
+
+
 def apply_fsdp2_per_layer(
     model: nn.Module,
     dp_mesh: DeviceMesh,
@@ -331,6 +566,8 @@ def apply_fsdp2_per_layer(
     ignored_params: "IdentityParamSet",
     *,
     layers_per_unit: int | None = None,
+    shard_frozen: bool = False,
+    min_frozen_numel: int = _FROZEN_SHARD_MIN_NUMEL,
 ) -> int:
     """Apply FSDP2 per unit of consecutive decoder layers, then to the backbone and the root; returns the group count.
     A layer mixing trainable dtypes first gets nested groups. An MTP head is a unit of its own on either placement: it
@@ -372,6 +609,23 @@ def apply_fsdp2_per_layer(
         head = find_mtp_head(model)
         trunk = [layer for layer in layers if layer is not head]
         layers = trunk if head is None else [*trunk, head]
+        if shard_frozen and not reshard_after_forward and dp_mesh.size(dp_mesh.ndim - 1) > 1:
+            frozen_groups, frozen_numel = _shard_frozen_submodules(
+                model,
+                embed_backbone,
+                trunk,
+                dp_mesh,
+                mp_policy,
+                ignored_params,
+                root_reserved,
+                min_frozen_numel=min_frozen_numel,
+            )
+            sharded += frozen_groups
+            if frozen_groups and is_global_main_process():
+                logger.info(
+                    f"    - {frozen_groups} frozen non-EP submodule group(s) sharded with lockstep resharding "
+                    f"({frozen_numel / 1e9:.2f}B params)"
+                )
         left_out = [_left_out((layer,), root_reserved) for layer in layers]
         splits = [_uniform_dtype_split(layer, scoped) for layer, scoped in zip(layers, left_out, strict=True)]
         per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
@@ -379,6 +633,7 @@ def apply_fsdp2_per_layer(
         units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
         if head is not None:
             units.append([len(trunk)])
+        trunk_unit_roots: list[nn.Module] = []
         for unit in units:
             unit_layers = [layers[index] for index in unit]
             for index in unit:
@@ -391,7 +646,12 @@ def apply_fsdp2_per_layer(
             for index in unit:
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
+            if head is None or unit[0] < len(trunk):
+                trunk_unit_roots.append(unit_layers[0])
             sharded += 1 + sum(len(splits[index]) for index in unit)
+        has_looped_layers = any(layer_calls.get(id(layer), 1) > 1 for layer in trunk)
+        if uses_fsdp_forward_prefetch() and not has_looped_layers and len(trunk_unit_roots) >= 2:
+            _configure_forward_prefetch(trunk_unit_roots)
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
         if split_off and is_global_main_process():
@@ -420,6 +680,7 @@ def _apply_fsdp2(
     topology: str,
     ignored_params: list[nn.Parameter] | None = None,
     reshard_after_forward: bool = False,
+    shard_frozen: bool = False,
 ) -> None:
     mp_policy = mixed_precision_policy(
         compute_dtype,
@@ -445,6 +706,7 @@ def _apply_fsdp2(
         mp_policy,
         reshard_after_forward,
         IdentityParamSet(ignored_params or ()),
+        shard_frozen=shard_frozen,
     )
 
     if is_global_main_process():
@@ -506,6 +768,7 @@ def apply_fsdp2_for_dp(
     reshard_after_forward: bool = False,
     dp_replicate_size: int = 1,
     ignored_params_replicated: bool = False,
+    shard_frozen: bool | None = None,
 ) -> bool:
     """Wrap ``model`` per unit of decoder layers for data-parallel grad sync in place; returns whether it ran.
     ``ignored_params`` (EP modules, frozen params of a dtype no trainable one shares) stay out;
@@ -531,6 +794,9 @@ def apply_fsdp2_for_dp(
         ),
         ignored_params=ignored_params,
         reshard_after_forward=reshard_after_forward,
+        shard_frozen=(not reshard_after_forward and uses_fsdp_shard_frozen())
+        if shard_frozen is None
+        else shard_frozen,
     )
     replicated = IdentityParamSet((ignored_params or ()) if ignored_params_replicated else ())
     broadcast = _start_replicas_identical(model, dp_mesh, replicated)
@@ -548,6 +814,7 @@ def apply_fsdp2_for_tp(
     dp_size: int,
     ignored_params: list[nn.Parameter] | None = None,
     reshard_after_forward: bool = False,
+    shard_frozen: bool | None = None,
 ) -> bool:
     """Wrap the DP dimension of a TP run over ``device_mesh``, the one its params are sharded on; returns whether it
     ran. ``dp_size`` is the caller's ``data_parallel_size``, never ``world // tp_size``. ``ignored_params`` are EP
@@ -573,6 +840,9 @@ def apply_fsdp2_for_tp(
         topology=f"DP×TP {dp_size}×{device_mesh[MeshDim.TP].size()}",
         ignored_params=ignored_params,
         reshard_after_forward=reshard_after_forward,
+        shard_frozen=(not reshard_after_forward and uses_fsdp_shard_frozen())
+        if shard_frozen is None
+        else shard_frozen,
     )
     return True
 
@@ -586,6 +856,12 @@ def reshard_fsdp2_modules(model: nn.Module) -> None:
     """Re-register every FSDP2 module's sharded DTensor params before a state-dict API call (per-rank). An eval forward
     leaves the transient unsharded params registered: ``get_optimizer_state_dict`` maps params by identity
     (``KeyError: 0``) and ``set_model_state_dict`` would write into buffers the next unshard discards."""
+    seen_trackers: set[int] = set()
+    for module in model.modules():
+        tracker = getattr(module, _LOCKSTEP_TRACKER_ATTR, None)
+        if tracker is not None and id(tracker) not in seen_trackers:
+            seen_trackers.add(id(tracker))
+            tracker.reshard_all()
     for module in fsdp2_modules(model):
         module.reshard()
 

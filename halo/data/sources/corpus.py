@@ -161,7 +161,7 @@ def _null_column(dataset: Dataset, column: str, feature) -> Dataset:
     """``dataset`` with ``column`` all null at ``feature``, in place of any it holds."""
     if column in dataset.column_names:
         dataset = dataset.remove_columns(column)
-    # Cast from Arrow's null type: Arrow builds no array of a ``Json`` feature directly from a typed null builder.
+    # Cast from Arrow's null type: Arrow builds no array of a ``Json`` feature from Python None values.
     return dataset.add_column(column, pa.nulls(len(dataset), type=pa.null())).cast_column(column, feature)
 
 

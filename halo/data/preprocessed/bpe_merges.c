@@ -250,21 +250,33 @@ void *bpe_merge_insert_worker(void *arg) {
         size_t i0 = segmented ? sl->seg_off[seg] : 0u;
         size_t i1 = segmented ? sl->seg_off[seg + 1] : sl->count;
         for (size_t i = i0; i < i1; i++) {
+            if (i + 8u < i1) {
+                uint32_t ppos = (uint32_t)sl->recs[i + 8u].hash & t->seg_mask;
+                __builtin_prefetch(&t->merges[base + ppos], 1, 0);
+            }
             uint64_t k = sl->recs[i].key;
             uint32_t pos = (uint32_t)sl->recs[i].hash & t->seg_mask;
             uint32_t rank = rbase + sl->recs[i].rank;
+            int32_t merged = sl->recs[i].merged;
+            if (t->merged_id_bits != NULL && (uint32_t)merged < BPE_MERGED_ID_BITS_MAX) {
+                uint32_t w = (uint32_t)merged >> 6;
+                uint64_t bit = 1ULL << ((uint32_t)merged & 63u);
+                if (!(__atomic_load_n(&t->merged_id_bits[w], __ATOMIC_RELAXED) & bit)) {
+                    __atomic_fetch_or(&t->merged_id_bits[w], bit, __ATOMIC_RELAXED);
+                }
+            }
             for (;;) {
                 MergeSlot *ms = &t->merges[base + pos];
                 if (ms->key == MERGE_EMPTY_KEY) {
                     ms->key = k;
                     ms->rank = rank;
-                    ms->merged = sl->recs[i].merged;
+                    ms->merged = merged;
                     break;
                 }
                 if (ms->key == k) {
                     if (rank < ms->rank) {
                         ms->rank = rank;
-                        ms->merged = sl->recs[i].merged;
+                        ms->merged = merged;
                     }
                     break;
                 }

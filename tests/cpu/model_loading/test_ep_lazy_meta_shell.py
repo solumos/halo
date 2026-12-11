@@ -1,9 +1,19 @@
 """How the EP/PP lazy loaders build their meta-device shell. It carries the run's dtype, and the fallback builds from
 config alone: ``from_pretrained`` under a meta context still streams the checkpoint into host RAM."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
-from transformers import AutoModelForCausalLM, GptOssConfig, GptOssForCausalLM, LlamaConfig, LlamaForCausalLM
+import torch.nn as nn
+from transformers import (
+    AutoModelForCausalLM,
+    GptOssConfig,
+    GptOssForCausalLM,
+    LlamaConfig,
+    LlamaForCausalLM,
+    PreTrainedModel,
+)
 
 from halo.model_loading.lazy_safetensors import meta_shell
 from halo.model_loading.lazy_safetensors.meta_shell import (
@@ -273,6 +283,228 @@ def test_the_remote_modeling_class_comes_from_the_runs_revision(monkeypatch, con
     assert resolved is GptOssForCausalLM
     assert fetched["repo"] == "org/remote-moe"
     assert fetched.get("revision") == PINNED_COMMIT, f"modeling file fetched off the run's revision: {fetched}"
+
+
+def test_config_backed_rotary_materializes_without_full_twin_build(monkeypatch, checkpoint, config):
+    """A standard model whose stranded non-persistent buffers belong to config-backed leaf modules (like rotary
+    embeddings) materializes them directly without constructing a second full config-only twin."""
+
+    def forbid_twin(*args, **kwargs):
+        raise AssertionError("_instantiate_from_config_on_meta should not run when leaf rebuild suffices")
+
+    monkeypatch.setattr(meta_shell, "_instantiate_from_config_on_meta", forbid_twin)
+    model = instantiate_on_meta(checkpoint, GptOssForCausalLM, config, dtype=torch.bfloat16, trust_remote_code=False)
+    assert all(p.is_meta for p in model.parameters())
+    assert all(not b.is_meta for b in model.buffers())
+
+
+def test_meta_shell_tier2_leaf_and_tier3_subtower_graft_without_root_twin(monkeypatch):
+    """Tier 2 rebuilds a non-rotary config-backed leaf on CPU without calling ``_instantiate_from_config_on_meta``;
+    Tier 3 rebuilds only a sub-``PreTrainedModel`` tower (not the root model) for ctor-arg non-persistent buffers."""
+
+    class _LeafWithBuf(nn.Module):
+        def __init__(self, cfg):
+            super().__init__()
+            self.config = cfg
+            self.register_buffer("table", torch.arange(4, dtype=torch.float32), persistent=False)
+
+    class _RootLeaf(nn.Module):
+        def __init__(self, cfg):
+            super().__init__()
+            self.leaf = _LeafWithBuf(cfg)
+
+    orig_inst = meta_shell._instantiate_from_config_on_meta
+    leaf_cfg = SimpleNamespace(tag="leaf")
+    root_leaf = _RootLeaf(leaf_cfg)
+    root_leaf.leaf._buffers["table"] = torch.empty(4, dtype=torch.float32, device="meta")
+    monkeypatch.setattr(
+        meta_shell,
+        "_instantiate_from_config_on_meta",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Tier 2 should not build any config twin")),
+    )
+    meta_shell._materialize_nonpersistent_buffers_from_config_twin(
+        root_leaf, _RootLeaf, leaf_cfg, torch.bfloat16, False
+    )
+    assert not root_leaf.leaf.table.is_meta
+    assert torch.equal(root_leaf.leaf.table, torch.arange(4, dtype=torch.float32))
+
+    # Tier 3: ctor-arg buffer inside a sub-PreTrainedModel tower -> rebuilds ONLY the tower, never the root class.
+    class _CtorArgBuf(nn.Module):
+        def __init__(self, width: int):
+            super().__init__()
+            self.register_buffer("grid", torch.ones(width, dtype=torch.float32) * 3.0, persistent=False)
+
+    class _SubTower(LlamaForCausalLM):
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            self.pos = _CtorArgBuf(4)
+
+    class _CompositeRoot(nn.Module):
+        def __init__(self, tower_cfg):
+            super().__init__()
+            self.vision_tower = _SubTower(tower_cfg)
+
+    tower_cfg = LlamaConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        vocab_size=32,
+    )
+    composite = _CompositeRoot(tower_cfg)
+    composite.vision_tower.pos._buffers["grid"] = torch.empty(4, dtype=torch.float32, device="meta")
+    built_classes: list[type] = []
+
+    def _recording_inst(cls, cfg, dt, trc, **kw):
+        built_classes.append(cls)
+        assert cls is _SubTower, f"Expected sub-tower twin, got {cls}"
+        return orig_inst(cls, cfg, dt, trc, **kw)
+
+    monkeypatch.setattr(meta_shell, "_instantiate_from_config_on_meta", _recording_inst)
+    meta_shell._materialize_nonpersistent_buffers_from_config_twin(
+        composite, _CompositeRoot, tower_cfg, torch.bfloat16, False
+    )
+    assert built_classes == [_SubTower]
+    assert not composite.vision_tower.pos.grid.is_meta
+    assert torch.equal(composite.vision_tower.pos.grid, torch.ones(4, dtype=torch.float32) * 3.0)
+
+
+def test_ancestor_config_leaf_graft_skips_sub_twin_build(monkeypatch):
+    """A parameterless leaf rotary module that omits ``self.config`` (like ``PixtralRotaryEmbedding``) grafts its
+    non-persistent buffers via the owning ancestor ``PreTrainedModel.config`` without constructing a sub-twin."""
+
+    class _NoSelfConfigRotary(torch.nn.Module):
+        def __init__(self, config):
+            super().__init__()
+            self.register_buffer("inv_freq", torch.arange(config.hidden_size, dtype=torch.float32), persistent=False)
+
+    class _SubTower(PreTrainedModel):
+        config_class = GptOssConfig
+
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            self.rotary = _NoSelfConfigRotary(cfg)
+
+    class _Root(torch.nn.Module):
+        def __init__(self, cfg):
+            super().__init__()
+            self.vision_tower = _SubTower(cfg)
+
+    cfg = GptOssConfig(hidden_size=16)
+    with torch.device("meta"):
+        root = _Root(cfg)
+    assert root.vision_tower.rotary.inv_freq.is_meta
+
+    def forbid_twin(*args, **kwargs):
+        raise AssertionError("_instantiate_from_config_on_meta should not run when leaf graft suffices")
+
+    monkeypatch.setattr(meta_shell, "_instantiate_from_config_on_meta", forbid_twin)
+    meta_shell._materialize_nonpersistent_buffers_from_config_twin(root, _Root, cfg, torch.bfloat16, False)
+    assert not root.vision_tower.rotary.inv_freq.is_meta
+    assert torch.equal(root.vision_tower.rotary.inv_freq, torch.arange(16, dtype=torch.float32))
+
+
+def test_sharded_local_checkpoint_skips_from_pretrained_meta_load(monkeypatch, tmp_path, config):
+    """A local sharded unquantized safetensors checkpoint builds its meta shell directly from config without
+    calling ``from_pretrained(device_map='meta')``, keeping real buffers, ``name_or_path``, and caller config
+    immutability, while refusing concrete classes that override ``from_pretrained`` or carry nested quant configs."""
+    torch.manual_seed(0)
+    GptOssForCausalLM(config).to(torch.bfloat16).save_pretrained(
+        tmp_path, safe_serialization=True, max_shard_size="1KB"
+    )
+    assert (tmp_path / "model.safetensors.index.json").is_file()
+
+    def forbid_from_pretrained(*args, **kwargs):
+        raise AssertionError("from_pretrained must not run for a local sharded unquantized checkpoint")
+
+    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", forbid_from_pretrained)
+    orig_attn = getattr(config, "_attn_implementation", None)
+    shell = instantiate_on_meta(
+        str(tmp_path),
+        AutoModelForCausalLM,
+        config,
+        dtype=torch.bfloat16,
+        trust_remote_code=False,
+        attn_implementation="eager",
+        revision="main",
+    )
+    assert all(p.is_meta for p in shell.parameters())
+    assert all(not b.is_meta for b in shell.buffers())
+    assert not shell.training
+    assert shell.name_or_path == str(tmp_path)
+    assert shell.config._name_or_path == str(tmp_path)
+    assert getattr(config, "_attn_implementation", None) == orig_attn
+
+    # Tied-embedding sharded checkpoint must preserve shared input/output embedding Parameter identity on meta.
+    tied_dir = tmp_path / "tied"
+    tied_cfg = LlamaConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        vocab_size=32,
+        tie_word_embeddings=True,
+        dtype=torch.bfloat16,
+    )
+    LlamaForCausalLM(tied_cfg).to(torch.bfloat16).save_pretrained(
+        tied_dir, safe_serialization=True, max_shard_size="1KB"
+    )
+    tied_shell = instantiate_on_meta(
+        str(tied_dir), AutoModelForCausalLM, tied_cfg, dtype=torch.bfloat16, trust_remote_code=False
+    )
+    assert tied_shell.get_output_embeddings().weight is tied_shell.get_input_embeddings().weight
+
+    # Concrete class overriding from_pretrained must NOT take the config-only shortcut.
+    class _CustomLoadModel(GptOssForCausalLM):
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            return super().from_pretrained(*args, **kwargs)
+
+    monkeypatch.setattr(meta_shell, "mapped_model_class", lambda cfg, *cls: _CustomLoadModel)
+    assert not meta_shell._supports_config_only_meta_shell(str(tmp_path), AutoModelForCausalLM, config, False, {})
+
+    # Composite config with nested quantization_config (on text or non-text sub-config) must NOT take shortcut.
+    nested_quant = SimpleNamespace(
+        get_text_config=lambda: SimpleNamespace(quantization_config={"quant_method": "fp8"})
+    )
+    assert not meta_shell._supports_config_only_meta_shell(str(tmp_path), GptOssForCausalLM, nested_quant, False, {})
+    vision_quant = SimpleNamespace(
+        sub_configs={"vision_config": object},
+        vision_config=SimpleNamespace(quantization_config={"quant_method": "fp8"}),
+    )
+    assert not meta_shell._supports_config_only_meta_shell(str(tmp_path), GptOssForCausalLM, vision_quant, False, {})
+
+    # Random-init shells (build_config_meta_shell / config_only=True) must keep persistent buffers real, while the
+    # checkpoint-loading fast path moves persistent buffers to meta so stranded_on_meta still catches a missed buffer.
+    class _PersistentBufLlama(LlamaForCausalLM):
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            self.register_buffer("e_score_correction_bias", torch.zeros(4, dtype=torch.float32), persistent=True)
+
+    pb_dir = tmp_path / "persistent_buf"
+    _PersistentBufLlama(tied_cfg).to(torch.bfloat16).save_pretrained(
+        pb_dir, safe_serialization=True, max_shard_size="1KB"
+    )
+    rand_shell = meta_shell.build_config_meta_shell(
+        _PersistentBufLlama, tied_cfg, torch.bfloat16, trust_remote_code=False
+    )
+    assert not rand_shell.e_score_correction_bias.is_meta
+    cfg_only_shell = instantiate_on_meta(
+        str(pb_dir), _PersistentBufLlama, tied_cfg, dtype=torch.bfloat16, trust_remote_code=False, config_only=True
+    )
+    assert not cfg_only_shell.e_score_correction_bias.is_meta
+    ckpt_shell = instantiate_on_meta(
+        str(pb_dir), _PersistentBufLlama, tied_cfg, dtype=torch.bfloat16, trust_remote_code=False
+    )
+    assert ckpt_shell.e_score_correction_bias.is_meta
+    assert all(
+        not buf.is_meta
+        for mod in ckpt_shell.modules()
+        for attr, buf in mod._buffers.items()
+        if buf is not None and attr in mod._non_persistent_buffers_set
+    )
 
 
 if __name__ == "__main__":

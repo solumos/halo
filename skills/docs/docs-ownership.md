@@ -121,6 +121,7 @@ changes.
 | `halo/` area | Owning doc page(s) |
 |---|---|
 | `halo/distributed/expert_parallel/families/`, `halo/models/moe/family_specs.py` | the family's `agent-docs/models/` page, `agent-docs/models/adding-a-model.md`, `agent-docs/models/README.md`, `agent-docs/parallelism/expert-parallelism.md`, `agent-docs/optimization/grouped-gemm.md`; the attention facts also `agent-docs/optimization/flash-attention.md`; a `weight_sync_refusal` also `agent-docs/infrastructure/rollout-servers.md` and `human-docs/supported-matrix.md` |
+| `halo/distributed/expert_parallel/families/gemma4.py`, `halo/models/families/gemma4.py`, `halo/kernels/gemma4_norms.py` | `agent-docs/models/gemma4.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/distributed/expert_parallel/families/zaya.py`, `halo/models/families/zaya.py` | `agent-docs/models/zaya.md` |
 | `halo/distributed/expert_parallel/families/nemotron_h.py`, `halo/models/families/nemotron_h.py` | `agent-docs/models/nemotron-h.md`, `human-docs/cookbooks/halo-nemotron-3.5-super-cookbook.md` |
 | `halo/distributed/expert_parallel/families/qwen3_next.py` | `agent-docs/models/qwen3-next.md` |
@@ -159,7 +160,6 @@ changes.
 | `halo/data/sources/s3_client.py`, `halo/data/sources/s3_dataset_store.py`, `halo/data/sources/dataset_cache.py`, `halo/data/sources/paths.py`, `halo/data/sources/s3_commands.py`, `scripts/before_training/s3.py` | `agent-docs/data/s3-utilities.md` |
 | `halo/data/preprocessed/`, `scripts/before_training/prepare_dataset.py` | `agent-docs/data/dataset-preparation.md`, `agent-docs/parallelism/data-loading.md` |
 | `halo/data/sources/{token_shards,token_mix}.py`, `halo/callbacks/token_mix_checkpoint.py`, the `token_sources` path of `scripts/training/sft.py` and `halo/entrypoints/data_setup.py` | `agent-docs/training-methods/pretraining.md`, `agent-docs/data/dataset-formats.md` (the folder layout), `agent-docs/reference/configuration-reference.md`, `human-docs/data.md` |
-| `halo/data/token_alignment.py`, `halo/data/collators/teacher_tokens.py` | `agent-docs/training-methods/distillation/teacher-distillation.md` (Cross-tokenizer); the collator also `agent-docs/data/collators.md` |
 | `halo/data/chat_render.py`, `halo/model_loading/tokenizer_backend.py` | `agent-docs/data/dataset-formats.md`, `agent-docs/data/dataset-preparation.md`; the final-turn close also `agent-docs/data/collators.md` |
 | `halo/data/render_columns.py` | `agent-docs/data/dataset-formats.md` |
 | `halo/data/pipeline/vlm_rows.py` | `agent-docs/data/dataset-formats.md`, `agent-docs/models/README.md` |
@@ -191,6 +191,8 @@ changes.
 | `halo/kernels/jit_cache.py` | `agent-docs/optimization/flash-attention.md`; the Liger implementation pin also `agent-docs/optimization/liger-kernels.md`; the cache and CuTe DSL variables also `agent-docs/infrastructure/docker.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/models/attention/packed_position_ids.py` | `agent-docs/optimization/flash-attention.md`, `agent-docs/models/zaya.md` |
 | `halo/models/attention/remote_flash_attention.py`, `halo/models/attention/tensor_memo.py` | `agent-docs/models/bailing.md`, `agent-docs/optimization/flash-attention.md`, `agent-docs/data/collators.md` |
+| `halo/kernels/fused_rotary.py` | `agent-docs/models/gemma4.md` |
+| `halo/kernels/tiled_gqa_causal_attention.py` | `agent-docs/optimization/flash-attention.md`, `agent-docs/models/gemma4.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/models/attention/sdpa_flex_sliding.py` | `agent-docs/optimization/flash-attention.md`, `agent-docs/models/gemma4.md`, `agent-docs/models/step3p7.md` |
 | `halo/models/attention/inkling2_relative_flex.py` | `agent-docs/models/inkling2.md`, `agent-docs/optimization/flash-attention.md`, `agent-docs/data/collators.md` |
 | `halo/models/attention/gpt_oss_sinks.py` | `agent-docs/models/gpt-oss.md`, `agent-docs/reference/configuration-reference.md` |
@@ -228,7 +230,6 @@ changes.
 | `jinja-templates/glm/glm4.7-reasoning-effort.jinja` | `agent-docs/models/glm4.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
 | `jinja-templates/glm/glm5.3-reasoning-effort.jinja` | `agent-docs/models/glm5-next.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
 | `jinja-templates/gemma4/gemma4-reasoning-effort.jinja` | `agent-docs/models/gemma4.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
-| `jinja-templates/gemma4/gemma4-chat.jinja` | `agent-docs/models/gemma4.md`, `agent-docs/data/dataset-formats.md` |
 | `jinja-templates/step3p7/step3.7-reasoning-effort.jinja` | `agent-docs/models/step3p7.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
 | `jinja-templates/laguna/laguna-reasoning-effort.jinja` | `agent-docs/models/laguna.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
 | `jinja-templates/lfm2/lfm2-reasoning-effort.jinja` | `agent-docs/models/lfm2.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |

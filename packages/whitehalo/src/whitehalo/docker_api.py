@@ -302,9 +302,8 @@ def _parse_host_uri(
     )
 
 
-def _unix_socket_answers(path: Path) -> bool | None:
-    """``True`` if ``path`` accepts a quick AF_UNIX connect, ``None`` if it refuses this user (EACCES), else ``False``
-    (no file, or a stale one nothing listens on)."""
+def _is_live_unix_socket(path: Path) -> bool:
+    """Return ``True`` if ``path`` accepts a quick AF_UNIX connect (filtering out stale socket files)."""
     if not path.exists():
         return False
     af_unix = getattr(socket, "AF_UNIX", None)
@@ -316,7 +315,7 @@ def _unix_socket_answers(path: Path) -> bool | None:
         sock.connect(str(path))
         return True
     except PermissionError:
-        return None
+        return True
     except OSError:
         return False
     finally:
@@ -387,11 +386,7 @@ def resolve_docker_endpoint(
     env: Mapping[str, str] | None = None,
     home: Path | None = None,
 ) -> DockerEndpoint:
-    """Resolve the active Docker or Podman endpoint (socket, remote TCP/HTTPS, or daemonless Podman CLI).
-
-    A Docker socket file that refuses the connect, stale or closed to this user, is a last resort: it is returned only
-    when no Docker socket accepts it and, under ``AUTO``, the Podman fallback finds nothing either.
-    """
+    """Resolve the active Docker or Podman endpoint (socket, remote TCP/HTTPS, or daemonless Podman CLI)."""
     source = os.environ if env is None else env
     tls_verify = source.get("DOCKER_TLS_VERIFY", "").strip().lower() in ("1", "true", "yes")
 
@@ -411,7 +406,7 @@ def resolve_docker_endpoint(
         if parsed is not None:
             return parsed
         for sock in _candidate_podman_sockets(source):
-            if _unix_socket_answers(sock) is not False:
+            if _is_live_unix_socket(sock):
                 return UnixSocketEndpoint(socket_path=sock, engine=ResolvedContainerEngine.PODMAN)
         podman_bin = shutil.which("podman")
         if podman_bin is not None:
@@ -438,9 +433,8 @@ def resolve_docker_endpoint(
             if parsed_ctx is not None:
                 return parsed_ctx
 
-    docker_sockets = _candidate_docker_sockets(source, home=home)
-    for sock in docker_sockets:
-        if _unix_socket_answers(sock):
+    for sock in _candidate_docker_sockets(source, home=home):
+        if sock.exists():
             return UnixSocketEndpoint(socket_path=sock, engine=ResolvedContainerEngine.DOCKER)
 
     if requested is ContainerEngine.AUTO:
@@ -451,16 +445,14 @@ def resolve_docker_endpoint(
         if parsed_podman is not None:
             return parsed_podman
         for sock in _candidate_podman_sockets(source):
-            if _unix_socket_answers(sock) is not False:
+            if _is_live_unix_socket(sock):
                 return UnixSocketEndpoint(socket_path=sock, engine=ResolvedContainerEngine.PODMAN)
         if shutil.which("docker") is None:
             podman_bin = shutil.which("podman")
             if podman_bin is not None:
                 return DaemonlessPodmanEndpoint(binary=Path(podman_bin))
 
-    # A socket file left behind or closed to this user names that Docker daemon, so the error points at it.
-    stale = next((sock for sock in docker_sockets if sock.exists()), DEFAULT_DOCKER_SOCKET)
-    return UnixSocketEndpoint(socket_path=stale, engine=ResolvedContainerEngine.DOCKER)
+    return UnixSocketEndpoint(socket_path=DEFAULT_DOCKER_SOCKET, engine=ResolvedContainerEngine.DOCKER)
 
 
 def _normalize_status(raw: str) -> ContainerStatus:

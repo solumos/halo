@@ -600,7 +600,7 @@ def _rank_zero_of_two(*, receives: bool, grouped: bool) -> tuple[EPMuseSparkMoEL
     dispatcher.backend = _RankZeroOfTwo(dispatcher, log, receives=receives, experts_per_rank=layer.experts_per_rank)
     layer.dispatcher = dispatcher
     names = {id(parameter): name for name, parameter in layer.named_parameters()}
-    for _, parameter in layer._dp_averaged_named_params():
+    for _, parameter in layer.dp_averaged_named_params():
         name = names[id(parameter)]
         parameter.register_post_accumulate_grad_hook(lambda _parameter, name=name: log.append(f"hook:{name}"))
     return layer.train(), log
@@ -943,7 +943,7 @@ def release_tokenizer():
 
 def _trained_text(tokenizer, eos, conversation, tools=None) -> str:
     """The tokens the padded collator's labels train, its span bounds read off the template as the collator reads them."""
-    encoded, _ = tokenize_training_conversation(
+    encoded = tokenize_training_conversation(
         tokenizer, conversation, {"tools": tools} if tools else {}, eos, conversation_field="messages"
     )
     ids = torch.tensor([encoded["input_ids"]])

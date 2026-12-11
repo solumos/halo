@@ -2,7 +2,12 @@
 """Distributed SFT (text or VLM): the model class follows the checkpoint, the data path the run."""
 
 import logging
+from collections.abc import Mapping
 
+import pyarrow as pa
+import pyarrow.compute as pc
+import torch
+import torch.distributed as dist
 from trl import SFTConfig
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
@@ -20,6 +25,7 @@ from halo.data.collators.collator_rules import (
     resolve_multi_document_mode,
 )
 from halo.data.collators.factory import select_data_collator
+from halo.data.collators.padded import DataCollatorForCausalLMWithPadding, DataCollatorForLanguageModelingWithVarlen
 from halo.data.collators.tree_packing import DataCollatorWithTreePacking
 from halo.data.collators.vlm import PreprocessedVLMDataCollator
 from halo.data.pipeline.coordinated_map import (
@@ -67,6 +73,7 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.env import is_accelerate_launch
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
 from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
 from halo.model_loading.parallel.model_source import probe_checkpoint
@@ -80,9 +87,14 @@ from halo.models.attention.tree import (
     resolve_tree_full_form,
     resolve_tree_plan_options,
 )
-from halo.runtime.collectives import barrier
+from halo.models.families.mistral4 import uses_mistral4_mla_kernels
+from halo.models.families.muse_glimmer import uses_muse_glimmer_kernels
+from halo.models.families.muse_spark import uses_muse_spark_kernels
+from halo.models.kernel_warmups import KernelWarmupScope, kernel_warmup_scope, warmup_hints_scope
+from halo.runtime.collectives import barrier, collective_device
 from halo.runtime.consensus import agree_probe_across_ranks
 from halo.runtime.ranks import is_global_main_process
+from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.sft import DistributedSFTTrainer
 from halo.trainers.sft_rules import (
     reject_unsupported_mtp_options,
@@ -313,6 +325,152 @@ def _prepare_vlm_data(
     return ds["train"], ds["test"], None, collator
 
 
+def _arrow_input_id_length_bounds(train_split) -> tuple[int, int] | None:
+    """Return ``(min_len, max_len)`` of ``input_ids`` from an Arrow-backed dataset split in C++, or ``None``."""
+    data = getattr(train_split, "data", None)
+    if data is None or not hasattr(data, "column"):
+        return None
+    try:
+        lengths = pc.list_value_length(data.column("input_ids"))
+        bounds = pc.min_max(lengths).as_py()
+    except Exception:
+        return None
+    if not isinstance(bounds, dict) or bounds.get("min") is None or bounds.get("max") is None:
+        return None
+    return int(bounds["min"]), int(bounds["max"])
+
+
+def _resolve_sft_warmup_scope(
+    ds,
+    metadata: PreprocessedDatasetMetadata | None,
+    args: SFTScriptArguments,
+    sft_config: SFTConfig,
+    model_config: ModelArguments,
+    checkpoint_config,
+    parallelism_config,
+    *,
+    is_vlm: bool,
+    is_preprocessed: bool,
+    dataset_presharded: bool,
+) -> KernelWarmupScope:
+    """Build a rank-uniform warmup scope skipping FA4/Triton variants this SFT run cannot execute."""
+    warm_non_causal = is_vlm
+    uses_fsdp2_bf16 = (
+        resolve_training_dtype(sft_config) == torch.bfloat16
+        and parallelism_config.world_size > 1
+        and not parallelism_config.is_pp_mode
+        and not (parallelism_config.is_tp_mode and parallelism_config.data_parallel_size <= 1)
+        and not is_accelerate_launch()
+        and not model_config.use_peft
+        and resolve_quantization_config(model_config, sft_config) is None
+        and args.mtp_head_request is None
+    )
+    warm_short_rows = True
+    warm_varlen = True
+    batch_size: int | None = None
+    min_tokens: int | None = None
+    max_tokens: int | None = None
+    seq_len_is_pow2: bool | None = None
+
+    can_scope_rows = (
+        is_preprocessed
+        and metadata is not None
+        and not is_vlm
+        and not args.tree_packing
+        and not _packs_rows(sft_config, metadata)
+        and not sft_config.padding_free
+        and str(sft_config.eval_strategy) in ("no", "IntervalStrategy.NO")
+        and not getattr(sft_config, "eval_on_start", False)
+        and not args.gates_mtp_acceptance
+    )
+    if can_scope_rows:
+        train_split = ds.get("train") if isinstance(ds, Mapping) else None
+        bounds = _arrow_input_id_length_bounds(train_split) if train_split is not None else None
+        local_min, local_max = bounds if bounds is not None else (0, 0)
+        local_rows = len(train_split) if train_split is not None else 0
+        if dist.is_initialized() and parallelism_config.world_size > 1:
+            t = torch.tensor([-local_min, local_max, -local_rows], dtype=torch.int64, device=collective_device())
+            dist.all_reduce(t, op=dist.ReduceOp.MAX)
+            global_min, global_max, global_min_rows = int(-t[0].item()), int(t[1].item()), int(-t[2].item())
+        else:
+            global_min, global_max, global_min_rows = local_min, local_max, local_rows
+        if global_min > 128:
+            warm_short_rows = False
+        pad_mult = (
+            parallelism_config.cp_size
+            if parallelism_config.is_cp_mode
+            else getattr(sft_config, "pad_to_multiple_of", None)
+        )
+        if global_min > 0 and global_min == global_max and (pad_mult is None or global_min % pad_mult == 0):
+            bsz = int(sft_config.per_device_train_batch_size)
+            cp_size = max(1, int(getattr(parallelism_config, "cp_size", 1)))
+            local_seq = global_min // cp_size
+            seq_len_is_pow2 = local_seq > 0 and (local_seq & (local_seq - 1)) == 0
+            max_steps = int(getattr(sft_config, "max_steps", -1) or -1)
+            grad_accum = max(1, int(getattr(sft_config, "gradient_accumulation_steps", 1) or 1))
+            per_rank_min_rows = (
+                global_min_rows
+                if dataset_presharded
+                else global_min_rows // max(1, int(getattr(parallelism_config, "data_parallel_size", 1) or 1))
+            )
+            no_partial_batch = (
+                bsz == 1
+                or bool(getattr(sft_config, "dataloader_drop_last", False))
+                or (max_steps > 0 and per_rank_min_rows >= max_steps * bsz * grad_accum)
+            )
+            if no_partial_batch:
+                batch_size = bsz
+                min_tokens = bsz * local_seq
+                max_tokens = min_tokens
+                text_cfg = getattr(checkpoint_config, "text_config", checkpoint_config)
+                text_model_type = getattr(text_cfg, "model_type", None)
+                direct_b1_dense = (
+                    not parallelism_config.is_cp_mode
+                    and float(getattr(text_cfg, "attention_dropout", 0.0) or 0.0) == 0.0
+                    and (
+                        (text_model_type == "mistral4" and uses_mistral4_mla_kernels())
+                        or (text_model_type == "muse_glimmer_text" and uses_muse_glimmer_kernels())
+                        or (text_model_type == "muse_spark_text" and uses_muse_spark_kernels())
+                    )
+                )
+                if bsz > 1 or direct_b1_dense:
+                    warm_varlen = False
+
+    return KernelWarmupScope(
+        warm_non_causal=warm_non_causal,
+        warm_short_rows=warm_short_rows,
+        warm_varlen=warm_varlen,
+        fsdp_bf16_params=uses_fsdp2_bf16,
+        batch_size=batch_size,
+        min_tokens=min_tokens,
+        max_tokens=max_tokens,
+        seq_len_is_pow2=seq_len_is_pow2,
+        cp_size=max(1, int(getattr(parallelism_config, "cp_size", 1))),
+    )
+
+
+def _enable_arrow_torch_format_if_int_columns(dataset):
+    """Switch an Arrow-backed integer-only dataset to zero-boxing ``torch`` format to skip Python list boxing."""
+    data = getattr(dataset, "data", None)
+    cols = getattr(dataset, "column_names", None)
+    if data is None or not cols or not hasattr(dataset, "with_format"):
+        return dataset
+    if not (set(cols) <= {"input_ids", "attention_mask", "labels"}):
+        return dataset
+    schema = getattr(data, "schema", None)
+    if schema is None:
+        return dataset
+    for col in cols:
+        field = schema.field(col)
+        ftype = field.type
+        if not (pa.types.is_list(ftype) or pa.types.is_large_list(ftype)):
+            return dataset
+        vtype = ftype.value_type
+        if not (pa.types.is_signed_integer(vtype) or pa.types.is_uint8(vtype)):
+            return dataset
+    return dataset.with_format("torch")
+
+
 def main():
     args, sft_config, model_config, dist_args = parse_script_args(
         SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments
@@ -448,16 +606,92 @@ def main():
             model_config, sft_config, packing=_packs_rows(sft_config, metadata), **rows_plan
         ).attn_default
 
-    policy = load_policy_model(
-        context,
+    sft_eval_enabled = uses_evaluation(sft_config)
+    sft_needs_varlen = bool(
+        _packs_rows(sft_config, metadata)
+        or sft_config.padding_free
+        or token_run
+        or parallelism_config.is_pp_mode
+        or sft_config.per_device_train_batch_size > 1
+        or (getattr(sft_config, "pad_to_multiple_of", None) or 0) > 1
+        or (
+            sft_eval_enabled
+            and (
+                getattr(sft_config, "per_device_eval_batch_size", 1) > 1
+                or bool(getattr(sft_config, "eval_packing", False))
+            )
+        )
+    )
+    has_modules_to_save = bool(getattr(model_config, "lora_modules_to_save", None))
+    sft_max_bsz = max(
+        sft_config.per_device_train_batch_size,
+        getattr(sft_config, "per_device_eval_batch_size", 1) if sft_eval_enabled else 1,
+    )
+    sft_use_reentrant = bool((sft_config.gradient_checkpointing_kwargs or {}).get("use_reentrant", True)) or (
+        not parallelism_config.is_pp_mode and (parallelism_config.has_ep_group or parallelism_config.is_cp_mode)
+    )
+    sft_needs_no_grad = bool(sft_eval_enabled or (sft_config.gradient_checkpointing and sft_use_reentrant))
+    warmup_scope = _resolve_sft_warmup_scope(
+        ds,
+        metadata,
+        args,
         sft_config,
         model_config,
-        args,
-        vlm_run=is_vlm,
-        attn_default=attn_default,
-        init_from_scratch=dist_args.init_from_scratch,
-        mtp_head=args.mtp_head_request,
+        checkpoint_config,
+        parallelism_config,
+        is_vlm=is_vlm,
+        is_preprocessed=is_preprocessed,
+        dataset_presharded=dataset_presharded,
     )
+    with (
+        kernel_warmup_scope(warmup_scope),
+        warmup_hints_scope(
+            use_peft=None if (model_config.use_peft and has_modules_to_save) else bool(model_config.use_peft),
+            lora_rank=int(model_config.lora_r) if model_config.use_peft else None,
+            has_images=bool(is_vlm),
+            needs_varlen=bool(sft_needs_varlen and warmup_scope.warm_varlen),
+            uses_head_ce=True,
+            needs_full_logits=(
+                None if (sft_eval_enabled and not getattr(sft_config, "use_liger_kernel", False)) else False
+            ),
+            max_seq_len=sft_config.max_length,
+            max_batch_size=sft_max_bsz,
+            min_batch_size=warmup_scope.batch_size,
+            needs_no_grad=sft_needs_no_grad,
+            return_token_accuracy=bool(getattr(sft_config, "use_liger_kernel", False)),
+            is_cp_mode=bool(parallelism_config.is_cp_mode),
+            input_requires_grad=True if sft_config.gradient_checkpointing else None,
+            reentrant_lora_no_eval=(
+                True
+                if (
+                    sft_config.gradient_checkpointing
+                    and sft_use_reentrant
+                    and model_config.use_peft
+                    and not has_modules_to_save
+                    and not sft_eval_enabled
+                )
+                else None
+            ),
+            per_row_position_ids=(
+                True
+                if (
+                    (_packs_rows(sft_config, metadata) or sft_config.padding_free)
+                    and (not sft_eval_enabled or bool(getattr(sft_config, "eval_packing", False)))
+                )
+                else None
+            ),
+        ),
+    ):
+        policy = load_policy_model(
+            context,
+            sft_config,
+            model_config,
+            args,
+            vlm_run=is_vlm,
+            attn_default=attn_default,
+            init_from_scratch=dist_args.init_from_scratch,
+            mtp_head=args.mtp_head_request,
+        )
     model = policy.model
     if is_vlm:
         mark_processor_rendered_rows(policy.tokenizer)
@@ -515,6 +749,15 @@ def main():
             model.generation_config,
         )
 
+    if (
+        is_preprocessed
+        and metadata is not None
+        and not is_vlm
+        and not args.tree_packing
+        and not _packs_rows(sft_config, metadata)
+        and type(collator) in (DataCollatorForLanguageModelingWithVarlen, DataCollatorForCausalLMWithPadding)
+    ):
+        train_dataset = _enable_arrow_torch_format_if_int_columns(train_dataset)
     log_script_dataset_examples(
         {"train": train_dataset, "test": eval_dataset, "generate": generate_dataset}, tokenizer, args, sft_config
     )

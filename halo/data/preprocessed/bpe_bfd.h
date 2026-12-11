@@ -88,6 +88,9 @@ static int bfd_scratch_ensure(BfdScratch *sc, int32_t num_frags, int32_t seq_len
     return 0;
 }
 
+#ifdef __GNUC__
+__attribute__((always_inline))
+#endif
 static inline void seg_set(int32_t *tree, int32_t tree_size, int32_t val, int32_t set_val) {
     int32_t i = tree_size + val - 1;
     tree[i] = set_val;
@@ -98,6 +101,9 @@ static inline void seg_set(int32_t *tree, int32_t tree_size, int32_t val, int32_
     }
 }
 
+#ifdef __GNUC__
+__attribute__((always_inline))
+#endif
 static inline int32_t seg_search(const int32_t *tree, int32_t tree_size, int32_t val) {
     int32_t i = 1;
     while (i < tree_size) {
@@ -140,8 +146,11 @@ static int bfd_plan_bins(
     if (num_frags_64 > INT32_MAX - 1 || total_ids > INT32_MAX - 1) return -1;
 
     int32_t num_frags = (int32_t)num_frags_64;
+    int use_bitset = (seq_length <= 4096);
     int32_t tree_size = 1;
-    while (tree_size < seq_length) tree_size <<= 1;
+    if (!use_bitset) {
+        while (tree_size < seq_length) tree_size <<= 1;
+    }
     if (bfd_scratch_ensure(sc, num_frags, seq_length, tree_size) != 0) return -1;
 
     int32_t *frag_start = sc->frag_start;
@@ -157,7 +166,7 @@ static int bfd_plan_bins(
     int32_t *tree = sc->tree;
 
     memset(count, 0, ((size_t)seq_length + 1u) * sizeof(int32_t));
-    memset(tree, 0, (size_t)tree_size * 2u * sizeof(int32_t));
+    if (!use_bitset) memset(tree, 0, (size_t)tree_size * 2u * sizeof(int32_t));
 
     int32_t fcur = 0;
     for (int32_t i = 0; i < num_rows; i++) {
@@ -196,43 +205,106 @@ static int bfd_plan_bins(
 
     memset(sp_head, 0xFF, (size_t)(seq_length + 1) * sizeof(int32_t));
     memset(sp_tail, 0xFF, (size_t)(seq_length + 1) * sizeof(int32_t));
-    seg_set(tree, tree_size, seq_length, seq_length);
     int32_t num_bins = 0;
 
-    for (int32_t k = 0; k < num_frags; k++) {
-        int32_t f = sorted_idx[k];
-        int32_t L = frag_len[f];
-        int32_t space = seg_search(tree, tree_size, L);
-        int32_t b;
-        if (space < seq_length) {
-            b = sp_head[space];
-            sp_head[space] = bin_sp_next[b];
-            if (sp_head[space] < 0) {
-                sp_tail[space] = -1;
-                seg_set(tree, tree_size, space, 0);
-            }
-            bin_sp_next[b] = -1;
-        } else {
-            b = num_bins++;
-            bin_doc_head[b] = -1;
-            bin_doc_tail[b] = -1;
-            bin_sp_next[b] = -1;
-        }
+    if (use_bitset) {
+        /* 520-byte L1d-resident 2-level 64-bit bitset for seq_length <= 4096 (bit-exact with segment tree). */
+        uint64_t bits[64];
+        memset(bits, 0, sizeof(bits));
+        uint32_t sl_idx = (uint32_t)(seq_length - 1);
+        uint32_t sl_w = sl_idx >> 6;
+        bits[sl_w] = 1ULL << (sl_idx & 63u);
+        uint64_t summary = 1ULL << sl_w;
 
-        frag_next[f] = -1;
-        if (bin_doc_tail[b] < 0) bin_doc_head[b] = f;
-        else frag_next[bin_doc_tail[b]] = f;
-        bin_doc_tail[b] = f;
-
-        int32_t new_space = space - L;
-        if (new_space > 0) {
-            if (sp_tail[new_space] < 0) {
-                sp_head[new_space] = b;
-                seg_set(tree, tree_size, new_space, new_space);
+        for (int32_t k = 0; k < num_frags; k++) {
+            int32_t f = sorted_idx[k];
+            int32_t L = frag_len[f];
+            uint32_t q_idx = (uint32_t)(L - 1);
+            uint32_t qw = q_idx >> 6;
+            uint64_t wm = bits[qw] & (~0ULL << (q_idx & 63u));
+            int32_t space;
+            if (wm) {
+                space = (int32_t)((qw << 6) + (uint32_t)__builtin_ctzll(wm) + 1u);
             } else {
-                bin_sp_next[sp_tail[new_space]] = b;
+                uint64_t sm = summary & ((qw < 63u) ? (~0ULL << (qw + 1u)) : 0ULL);
+                uint32_t nw = (uint32_t)__builtin_ctzll(sm);
+                space = (int32_t)((nw << 6) + (uint32_t)__builtin_ctzll(bits[nw]) + 1u);
             }
-            sp_tail[new_space] = b;
+            int32_t b;
+            if (space < seq_length) {
+                b = sp_head[space];
+                sp_head[space] = bin_sp_next[b];
+                if (sp_head[space] < 0) {
+                    sp_tail[space] = -1;
+                    uint32_t c_idx = (uint32_t)(space - 1);
+                    uint32_t cw = c_idx >> 6;
+                    bits[cw] &= ~(1ULL << (c_idx & 63u));
+                    if (!bits[cw]) summary &= ~(1ULL << cw);
+                }
+                bin_sp_next[b] = -1;
+            } else {
+                b = num_bins++;
+                bin_doc_head[b] = -1;
+                bin_doc_tail[b] = -1;
+                bin_sp_next[b] = -1;
+            }
+
+            frag_next[f] = -1;
+            if (bin_doc_tail[b] < 0) bin_doc_head[b] = f;
+            else frag_next[bin_doc_tail[b]] = f;
+            bin_doc_tail[b] = f;
+
+            int32_t new_space = space - L;
+            if (new_space > 0) {
+                if (sp_tail[new_space] < 0) {
+                    sp_head[new_space] = b;
+                    uint32_t s_idx = (uint32_t)(new_space - 1);
+                    uint32_t sw = s_idx >> 6;
+                    bits[sw] |= 1ULL << (s_idx & 63u);
+                    summary |= 1ULL << sw;
+                } else {
+                    bin_sp_next[sp_tail[new_space]] = b;
+                }
+                sp_tail[new_space] = b;
+            }
+        }
+    } else {
+        seg_set(tree, tree_size, seq_length, seq_length);
+        for (int32_t k = 0; k < num_frags; k++) {
+            int32_t f = sorted_idx[k];
+            int32_t L = frag_len[f];
+            int32_t space = seg_search(tree, tree_size, L);
+            int32_t b;
+            if (space < seq_length) {
+                b = sp_head[space];
+                sp_head[space] = bin_sp_next[b];
+                if (sp_head[space] < 0) {
+                    sp_tail[space] = -1;
+                    seg_set(tree, tree_size, space, 0);
+                }
+                bin_sp_next[b] = -1;
+            } else {
+                b = num_bins++;
+                bin_doc_head[b] = -1;
+                bin_doc_tail[b] = -1;
+                bin_sp_next[b] = -1;
+            }
+
+            frag_next[f] = -1;
+            if (bin_doc_tail[b] < 0) bin_doc_head[b] = f;
+            else frag_next[bin_doc_tail[b]] = f;
+            bin_doc_tail[b] = f;
+
+            int32_t new_space = space - L;
+            if (new_space > 0) {
+                if (sp_tail[new_space] < 0) {
+                    sp_head[new_space] = b;
+                    seg_set(tree, tree_size, new_space, new_space);
+                } else {
+                    bin_sp_next[sp_tail[new_space]] = b;
+                }
+                sp_tail[new_space] = b;
+            }
         }
     }
 

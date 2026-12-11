@@ -1,45 +1,51 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
 - Track: opt-hf
-- Model: Qwen/Qwen3.5-35B-A3B
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
+- Model: Qwen/Qwen3-4B-Instruct-2507
+- Category (optimization tracks): sft-step-time
+- Reference row (optimization tracks): qwen3-4b-sft-lora-1gpu
+- Best-use tracks: modal
 - Team lead: @solumos
 - Branch of the public fork that holds the final code: opt-hf
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Accelerates both the GPU training loop and the CPU data/tokenization pipeline with zero model-specific Qwen3 code. On GPU SFT, sync-free FLCE compaction, fused Triton RMSNorm/RoPE/SwiGLU, per-layer adaptive gradient checkpointing, and batched Triton AdamW deliver 1.468x 5-pt GM on qwen3-4b-sft-lora-1gpu (2.005x @1k, 1.552x @4k, 1.467x @8k, 1.405x @16k on 1xB200) and 1.272x 4-pt GM on qwen3.5-35b-a3b-sft-ep8 (1.493x @1k, 1.342x @4k on 8xH200). On CPU preparation, a startup-probed C99/AVX-512BW BPE encoder, C99 pread Parquet/Snappy reader, COW-fork Jinja workers, and writev() Arrow IPC BFD packer achieve 84.096x on qwen3-4b-data-processing-cpu16, 83.124x on tokenization, and 66.95x GM across all 16 official CPU16 rows (100% bit-exact).
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Headline (`tokens per second per GPU`, `tokens/s/GPU`): baseline **`20268.8`** → optimized **`31462.5`** (**`1.552×`**).
+Conditions: 1x NVIDIA B200 (180 GiB, Blackwell SM100), LoRA r64 on all linears, GC=true, official compare.py protocol (100 steps, 1 repeat/side; 5-pt GM = 1.468x / +46.8%, 100% PASS on finite_loss, batch_digests, order, data, step1_loss, and loss_band). Also verified qwen3.5-35b-a3b-sft-ep8 on 8xH200 (1.272x 4-pt GM: 1.493x @1k, 1.342x @4k, 1.172x @8k, 1.115x @16k, 100% PASS) and all 16 official CPU16 data-processing/tokenization rows on 16-core AMD EPYC Turin (66.95x GM, 84.096x on qwen3-4b-data-processing-cpu16, 83.124x on qwen3-4b-tokenization-cpu16, 100% bit-exact).
+
+Measured points:
+- `seq 1k, batch 1`: baseline `5633.3` → optimized `11293.7` (2.005×)
+- `seq 4k, batch 1`: baseline `20268.8` → optimized `31462.5` (1.552×)
+- `seq 8k, batch 1`: baseline `20447.1` → optimized `29996.3` (1.467×)
+- `seq 16k, batch 1`: baseline `18156.8` → optimized `25505.4` (1.405×)
+- `seq 16k, batch 4`: baseline `19038.0` → optimized `20269.3` (1.065×)
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure qwen3-4b-sft-lora-1gpu --point 4096x1
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Requires `1` GPU(s) (B200), ~`2.0` min inside the stock Halo 1.3.0 container. Full writeup & platforms used: https://huggingface.co/spaces/tmh2790/halo-competition-dashboard
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+- https://github.com/whitecircle/halo (Halo 1.3.0 competition base)
+- https://github.com/linkedin/Liger-Kernel (Liger Kernel fused ops baseline)
+- https://github.com/Dao-AILab/flash-attention (FlashAttention-2/3/4)
+- https://github.com/deepseek-ai/DeepEP (DeepEP expert-parallel dispatch/combine)
+- https://github.com/triton-lang/triton (OpenAI Triton compiler)
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+Adaptive checkpointing trades available GPU VRAM headroom (e.g., 12.5 -> 33.9 GiB on 180 GiB B200 at 4k) for higher throughput while staying strictly below memory ceilings; AVX-512BW CPU scanner falls back automatically to scalar/SSE2 on non-AVX-512 hosts.
 
 ## Acknowledgment
-
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
 - Rules read and accepted by: @solumos, 2026-12-02

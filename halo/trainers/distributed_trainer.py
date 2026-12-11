@@ -22,6 +22,7 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
+from halo.env import uses_ep_bucketed_router_sync
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -303,6 +304,16 @@ class DistributedTrainerMixin(
         self._device_mesh = None
         self._fsdp_wrapped = False
         self._param_id_caches = {}
+        self._deferred_param_cache = None
+        self._dp_averaged_ep_param_cache = None
+        self._expert_scale_opt_cache = None
+        self._grad_bucket_cache = None
+        self._norm_topology_cache = None
+        self._defer_optim_cache = None
+        self._custom_clip_installed = False
+        self._deferred_expert_divisor_step = None
+        self._defer_router_sync_wait = False
+        self._pending_router_sync = None
         self._window_modules = []
         self._window_end_armed = True
         self._warned_empty_labels = False
@@ -523,21 +534,43 @@ class DistributedTrainerMixin(
             )
 
     def _install_ep_layer_hooks(self) -> None:
-        if self._ep_layers():
+        ep_layers = self._ep_layers()
+        if ep_layers:
             # The loop calls this model, which may reach the EP-patched one through .forward(), running none of its
             # hooks; nested in this one's, the patched model's hook opens no second scope.
             register_forward_generation_hook(self.model)
         # modules_to_save swaps in a router copy the ctor-time DP-sync hook never saw.
         if find_peft_model(self.model) is not None:
-            attached = sum(module.reattach_dp_average_grad_hooks() for module in self._ep_layers())
+            attached = sum(module.reattach_dp_average_grad_hooks() for module in ep_layers)
             if attached and is_global_main_process():
                 logger.info(f"  Re-attached EP router DP-sync hook to {attached} trainable modules_to_save params")
+            return
+        ep_cfg = self._ep_config
+        if (
+            ep_cfg is not None
+            and getattr(ep_cfg, "uses_backward_grad_hooks", False)
+            and getattr(ep_cfg, "runs_post_backward_sweep", False)
+            and uses_ep_bucketed_router_sync()
+        ):
+            detached = sum(module.detach_dp_average_grad_hooks() for module in ep_layers)
+            if detached:
+                self._bucketed_ep_router_sync = True
+                if is_global_main_process():
+                    logger.info(
+                        f"  Deferred {detached} single-group EP router/replicated grad hook(s) to the bucketed post-backward sweep"
+                    )
 
     def _configure_wrapped_model(self) -> None:
         """Everything that must follow the wrap, in order."""
         config = self.parallelism_config
         # FSDP2 replaces managed Parameter objects, so an id memoized pre-wrap names a dead object.
         self._param_id_caches.clear()
+        self._deferred_param_cache = None
+        self._dp_averaged_ep_param_cache = None
+        self._expert_scale_opt_cache = None
+        self._grad_bucket_cache = None
+        self._norm_topology_cache = None
+        self._defer_optim_cache = None
         self._install_grad_accum_window()
         self._install_ep_gradient_checkpointing()
         # The reference passes run under peft's disable_adapter(): it must drop the native expert adapters too,
@@ -562,6 +595,13 @@ class DistributedTrainerMixin(
         # FSDP2's dynamic subclass is absent from _CAN_RECORD_REGISTRY, so router logits go uncaptured.
         if self._fsdp_wrapped:
             self._register_output_capturing_for_fsdp()
+        if (
+            not getattr(self, "_custom_clip_installed", False)
+            and not self._accelerate_manages_fsdp
+            and not getattr(self.args, "fp16", False)
+            and getattr(self.accelerator, "scaler", None) is None
+        ):
+            self._install_dp_clip()
         self._apply_torch_compile()
 
     def _move_model_to_device(self, model, device):

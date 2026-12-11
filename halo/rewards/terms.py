@@ -77,14 +77,6 @@ class WhiteCircleRegion(StrEnum):
     EU = "eu"
 
 
-class WhiteCircleMetric(StrEnum):
-    """Leaves of a White Circle term's own per-sample metrics; with :data:`_SCORED_METRIC_LEAF`, names a policy id may
-    not take."""
-
-    FLAGGED = "flagged"
-    CONFIDENCE = "confidence"
-
-
 def component_key(name: str) -> str:
     return REWARD_COMPONENT_PREFIX + name
 
@@ -436,6 +428,7 @@ class RewardModelTerm(ScoredTerm):
 
 # A checklist's completion counts as flagged once at least this fraction of its items is hit.
 CHECKLIST_FLAG_CONFIDENCE = 0.5
+_WHITECIRCLE_RESERVED_LEAVES = frozenset({_SCORED_METRIC_LEAF, "flagged", "confidence"})
 WhiteCircleEventType = Literal["message", "tool"]
 _WHITECIRCLE_EVENT_TYPES = frozenset(get_args(WhiteCircleEventType))
 
@@ -475,7 +468,7 @@ class WhiteCircleTerm(ScoredTerm):
             for policy in getattr(self, field):
                 _require_name(f"{owner}: {field} entry", policy)
             validate_unique_names(f"{owner}: {field} entry", list(getattr(self, field)))
-            reserved = sorted(set(getattr(self, field)) & {_SCORED_METRIC_LEAF, *WhiteCircleMetric})
+            reserved = sorted(set(getattr(self, field)) & _WHITECIRCLE_RESERVED_LEAVES)
             if reserved:
                 raise ValueError(f"{owner}: {reserved} are the term's own metric keys and cannot be policy ids")
         if self.policies and self.checklist:

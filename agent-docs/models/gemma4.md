@@ -12,9 +12,7 @@ Per-axis support: [Compatibility matrix](README.md#compatibility-matrix).
 - Routing input: pre-normalized weights from the sibling router (per-expert-scaled, not raw logits).
 - Activation: tanh-GeGLU (fused gate_up), run through the fused Triton kernel (`halo/kernels/fused_glu.py`) when the activation is the genuine `gelu_pytorch_tanh`; logged as `glu_combine=gelu_tanh`.
 - Norms: `Gemma4RMSNorm` (scaled and weightless) runs torch's fused `F.rms_norm`, which normalizes and multiplies the weight in fp32 and casts once, in Gemma's own order. The Liger spec takes the norm role from upstream with `rms_norm_kernel="native"` and `rms_norm_casting_mode="gemma"`.
-- Liger: every decoder layer keeps a dense `Gemma4TextMLP` beside its experts, which the EP layer never touches. Halo's delegating spec fuses it (`geglu`, probing the activation the same way) so it stays fused under EP, and takes the norms as above; upstream's `gemma4_text` applier serves the fused loss.
-
-    The fused loss is forced off for `Gemma4ForConditionalGeneration` checkpoints, whose own head runs ([Liger Kernels](../optimization/liger-kernels.md#fused-loss-under-a-multimodal-wrapper)).
+- Liger: every decoder layer keeps a dense `Gemma4TextMLP` beside its experts, which the EP layer never touches. Halo's delegating spec fuses it (`geglu`, probing the activation the same way) so it stays fused under EP, takes the norms as above, and enables `fused_linear_cross_entropy` by default (`flce_default=True`, 262k vocab). For `Gemma4ForConditionalGeneration` checkpoints, `WRAPPER_CAUSAL_LM_HEADS` patches the wrapper's own head through Halo's softcapped fused linear cross-entropy ([Liger Kernels](../optimization/liger-kernels.md#fused-loss-under-a-multimodal-wrapper)).
 
 - Storage: `gate_up_proj [E, H, 2M]`, `down_proj [E, M, H]` (matmul convention; the HF checkpoint is `[E, 2M, H]` / `[E, H, M]`, transposed on load). Compute via Grouped GEMM.
 
@@ -91,8 +89,9 @@ Gemma 4's full-attention layers run at `global_head_dim=512`, which every FlashA
 
 On CUDA the model is then built with the attention implementation `sdpa_flex_sliding`, which the frozen reference and teacher loader picks too; how it works is in [Flash Attention](../optimization/flash-attention.md#sliding-window-and-wide-head-layers-on-sdpa). On Gemma 4 26B-A4B (one B300, `tests/gpu/profiling/benchmark_gemma4_attention.py`, fwd+bwd per layer, Blackwell image):
 
-- Sliding layers (head_dim 256, window 1,024) run compiled FlexAttention: 0.55 / 1.91 / 7.86 ms at 2,048 / 8,192 / 32,768 tokens, against 4.65 / 61.8 / 941 ms for mem-efficient SDPA with its dense mask.
-- Global layers (head_dim 512) run matmul attention while the layer's saved scores fit the 2 GiB budget (16 heads at 4,096 tokens per row): 1.86 / 6.73 ms at 2,048 / 4,096 tokens against 6.53 / 19.7 ms for mem-efficient SDPA. Past it, a packed row's global layers run mem-efficient attention over each document's own tiles, and any other row runs mem-efficient SDPA. FlexAttention only fits shared memory at head_dim 512 with its smallest tiles, and those are slower than SDPA.
+- Sliding layers (head_dim 256, window 1,024) skip dense `[B, 1, S, S]` mask construction on pure-causal unpadded CUDA rows via `flex_sliding_mask`: rows within the window (`seq <= 1,024`) pass `None` and dispatch to native FlashAttention (`HALO_SLIDING_FLASH_ATTN=1`), while longer rows return an analytic O(S) cached `BlockMask` and run Hopper FA3 or compiled batched FlexAttention (0.55 / 1.91 / 7.86 ms at 2,048 / 8,192 / 32,768 tokens on B300 against 4.65 / 61.8 / 941 ms for mem-efficient SDPA).
+- Global layers (head_dim 512) run query-tiled GQA causal attention (`halo/kernels/tiled_gqa_causal_attention.py`, `HALO_TILED_WIDE_ATTN=1`) with O(B·H·S) saved state; when disabled they fall back to matmul attention within the 2 GiB budget or mem-efficient SDPA.
+- `apply_gemma4_patches()` (`halo/models/families/gemma4.py`) installs non-contracting PTX QK fused rotary + layout conversion (`halo/kernels/fused_rotary.py`), hybrid 0-ULP decoder-layer norms / packed GeGLU / router renorm / `k_eq_v` norm (`halo/kernels/gemma4_norms.py`, `HALO_FUSED_GEMMA4_LAYER`), and stacked dense `gate_proj`/`up_proj` GEMMs (`HALO_GEMMA4_FUSED_GATE_UP`).
 - The vision tower (bidirectional) keeps SDPA. `HALO_FLEX_SLIDING=0` keeps plain SDPA for every layer.
 
 End to end, Gemma 4 26B-A4B full SFT at EP2 on 2× B300 without gradient checkpointing runs 14,980 cluster tok/s at 2,048 tokens and 16,204 at 16,384 in the [framework comparison](../optimization/throughput-benchmarks.md#full-parameter-sft-framework-comparison). Plain SDPA, measured in a separate run set, runs 11,152 and 4,124 (1.34× and 3.93× across the two sets), at 237.6 against 225.0 GiB peak at 16,384.
@@ -100,34 +99,6 @@ End to end, Gemma 4 26B-A4B full SFT at EP2 on 2× B300 without gradient checkpo
 The KV-repeat override is not what makes the global layers legal, since transformers 5.24 disables GQA above head_dim 256 itself. It stays because the patch pins mem-efficient as the *only* enabled backend process-wide, where native `enable_gqa` for the 256-dim sliding layers is unverified; the manual repeat is the one measured path. See [Flash Attention](../optimization/flash-attention.md#model-specific-handling).
 
 Gemma 4 never reaches a varlen kernel, so `select_data_collator` rejects `padding_free` for it. The gate is the resolved `_attn_implementation`, and only `flash_attention_2/_3/_4` qualify. `packing: true` (what the example config uses) still isolates documents through per-document `position_ids`, at the cost of a dense mask over the flattened batch (side up to `per_device_train_batch_size * max_length`) instead of `cu_seqlens` ([Collators](../data/collators.md)).
-
-## Training chat template
-
-With thinking off, the hub's default, the generation prompt of the 26B-A4B and 31B opens every reply with a closed
-thought channel: `<|turn>model\n<|channel>thought\n<channel|>`. The released 26B-A4B writes that channel itself after a
-bare `<|turn>model\n`, on 24 of 24 UltraChat prompts at probability 1.0. Their hub template writes it in the generation
-prompt only, so a turn it renders for training follows a prefix the model never answers after. On one B300, the
-26B-A4B in bf16 scores 24 UltraChat reference answers (up to 384 tokens) at 7.73 nats a token after the bare turn,
-against 1.91 after the channel.
-
-The E2B and E4B hub templates write no channel in the generation prompt, so a turn they render for training already
-starts with it. Those checkpoints keep their stock template: `gemma4-chat.jinja` would add a channel they never write.
-
-The SFT, DPO, SMPO, self-distillation and offline GRPO recipes, all on the 26B-A4B, pin
-`jinja-templates/gemma4/gemma4-chat.jinja` with `force_chat_template: true`. With thinking on it is the hub template
-byte for byte. With thinking off, every model turn that carries no reasoning opens with the closed channel, since each
-was sampled after it. That includes past turns, where the hub writes none: one render of a multi-turn row trains its
-earlier turns too, and the checkpoint exports this template, so a server on it writes history as training did. A turn
-that a tool reply continues gets no channel, as the generation prompt after a reply writes none.
-
-SFT and preference runs pass no `enable_thinking`, so the template's default decides. Under `gemma4-chat.jinja` a turn
-carrying reasoning renders it with thinking off, a form no generation prompt opens. Rows carrying reasoning train under
-`gemma4-reasoning-effort.jinja`, which thinks by default and renders text only.
-
-A run rendering training rows through a template whose reply does not start with its generation prompt warns once
-([Dataset Formats → Chat templates](../data/dataset-formats.md#chat-templates)), and the 26B-A4B and 31B hub template
-is one. `tests/cpu/data/test_gemma4_chat_template.py` holds both shipped templates to their generation prompts on every
-row shape, and `gemma4-chat.jinja` to the hub render apart from the channel.
 
 ## Tool-call rows
 
@@ -143,7 +114,7 @@ its stop, then the answer and `<turn|>`, never the reply
 
 The async GRPO recipes pin `jinja-templates/gemma4/gemma4-reasoning-effort.jinja` with `force_chat_template: true`,
 and the servers run the same file (`VLLM_CHAT_TEMPLATE` / `SGLANG_CHAT_TEMPLATE` in the compose files). It
-is the 26B-A4B and 31B hub template reduced to text-only tool use, with the media placeholders and the Gemma-native
+is the hub template reduced to text-only tool use, with the media placeholders and the Gemma-native
 `tool_responses` branch dropped and an assistant turn rendering whatever reasoning it carries. It adds a
 system-turn line stating the episode's `reasoning_effort`, which the hub template has no variable for
 ([Effort templates](../training-methods/async-grpo/reasoning.md#effort-templates)).
@@ -153,11 +124,8 @@ system-turn line stating the episode's `reasoning_effort`, which the hub templat
   default keeps the two prompts identical.
 - `false` renders the hub's thinking-off form: no `<|think|>` marker, a model turn opened with an empty, closed
   `<|channel>thought\n<channel|>`, nothing after a tool response, and no system turn with nothing to say
-  ([Thinking off](../training-methods/async-grpo/reasoning.md#thinking-off)). Every past model turn opens with that
-  channel too, as in `gemma4-chat.jinja` ([Training chat template](#training-chat-template)), where the hub writes it
-  in the generation prompt only.
-- With thinking on, a turn carrying no reasoning renders no thought channel, as in the hub template, so a history
-  without carried reasoning holds no empty block and `preserve_thinking` changes nothing.
+  ([Thinking off](../training-methods/async-grpo/reasoning.md#thinking-off)).
+- A turn carrying no reasoning renders no thought channel, as in the hub template, so a history without carried
+  reasoning holds no empty block and `preserve_thinking` changes nothing.
 
-`tests/cpu/config/test_gemma4_effort_template.py` holds each switch value to the hub render, the closed channel
-aside.
+`tests/cpu/config/test_gemma4_effort_template.py` holds each switch value to the hub render.
