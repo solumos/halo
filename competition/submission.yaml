@@ -15,7 +15,7 @@ run:
   config: scripts/benchmarks/reference/configs/gemma4-26b-a4b-sft-ep8.yaml
   gpus: 8
   hardware: B200
-  minutes: 3.0
+  minutes: 8.0
 result:
   metric: tokens per second per GPU
   unit: tokens/s/GPU

@@ -16,13 +16,13 @@ Replaces O(S^2) boolean sliding masks with analytic O(S) BlockMasks, fuses 262k-
 
 ## Result
 
-Headline (`tokens per second per GPU`, `tokens/s/GPU`): baseline **`8988.0`** → optimized **`17038.2`** (**`1.896×`**).
+Headline `tokens per second per GPU` in `tokens/s/GPU`: baseline `8988.0` to optimized `17038.2` (**`1.896x`**).
 Conditions: 8x NVIDIA B200 (180 GiB, Blackwell SM100), EP=8, BF16, GC=false, official compare.py protocol (25 steps, measured steps 6-25, 1 repeat/side; 3-pt GM = 1.360x, 8k = 1.896x, -17.4 GiB VRAM). Also verified 1.680x 3-pt GM on 4xH200 EP4 (1k=1.556x, 4k=1.563x, 8k=1.949x, -19.54 GiB).
 
 Measured points:
-- `seq 1k, batch 1`: baseline `3318.3` → optimized `3390.3` (1.022×)
-- `seq 4k, batch 1`: baseline `9398.9` → optimized `12206.8` (1.299×)
-- `seq 8k, batch 1`: baseline `8988.0` → optimized `17038.2` (1.896×)
+- `seq 1k, batch 1`: baseline `3318.3` to optimized `3390.3`, speedup `1.022x`
+- `seq 4k, batch 1`: baseline `9398.9` to optimized `12206.8`, speedup `1.299x`
+- `seq 8k, batch 1`: baseline `8988.0` to optimized `17038.2`, speedup `1.896x`
 
 ## How to reproduce
 
@@ -30,7 +30,7 @@ Measured points:
 python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-sft-ep8 --point 8192x1
 ```
 
-Requires `8` GPU(s) (B200), ~`3.0` min inside the stock Halo 1.3.0 container. Full writeup & platforms used: https://huggingface.co/spaces/tmh2790/halo-competition-dashboard
+Requires `8` B200 GPU(s) and about `8.0` minutes from a cold cache inside the stock Halo 1.3.0 container. Full writeup and platforms used: https://huggingface.co/spaces/tmh2790/halo-competition-dashboard
 
 ## What it builds on
 
