@@ -15,7 +15,7 @@ run:
   config: scripts/benchmarks/reference/configs/inkling2-small-sft-lora-ep4.yaml
   gpus: 4
   hardware: B200
-  minutes: 3.0
+  minutes: 12.0
 result:
   metric: tokens per second per GPU
   unit: tokens/s/GPU
@@ -75,7 +75,8 @@ builds_on:
 - https://github.com/deepseek-ai/DeepEP (DeepEP expert-parallel dispatch/combine)
 - https://github.com/triton-lang/triton (OpenAI Triton compiler)
 writeup: https://huggingface.co/spaces/tmh2790/halo-competition-dashboard
-artifacts: []
+artifacts:
+- competition/artifacts/result-inkling2-small-sft-lora-ep4.json
 agents:
 - name: Antigravity CLI
   model: Gemini / Claude
