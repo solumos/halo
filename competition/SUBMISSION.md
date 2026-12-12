@@ -16,13 +16,13 @@ Replaces eager FP32 Mamba-2 chunk scans (58% of baseline step time), depthwise c
 
 ## Result
 
-Headline (`tokens per second per GPU`, `tokens/s/GPU`): baseline **`10660.8`** → optimized **`24296.2`** (**`2.279×`**).
+Headline `tokens per second per GPU` in `tokens/s/GPU`: baseline `10660.8` to optimized `24296.2` (**`2.279x`**).
 Conditions: 8x NVIDIA B200 (180 GiB, Blackwell SM100), EP=8, BF16, official compare.py protocol (25 steps, measured steps 6-25, 1 repeat/side per updated 1-repeat rule; 3-pt GM = 2.110x, mean loss delta 0.000%-0.006%). Also verified 2.062x 3-pt GM on 4xH200 EP4 including 8192x6 (-1.2 GiB vs base).
 
 Measured points:
-- `seq 1k, batch 1`: baseline `1983.7` → optimized `4047.6` (2.040×)
-- `seq 4k, batch 1`: baseline `8035.3` → optimized `16234.2` (2.020×)
-- `seq 8k, batch 1`: baseline `10660.8` → optimized `24296.2` (2.279×)
+- `seq 1k, batch 1`: baseline `1983.7` to optimized `4047.6`, speedup `2.040x`
+- `seq 4k, batch 1`: baseline `8035.3` to optimized `16234.2`, speedup `2.020x`
+- `seq 8k, batch 1`: baseline `10660.8` to optimized `24296.2`, speedup `2.279x`
 
 ## How to reproduce
 
@@ -30,7 +30,7 @@ Measured points:
 python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sft-ep8 --point 8192x1
 ```
 
-Requires `8` GPU(s) (B200), ~`3.0` min inside the stock Halo 1.3.0 container. Full writeup & platforms used: https://huggingface.co/spaces/tmh2790/halo-competition-dashboard
+Requires `8` B200 GPU(s) and about `8.0` minutes from a cold cache inside the stock Halo 1.3.0 container. Full writeup and platforms used: https://huggingface.co/spaces/tmh2790/halo-competition-dashboard
 
 ## What it builds on
 
