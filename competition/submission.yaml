@@ -14,7 +14,7 @@ run:
   config: scripts/benchmarks/reference/configs/mistral-small-4-sft-ep8.yaml
   gpus: 8
   hardware: H200
-  minutes: 5.0
+  minutes: 18.0
 result:
   metric: step time speedup (4L Liger+FA3 H200 proxy)
   unit: x

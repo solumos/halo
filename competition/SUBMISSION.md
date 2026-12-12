@@ -16,14 +16,14 @@ Replaces Halo's per-tensor FP32 AdamW loop across 119B FP32 master weights with 
 
 ## Result
 
-Headline (`step time speedup (4L Liger+FA3 H200 proxy)`, `x`): baseline **`1.0`** → optimized **`1.524`** (**`1.524×`**).
+Headline `step time speedup (4L Liger+FA3 H200 proxy)` in `x`: baseline `1.0` to optimized `1.524` (**`1.524x`**).
 Conditions: 1x NVIDIA H200 4L Liger+FA3 E2E SFT proxy across 1k-16k (4-pt GM = 1.524x, loss <= 0.0178%, -29.3 GiB 36L projected VRAM) + 180L FP32 AdamW 18.07x + full mistral4 kernel stack verified PASS on SM100 B200.
 
 Measured points:
-- `4L Liger+FA3 1024`: baseline `1.0` → optimized `1.778` (1.778×)
-- `4L Liger+FA3 4096`: baseline `1.0` → optimized `1.52` (1.520×)
-- `4L Liger+FA3 8192`: baseline `1.0` → optimized `1.449` (1.449×)
-- `4L Liger+FA3 16384`: baseline `1.0` → optimized `1.378` (1.378×)
+- `4L Liger+FA3 1024`: baseline `1.0` to optimized `1.778`, speedup `1.778x`
+- `4L Liger+FA3 4096`: baseline `1.0` to optimized `1.52`, speedup `1.520x`
+- `4L Liger+FA3 8192`: baseline `1.0` to optimized `1.449`, speedup `1.449x`
+- `4L Liger+FA3 16384`: baseline `1.0` to optimized `1.378`, speedup `1.378x`
 
 ## How to reproduce
 
@@ -31,7 +31,7 @@ Measured points:
 python scripts/benchmarks/reference/compare.py measure mistral-small-4-sft-ep8 --point 4096x1
 ```
 
-Requires `8` GPU(s) (H200), ~`5.0` min inside the stock Halo 1.3.0 container. Full writeup & platforms used: https://huggingface.co/spaces/tmh2790/halo-competition-dashboard
+Requires `8` H200 GPU(s) and about `18.0` minutes from a cold cache inside the stock Halo 1.3.0 container. Full writeup and platforms used: https://huggingface.co/spaces/tmh2790/halo-competition-dashboard
 
 ## What it builds on
 
