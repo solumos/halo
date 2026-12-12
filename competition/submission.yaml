@@ -17,7 +17,7 @@ run:
   config: scripts/benchmarks/reference/configs/qwen3-4b-sft-lora-1gpu.yaml
   gpus: 1
   hardware: B200
-  minutes: 2.0
+  minutes: 4.0
 result:
   metric: tokens per second per GPU
   unit: tokens/s/GPU
@@ -81,7 +81,9 @@ builds_on:
 - https://github.com/deepseek-ai/DeepEP (DeepEP expert-parallel dispatch/combine)
 - https://github.com/triton-lang/triton (OpenAI Triton compiler)
 writeup: https://huggingface.co/spaces/tmh2790/halo-competition-dashboard
-artifacts: []
+artifacts:
+- competition/artifacts/result-qwen3-4b-sft-lora-1gpu.json
+- competition/artifacts/result-qwen3.5-35b-a3b-sft-ep8.json
 agents:
 - name: Antigravity CLI
   model: Gemini / Claude
