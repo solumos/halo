@@ -16,14 +16,14 @@ Eliminates 201k-vocab logit spikes with sync-free FLCE compaction, drops large M
 
 ## Result
 
-Headline (`tokens per second per GPU`, `tokens/s/GPU`): baseline **`17280.0`** → optimized **`23878.9`** (**`1.382×`**).
+Headline `tokens per second per GPU` in `tokens/s/GPU`: baseline `17280.0` to optimized `23878.9` (**`1.382x`**).
 Conditions: 8x NVIDIA B200 (180 GiB, Blackwell SM100), EP=8, BF16, GC=false, official compare.py protocol (25 steps, measured steps 6-25, 1 repeat/side; 4-pt GM = 1.121x; 16k = 1.382x with -21.67 GiB; 32768x1 fits on head at 129.4 GiB / 21,295 tok/s where baseline OOMs). Also verified 1.297x 3-pt GM on 4xH200 EP4.
 
 Measured points:
-- `seq 1k, batch 1`: baseline `4276.3` → optimized `4045.7` (0.946×)
-- `seq 4k, batch 1`: baseline `15698.2` → optimized `15661.7` (0.998×)
-- `seq 8k, batch 1`: baseline `18632.5` → optimized `22546.0` (1.210×)
-- `seq 16k, batch 1`: baseline `17280.0` → optimized `23878.9` (1.382×)
+- `seq 1k, batch 1`: baseline `4276.3` to optimized `4045.7`, speedup `0.946x`
+- `seq 4k, batch 1`: baseline `15698.2` to optimized `15661.7`, speedup `0.998x`
+- `seq 8k, batch 1`: baseline `18632.5` to optimized `22546.0`, speedup `1.210x`
+- `seq 16k, batch 1`: baseline `17280.0` to optimized `23878.9`, speedup `1.382x`
 
 ## How to reproduce
 
@@ -31,7 +31,7 @@ Measured points:
 python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-sft-ep8 --point 16384x1
 ```
 
-Requires `8` GPU(s) (B200), ~`3.0` min inside the stock Halo 1.3.0 container. Full writeup & platforms used: https://huggingface.co/spaces/tmh2790/halo-competition-dashboard
+Requires `8` B200 GPU(s) and about `6.0` minutes from a cold cache inside the stock Halo 1.3.0 container. Full writeup and platforms used: https://huggingface.co/spaces/tmh2790/halo-competition-dashboard
 
 ## What it builds on
 

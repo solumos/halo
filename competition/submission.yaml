@@ -14,7 +14,7 @@ run:
   config: scripts/benchmarks/reference/configs/gpt-oss-20b-sft-ep8.yaml
   gpus: 8
   hardware: B200
-  minutes: 3.0
+  minutes: 6.0
 result:
   metric: tokens per second per GPU
   unit: tokens/s/GPU
